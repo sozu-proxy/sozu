@@ -61,11 +61,11 @@ fn event_of(line: &Value) -> Option<Event> {
     })
 }
 
-/// What a worker says of a backend: the event `number` of this worker.
-pub fn backend_event(number: u32) -> Event {
+/// What a worker says when it no longer reaches a backend.
+pub fn backend_down() -> Event {
     Event {
         kind: EventKind::BackendDown.into(),
-        backend_id: Some(number.to_string()),
+        backend_id: Some("a backend".to_owned()),
         ..Event::default()
     }
 }
@@ -77,11 +77,11 @@ pub struct Subscriber {
     listens: bool,
     /// The events of the trail that it has yet to be told, in order.
     due: VecDeque<Event>,
-    /// For each process of a worker, the last of its events that this client was told, or
-    /// that the main process had read before it listened.
-    last: BTreeMap<u32, u32>,
-    /// The last event of each worker that the main process may have read before.
-    may_miss: BTreeMap<u32, u32>,
+    /// For each process of a worker, how many of its events this client was told, or the
+    /// main process had read before it listened.
+    known: BTreeMap<u32, usize>,
+    /// How many events of each worker the main process may have read before.
+    may_miss: BTreeMap<u32, usize>,
     /// The places of the fates of workers that the main process learnt in the turn in which
     /// this client began to listen, before it did: it may be told of them.
     missed: Range<usize>,
@@ -109,8 +109,8 @@ impl Subscriber {
             ..Subscriber::default()
         };
         for (process, worker) in workers {
-            subscriber.last.insert(*process, worker.events_read);
-            subscriber.may_miss.insert(*process, worker.events);
+            subscriber.known.insert(*process, worker.events_read);
+            subscriber.may_miss.insert(*process, worker.events.len());
         }
         subscriber
     }
@@ -124,16 +124,22 @@ impl Subscriber {
         }
     }
 
-    /// The client is told of the event that `response` holds. `process` gives the process of
-    /// a worker, and `fates` holds what became of them.
-    pub fn hears(&mut self, response: Response, process: impl Fn(WorkerId) -> u32, fates: &[Fate]) {
+    /// The client is told of the event that `response` holds. `told` gives the process of a
+    /// worker and the events that it told, and `fates` holds what became of them.
+    pub fn hears<'a>(
+        &mut self,
+        response: Response,
+        told: impl Fn(WorkerId) -> (u32, &'a [Event]),
+        fates: &[Fate],
+    ) {
         let content = response.content.and_then(|content| content.content_type);
         let Some(ContentType::Event(event)) = content else {
             panic!("a client that listens is told of something else than an event");
         };
         if response.message != "main" {
             let worker = response.message.parse().expect("the id of a worker");
-            self.hears_of_backend(process(worker), &event);
+            let (process, events) = told(worker);
+            self.hears_from(process, events, &event);
             return;
         }
         if let Some(worker) = event.worker_id {
@@ -157,15 +163,16 @@ impl Subscriber {
         assert_eq!(Some(told), self.due.pop_front(), "the event of the trail");
     }
 
-    fn hears_of_backend(&mut self, process: u32, event: &Event) {
-        let number = event.backend_id.as_ref().and_then(|id| id.parse().ok());
-        let number: u32 = number.expect("the number of the event");
-        assert_eq!(*event, backend_event(number), "what process {process} said");
-        let last = self.last.insert(process, number).unwrap_or_default();
-        let missed = self.may_miss.remove(&process).unwrap_or_default().max(last);
+    /// The client is told of this `event`, one of those that the worker `process` told.
+    fn hears_from(&mut self, process: u32, events: &[Event], event: &Event) {
+        let number = event.cluster_id.as_ref().and_then(|id| id.parse().ok());
+        let number: usize = number.expect("the number of the event");
+        assert_eq!(Some(event), events.get(number), "process {process} said it");
+        let known = self.known.insert(process, number + 1).unwrap_or_default();
+        let missed = self.may_miss.remove(&process).unwrap_or_default();
         assert!(
-            (last + 1..=missed + 1).contains(&number),
-            "a client is told of the event {number} of process {process} behind {last}"
+            (known..=missed.max(known)).contains(&number),
+            "a client is told of the event {number} of process {process}, and knows {known}"
         );
     }
 
@@ -174,11 +181,11 @@ impl Subscriber {
     pub fn check<'a>(&self, workers: impl Iterator<Item = (&'a u32, &'a Worker)>, fates: &[Fate]) {
         assert!(self.due.is_empty(), "a client is not told {:?}", self.due);
         for (process, worker) in workers.filter(|(_, worker)| worker.is_running()) {
-            let last = self.last.get(process).copied().unwrap_or_default();
+            let known = self.known.get(process).copied().unwrap_or_default();
             let missed = self.may_miss.get(process).copied().unwrap_or_default();
             assert!(
-                last.max(missed) >= worker.events_read,
-                "a client is told {last} events of worker {}, out of {}",
+                known.max(missed) >= worker.events_read,
+                "a client is told {known} events of worker {}, out of {}",
                 worker.id,
                 worker.events_read
             );

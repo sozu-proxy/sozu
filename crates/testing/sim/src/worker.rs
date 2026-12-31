@@ -35,6 +35,7 @@ use sozu_proto::{
     clock::{self, GivenClock},
     metrics::{METRICS, names},
     pool::Pool,
+    runtime::Runtime,
     server::{self, ListenSession, SessionManager, TIMER},
     thread::GivenThread,
     timer,
@@ -81,18 +82,23 @@ pub struct Worker {
     is_over: Cell<bool>,
 }
 
-/// What a worker has on its thread.
-struct Its {
-    worker: server::Worker<InMemory>,
+/// A worker of production in its event loop, on whatever a harness has it run on. Its clock
+/// is the one of its thread, so it lives in a [`GivenThread`].
+pub struct Running<R: Runtime<Channel = Socket>> {
+    worker: server::Worker<R>,
     /// The descriptor of its end of the channel that its poller watches.
     channel: Socket,
     /// When its wait ends if no event does it before. `None` when only an event can.
     wakes_at: Option<Instant>,
-    sessions: Rc<RefCell<SessionManager>>,
-    pool: Rc<RefCell<Pool>>,
-    backends: Rc<RefCell<BackendMap>>,
     /// The last field, since the others read it.
     clock: GivenClock,
+}
+
+/// What a worker has on its thread.
+struct Its {
+    pool: Rc<RefCell<Pool>>,
+    backends: Rc<RefCell<BackendMap>>,
+    running: Running<InMemory>,
 }
 
 /// The gauges that a worker without any client does not have at 0: how large it is, for
@@ -127,6 +133,74 @@ const CHANNEL: usize = 1 << 20;
 /// spends half its time there.
 const CHANNEL_BUFFER: u64 = 4 << 10;
 
+impl<R: Runtime<Channel = Socket>> Running<R> {
+    /// Have `worker` begin to wait. `channel` is another descriptor of its end of the
+    /// channel to its main process.
+    pub fn new(worker: server::Worker<R>, channel: Socket, clock: GivenClock) -> Self {
+        channel.watch();
+        let mut running = Running {
+            worker,
+            channel,
+            wakes_at: None,
+            clock,
+        };
+        running.worker.start();
+        running.begin_to_wait();
+        running
+    }
+
+    pub fn worker(&self) -> &server::Worker<R> {
+        &self.worker
+    }
+
+    fn begin_to_wait(&mut self) {
+        let wait = self.worker.before_wait();
+        self.wakes_at = wait.map(|wait| clock::now() + wait);
+    }
+
+    /// Let `time` pass.
+    pub fn advance(&self, time: Duration) {
+        self.clock.advance(time);
+    }
+
+    /// How long it waits for an event from now on, `at_most` that long.
+    pub fn wait(&self, at_most: Duration) -> Duration {
+        self.wakes_at.map_or(at_most, |at| {
+            at.saturating_duration_since(clock::now()).min(at_most)
+        })
+    }
+
+    /// One turn, if one of the `events` of its network, an order or a deadline ends its
+    /// wait. A turn that nothing asked for would hide what the worker forgot to wake up for.
+    pub fn turn(&mut self, mut events: Vec<(Token, Ready)>) -> Option<AfterTurn> {
+        let orders = self.channel.poll();
+        if orders != Ready::EMPTY {
+            events.insert(0, (Token(0), orders));
+        }
+        if events.is_empty() && !self.wait(TURN).is_zero() {
+            return None;
+        }
+        let after = self.worker.turn(events);
+        self.advance(TURN);
+        self.begin_to_wait();
+        Some(after)
+    }
+}
+
+impl<R: Runtime<Channel = Socket>> Drop for Running<R> {
+    /// The system takes back all that a process held. Here a session holds its proxy, which
+    /// holds the sessions: those that are open would stay for ever.
+    fn drop(&mut self) {
+        let mut sessions = self.worker.sessions().borrow_mut();
+        let tokens: Vec<usize> = sessions.slab.iter().map(|(token, _)| token).collect();
+        let open = tokens.into_iter().map(|token| sessions.slab.remove(token));
+        let open: Vec<SharedSession> = open.collect();
+        // The end of a session may look at the others.
+        drop(sessions);
+        drop(open);
+    }
+}
+
 impl Its {
     fn new(network: SimNetwork, channel: Socket, limits: &Limits, seed: u64) -> Self {
         let start = Instant::now();
@@ -152,12 +226,11 @@ impl Its {
         let backends = Rc::new(RefCell::new(BackendMap::with_seed(seed)));
 
         let watched = channel.duplicate();
-        watched.watch();
         let worker = server::Worker::new(
             network,
             Channel::with_stream(channel, CHANNEL_BUFFER, CHANNEL as u64),
             FirstWorker,
-            Rc::clone(&sessions),
+            sessions,
             Rc::clone(&pool),
             Rc::clone(&backends),
             None,
@@ -171,44 +244,12 @@ impl Its {
             None,
             false,
         );
-        let mut its = Its {
-            worker: worker.expect("a worker without a kernel has nothing to fail on"),
-            channel: watched,
-            wakes_at: None,
-            sessions,
+        let worker = worker.expect("a worker without a kernel has nothing to fail on");
+        Its {
             pool,
             backends,
-            clock,
-        };
-        its.worker.start();
-        its.begin_to_wait();
-        its
-    }
-
-    fn begin_to_wait(&mut self) {
-        let wait = self.worker.before_wait();
-        self.wakes_at = wait.map(|wait| clock::now() + wait);
-    }
-
-    /// See [`Worker::wait`].
-    fn wait(&self, at_most: Duration) -> Duration {
-        self.wakes_at.map_or(at_most, |at| {
-            at.saturating_duration_since(clock::now()).min(at_most)
-        })
-    }
-}
-
-impl Drop for Its {
-    /// The system takes back all that a process held. Here a session holds its proxy, which
-    /// holds the sessions: those that are open would stay for ever.
-    fn drop(&mut self) {
-        let mut sessions = self.sessions.borrow_mut();
-        let tokens: Vec<usize> = sessions.slab.iter().map(|(token, _)| token).collect();
-        let open = tokens.into_iter().map(|token| sessions.slab.remove(token));
-        let open: Vec<SharedSession> = open.collect();
-        // The end of a session may look at the others.
-        drop(sessions);
-        drop(open);
+            running: Running::new(worker, watched, clock),
+        }
     }
 }
 
@@ -223,7 +264,10 @@ impl Worker {
         };
         let (here, there) = Socket::pair(kernel, Rng::new(seed));
         let mut its = GivenThread::new(|| Its::new(network.clone(), there, &limits, seed));
-        let (sessions, pool) = its.enter(|its| (Rc::clone(&its.sessions), Rc::clone(&its.pool)));
+        let (sessions, pool) = its.enter(|its| {
+            let sessions = Rc::clone(its.running.worker().sessions());
+            (sessions, Rc::clone(&its.pool))
+        });
         let address = config.address;
         let worker = Worker {
             network,
@@ -297,7 +341,7 @@ impl Worker {
 
     /// Let `time` pass.
     pub fn advance(&self, time: Duration) {
-        self.enter(|its| its.clock.advance(time));
+        self.enter(|its| its.running.advance(time));
     }
 
     pub fn add_cluster(&self, cluster: Cluster) {
@@ -337,33 +381,20 @@ impl Worker {
         if self.is_over.get() {
             return false;
         }
-        let mut events = self.network.epoll_wait();
-        let works = self.enter(|its| {
-            let orders = its.channel.poll();
-            if orders != Ready::EMPTY {
-                events.insert(0, (Token(0), orders));
-            }
-            // A turn that nothing asked for would hide what the worker forgot to wake up
-            // for.
-            let works = !events.is_empty() || its.wait(TURN).is_zero();
-            if works {
-                self.is_over.set(its.worker.turn(events) == AfterTurn::Stop);
-                its.clock.advance(TURN);
-                its.begin_to_wait();
-            }
-            works
-        });
-        if works {
+        let events = self.network.epoll_wait();
+        let after = self.enter(|its| its.running.turn(events));
+        self.is_over.set(after == Some(AfterTurn::Stop));
+        if after.is_some() {
             self.hear();
         }
-        works || !self.network.is_quiet()
+        after.is_some() || !self.network.is_quiet()
     }
 
     /// How long it waits for an event from now on, `at_most` that long.
     pub fn wait(&self, at_most: Duration) -> Duration {
         match self.is_over() {
             true => at_most,
-            false => self.enter(|its| its.wait(at_most)),
+            false => self.enter(|its| its.running.wait(at_most)),
         }
     }
 
@@ -400,7 +431,7 @@ impl Worker {
     /// too, and there is no room while they hold too many (`SessionManager::at_capacity`).
     pub fn has_room(&self) -> bool {
         self.enter(|its| {
-            let sessions = its.sessions.borrow();
+            let sessions = its.running.worker().sessions().borrow();
             let free = its.pool.borrow().available();
             let has_tokens =
                 |back: usize| sessions.session_slots() - back < sessions.accept_slab_threshold();

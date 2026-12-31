@@ -5,7 +5,9 @@
 use std::{collections::BTreeMap, fs::File, io::Read as _};
 
 use serde_json::{Value, json};
-use sozu_command_lib::proto::command::{ResponseStatus, request::RequestType};
+use sozu_command_lib::proto::command::{
+    MetricDetailTransition, ResponseStatus, request::RequestType,
+};
 
 use crate::{
     events::SUBSCRIBED,
@@ -17,6 +19,9 @@ use crate::{
 
 /// The file of the trail. Each main process writes behind the one before.
 pub const TRAIL: &str = "audit.jsonl";
+/// The verb of the lines that no client is behind: a worker collects other metrics than
+/// before.
+const OF_WORKER: &str = "metric_detail_changed_worker_local";
 /// What two lines on the same order do not share.
 const OF_ITS_OWN: [&str; 3] = ["ts", "request_ulid", "boot_generation"];
 
@@ -85,6 +90,18 @@ fn says(line: &Value, expected: &Value) -> bool {
         Value::Object(fields) => fields.iter().all(|(name, value)| says(&line[name], value)),
         _ => line == expected,
     }
+}
+
+/// Whether `line` is about this `change` of the metrics that a worker collects.
+pub fn tells(line: &Value, change: &MetricDetailTransition) -> bool {
+    let expected = json!({
+        "previous_effective": format!("{:?}", change.previous_effective()),
+        "effective": format!("{:?}", change.effective()),
+        "transition_kind": change.transition_kind,
+        "lease_id": change.client_id,
+        "result": "ok",
+    });
+    says(line, &expected)
 }
 
 /// Have `line` say that all went well, or the `error`.
@@ -191,13 +208,16 @@ impl Trail {
         });
     }
 
-    /// The main process wrote the lines that it owed, in this order, and no other one.
-    /// Returns them.
-    pub fn check(&mut self) -> Vec<Value> {
+    /// The main process wrote the lines that it owed, in this order, and no other one but on
+    /// what the workers told it. Returns them, then these.
+    pub fn check(&mut self) -> (Vec<Value>, Vec<Value>) {
         let mut text = String::new();
         self.file.read_to_string(&mut text).expect("the new lines");
         let lines = text.lines().map(serde_json::from_str::<Value>);
-        let mut lines = lines.map(|line| line.expect("an object")).peekable();
+        let lines = lines.map(|line| line.expect("an object"));
+        let (of_workers, lines): (Vec<_>, Vec<_>) =
+            lines.partition(|line| line["verb"] == OF_WORKER);
+        let mut lines = lines.into_iter().peekable();
         let mut written = Vec::new();
         for due in self.due.drain(..) {
             let expected = &due.line;
@@ -223,7 +243,7 @@ impl Trail {
         if let Some(line) = lines.next() {
             panic!("the trail says {line} for nothing");
         }
-        written
+        (written, of_workers)
     }
 
     /// Whether `line` is about the order of `client`.

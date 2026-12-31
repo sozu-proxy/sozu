@@ -7,18 +7,18 @@ use sozu::command::server::WorkerId;
 use sozu_command_lib::{
     channel::Channel,
     proto::command::{
-        ClusterHashes, HardStop, MetricDetail, QueryClustersHashes, Request, RunState,
-        SetMetricDetail, SoftStop, Status, SubscribeEvents, UpgradeMain, WorkerMetricDetailStatus,
-        WorkerRequest, request::RequestType, response_content::ContentType,
+        HardStop, MetricDetail, QueryClustersHashes, Request, RunState, SetMetricDetail, SoftStop,
+        Status, SubscribeEvents, UpgradeMain, WorkerRequest, request::RequestType,
     },
 };
 
 use crate::{
     CLIENTS, LEFT_UNREAD, LISTENERS, PATIENCE,
+    events::backend_down,
     files::{self, CONFIGURATION, OTHER_STATE, RELOAD, SAVED_STATE, draw_change, is_about_crowd},
     history::{Answer, Reception},
     machine::{Event, Fault, shuffle},
-    objects::{hashes, is_about_listener, label, touched},
+    objects::{label, listener_of, touched},
     worker::{Draining, Outcome, Worker, write},
     world::{Client, Task, Waiting, World, parts_of},
 };
@@ -103,6 +103,7 @@ impl World {
         let mut numbers: Vec<u32> = self.machine.workers.borrow().keys().copied().collect();
         shuffle(&mut numbers, &mut self.machine.rng.borrow_mut());
         for number in numbers {
+            self.worker_lives(number);
             for _ in 0..WORK {
                 if !self.is_at_work(number, at_once) {
                     break;
@@ -115,6 +116,15 @@ impl World {
         }
     }
 
+    /// Time has passed for the worker `number` too.
+    fn worker_lives(&mut self, number: u32) {
+        let mut workers = self.machine.workers.borrow_mut();
+        let worker = workers.get_mut(&number).expect("a worker");
+        let told = worker.events.len();
+        worker.live(self.machine.now());
+        self.is_stirred |= worker.events.len() > told;
+    }
+
     /// Now and then, a backend of the worker `number` goes away.
     fn worker_tells(&mut self, number: u32) {
         let mut workers = self.machine.workers.borrow_mut();
@@ -122,7 +132,7 @@ impl World {
         let is_there = worker.is_running() && worker.finished.is_none();
         let is_serving = is_there && worker.is_ready && !worker.is_frozen;
         if is_serving && self.machine.rng.borrow_mut().chance(1, 8) {
-            worker.tell();
+            worker.tell(backend_down());
             self.is_stirred = true;
         }
     }
@@ -169,6 +179,7 @@ impl World {
         self.is_stirred = true;
         let may_leave = self.has_read_requests();
         let machine = Rc::clone(&self.machine);
+        let now = machine.now();
         let mut workers = machine.workers.borrow_mut();
         let worker = workers.get_mut(&number).expect("a worker");
         if worker.finished.is_some() {
@@ -189,6 +200,7 @@ impl World {
             && let Some(draining) = worker.draining.take_if(|draining| !draining.is_endless)
         {
             // Its last session is over. It does not read the orders that follow.
+            worker.lose_client(&draining.order, now);
             if draining.says_so {
                 self.worker_answers(number, worker, &draining.order, &Ok(None));
                 worker.finished = Some(draining.order);
@@ -214,41 +226,30 @@ impl World {
             return;
         }
         let touched = touched(&worker.state, request);
-        let outcome = match (fault, request) {
+        // It says that it has removed a cluster that it does not have, and keeps the
+        // frontends that name it.
+        let is_in_vain = match request {
+            RequestType::RemoveCluster(id) => !worker.state.clusters.contains_key(id.as_str()),
+            _ => false,
+        };
+        let is_repeated = fault == Some(Fault::Repeats);
+        let goes_wrong = match request {
+            RequestType::ReturnListenSockets(_) => is_repeated || worker.is_in_crowd(),
+            RequestType::ListenerHandoff(_) => is_repeated,
+            _ => false,
+        };
+        if goes_wrong {
+            machine.go_wrong();
+        }
+        let done = match fault {
+            // It still starts, and only then says so.
+            Some(Fault::Refuses | Fault::Forgets) if worker.has_started => None,
+            _ => Some(worker.obey(&order, is_repeated, now)),
+        };
+        let outcome = match (fault, done) {
             (Some(Fault::Refuses), _) => Err("it does not want to".to_owned()),
-            (Some(Fault::Forgets), _) => Err("it forgot".to_owned()),
-            (_, RequestType::Status(_)) => Ok(None),
-            (_, RequestType::QueryClustersHashes(_)) => {
-                let mut map = hashes(&worker.state);
-                // No other answer has this name.
-                map.insert(order.id.to_owned(), 0);
-                Ok(Some(
-                    ContentType::ClusterHashes(ClusterHashes { map }).into(),
-                ))
-            }
-            (_, RequestType::SetMetricDetail(_)) => {
-                let status = WorkerMetricDetailStatus {
-                    // No other answer of this worker has this number.
-                    active_lease_count: u32::try_from(task_id).expect("a small number"),
-                    ..WorkerMetricDetailStatus::default()
-                };
-                Ok(Some(ContentType::WorkerMetricDetailStatus(status).into()))
-            }
-            (_, RequestType::ReturnListenSockets(_)) => {
-                let is_repeated = fault == Some(Fault::Repeats);
-                if is_repeated || worker.is_in_crowd() {
-                    machine.go_wrong();
-                }
-                worker.return_sockets(is_repeated).map(|()| None)
-            }
-            (_, RequestType::ListenerHandoff(step)) => {
-                let is_repeated = fault == Some(Fault::Repeats);
-                if is_repeated {
-                    machine.go_wrong();
-                }
-                worker.hand_over(step, is_repeated).map(|()| None)
-            }
-            _ => worker.apply(&order.content).map(|()| None),
+            (_, Some(outcome)) if fault != Some(Fault::Forgets) => outcome,
+            _ => Err("it forgot".to_owned()),
         };
         match request {
             RequestType::Status(_) => worker.is_ready |= outcome.is_ok(),
@@ -269,7 +270,7 @@ impl World {
             fault,
         });
         if let Some(reception) = self.reception(number, &order.id) {
-            reception.is_applied = Some(outcome.is_ok());
+            reception.is_applied = Some(outcome.is_ok() && !is_in_vain);
             reception.touched = touched;
         } else if task == Task::Undo && outcome.is_err() {
             // It keeps what the main process undoes.
@@ -366,6 +367,13 @@ impl World {
         });
         let says_so = !matches!(fault, Some(Fault::KeepsQuiet | Fault::Dies));
         let is_stuck = fault == Some(Fault::Forgets);
+        if is_stuck && is_hard_stop(&order) {
+            worker.is_frozen = true;
+            return;
+        }
+        if fault != Some(Fault::Dies) {
+            worker.stop(&order, machine.now());
+        }
         if !is_hard_stop(&order) && fault != Some(Fault::Dies) {
             // It answers the last of these orders only.
             let is_endless = is_stuck || worker.draining.as_ref().is_some_and(|d| d.is_endless);
@@ -374,10 +382,6 @@ impl World {
                 says_so,
                 is_endless,
             });
-            return;
-        }
-        if is_stuck {
-            worker.is_frozen = true;
             return;
         }
         if says_so {
@@ -551,7 +555,8 @@ impl World {
     /// listener, and the model learns only at the end of a turn that it does.
     fn has_to_wait(&self, request: &RequestType) -> bool {
         let is_upgrade = |request: &RequestType| matches!(request, RequestType::UpgradeWorker(_));
-        let is_held = |request: &RequestType| is_about_listener(request) || is_about_file(request);
+        let is_held =
+            |request: &RequestType| listener_of(request).is_some() || is_about_file(request);
         self.machine.crowd > 0
             && ((is_upgrade(request) && self.has_unread(is_held))
                 || (is_held(request) && self.has_unread(is_upgrade)))

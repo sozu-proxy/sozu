@@ -417,6 +417,11 @@ impl Machine {
         self.clock.set(self.clock.get() + duration);
     }
 
+    /// What its clock says, to the processes that read one.
+    pub fn now(&self) -> Instant {
+        self.epoch + self.clock.get()
+    }
+
     /// The process ends: nobody holds its sockets any more.
     pub fn end(&self, number: u32) {
         let mut workers = self.workers.borrow_mut();
@@ -589,7 +594,7 @@ fn receive(fd: RawFd) -> OwnedFd {
 
 impl System for Host {
     fn now(&self) -> Instant {
-        self.machine.epoch + self.machine.clock.get()
+        self.machine.now()
     }
 
     fn monotonic_nanos(&self) -> Result<u64, UpgradeDataError> {
@@ -652,7 +657,7 @@ impl System for Host {
         Ok(ready)
     }
 
-    fn launch_worker(&self, launch: WorkerLaunch<'_>) -> Result<LaunchedWorker, WorkerError> {
+    fn launch_worker(&self, mut launch: WorkerLaunch<'_>) -> Result<LaunchedWorker, WorkerError> {
         let machine = &self.machine;
         assert!(!machine.is_stopping.get(), "a worker starts while all stop");
         assert_eq!(
@@ -661,7 +666,7 @@ impl System for Host {
             "worker {} gets its sockets now, or later",
             launch.id
         );
-        let inherited = launch.listeners.map(own);
+        let inherited = launch.listeners.take().map(own);
         if let Some(inherited) = inherited.as_ref().filter(|sockets| !sockets.is_empty()) {
             machine.check_inherited(launch.id, &identities(inherited), launch.state);
         }
@@ -692,15 +697,7 @@ impl System for Host {
         )
         .expect("a pair of channels");
         let (scm, peer_scm) = UnixStream::pair().expect("a pair of sockets");
-        let mut worker = Worker::start(
-            launch.id,
-            self.generation,
-            launch.state.clone(),
-            peer,
-            peer_scm,
-            inherited,
-            launch.paused_transfer,
-        );
+        let mut worker = Worker::launch(&launch, self.generation, peer, peer_scm, inherited);
         let mut rng = machine.rng.borrow_mut();
         // A slow one would never see the end of so many orders.
         let paces: &[u64] = if machine.crowd > 0 {

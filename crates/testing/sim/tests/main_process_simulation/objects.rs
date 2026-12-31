@@ -74,14 +74,20 @@ fn objects(state: &ConfigState) -> Objects {
 /// The names of the objects that an order changes. The last one is the one that
 /// it is about. A question changes none.
 fn names(request: &RequestType) -> Vec<String> {
-    let kind = |proxy: i32| ListenerType::try_from(proxy).expect("a type of listener");
-    let listener = |kind: ListenerType, key: ListenerKey| {
-        vec![
-            format!("activity of the {kind:?} listener {key}"),
-            format!("{kind:?} listener {key}"),
-        ]
-    };
-    let key = |address| ListenerKey::from(SocketAddr::from(address));
+    if let Some((kind, key)) = listener_of(request) {
+        let kind = ListenerType::try_from(kind).expect("a type of listener");
+        let listener = format!("{kind:?} listener {key}");
+        let activity = format!("activity of the {listener}");
+        return match request {
+            RequestType::ActivateListener(_) | RequestType::DeactivateListener(_) => {
+                vec![activity]
+            }
+            RequestType::UpdateHttpListener(_)
+            | RequestType::UpdateTcpListener(_)
+            | RequestType::UpdateUdpListener(_) => vec![listener],
+            _ => vec![activity, listener],
+        };
+    }
     match request {
         RequestType::AddCluster(cluster) => vec![format!("cluster {}", cluster.cluster_id)],
         RequestType::RemoveCluster(cluster) => vec![format!("cluster {cluster}")],
@@ -115,29 +121,6 @@ fn names(request: &RequestType) -> Vec<String> {
         RequestType::AddUdpFrontend(front) | RequestType::RemoveUdpFrontend(front) => {
             vec![format!("Udp frontend {}", SocketAddr::from(front.address))]
         }
-        RequestType::AddHttpListener(config) => listener(ListenerType::Http, config.listener_key()),
-        RequestType::AddTcpListener(config) => listener(ListenerType::Tcp, config.listener_key()),
-        RequestType::AddUdpListener(config) => listener(ListenerType::Udp, config.listener_key()),
-        RequestType::RemoveListener(remove) => listener(kind(remove.proxy), remove.listener_key()),
-        RequestType::UpdateHttpListener(patch) => {
-            listener(ListenerType::Http, key(patch.address)).split_off(1)
-        }
-        RequestType::UpdateTcpListener(patch) => {
-            listener(ListenerType::Tcp, key(patch.address)).split_off(1)
-        }
-        RequestType::UpdateUdpListener(patch) => {
-            listener(ListenerType::Udp, key(patch.address)).split_off(1)
-        }
-        RequestType::ActivateListener(activate) => {
-            let mut names = listener(kind(activate.proxy), activate.listener_key());
-            names.truncate(1);
-            names
-        }
-        RequestType::DeactivateListener(deactivate) => {
-            let mut names = listener(kind(deactivate.proxy), deactivate.listener_key());
-            names.truncate(1);
-            names
-        }
         _ => Vec::new(),
     }
 }
@@ -150,20 +133,44 @@ pub fn opens_or_closes(request: &RequestType) -> bool {
     )
 }
 
-/// Whether `request` changes a listener.
-pub fn is_about_listener(request: &RequestType) -> bool {
-    matches!(
-        request,
-        RequestType::AddHttpListener(_)
-            | RequestType::AddTcpListener(_)
-            | RequestType::AddUdpListener(_)
-            | RequestType::UpdateHttpListener(_)
-            | RequestType::UpdateTcpListener(_)
-            | RequestType::UpdateUdpListener(_)
-            | RequestType::RemoveListener(_)
-            | RequestType::ActivateListener(_)
-            | RequestType::DeactivateListener(_)
-    )
+/// The listener that `request` changes.
+pub fn listener_of(request: &RequestType) -> Option<Listener> {
+    let key = |address| ListenerKey::from(SocketAddr::from(address));
+    Some(match request {
+        RequestType::AddHttpListener(config) => (ListenerType::Http.into(), config.listener_key()),
+        RequestType::AddTcpListener(config) => (ListenerType::Tcp.into(), config.listener_key()),
+        RequestType::AddUdpListener(config) => (ListenerType::Udp.into(), config.listener_key()),
+        RequestType::UpdateHttpListener(patch) => (ListenerType::Http.into(), key(patch.address)),
+        RequestType::UpdateTcpListener(patch) => (ListenerType::Tcp.into(), key(patch.address)),
+        RequestType::UpdateUdpListener(patch) => (ListenerType::Udp.into(), key(patch.address)),
+        RequestType::RemoveListener(remove) => (remove.proxy, remove.listener_key()),
+        RequestType::ActivateListener(activate) => (activate.proxy, activate.listener_key()),
+        RequestType::DeactivateListener(deactivate) => {
+            (deactivate.proxy, deactivate.listener_key())
+        }
+        _ => return None,
+    })
+}
+
+/// The type and the address of the listeners that serve the frontend that `request`
+/// changes.
+pub fn listened_at(request: &RequestType) -> Option<(i32, SocketAddr)> {
+    let (kind, address) = match request {
+        RequestType::AddHttpFrontend(front)
+        | RequestType::AddHttpFrontendWithPriority(front)
+        | RequestType::RemoveHttpFrontend(front)
+        | RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
+            frontend: front, ..
+        }) => (ListenerType::Http, front.address),
+        RequestType::AddTcpFrontend(front) | RequestType::RemoveTcpFrontend(front) => {
+            (ListenerType::Tcp, front.address)
+        }
+        RequestType::AddUdpFrontend(front) | RequestType::RemoveUdpFrontend(front) => {
+            (ListenerType::Udp, front.address)
+        }
+        _ => return None,
+    };
+    Some((kind.into(), address.into()))
 }
 
 /// The object that `request` is about, if it changes one.
@@ -257,17 +264,25 @@ pub fn hashes(state: &ConfigState) -> BTreeMap<String, u64> {
         .collect()
 }
 
+/// The listeners of `state`, and whether each accepts traffic.
+pub fn listeners(state: &ConfigState) -> BTreeMap<Listener, bool> {
+    let http = state.http_listeners.iter();
+    let https = state.https_listeners.iter();
+    let tcp = state.tcp_listeners.iter();
+    let udp = state.udp_listeners.iter();
+    http.map(|(key, l)| ((ListenerType::Http.into(), key.to_owned()), l.active))
+        .chain(https.map(|(key, l)| ((ListenerType::Https.into(), key.to_owned()), l.active)))
+        .chain(tcp.map(|(key, l)| ((ListenerType::Tcp.into(), key.to_owned()), l.active)))
+        .chain(udp.map(|(key, l)| ((ListenerType::Udp.into(), key.to_owned()), l.active)))
+        .collect()
+}
+
 /// The listeners that accept traffic in `state`.
 pub fn active_listeners(state: &ConfigState) -> BTreeSet<Listener> {
-    let http = state.http_listeners.iter().filter(|(_, l)| l.active);
-    let https = state.https_listeners.iter().filter(|(_, l)| l.active);
-    let tcp = state.tcp_listeners.iter().filter(|(_, l)| l.active);
-    let udp = state.udp_listeners.iter().filter(|(_, l)| l.active);
-    http.map(|(key, _)| (ListenerType::Http as i32, key.to_owned()))
-        .chain(https.map(|(key, _)| (ListenerType::Https as i32, key.to_owned())))
-        .chain(tcp.map(|(key, _)| (ListenerType::Tcp as i32, key.to_owned())))
-        .chain(udp.map(|(key, _)| (ListenerType::Udp as i32, key.to_owned())))
-        .collect()
+    let active = listeners(state)
+        .into_iter()
+        .filter(|(_, is_active)| *is_active);
+    active.map(|(listener, _)| listener).collect()
 }
 
 /// A few words on `request`, for the log of a seed and for a failed assertion.

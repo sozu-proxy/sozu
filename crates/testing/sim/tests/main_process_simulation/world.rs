@@ -35,11 +35,11 @@ use crate::{
         is_inheritable,
     },
     objects::{
-        Listener, active_listeners, assert_same, clusters, hashes, is_about_listener, label,
-        object, opens_or_closes, rules, whole,
+        Listener, active_listeners, assert_same, clusters, hashes, label, listener_of, object,
+        opens_or_closes, rules, whole,
     },
-    trail::Trail,
-    worker::{Exit, Worker, bound_sockets, identities, open_sockets, read_all},
+    trail::{Trail, tells},
+    worker::{Exit, Worker, bound_sockets, open_sockets, read_all},
 };
 
 /// The signal handler of the main process, among the sockets that it watches.
@@ -237,7 +237,7 @@ fn changes_listeners(request: &RequestType) -> bool {
         request,
         RequestType::LoadState(_) | RequestType::ReloadConfiguration(_)
     );
-    is_file || is_about_listener(request)
+    is_file || listener_of(request).is_some()
 }
 
 /// The system starts a main process.
@@ -614,7 +614,7 @@ impl World {
         for (number, worker) in self.machine.workers.borrow_mut().iter_mut() {
             let is_lost = worker.is_running() && cut_off.contains(number);
             if !unread.contains(number) && !is_lost {
-                worker.events_read = worker.events;
+                worker.events_read = worker.events.len();
             }
         }
         unread
@@ -1196,10 +1196,7 @@ impl World {
         };
         let workers = self.machine.workers.borrow();
         let mut held = BTreeMap::new();
-        for socket in workers
-            .values()
-            .flat_map(|w| identities(&w.sockets).into_values())
-        {
+        for socket in workers.values().flat_map(|w| w.sockets.values().copied()) {
             *held.entry(socket).or_insert(0) += 1;
         }
         // It cannot know that a worker sent some, unless this one says so.
@@ -1615,7 +1612,8 @@ impl World {
     /// The main process wrote the trail, and told the clients that listen of it, and of the
     /// workers.
     fn tell_events(&mut self) {
-        let lines = self.trail.check();
+        let (lines, of_workers) = self.trail.check();
+        self.check_levels(&of_workers);
         let is_start = |line: &Value| line["verb"] == SUBSCRIBED;
         for (id, client) in &mut self.clients {
             if let Some(Waiting::Events(subscriber)) = &mut client.waiting {
@@ -1624,12 +1622,41 @@ impl World {
                 }
             }
         }
+        let workers = self.machine.workers.borrow();
+        let told = |worker| {
+            let number = self.machine.number(worker);
+            (number, &*workers[&number].events)
+        };
         for (id, response) in self.heard.drain(..) {
             let client = self.clients.get_mut(&id).expect("a client");
             let Some(Waiting::Events(subscriber)) = &mut client.waiting else {
                 panic!("client {id} is told of an event before it listens");
             };
-            subscriber.hears(response, |worker| self.machine.number(worker), &self.fates);
+            subscriber.hears(response, told, &self.fates);
+        }
+    }
+
+    /// The main process put these `lines` on the trail, one for each change of the metrics
+    /// that a worker collects, once it has read of it.
+    fn check_levels(&self, lines: &[Value]) {
+        let mut workers = self.machine.workers.borrow_mut();
+        for line in lines {
+            let id = line["worker_id"].as_str().and_then(|id| id.parse().ok());
+            let number = self.machine.number(id.expect("the id of a worker"));
+            let levels = &mut workers.get_mut(&number).expect("a worker").levels;
+            let change = levels.pop_front();
+            assert!(
+                change.is_some_and(|(_, change)| tells(line, &change)),
+                "the trail says {line}, which the worker did not"
+            );
+        }
+        for worker in workers.values() {
+            let next = worker.levels.front();
+            assert!(
+                next.is_none_or(|(number, _)| *number >= worker.events_read),
+                "the trail does not say {next:?} of worker {}",
+                worker.id
+            );
         }
     }
 
@@ -1975,7 +2002,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::worker::Draining;
+    use crate::worker::{Draining, identity};
 
     fn address() -> SocketAddress {
         SocketAddress::new_v4(127, 0, 0, 1, 80)
@@ -2016,6 +2043,7 @@ mod tests {
             workers.pop_first().expect("a worker").1
         };
         worker.state = state.clone();
+        worker.has_started = true;
         worker.sockets.clear();
         worker.inbox.clear();
         worker.due.clear();
@@ -2179,7 +2207,7 @@ mod tests {
             let socket = UdpSocket::bind("127.0.0.1:0").expect("a free port");
             let address = socket.local_addr().expect("its address");
             let listener = (ListenerType::Udp.into(), address.into());
-            worker.sockets.insert(listener, socket.into());
+            worker.sockets.insert(listener, identity(&socket.into()));
         });
         assert_eq!(refusal(), runs, "it still listens");
         change(&|worker| worker.sockets.clear());

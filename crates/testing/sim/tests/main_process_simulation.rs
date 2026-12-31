@@ -49,9 +49,15 @@
 //!
 //! `CommandHub::turn` runs as it does in production, over the real sockets of a
 //! simulated machine (`machine.rs`). There is no other process and no thread: a worker
-//! (`worker.rs`) and a new main process are objects, and the clock only moves when the
-//! walk says so, or when the main process waits. The kernel says which sockets are
-//! ready, and the seed draws in which order.
+//! and a new main process are objects, and the clock only moves when the walk says so, or
+//! when the main process waits. The kernel says which sockets are ready, and the seed
+//! draws in which order.
+//!
+//! A worker is the one of production (`real.rs`), behind what may go wrong between the main
+//! process and it (`worker.rs`). There is also the rule of what a worker makes of an order,
+//! and the one of production is held to it: what it answers, the configuration that it has
+//! then, the sockets that it listens on, the events that it tells of and the metrics that it
+//! collects.
 //!
 //! The walk decides what the clients ask, when a worker works, and what goes wrong
 //! (`actors.rs`): a worker refuses an order, does it and does not say so, answers
@@ -63,7 +69,8 @@
 //!
 //! A message arrives whole or not at all: `command_channel_walk.rs` cuts them. What only
 //! the kernel can say (`fork`, `exec`, the signals) is up to `crates/bin/tests/`. Left
-//! out: the health checks with protected values, and the readers of `events_socket`.
+//! out: the traffic, since nobody connects to a worker, the health checks with protected
+//! values, and the readers of `events_socket`.
 
 use std::{
     convert::Infallible,
@@ -86,6 +93,8 @@ mod history;
 mod machine;
 #[path = "main_process_simulation/objects.rs"]
 mod objects;
+#[path = "main_process_simulation/real.rs"]
+mod real;
 #[path = "main_process_simulation/trail.rs"]
 mod trail;
 #[path = "main_process_simulation/worker.rs"]

@@ -861,6 +861,17 @@ impl<R: Runtime> Worker<R> {
         self.health_checker.replace_system_roots(roots);
     }
 
+    /// The configuration that it applied, for who compares it with the one of the main
+    /// process.
+    pub fn config_state(&self) -> &ConfigState {
+        &self.config_state
+    }
+
+    /// The sessions of its clients and of its listeners, for who looks at them from outside.
+    pub fn sessions(&self) -> &Rc<RefCell<SessionManager>> {
+        &self.sessions
+    }
+
     fn replay_initial_state(&mut self, state: InitialState) -> Result<(), ServerError> {
         // The queue belongs to the thread and can hold replies from a previous server.
         QUEUE.with(|queue| queue.borrow_mut().clear());
