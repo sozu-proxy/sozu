@@ -21,7 +21,7 @@ use sozu_command_lib::{
     channel::Channel,
     listener_key::ListenerKey,
     logging::{LOGGER, setup_default_logging},
-    proto::command::{ServerConfig, WorkerRequest, WorkerResponse},
+    proto::command::{QueryMetricsOptions, ServerConfig, WorkerRequest, WorkerResponse},
     ready::Ready,
     scm_socket::{Listeners, ScmSocket},
     state::ConfigState,
@@ -40,6 +40,7 @@ use sozu_sim::worker::Running;
 
 use crate::{
     machine::TICK,
+    metrics::Figures,
     network::Doors,
     traffic::SLOWNESS,
     worker::{read_all, write},
@@ -261,6 +262,18 @@ impl Real {
     pub fn connections(&self) -> BTreeMap<ConnectionId, SocketAddr> {
         let street = self.network.street.borrow();
         street.used_by(&self.network.sim)
+    }
+
+    /// What it has to say when it is asked for the metrics with these `options`.
+    pub fn figures(&self, options: &QueryMetricsOptions) -> Figures {
+        let street = self.network.street.borrow();
+        let mut figures = street.figures(self.network.worker, &self.network.sim);
+        // Its client is there as well.
+        figures.has_clients(usize::from(!self.has_client_left.get()));
+        if options.no_clusters {
+            figures.forget_clusters();
+        }
+        figures
     }
 
     /// Whether it holds this connection.

@@ -55,6 +55,17 @@
 //!     tells each of them that it is the last answer. It keeps nothing for a visitor who left
 //!     without waiting. It tells that a server is out of use once nobody uses it, and not
 //!     before.
+//! 15. A worker counts what its visitors went through since it started: who came and who is
+//!     there, what it was asked, what it has yet to answer, what it answered for each
+//!     cluster since this one was last removed, and its connections to the servers. It goes on
+//!     as long as it has visitors, also when it was told to leave. A client that asks for the
+//!     metrics gets the sum of what the workers say, or what each of them says, and is told
+//!     how many of them said nothing.
+//! 16. A visitor of a TCP listener speaks to one server from the beginning to the end: one of
+//!     the cluster that the listener was for when the session began. This one ends when the
+//!     visitor leaves, or keeps quiet for too long. When the worker is told to leave, it goes
+//!     on for as long as the listener says, and for no time at all if it says nothing. Whoever
+//!     comes in the meantime is served by another worker.
 //!
 //! # How it is driven
 //!
@@ -74,7 +85,8 @@
 //! for each. A listening socket goes from one worker to the next as its descriptor does, with
 //! the visitors that wait on it. A visitor (`traffic.rs`) speaks HTTP/1.1: it comes to a
 //! listener that a client was told of, asks for a page, waits for it or not, and asks again
-//! on the same connection or leaves. A server answers at once, or late.
+//! on the same connection or leaves. A server answers at once, or late. One listener is of
+//! TCP: what a visitor says there goes to a server as it is.
 //!
 //! The walk decides what the clients ask, when a worker works, and what goes wrong
 //! (`actors.rs`): a worker refuses an order, does it and does not say so, answers
@@ -86,8 +98,8 @@
 //!
 //! A message arrives whole or not at all: `command_channel_walk.rs` cuts them. What only
 //! the kernel can say (`fork`, `exec`, the signals) is up to `crates/bin/tests/`. Left
-//! out: the traffic but for HTTP/1.1, the health checks with protected values, and the
-//! readers of `events_socket`.
+//! out: the traffic over TLS, HTTP/2 and UDP, the health checks with protected values, and
+//! the readers of `events_socket`.
 
 use std::{
     convert::Infallible,
@@ -108,6 +120,8 @@ mod files;
 mod history;
 #[path = "main_process_simulation/machine.rs"]
 mod machine;
+#[path = "main_process_simulation/metrics.rs"]
+mod metrics;
 #[path = "main_process_simulation/network.rs"]
 mod network;
 #[path = "main_process_simulation/objects.rs"]
@@ -172,6 +186,9 @@ const STOPPED_ALREADY: &str = "a worker leaves without an answer to a second ord
 const HEARD_FROM_BOTH: &str = "a client listens to a main process, then to the next one";
 const SERVED_BY_HEIR: &str = "a visitor waits for the worker that replaces the one it came to";
 const FINISHED: &str = "a worker serves its visitors before it leaves";
+const OUTLIVES: &str = "a TCP session goes on while its worker leaves";
+const CUT_OFF: &str = "a TCP session is cut once the time of its listener is over";
+const COUNTED: &str = "a worker that leaves says what it counted";
 
 /// More turns than the main process ever needs before it sleeps.
 const PATIENCE: usize = 200;
@@ -363,6 +380,9 @@ impl Model for World {
             STOPPED_ALREADY,
             SERVED_BY_HEIR,
             FINISHED,
+            OUTLIVES,
+            CUT_OFF,
+            COUNTED,
         ]
     }
 }

@@ -34,6 +34,7 @@ use crate::{
         Event, Host, LAUNCH_PACE, LONGEST_PAUSE, LOOK_PACE, Machine, Sleep, Stage, TICK,
         is_inheritable,
     },
+    metrics::Figures,
     objects::{
         Listener, active_listeners, assert_same, clusters, hashes, label, listener_of, object,
         opens_or_closes, rules, whole,
@@ -738,6 +739,9 @@ impl World {
                 let sessions = self.hub.workers.values();
                 Kind::Status(sessions.map(|s| (s.id, s.run_state)).collect())
             }
+            RequestType::QueryMetrics(options) => Kind::Metrics {
+                is_merged: !options.workers,
+            },
             RequestType::UpgradeWorker(_) if self.stop.is_some() => return Waiting::TurnedAway,
             RequestType::UpgradeWorker(worker) => {
                 if let Some(replacement) = self.doubts.unfenced_replacements.get(worker) {
@@ -830,7 +834,14 @@ impl World {
         };
         let order = self.push(Kind::Stop { is_hard }, vec![request.into()], now);
         stop.is_hard = is_hard;
-        stop.lost.extend(&self.dying);
+        let workers = self.machine.workers.borrow();
+        // One that still waits to be told to serve is not asked.
+        let is_asked = |id: &&WorkerId| {
+            let worker = &workers[&self.machine.number(**id)];
+            worker.heir_of.is_none() || worker.told_to_listen.is_some()
+        };
+        stop.lost.extend(self.dying.iter().filter(is_asked));
+        drop(workers);
         stop.orders.push(order);
         self.stop = Some(stop);
         // It interrupts the replacements of workers.
@@ -1701,6 +1712,12 @@ impl World {
         } else {
             ResponseStatus::Failure
         };
+        if matches!(order.kind, Kind::Change | Kind::Lease) && status == ResponseStatus::Failure {
+            let silent = tally.asked - tally.ok - tally.errors;
+            let says = format!("{silent} of {} workers did not answer in time", tally.asked);
+            let message = &response.message;
+            assert_eq!(message.ends_with(&says), !tally.is_complete, "{message}");
+        }
         let workers = self.machine.workers.borrow();
         let entries = &self.history.entries[order.entries.clone()];
         // What the workers that did not refuse answered in time.
@@ -1773,6 +1790,44 @@ impl World {
                 assert_eq!(told.workers, taken, "the workers that took the lease");
                 sometimes!(tally.errors > 0 && !taken.is_empty(), LEASED_BY_SOME);
                 status
+            }
+            Kind::Metrics { is_merged } => {
+                let theirs = answers.map(|(worker, answer)| {
+                    let content = answer.content.to_owned();
+                    let Some(ContentType::WorkerMetrics(metrics)) =
+                        content.and_then(|c| c.content_type)
+                    else {
+                        panic!("worker {worker} answered something else");
+                    };
+                    (worker.to_string(), metrics)
+                });
+                let theirs: BTreeMap<_, _> = theirs.collect();
+                let content = response.content.to_owned();
+                let Some(ContentType::Metrics(told)) = content.and_then(|c| c.content_type) else {
+                    panic!("the client is told {:?}", response.content);
+                };
+                let says = if theirs.len() < tally.asked {
+                    let (some, all) = (theirs.len(), tally.asked);
+                    format!("Aggregated the metrics of {some} out of {all} workers, ")
+                } else {
+                    "Successfully aggregated all metrics".to_owned()
+                };
+                let message = &response.message;
+                assert!(message.starts_with(&says), "{message}, and not {says}");
+                let mut sum = Figures::default();
+                let expected = if *is_merged {
+                    theirs
+                        .values()
+                        .map(Figures::of_worker)
+                        .for_each(|its| sum.add(&its));
+                    BTreeMap::new()
+                } else {
+                    theirs
+                };
+                assert_eq!(told.workers, expected, "what each worker counted");
+                assert_eq!(Figures::of_all(&told), sum, "what all the workers counted");
+                assert!(told.main.is_empty(), "nobody comes to the main process");
+                ResponseStatus::Ok
             }
             Kind::Change | Kind::Stop { .. } => status,
         }
@@ -1876,6 +1931,7 @@ impl World {
                     let is_cut_short = |worker: &Worker| worker.is_cut_short;
                     workers.get(&number).is_none_or(is_cut_short)
                         || loss.is_turned_away
+                        || loss.is_sent_away
                         || (loss.is_regular && !loss.is_read)
                 }
             };

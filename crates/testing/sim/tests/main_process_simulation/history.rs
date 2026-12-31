@@ -171,6 +171,10 @@ pub enum Kind {
     Status(BTreeMap<WorkerId, RunState>),
     /// Give more details in their metrics for a while, and say how many.
     Lease,
+    /// Say what they counted. The client gets the sum, or what each of them says.
+    Metrics {
+        is_merged: bool,
+    },
     Stop {
         is_hard: bool,
     },
@@ -178,13 +182,14 @@ pub enum Kind {
 
 impl Kind {
     /// The tasks that the main process hands over to the one that replaces it.
-    pub const HANDED_OVER: [&str; 6] = [
+    pub const HANDED_OVER: [&str; 7] = [
         "sozu::command::requests::WorkerTask",
         "sozu::command::requests::LoadStateTask",
         "sozu::command::requests::LoadStaticConfigTask",
         "sozu::command::requests::QueryClustersTask",
         "sozu::command::requests::StatusTask",
         "sozu::command::requests::SetMetricDetailTask",
+        "sozu::command::requests::QueryMetricsTask",
     ];
 
     /// The task of the main process that gathers the answers.
@@ -196,6 +201,7 @@ impl Kind {
             Kind::Hashes(_) => Kind::HANDED_OVER[3],
             Kind::Status(_) => Kind::HANDED_OVER[4],
             Kind::Lease => Kind::HANDED_OVER[5],
+            Kind::Metrics { .. } => Kind::HANDED_OVER[6],
             Kind::Stop { .. } => STOP_TASK,
         }
     }

@@ -51,7 +51,9 @@ pub struct Trail {
 /// The verb of `request`, unless it is a question.
 fn verb_of(request: &RequestType) -> Option<&'static str> {
     Some(match request {
-        RequestType::Status(_) | RequestType::QueryClustersHashes(_) => return None,
+        RequestType::Status(_)
+        | RequestType::QueryClustersHashes(_)
+        | RequestType::QueryMetrics(_) => return None,
         RequestType::AddCluster(_) => "cluster_added",
         RequestType::RemoveCluster(_) => "cluster_removed",
         RequestType::AddBackend(_) => "backend_added",

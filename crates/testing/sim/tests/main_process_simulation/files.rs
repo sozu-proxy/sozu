@@ -45,7 +45,11 @@ const LISTENERS: [(ListenerType, u8); 4] = [
 ];
 
 /// Those where visitors come.
-pub const DOORS: [SocketAddr; 2] = [address(1), address(2)];
+pub const DOORS: [SocketAddr; 3] = [address(1), address(2), TUNNELS];
+/// The TCP listener. A worker brings what its visitors say to a server, and reads none of it.
+pub const TUNNELS: SocketAddr = address(3);
+/// How many seconds it lets its sessions go on once the worker was told to leave.
+const DRAINS: [Option<u32>; 3] = [None, Some(2), Some(10)];
 
 /// The network interface of the listeners of a crowd ([`Machine::crowd`]). No name is
 /// longer, nor is any address: each of them takes 65 bytes of a message that holds 4,096.
@@ -112,6 +116,9 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
             "[[listeners]]\nprotocol = {protocol:?}\naddress = \"{address}\""
         )
         .expect("a string takes all");
+        if let (ListenerType::Tcp, Some(&Some(drain))) = (kind, rng.pick(&DRAINS)) {
+            writeln!(text, "drain_timeout_seconds = {drain}").expect("a string takes all");
+        }
     }
     let is_crowded = rng.chance(3, 4);
     for number in (0..machine.crowd).filter(|_| is_crowded) {
@@ -123,7 +130,7 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
         .expect("a string takes all");
     }
     for cluster in CLUSTERS {
-        let Some((kind, number)) = rng.pick(&listeners).copied().filter(|_| rng.chance(1, 2))
+        let Some((kind, number)) = rng.pick(&listeners).copied().filter(|_| rng.chance(3, 4))
         else {
             continue;
         };
@@ -333,6 +340,7 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
         Some(10) => match proxy {
             ListenerType::Tcp => RequestType::AddTcpListener(TcpListenerConfig {
                 address: listener,
+                drain_timeout_seconds: *rng.pick(&DRAINS).expect("not empty"),
                 ..Default::default()
             }),
             ListenerType::Udp => RequestType::AddUdpListener(UdpListenerConfig {
@@ -378,6 +386,7 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
                 ListenerType::Tcp => RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
                     address: listener,
                     front_timeout,
+                    drain_timeout_seconds: *rng.pick(&DRAINS).expect("not empty"),
                     ..Default::default()
                 }),
                 ListenerType::Udp => RequestType::UpdateUdpListener(UpdateUdpListenerConfig {
