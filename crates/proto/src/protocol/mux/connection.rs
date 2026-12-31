@@ -27,7 +27,7 @@ use sozu_command::{logging::ansi_palette, ready::Ready, state::ClusterId};
 
 use super::{
     BackendChange, BackendId, BackendStatus, Context, Endpoint, GlobalStreamId, MuxResult,
-    Position, Router,
+    Position, Router, SessionLink,
     h1::{H1Shell, UnsolicitedInput},
     h2::{self, H2Shell, H2StreamId},
     h2_flood_detector, memoized_rtt,
@@ -556,6 +556,43 @@ impl<Front: transport::Transport> Connection<Front> {
         match self {
             Connection::H1(c) => c.core.has_unexamined_input(),
             Connection::H2(_) => false,
+        }
+    }
+
+    /// Whether nothing of a session is left on this backend connection, so that another
+    /// session may have it ([`Self::rebind`]): it carries no request, it is between two
+    /// messages in both directions, everything it announced was dealt with, and no close
+    /// has begun. `false` for the connection of a client.
+    ///
+    /// Asks the socket nothing.
+    pub fn is_at_rest(&self) -> bool {
+        forward!(self, is_at_rest())
+    }
+
+    /// Have this backend connection, at rest ([`Self::is_at_rest`]), serve the session of
+    /// `link`: its log lines, its charges on the backend, its timeouts and its limits are
+    /// those of that session. What the backend knows of the connection does not change.
+    /// An HTTP/2 connection holds its buffer again first ([`Self::hold_buffer`]).
+    pub fn rebind(&mut self, link: &SessionLink) {
+        forward!(self, rebind(link))
+    }
+
+    /// Give back the buffer that this connection, at rest, reads into. HTTP/1.1 has none
+    /// of its own: it reads into that of its stream.
+    pub fn release_buffer(&mut self) {
+        match self {
+            Connection::H1(_) => {}
+            Connection::H2(c) => c.release_buffer(),
+        }
+    }
+
+    /// Hold a buffer to read into, taken from `buffers` when it was given back
+    /// ([`Self::release_buffer`]), and answer whether the connection can be read. A
+    /// refusal changes nothing.
+    pub fn hold_buffer(&mut self, buffers: &mut dyn super::buffer_source::BufferSource) -> bool {
+        match self {
+            Connection::H1(_) => true,
+            Connection::H2(c) => c.hold_buffer(buffers),
         }
     }
 

@@ -28,14 +28,14 @@ use crate::{
     L7ListenerHandler, ListenerHandler, Readiness,
     protocol::mux::{
         BackendChange, BackendStatus, Context, DebugEvent, Endpoint, GenericHttpStream,
-        GlobalStreamId, MuxResult, Observation, Position, StreamState, forcefully_terminate_answer,
-        h2_transmit,
+        GlobalStreamId, MuxResult, Observation, Position, SessionLink, StreamState,
+        forcefully_terminate_answer, h2_transmit,
         parser::H2Error,
         remove_backend_stream, set_default_answer,
         shared::{
             EndStreamAction, LAST_READ_MAX_BYTES, LingerRead, ShellEndpoint, drain_discard,
-            drain_tls_close_notify, end_stream_decision, is_head_over_buffer, record_close_notify,
-            refuse_head_over_buffer,
+            drain_tls_close_notify, end_stream_decision, has_nothing_announced,
+            is_head_over_buffer, record_close_notify, refuse_head_over_buffer,
         },
         shutdown_write, update_readiness_after_read, update_readiness_after_write,
     },
@@ -2085,6 +2085,61 @@ impl ConnectionH1 {
         ) && self.readiness.event.is_readable()
     }
 
+    /// Whether nothing of a session is left on this backend connection, so that another
+    /// session may have it: it carries no request, nothing arrived behind the last
+    /// response, and no close has begun.
+    fn is_at_rest(&self) -> bool {
+        let is_kept_alive = matches!(
+            self.position,
+            Position::Client(_, _, BackendStatus::KeepAlive)
+        );
+        let is_closing =
+            self.write_failed || self.close_notify_sent || !matches!(self.linger, Linger::Off);
+        is_kept_alive
+            && self.stream.is_none()
+            && !self.parked_on_buffer_pressure
+            && !is_closing
+            && has_nothing_announced(&self.readiness)
+    }
+
+    /// Serve the session of `link` from now on. Only a connection at rest
+    /// ([`Self::is_at_rest`]) may change session.
+    fn rebind(&mut self, link: &SessionLink) {
+        debug_assert!(self.is_at_rest(), "the last session is done with it");
+        // Without `..`: whoever adds a field decides here what a new session makes of it.
+        let Self {
+            position,
+            timeout_duration,
+            timeout_deadline,
+            session_ulid,
+            reads_without_event,
+            // They describe the connection, whoever it serves.
+            requests: _,
+            peer_address: _,
+            readiness: _,
+            // `ConnectionH1::start_stream` sets them.
+            stream: _,
+            reused_from_pool: _,
+            // At rest, checked above.
+            parked_on_buffer_pressure: _,
+            write_failed: _,
+            close_notify_sent: _,
+            linger: _,
+            // Unused on a backend connection.
+            request_timeout: _,
+            closes_after_next: _,
+        } = self;
+        if let Position::Client(_, backend, _) = position {
+            backend.rebind(&link.backend);
+        }
+        *session_ulid = link.session_ulid;
+        *timeout_duration = link.timeout_duration;
+        *timeout_deadline = link.now.checked_add(link.timeout_duration);
+        // It was about a request of the last session.
+        *reads_without_event = false;
+        debug_assert!(self.is_at_rest(), "it waits for a request");
+    }
+
     /// Drop this backend connection: the dead-backend sweep of
     /// `Mux::ready_inner` closes it on the HUP recorded here.
     fn drop_backend(&mut self) {
@@ -2583,6 +2638,23 @@ impl<Front: transport::Transport> H1Shell<Front> {
             io_slices: Vec::new(),
             local_rtt: Cell::new(None),
         }
+    }
+
+    /// [`ConnectionH1::is_at_rest`], and no read or write found a reset.
+    pub(super) fn is_at_rest(&self) -> bool {
+        self.core.is_at_rest() && !self.socket.was_reset()
+    }
+
+    /// [`ConnectionH1::rebind`], and the socket names the new session too. The sample of
+    /// the round-trip time stays: it is about the backend.
+    pub(super) fn rebind(&mut self, link: &SessionLink) {
+        debug_assert!(
+            self.io_slices.is_empty(),
+            "no buffer of the last session is named between two passes"
+        );
+        self.core.rebind(link);
+        self.socket.rename_session(link.session_ulid);
+        debug_assert!(self.is_at_rest(), "another session may have it");
     }
 
     /// Drive one read pass: the only `socket_read` of the H1 path sits
@@ -7755,6 +7827,177 @@ mod tests {
                     "reset: {reset}, together: {together}: what came is forwarded"
                 );
             }
+        }
+    }
+
+    // ── A backend connection that serves one session after the other ──────
+
+    /// What a second session says of the backend of [`linked_backend_connection`].
+    fn link_to_another_session(now: Instant) -> SessionLink {
+        SessionLink {
+            session_ulid: Ulid::generate(),
+            backend: BackendId {
+                slot: BackendSlot(7),
+                observe: sozu_command::proto::command::ObserveMode::Layer7,
+                ..test_backend_id(cached_peer())
+            },
+            timeout_duration: Duration::from_secs(7),
+            now,
+            stream_idle_timeout: Duration::from_secs(11),
+            stream_read_grace: Duration::from_secs(2),
+            flood_config: Default::default(),
+            graceful_shutdown_deadline: None,
+        }
+    }
+
+    /// Another session gets the connection under its own name, and its request is
+    /// answered on it. The close of the connection still counts where its open did.
+    ///
+    /// TO SEE THIS RED: in `BackendId::rebind` (`crates/proto/src/protocol/mux/mod.rs`),
+    /// replace the whole identity (`*self = minted.clone()`). Its own assertion fires
+    /// first, and without it: `the metrics lifetime of the open`.
+    #[test]
+    fn another_session_gets_the_connection_under_its_own_name() {
+        let BackendReadFixture {
+            context: _first_session,
+            mut client,
+            mut backend_peer,
+            _pool,
+            ..
+        } = end_stream_after(AfterResponse::Nothing);
+        assert!(client.is_at_rest());
+        let last_session = client.core.session_ulid;
+        let opened_in = match &client.core.position {
+            Position::Client(_, backend, _) => backend.metric_incarnation(),
+            Position::Server => unreachable!("the fixture dials a backend"),
+        };
+        let served = client.core.requests;
+        let link = link_to_another_session(Instant::now() + Duration::from_secs(60));
+
+        client.rebind(&link);
+
+        assert_eq!(client.core.session_ulid, link.session_ulid);
+        assert_eq!(client.core.timeout_duration, link.timeout_duration);
+        assert_eq!(
+            client.core.poll_timeout(),
+            Some(link.now + link.timeout_duration)
+        );
+        assert_eq!(client.core.requests, served);
+        let Position::Client(cluster, backend, BackendStatus::KeepAlive) = &client.core.position
+        else {
+            panic!("it waits for a request: {:?}", client.core.position);
+        };
+        assert_eq!(&**cluster, "test-cluster");
+        assert_eq!(
+            backend.slot(),
+            BackendSlot(7),
+            "it charges the slot of the new session"
+        );
+        assert!(
+            backend.observes(Observation::ResponseStatus(500)),
+            "it observes what the new session does"
+        );
+        assert_eq!(
+            backend.metric_incarnation(),
+            opened_in,
+            "the metrics lifetime of the open"
+        );
+        let line = log_context!(client.core);
+        assert!(
+            line.contains(&link.session_ulid.to_string())
+                && !line.contains(&last_session.to_string()),
+            "its log lines name the new session alone: {line}"
+        );
+
+        // The request of the second session.
+        let mut context = test_context(&_pool);
+        let gid = context
+            .create_stream(Ulid::generate(), 1 << 16)
+            .expect("the test pool must hand out stream buffers");
+        context.streams[gid].state = StreamState::Linked(Token(1));
+        assert!(client.start_stream(gid, &mut context));
+        assert!(!client.is_at_rest(), "a request waits for its answer");
+        assert!(client.core.reused_from_pool);
+        let (front_socket, _front_peer) = connected_socket();
+        let mut frontend =
+            Connection::new_h1_server(link.session_ulid, front_socket, Duration::from_secs(60));
+        feed_backend(
+            &mut backend_peer,
+            &mut client,
+            &mut context,
+            &mut frontend,
+            FIRST_RESPONSE,
+            |context| context.streams[gid].back.is_terminated(),
+        );
+    }
+
+    /// The socket names the session in its own log lines.
+    #[test]
+    fn the_socket_of_the_connection_names_its_new_session() {
+        let (socket, _peer) = connected_socket();
+        let first = Ulid::generate();
+        let mut client = h1_of(Connection::new_h1_client(
+            first,
+            SessionTcpStream::new(socket, first, Some(cached_peer())),
+            "test-cluster".into(),
+            test_backend_id(cached_peer()),
+            Duration::from_secs(60),
+        ));
+        if let Position::Client(_, _, status) = &mut client.core.position {
+            *status = BackendStatus::KeepAlive;
+        }
+        let link = link_to_another_session(Instant::now());
+        client.rebind(&link);
+        assert_eq!(client.socket.session_ulid(), Some(link.session_ulid));
+        assert_eq!(
+            SocketHandler::peer_addr(&client.socket),
+            Some(cached_peer())
+        );
+    }
+
+    /// A connection whose backend sent nothing past its response is at rest, and no
+    /// other one: the same rows as `a_backend_that_sent_bytes_past_its_response_is_not_pooled`.
+    /// Then, one at a time, what a session may leave behind.
+    #[test]
+    fn a_connection_with_something_left_of_its_session_is_not_at_rest() {
+        for (after, is_at_rest) in [
+            (AfterResponse::Nothing, true),
+            (AfterResponse::SurplusInTheSameWrite, false),
+            (AfterResponse::SurplusLater, false),
+            (AfterResponse::StaleReadableOnly, true),
+            (AfterResponse::TimeoutNotice, false),
+            (AfterResponse::Close, false),
+        ] {
+            assert_eq!(
+                end_stream_after(after).client.is_at_rest(),
+                is_at_rest,
+                "{after:?}"
+            );
+        }
+
+        type Leave = fn(&mut ConnectionH1);
+        let left: [(&str, Leave); 10] = [
+            ("a frontend", |c| c.position = Position::Server),
+            ("a request", |c| c.stream = Some(0)),
+            ("a full buffer", |c| c.parked_on_buffer_pressure = true),
+            ("a failed write", |c| c.write_failed = true),
+            ("a close_notify", |c| c.close_notify_sent = true),
+            ("a linger", |c| {
+                c.linger = Linger::Pending {
+                    deadline: Instant::now(),
+                };
+            }),
+            ("bytes", |c| c.readiness.event.insert(Ready::READABLE)),
+            ("a hang-up", |c| c.readiness.event.insert(Ready::HUP)),
+            ("an error", |c| c.readiness.event.insert(Ready::ERROR)),
+            ("a closed side", |c| {
+                c.readiness.event.insert(Ready::WRITE_CLOSED);
+            }),
+        ];
+        for (what, leave) in left {
+            let mut client = end_stream_after(AfterResponse::Nothing).client;
+            leave(&mut client.core);
+            assert!(!client.is_at_rest(), "{what} is left");
         }
     }
 }

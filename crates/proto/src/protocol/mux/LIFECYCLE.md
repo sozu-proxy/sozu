@@ -2923,7 +2923,7 @@ private fields. `begin_graceful_drain` arms `started_at` from the `now` it is
 handed, and the `debug_assert!` guarding that assignment states the invariant
 the budget rests on:
 
-```rust crates/proto/src/protocol/mux/h2_drain.rs:207-210
+```rust crates/proto/src/protocol/mux/h2_drain.rs:218-221
 debug_assert!(
     self.started_at.is_none(),
     "begin_graceful_drain must arm started_at exactly once, on the first call"

@@ -184,6 +184,12 @@ pub trait Transport {
     /// to do for a connection that asks each time.
     fn forget_empty_socket(&mut self) {}
 
+    /// Name another session in the log lines from now on: a backend connection
+    /// serves one session after the other. Nothing else changes, neither the bytes
+    /// counted by [`Self::bytes_sent`] nor the answer of [`Self::was_reset`].
+    /// Nothing to do for a connection that names no session.
+    fn rename_session(&mut self, _session: Ulid) {}
+
     /// Give up on the bytes still held, for a session that closes without them:
     /// [`Self::socket_wants_write`] answers `false` from then on.
     fn discard_pending(&mut self) {}

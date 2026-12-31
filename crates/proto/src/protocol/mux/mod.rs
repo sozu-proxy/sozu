@@ -488,11 +488,59 @@ impl BackendId {
         self.metric_incarnation = incarnation;
     }
 
+    /// Name the same backend as the registry of another session does: `minted` is what
+    /// that registry answers for it. The slot is the one to charge from now on, and
+    /// `observe` that of the selection which chose the connection.
+    ///
+    /// The metrics lifetime stays the one that the connection was opened in: its close
+    /// takes back what its open added to the gauges, and both have to name the same one.
+    fn rebind(&mut self, minted: &BackendId) {
+        debug_assert_eq!(
+            (&self.backend_id, self.address),
+            (&minted.backend_id, minted.address),
+            "a connection never changes backend"
+        );
+        let opened_in = self.metric_incarnation;
+        self.slot = minted.slot;
+        self.observe = minted.observe;
+        debug_assert_eq!(
+            self.metric_incarnation, opened_in,
+            "the close of the connection is counted where its open was"
+        );
+    }
+
     /// The slot this id names. Module-private on purpose — see [`Mux::backend`]
     /// for the crate-visible resolution path.
     fn slot(&self) -> BackendSlot {
         self.slot
     }
+}
+
+/// What a backend connection takes from the session that it serves next
+/// ([`Connection::rebind`]).
+///
+/// The rest of the connection belongs to its backend and stays: the bytes counted, the
+/// HTTP/2 settings announced to it, its HPACK tables, its stream ids, its windows.
+#[derive(Clone, Debug)]
+pub struct SessionLink {
+    /// The session that the log lines name, those of the socket included.
+    pub session_ulid: Ulid,
+    /// The backend of the connection, as the registry of the new session names it.
+    pub backend: BackendId,
+    /// How long the backend may stay silent: the `back_timeout` of the listener.
+    pub timeout_duration: Duration,
+    /// The clock of the pass that hands the connection over. The deadline of
+    /// `timeout_duration` counts from it, as after a connect.
+    pub now: Instant,
+    /// HTTP/2: how long a stream may stay silent.
+    pub stream_idle_timeout: Duration,
+    /// HTTP/2: how long a silent stream may stay until what its peer sent is read.
+    pub stream_read_grace: Duration,
+    /// HTTP/2: the limits of the listener on what a peer may send. What was counted on
+    /// the connection so far still counts.
+    pub flood_config: H2FloodConfig,
+    /// HTTP/2: how long a soft stop waits for the streams of the connection.
+    pub graceful_shutdown_deadline: Option<Duration>,
 }
 
 /// One accounting change the core decided and the embedder performs.
