@@ -1861,6 +1861,12 @@ Two independent per-stream deadlines, both from
   on with its other streams, which its own timer bounds. Pinned by
   `a_backend_timeout_behind_a_whole_response_leaves_the_other_streams_alone`
   (`mod.rs`).
+- An HTTP/2 backend is told with RST_STREAM(CANCEL), which `ConnectionH2::end_stream`
+  (`h2.rs`) queues. Its socket has room and no event will say so again:
+  `Mux::has_backend_to_write` has `Mux::needs_ready_pass` ask for the pass that
+  writes it, whichever timer ended the request (§7.1, §7.2). That pass moves no
+  deadline. Pinned by `a_timer_that_ends_a_request_tells_its_http2_backend_at_once`
+  and `a_request_that_a_timer_ends_leaves_the_others_alone` (`mod.rs`).
 - Access-log discriminator: the "response not started" arm sets
   `stream.context.access_log_message = Some("backend_timeout")`; the "response
   in progress" `forcefully_terminate_answer(InternalError)` arm sets it to

@@ -123,6 +123,12 @@
 
 - **BREAKING (library API).** A `sozu_lib::metrics::MetricSocket` is made by `MetricSocket::connect_to`, and no longer from its two fields.
 
+<!-- changelog-slot:backend-told-behind-a-timeout -->
+
+### Fixed
+
+- An HTTP/2 backend hears at once that a timeout ended a request. Behind the `504` of `back_timeout`, or the reset of a stream that was idle for `h2_stream_idle_timeout_seconds`, Sōzu kept its `RST_STREAM(CANCEL)` until the client sent something more or its connection closed. The backend worked on meanwhile for an answer that nobody waited for, and the request still counted against the streams it accepts at once. An HTTP/1.1 client was concerned with a `504` page of yours that keeps the connection open, since the default page closes it. HTTP/1.1 backends are not concerned.
+
 <!-- changelog-slot:settings-ack-unread-in-the-socket -->
 
 ### Fixed

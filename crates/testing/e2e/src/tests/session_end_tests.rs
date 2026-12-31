@@ -3,7 +3,8 @@
 //! client that pipelined a request behind the last one still reads the
 //! response to that one. A client whose TLS connection broke waits for nothing,
 //! and one that said goodbye over TLS only for what it is still owed.
-//! And what a client that reads late gets of a response whose backend has left.
+//! And what a client that reads late gets of a response whose backend has left,
+//! and what the backend of a request that got a 504 hears of it.
 
 use std::{
     io::{self, Read, Write},
@@ -35,19 +36,10 @@ use crate::{
     tests::{State, repeat_until_error_or},
 };
 
-/// The client asks, then ends its stream, and its backend never answers. The
-/// 504 that `back_timeout` brings is the last thing it can get: the connection
-/// ends behind it. It used to stay for one `front_timeout`, 60 s here, since no
-/// socket had anything to say any more.
-///
-/// The backend speaks HTTP/2: the connection of an HTTP/1.1 one ends with the
-/// request, and that event closed the session.
-///
-/// TO SEE THIS RED: in `Mux::needs_ready_pass`
-/// (`crates/proto/src/protocol/mux/mod.rs`), drop the clause on
-/// `frontend_exchange_in_flight`.
-fn try_a_504_ends_the_connection_of_a_half_closed_client() -> State {
-    let (mut worker, port, front_address) = setup_h2_listener_only("HALF-CLOSED-504");
+/// A worker that answers 504 a second after an HTTP/2 backend took a request,
+/// since that one never answers.
+fn setup_mute_h2_backend(name: &str) -> (Worker, u16, RawH2ResponseBackend) {
+    let (mut worker, port, front_address) = setup_h2_listener_only(name);
     let back = create_local_address();
     worker.send_proxy_request_type(RequestType::AddCluster(Cluster {
         http2: Some(true),
@@ -70,7 +62,22 @@ fn try_a_504_ends_the_connection_of_a_half_closed_client() -> State {
     let backend = RawH2ResponseBackend::new(back);
     backend.set_no_head(true);
     backend.set_hold(4 * BUDGET);
+    (worker, port, backend)
+}
 
+/// The client asks, then ends its stream, and its backend never answers. The
+/// 504 that `back_timeout` brings is the last thing it can get: the connection
+/// ends behind it. It used to stay for one `front_timeout`, 60 s here, since no
+/// socket had anything to say any more.
+///
+/// The backend speaks HTTP/2: the connection of an HTTP/1.1 one ends with the
+/// request, and that event closed the session.
+///
+/// TO SEE THIS RED: in `Mux::needs_ready_pass`
+/// (`crates/proto/src/protocol/mux/mod.rs`), drop the clause on
+/// `frontend_exchange_in_flight`.
+fn try_a_504_ends_the_connection_of_a_half_closed_client() -> State {
+    let (worker, port, backend) = setup_mute_h2_backend("HALF-CLOSED-504");
     let mut tls = raw_h2_connection(([127, 0, 0, 1], port).into());
     h2_handshake(&mut tls);
     let get = H2Frame::headers(1, request(GET, "/mute"), true, true);
@@ -102,6 +109,47 @@ fn test_a_504_ends_the_connection_of_a_half_closed_client() {
             2,
             "H2->H2: a client that half-closed, and a backend that never answers",
             try_a_504_ends_the_connection_of_a_half_closed_client
+        ),
+        State::Success
+    );
+}
+
+/// The backend of a request that got a 504 is told at once that nobody waits for
+/// its answer any more, although the client says nothing behind its request. It
+/// used to work on until the client spoke or left.
+///
+/// TO SEE THIS RED: in `Mux::needs_ready_pass`
+/// (`crates/proto/src/protocol/mux/mod.rs`), drop the clause on
+/// `has_backend_to_write`.
+fn try_a_504_tells_an_h2_backend_that_its_request_is_over() -> State {
+    let (worker, port, backend) = setup_mute_h2_backend("TOLD-BEHIND-504");
+    let mut tls = raw_h2_connection(([127, 0, 0, 1], port).into());
+    h2_handshake(&mut tls);
+    let get = H2Frame::headers(1, request(GET, "/mute"), true, true);
+    tls.write_all(&get.encode()).expect("the client must ask");
+    tls.flush().expect("the client must ask");
+    let frames = frames_until(&mut tls, &|frames| stream_status_matches(frames, 1, 504));
+    let deadline = Instant::now() + BUDGET;
+    while backend.resets_received() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    finish(
+        worker,
+        "the backend of a request that got a 504",
+        &[
+            ("the answer", stream_status_matches(&frames, 1, 504)),
+            ("the backend is told", backend.resets_received() == 1),
+        ],
+    )
+}
+
+#[test]
+fn test_a_504_tells_an_h2_backend_that_its_request_is_over() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2->H2: a backend that never answers, and a client that waits in silence",
+            try_a_504_tells_an_h2_backend_that_its_request_is_over
         ),
         State::Success
     );

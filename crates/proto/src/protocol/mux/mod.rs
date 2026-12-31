@@ -2706,7 +2706,8 @@ impl<
 
     /// Whether the last `Mux::timeout` left work that only `Mux::ready` can do and
     /// that no socket event will announce: a dial that failed, a request the
-    /// timeout answered, whose frames still hold the frontend back, a linger that
+    /// timeout answered, whose frames still hold the frontend back, the
+    /// RST_STREAM that tells an HTTP/2 backend that its request is over, a linger that
     /// it started behind a GOAWAY, a read that decides whether an HTTP/2 client
     /// acknowledged the SETTINGS in time, or a session to close, whose time is over or
     /// whose client ended its stream and waits for nothing more. The session answers
@@ -2715,10 +2716,20 @@ impl<
     pub fn needs_ready_pass(&self) -> bool {
         self.has_pending_backend_failure()
             || self.abandoned_request().is_some()
+            || self.has_backend_to_write()
             || self.timeouts.is_over
             || self.has_unread_h2_linger()
             || matches!(&self.frontend, Connection::H2(h2) if h2.core.owes_settings_ack_read())
             || (self.frontend.readiness().event.is_hup() && !self.frontend_exchange_in_flight())
+    }
+
+    /// Whether something waits to be written to a backend whose socket has room. A
+    /// pass writes until no backend is in that case, so a timeout left it: the
+    /// RST_STREAM of a request that `ConnectionH2::end_stream` ended
+    /// (`crates/proto/src/protocol/mux/h2.rs`).
+    fn has_backend_to_write(&self) -> bool {
+        let mut backends = self.router.backends.iter();
+        backends.any(|(_, backend)| backend.readiness().filter_interest().is_writable())
     }
 
     /// Whether an HTTP/2 frontend lingers and has yet to look for what its client
@@ -11836,6 +11847,186 @@ mod tests {
             } else {
                 assert_eq!(fire_front_timer(&mut mux), (false, vec![]));
             }
+        }
+    }
+
+    /// Which timer of a session fires.
+    #[derive(Debug, Clone, Copy)]
+    enum Fires {
+        /// The backend was silent for `back_timeout`.
+        Backend,
+        /// The client was silent for `front_timeout`.
+        Client,
+        /// The same, and the stream was idle, or its window shut, for
+        /// `h2_stream_idle_timeout_seconds`.
+        IdleStream,
+    }
+
+    /// Make `which` the timer of `mux` that has just elapsed, and fire it.
+    fn fire(mux: &mut MemoryMux, which: Fires) {
+        if let (Fires::IdleStream, Connection::H2(h2)) = (which, &mut mux.frontend) {
+            h2.core.stream_idle_timeout = Duration::ZERO;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let token = if let Fires::Backend = which {
+            let deadline = Some(Instant::now() - Duration::from_millis(1));
+            match memory_backend(mux) {
+                Connection::H1(h1) => h1.timeout_deadline = deadline,
+                Connection::H2(h2) => h2.core.timeout_deadline = deadline,
+            }
+            mux.reschedule();
+            MEMORY_BACKEND
+        } else {
+            front_timeout_elapsed(mux);
+            Token(0)
+        };
+        let result = mux.timeout(token, &mut SessionMetrics::new(None));
+        assert_eq!(
+            result,
+            StateResult::Continue,
+            "premise: the session goes on"
+        );
+    }
+
+    /// The codes of the RST_STREAM frames that the backend of `mux` got on stream 1.
+    fn resets_of_the_backend(mux: &mut MemoryMux) -> Vec<u32> {
+        h2_reset_codes(&memory_backend(mux).socket_handler_mut().sent, 1)
+    }
+
+    /// The deadlines of the client and of the backend.
+    fn deadlines(mux: &MemoryMux) -> [Option<Instant>; 2] {
+        let backend = mux.router.backends.get(&MEMORY_BACKEND);
+        let backend = backend.expect("the session keeps its backend");
+        [mux.frontend.poll_timeout(), backend.poll_timeout()]
+    }
+
+    /// A timer that ends a request tells its HTTP/2 backend at once, with a
+    /// RST_STREAM(CANCEL), that nobody waits for the answer: no event of a socket
+    /// will come to have it written. The backend used to work on until the client
+    /// said something, or until its session ended. The pass that writes it moves no
+    /// deadline and closes nothing, and a timer that leaves nothing to write asks for
+    /// no pass.
+    ///
+    /// TO SEE THIS RED: drop `Mux::has_backend_to_write` from `Mux::needs_ready_pass`.
+    #[test]
+    fn a_timer_that_ends_a_request_tells_its_http2_backend_at_once() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 256, 16384)));
+        let [(_, whole), ..] = memory_responses(1000);
+        let [(_, long), ..] = memory_responses(100_000);
+        let half = &whole[..whole.len() - parser::FRAME_HEADER_SIZE];
+        let (none, whole) = (&[][..], &whole[..]);
+        // More than the client takes, or than its window lets through.
+        let long = &long[..];
+
+        // Whether the client speaks HTTP/2, whether it ended its request, what the
+        // backend answered so far, the timer, and whether the backend has to be told.
+        let (http1, http2) = (false, true);
+        let cases = [
+            ("no answer", http1, true, none, Fires::Backend, true),
+            ("no answer", http2, true, none, Fires::Backend, true),
+            ("no answer", http1, true, none, Fires::Client, true),
+            ("no answer", http2, true, none, Fires::Client, true),
+            ("no answer", http2, true, none, Fires::IdleStream, true),
+            ("half", http1, true, half, Fires::Backend, true),
+            ("half", http2, true, half, Fires::Backend, true),
+            ("half", http2, true, half, Fires::IdleStream, true),
+            ("upload", http2, false, whole, Fires::Backend, true),
+            ("upload", http2, false, whole, Fires::IdleStream, true),
+            ("not read", http1, true, long, Fires::Client, true),
+            ("not read", http2, true, long, Fires::Client, true),
+            ("not read", http2, true, long, Fires::IdleStream, true),
+            // The backend may still go on.
+            ("half", http1, true, half, Fires::Client, false),
+            ("half", http2, true, half, Fires::Client, false),
+            ("not read", http1, true, long, Fires::Backend, false),
+            ("not read", http2, true, long, Fires::Backend, false),
+            // It has nothing left to do.
+            ("whole", http1, true, whole, Fires::Backend, false),
+            ("whole", http2, true, whole, Fires::Backend, false),
+        ];
+        for (answer, http2, ended, response, timer, is_told) in cases {
+            let case = format!("{answer}, http2={http2}, ended={ended}, {timer:?}");
+            let mut request = memory_request(http2, 1);
+            if !ended {
+                request[4] &= !parser::FLAG_END_STREAM;
+            }
+            if http2 {
+                request.splice(0..0, SETTINGS_ACK);
+            }
+            let mut mux = memory_client(&pool, http2, &request);
+            memory_dial(&mut mux, &pool, true, MEMORY_BACKEND);
+            memory_backend(&mut mux).socket_handler_mut().arrived = response.to_vec();
+            for _ in 0..8 {
+                memory_pass(&mut mux, 8000);
+            }
+            assert!(resets_of_the_backend(&mut mux).is_empty(), "{case}");
+
+            fire(&mut mux, timer);
+            assert_eq!(mux.needs_ready_pass(), is_told, "{case}");
+            let before = deadlines(&mux);
+            assert_eq!(quiet_pass(&mut mux), SessionResult::Continue, "{case}");
+            let expected: &[u32] = if is_told {
+                &[H2Error::Cancel as u32]
+            } else {
+                &[]
+            };
+            assert_eq!(resets_of_the_backend(&mut mux), expected, "{case}");
+            assert_eq!(deadlines(&mux), before, "{case}: a deadline moved");
+            assert!(!mux.needs_ready_pass(), "{case}: nothing is left to do");
+        }
+    }
+
+    /// The pass that tells a backend that its request is over leaves the other
+    /// requests of the client alone: their backend keeps its deadline, and answers.
+    /// A backend whose socket has no room is told once it has some, and meanwhile the
+    /// session waits for that event.
+    ///
+    /// TO SEE THIS RED: drop `Mux::has_backend_to_write` from `Mux::needs_ready_pass`.
+    #[test]
+    fn a_request_that_a_timer_ends_leaves_the_others_alone() {
+        const OTHER: Token = Token(2);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+        for has_room in [true, false] {
+            let mut mux = memory_client(&pool, true, &memory_request(true, 1));
+            memory_dial(&mut mux, &pool, true, MEMORY_BACKEND);
+            mux.frontend.socket_handler_mut().arrived =
+                [&SETTINGS_ACK, &memory_request(true, 3)[..]].concat();
+            memory_io(&mut mux);
+            let other = memory_dial(&mut mux, &pool, true, OTHER);
+            if !has_room {
+                memory_backend(&mut mux).socket_handler_mut().room = 0;
+            }
+            let deadline = |mux: &MemoryMux| mux.router.backends.get(&OTHER)?.poll_timeout();
+            let before = deadline(&mux);
+            assert!(before.is_some(), "premise: the other one has a deadline");
+
+            fire(&mut mux, Fires::Backend);
+            assert!(mux.needs_ready_pass(), "has_room={has_room}");
+            assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+            assert!(!mux.needs_ready_pass(), "the next event is soon enough");
+            if !has_room {
+                assert!(resets_of_the_backend(&mut mux).is_empty(), "no room");
+                memory_backend(&mut mux).socket_handler_mut().room = usize::MAX;
+                mux.update_readiness(MEMORY_BACKEND, Ready::WRITABLE);
+                assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+            }
+            assert_eq!(resets_of_the_backend(&mut mux), [H2Error::Cancel as u32]);
+            assert_eq!(deadline(&mux), before, "has_room={has_room}");
+            assert_eq!(
+                mux.context.streams[other].state,
+                StreamState::Linked(OTHER),
+                "has_room={has_room}"
+            );
+
+            let [(_, response), ..] = memory_responses(1000);
+            let backend = mux.router.backends.get_mut(&OTHER);
+            let backend = backend.expect("the session keeps its backends");
+            backend.socket_handler_mut().arrived = response;
+            memory_pass(&mut mux, usize::MAX);
+            memory_pass(&mut mux, usize::MAX);
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            assert_eq!(h2_stream_data(sent, 3), [b'r'; 1000], "has_room={has_room}");
         }
     }
 

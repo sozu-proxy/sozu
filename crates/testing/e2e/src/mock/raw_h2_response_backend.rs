@@ -119,7 +119,8 @@ pub struct RawH2ResponseBackend {
     /// GOAWAY frames read from sozu in [`RawResponse::serve_second_stream`]
     /// mode.
     goaways_received: Arc<AtomicUsize>,
-    /// RST_STREAM frames read from sozu in the same mode.
+    /// RST_STREAM frames read from sozu in the same mode, or during
+    /// [`RawResponse::hold`].
     resets_received: Arc<AtomicUsize>,
     response: Arc<Mutex<RawResponse>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -446,7 +447,8 @@ impl RawH2ResponseBackend {
         self.goaways_received.load(Ordering::Relaxed)
     }
 
-    /// RST_STREAM frames read from sozu in second-stream mode.
+    /// RST_STREAM frames read from sozu in second-stream mode, or while the
+    /// connection stays open ([`Self::set_hold`]).
     pub fn resets_received(&self) -> usize {
         self.resets_received.load(Ordering::Relaxed)
     }
