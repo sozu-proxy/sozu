@@ -1,4 +1,4 @@
-// Three small helpers to write the page.
+// Small helpers to write the page.
 
 /** `h('button', { class: 'go', onclick }, 'Enter')` */
 export function h(tag, props = {}, ...children) {
@@ -16,6 +16,60 @@ export function h(tag, props = {}, ...children) {
 
 /** A text whose words between backquotes are code. */
 export const rich = text => text.split('`').map((part, i) => (i % 2 ? h('code', {}, part) : part));
+
+/** Tabs. `names` holds `[id, text]`. */
+export const tabs = (names, current, open) =>
+  h(
+    'div',
+    { class: 'tabs', role: 'tablist' },
+    names.map(([id, text]) =>
+      h('button', { type: 'button', role: 'tab', 'aria-selected': String(id === current), onclick: () => open(id) }, text),
+    ),
+  );
+
+/** Buttons side by side, one of them held down. `names` holds `[id, text]`. */
+export const steps = (label, names, current, press) =>
+  h(
+    'div',
+    { class: 'steps', role: 'group', 'aria-label': label },
+    names.map(([id, text]) =>
+      h('button', { type: 'button', 'aria-pressed': String(id === current), onclick: () => press(id) }, text),
+    ),
+  );
+
+/** A list under its name. `values` holds `[value, text]`. */
+export const choice = (name, values, current, change, props = {}) =>
+  h(
+    'label',
+    { class: 'field' },
+    h('span', {}, ...rich(name)),
+    h(
+      'select',
+      { ...props, onchange: e => change(values[e.target.selectedIndex][0]) },
+      values.map(([value, text]) => h('option', { selected: value === current }, text)),
+    ),
+  );
+
+/** A box to tick. */
+export const check = (text, checked, change) =>
+  h(
+    'label',
+    { class: 'check' },
+    h('input', { type: 'checkbox', checked, onchange: e => change(e.target.checked) }),
+    h('span', {}, ...rich(text)),
+  );
+
+/** How full something is. `set(value, most)` writes it. */
+export function meter(name) {
+  const [value, bar] = [h('b', {}), h('i', {})];
+  return Object.assign(h('div', { class: 'meter' }, h('span', {}, ...rich(name)), value, bar), {
+    set(text, part, full = false) {
+      value.textContent = text;
+      bar.style.setProperty('--v', part);
+      this.classList.toggle('full', full);
+    },
+  });
+}
 
 const PATHS = {
   map: 'M9 4 3.5 6v14L9 18l6 2 5.5-2V4L15 6 9 4Zm0 0v14m6-12v14',

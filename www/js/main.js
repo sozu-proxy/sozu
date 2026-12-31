@@ -2,12 +2,19 @@
 import { Garden, V, clamp, ease, lerp, setFog } from './kit.js';
 import { h, rich } from './dom.js';
 import { LINES, PLACES, buildLand } from './places/land.js';
+import { Arcade } from './places/arcade.js';
 import { Gate } from './places/gate.js';
+import { Lanterns } from './places/lanterns.js';
+import { Moon } from './places/moon.js';
+import { River } from './places/river.js';
+import { Pavilion } from './places/pavilion.js';
 import { Rules } from './places/rules.js';
+import * as sozu from './sozu.js';
 import { Sound } from './sound.js';
 import { Ui, flatPage } from './ui.js';
 import { View } from './view.js';
 import { Paths, Visitor } from './walk.js';
+import { ROUTE } from './route.js';
 import { language, pickLanguage, switchLanguage, t } from './text.js';
 
 const $ = id => document.getElementById(id);
@@ -27,6 +34,9 @@ const features = id => (id === 'hill' ? inventory : inventory.filter(f => f.p ==
 /** The state that the places share, and what they can ask for. */
 const world = {
   request: { method: 'GET', hostname: 'example.com', path: '/api/orders', headers: [] },
+  route: { ...ROUTE }, // what the gates of the walk do
+  cluster: 'garden', // the one that the rules chose
+  answer: null, // the last answer to the request: {status, cluster, backend}
   sound: new Sound(),
   place: PLACES[0],
   places: {},
@@ -36,8 +46,11 @@ const world = {
   moving: false,
   busy: false, // a place moves the camera: the signs would be in the way
 
+  get tall() {
+    return view.tall;
+  },
   setRequest(request) {
-    world.request = request;
+    Object.assign(world, { request, cluster: 'garden', answer: null });
     ui.top();
   },
   setSound(on) {
@@ -247,13 +260,15 @@ function listen(canvas) {
   });
 }
 
-/** Walk to the path that was touched. */
+/** The picture was touched: act on what is there, or walk to it. */
 function walkTo(x, y) {
   const { camera, width, height } = view;
   const far = V((x / width) * 2 - 1, 1 - (y / height) * 2, 0.5)
     .applyMatrix4(camera.projectionMatrixInverse)
     .applyMatrix4(camera.matrixWorld);
   const ray = far.sub(camera.position);
+  // What stands there answers first, then the ground.
+  if (!world.map && !world.moving && world.places[world.place?.id]?.touch?.(camera.position, ray.clone().normalize())) return;
   if (ray.y >= -0.01) return;
   const spot = camera.position.clone().addScaledVector(ray, -camera.position.y / ray.y);
   if (world.map) {
@@ -336,10 +351,9 @@ async function start() {
     await loaded;
     return openFlat();
   }
-  // The words of the garden are drawn with these fonts.
-  await Promise.all(['400 20px Shizuku', '500 20px Shizuku', '500 20px Kode'].map(f => document.fonts.load(f, 'aō'))).catch(
-    () => {},
-  );
+  // The words of the garden are drawn with these fonts, and Sōzu runs in it.
+  const fonts = ['400 20px Shizuku', '500 20px Shizuku', '500 20px Kode'].map(f => document.fonts.load(f, 'aō'));
+  await Promise.all([Promise.all(fonts).catch(() => {}), sozu.load()]);
 
   garden = new Garden();
   paths = new Paths(LINES);
@@ -352,8 +366,16 @@ async function start() {
   visitor.still = still;
   drawLand = buildLand(garden);
   ui = new Ui(world);
-  world.places.gate = new Gate(garden.zone('gate'), world, ui);
-  world.places.rules = new Rules(garden.zone('rules'), world, ui);
+  for (const [id, Place] of Object.entries({
+    gate: Gate,
+    river: River,
+    rules: Rules,
+    arcade: Arcade,
+    lanterns: Lanterns,
+    pavilion: Pavilion,
+    moon: Moon,
+  }))
+    world.places[id] = new Place(garden.zone(id), world, ui);
   hero = garden.hero();
   document.body.append(...(gauge ? [gauge] : []));
 

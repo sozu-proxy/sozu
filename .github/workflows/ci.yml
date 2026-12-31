@@ -133,19 +133,36 @@ jobs:
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group A′ — the site, `www/`                                   │
-  # │   Plain files and no build. It runs on every event: the site  │
-  # │   names keys, commands and metrics, and one that leaves the   │
-  # │   code has to leave the site too.                             │
+  # │   Plain files, and a WebAssembly module that is committed. It │
+  # │   runs on every event: the site names keys, commands and      │
+  # │   metrics, and one that leaves the code has to leave the site │
+  # │   too. The module holds files of Sōzu, so it is built again.  │
   # └──────────────────────────────────────────────────────────────┘
   site:
     name: Site (www)
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Test the site
         run: node --test www/test/*.test.mjs
+
+      # `www/lib/garden.wasm` is built by hand from `www/wasm`, which compiles
+      # kawa and files of `crates/lib/src/`: a change there must not break it.
+      # The same tests pass on the module that is committed and on a new one.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: wasm32-wasip1
+          components: clippy, rustfmt
+
+      - name: Build the Sōzu of the page, and test the site with it
+        run: |
+          cargo fmt --manifest-path www/wasm/Cargo.toml -- --check
+          cargo clippy --manifest-path www/wasm/Cargo.toml --locked --release --target wasm32-wasip1 -- -D warnings
+          GARDEN_WASM=$(python3 www/wasm/build.py --check)
+          GARDEN_WASM=$GARDEN_WASM node --test www/test/*.test.mjs
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group B — per-cell pipeline                                   │

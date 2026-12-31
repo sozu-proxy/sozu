@@ -96,7 +96,8 @@ p code {
 
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
   color: inherit;
   min-height: 44px;
@@ -420,7 +421,8 @@ svg {
   line-height: 1.35;
 }
 input:not([type='checkbox']),
-select {
+select,
+textarea {
   width: 100%;
   background: #0a2f38;
   border: 1px solid #2f6166;
@@ -429,9 +431,50 @@ select {
   font-size: 16px;
 }
 input.code,
-select.code {
+select.code,
+textarea.code {
   font-family: Kode, monospace;
   font-size: 16px;
+}
+textarea {
+  display: block;
+  padding: 10px 12px;
+  line-height: 1.4;
+  white-space: pre;
+  overflow: auto;
+  resize: vertical;
+}
+.steps {
+  display: flex;
+  gap: 6px;
+}
+.steps button {
+  flex: 1 1 auto;
+  padding: 0 8px;
+  line-height: 1.2;
+  border-color: #3d7370;
+  color: var(--soft);
+}
+.steps [aria-pressed='true'] {
+  color: var(--ivory);
+  border-color: var(--ivory);
+  background: #f6e9cc14;
+}
+.check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  line-height: 1.3;
+  color: var(--soft);
+}
+.check input {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  min-height: 0;
+  margin: 0;
+  accent-color: var(--ivory);
 }
 select {
   appearance: none;
@@ -448,6 +491,11 @@ select {
 }
 .row > * {
   flex: 1 1 0;
+}
+.grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
 }
 .row > .slim {
   flex: 0 0 104px;
@@ -517,6 +565,83 @@ select {
   .chips {
     flex-wrap: wrap;
   }
+}
+.lamps {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
+}
+.lamps > div {
+  display: grid;
+  gap: 6px;
+}
+.lamp {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border-color: #3d7370;
+}
+.lamp i {
+  width: 22px;
+  border-radius: 50%;
+  font:
+    500 13px/22px Kode,
+    monospace;
+  background: #0a2f38;
+  color: var(--mute);
+}
+.lamp b {
+  font-weight: 500;
+  text-align: right;
+}
+.lamp[aria-pressed='true'] i {
+  background: #cfeedd;
+  color: #14282b;
+  box-shadow: 0 0 12px #cfeedd80;
+}
+.lamps select {
+  padding: 0 4px;
+  text-align: center;
+  background-image: none;
+}
+.stream {
+  display: grid;
+  grid-template-columns: 1fr 84px auto;
+  align-items: center;
+  gap: 12px;
+}
+.stream > span::before {
+  content: '';
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--tint);
+}
+.s0 {
+  --tint: var(--aqua);
+}
+.s1 {
+  --tint: #5f9c86;
+}
+.s2 {
+  --tint: var(--ink);
+}
+.frames {
+  display: flex;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.frames li {
+  flex: 1;
+  height: 18px;
+  border-radius: 3px;
+  background: var(--tint);
 }
 .places button {
   display: flex;
@@ -687,6 +812,16 @@ pre {
     400 14px/1.5 Kode,
     monospace;
   color: var(--soft);
+}
+pre.sent {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--mute);
+}
+mark {
+  background: #cfeedd26;
+  color: var(--ink);
+  border-radius: 4px;
 }
 
 /* The welcome, and the page of a browser that cannot show the garden. */

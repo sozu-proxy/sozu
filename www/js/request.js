@@ -22,3 +22,15 @@ export function readRequest(method, typed) {
 
 export const address = ({ hostname, path }) => hostname + path;
 export const summary = request => `${request.method} ${address(request)}`;
+
+/** What Sōzu tells the backend about where a request comes from: the headers it
+ *  adds by default, in its order. The addresses are those of the examples. */
+export const provenance = () => [
+  'X-Forwarded-For: 198.51.100.7',
+  'Forwarded: proto=https;for="198.51.100.7:50596";by=192.0.2.1',
+  'X-Forwarded-Port: 443',
+  'X-Forwarded-Proto: https',
+  `X-Request-Id: ${REQUEST_ID}`,
+  `Sozu-Id: ${REQUEST_ID}`,
+];
+export const REQUEST_ID = '01MB5R80WGSPKEEMM1YNJF26D4';

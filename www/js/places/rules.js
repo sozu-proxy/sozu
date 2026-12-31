@@ -165,8 +165,12 @@ export class Rules {
   }
 
   /** Follow the request through the rules. */
+  play() {
+    this.follow();
+  }
   follow() {
     const { world, router } = this;
+    world.answer = null;
     const { rule, read } = router.lookup(world.request);
     const stops = []; // {at, time, spot, why, tell}
     let last = V(TERRACES.PRE.front - 1.3, 1, MID + 0.4);
@@ -269,12 +273,15 @@ export class Rules {
       trip.end = this.time;
       const { rule } = trip;
       this.result = rule;
+      if (rule?.cluster) world.cluster = rule.cluster;
+      else world.answer = { status: rule ? 401 : 404 };
       this.told.push(() => {
         if (!rule) return t('rules.notFound');
         return rule.cluster ? t('rules.answer', { name: rule.cluster }) : t('rules.denied');
       });
       world.sound.play(rule?.cluster ? 'chime' : 'stop');
       this.#rulesList?.replaceWith((this.#rulesList = this.#list()));
+      this.ui.follow();
     }
     if (leg.tell || trip.done) this.#tell();
   }

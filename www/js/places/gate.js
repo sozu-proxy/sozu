@@ -1,7 +1,7 @@
 // The gate: a request comes in, a crowd comes in, and a certificate changes
 // without the gate being closed.
 import { C, V, bump, clamp, ease, hash, lerp, ss } from '../kit.js';
-import { h, rich } from '../dom.js';
+import { choice, h, meter, rich, tabs } from '../dom.js';
 import { CONNECTIONS_PER_GUEST, Crowd } from '../crowd.js';
 import { summary } from '../request.js';
 import { number, t } from '../text.js';
@@ -114,14 +114,11 @@ export class Gate {
 
   panel(el) {
     this.el = el;
-    const tabs = ['request', 'crowd', 'certificate'].map(tab =>
-      h(
-        'button',
-        { type: 'button', role: 'tab', 'aria-selected': String(this.tab === tab), onclick: () => this.#open(tab) },
-        t(`gate.${tab}`),
-      ),
+    const names = ['request', 'crowd', 'certificate'].map(tab => [tab, t(`gate.${tab}`)]);
+    el.replaceChildren(
+      tabs(names, this.tab, tab => this.#open(tab)),
+      ...this[`${this.tab}Panel`](),
     );
-    el.replaceChildren(h('div', { class: 'tabs', role: 'tablist' }, tabs), ...this[`${this.tab}Panel`]());
     this.shown = null;
     this.#write();
   }
@@ -149,18 +146,14 @@ export class Gate {
   crowdPanel() {
     const { crowd } = this;
     const cap = (key, name, values) =>
-      h(
-        'label',
-        { class: 'field' },
-        h('span', { class: 'code' }, key),
-        h(
-          'select',
-          { class: 'code', onchange: e => (crowd[name] = +e.target.value) },
-          values.map(v => h('option', { value: v, selected: v === crowd[name] }, number(v))),
-        ),
+      choice(
+        `\`${key}\``,
+        values.map(v => [v, number(v)]),
+        crowd[name],
+        v => (crowd[name] = v),
+        { class: 'code' },
       );
-    const meter = name => h('div', { class: 'meter' }, h('span', {}, t(`gate.${name}`)), h('b', {}), h('i', {}));
-    this.meters = { connections: meter('connections'), buffers: meter('buffers') };
+    this.meters = { connections: meter(t('gate.connections')), buffers: meter(t('gate.buffers')) };
     this.state = h('p', { class: 'say', role: 'status' });
     this.more = h('button', { class: 'go whole', type: 'button', onclick: () => this.#call(20, false) }, t('gate.more'));
     this.quiet = h('button', { class: 'line', type: 'button', onclick: () => this.#call(5, true) }, t('gate.silent'));
@@ -187,9 +180,7 @@ export class Gate {
 
   certificatePanel() {
     this.replace = h('button', { class: 'order', type: 'button', onclick: () => this.#replace() }, t('gate.replace'));
-    this.counts = ['before', 'after'].map(name =>
-      h('div', { class: 'meter' }, h('span', {}, t(`gate.${name}`)), h('b', {}), h('i', {})),
-    );
+    this.counts = ['before', 'after'].map(name => meter(t(`gate.${name}`)));
     return [
       h('p', { class: 'text' }, t('gate.certificateText')),
       this.replace,
@@ -207,13 +198,10 @@ export class Gate {
       const state = [connections, buffers, closed, waiting, evicted, crowd.maxConnections, crowd.maxBuffers].join();
       if (state === this.shown) return;
       this.shown = state;
-      const set = (meter, value, most) => {
-        meter.classList.toggle('full', value >= most * 0.98);
-        meter.children[1].textContent = `${number(value)} / ${number(most)}`;
-        meter.children[2].style.setProperty('--v', clamp(value / most));
-      };
-      set(this.meters.connections, connections, crowd.maxConnections);
-      set(this.meters.buffers, buffers, crowd.maxBuffers);
+      const show = (gauge, value, most) =>
+        gauge.set(`${number(value)} / ${number(most)}`, clamp(value / most), value >= most * 0.98);
+      show(this.meters.connections, connections, crowd.maxConnections);
+      show(this.meters.buffers, buffers, crowd.maxBuffers);
       const text = closed
         ? t(closed === 'buffers' ? 'gate.closed' : 'gate.closedConnections', { n: number(waiting) })
         : t('gate.open');
@@ -229,10 +217,7 @@ export class Gate {
       const state = `${a},${b}`;
       if (state === this.shown) return;
       this.shown = state;
-      [a, b].forEach((n, i) => {
-        this.counts[i].children[1].textContent = number(n);
-        this.counts[i].children[2].style.setProperty('--v', n / Math.max(1, open.length));
-      });
+      [a, b].forEach((n, i) => this.counts[i].set(number(n), n / Math.max(1, open.length)));
     }
   }
 
