@@ -231,3 +231,21 @@ moonpool = "0.9.0"
 commit = "21c8d8349"
 issue = "https://github.com/sozu-proxy/sozu/issues/2230"
 note = "a client made room after the last write of a forced close, before the close: the model claimed the GOAWAY"
+
+[[seed]]
+harness = "main_process_simulation"
+seed = "1310914"
+steps = 400
+moonpool = "0.9.0"
+commit = "21c8d8349"
+issue = "https://github.com/sozu-proxy/sozu/pull/2239"
+note = "a late worker that had refused a cluster kept a frontend that went with it in the main process"
+
+[[seed]]
+harness = "main_process_simulation"
+seed = "1316014"
+steps = 400
+moonpool = "0.9.0"
+commit = "21c8d8349"
+issue = "https://github.com/sozu-proxy/sozu/pull/2239"
+note = "the same, once the cluster was back"

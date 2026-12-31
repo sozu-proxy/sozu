@@ -5331,8 +5331,9 @@ fn revert_unacknowledged(
                 unwound.inverse.request = applied;
                 undone.push(unwound);
             }
-            // The entry went with its cluster.
-            Ok(None) => {}
+            // The entry went with its cluster, which can be back. A worker that had refused
+            // this cluster could not remove it, and may still have the entry.
+            Ok(None) => undone.push(unwound),
             Err(revert_error) => error!(
                 "sozu#1313 rollback: could not revert an unacknowledged replay entry \
                  (ok=0, errors={}, expected={}, timed_out={}){}: {}",
@@ -5987,8 +5988,10 @@ impl GatheringTask for WorkerTask {
                     unwound.inverse.request = applied;
                     undone.push(unwound);
                 }
-                // What the order added went with its cluster.
-                Ok(None) => {}
+                // What the order added went with its cluster, which can be back. A worker
+                // that had refused this cluster could not remove it, and may still have what
+                // the order added.
+                Ok(None) => undone.push(unwound),
                 Err(revert_error) => error!(
                     "sozu#1301/sozu#1314 rollback: could not revert main-process state after an \
                      unacknowledged fan-out (ok=0, errors={}, expected={}, timed_out={}){}: {}",
