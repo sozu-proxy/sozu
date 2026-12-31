@@ -10,7 +10,7 @@ use mio::net::UnixStream;
 use rustls::RootCertStore;
 use sozu::server::Server;
 use sozu_command::{
-    channel::Channel,
+    channel::{Channel, ChannelError},
     config::{ConfigBuilder, FileConfig},
     logging::{Logger, setup_default_logging},
     proto::command::{
@@ -456,6 +456,15 @@ impl Worker {
     }
     pub fn soft_stop(&mut self) {
         self.send_proxy_request_type(RequestType::SoftStop(SoftStop {}));
+    }
+
+    /// [`Self::hard_stop`] for a worker that may be leaving: the write fails when it has
+    /// closed its end of the channel.
+    pub fn try_hard_stop(&mut self) -> Result<(), ChannelError> {
+        self.command_channel.write_message(&WorkerRequest {
+            id: self.command_id.next(),
+            content: RequestType::HardStop(HardStop {}).into(),
+        })
     }
 
     /// Wait for the server thread to end, then release the scm sockets.

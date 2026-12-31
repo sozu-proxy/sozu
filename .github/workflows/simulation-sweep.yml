@@ -137,7 +137,7 @@ jobs:
           - {harness: websocket_pipe_walk, knob: WEBSOCKET_PIPE, seeds: 4096, steps: 400}
           - {harness: session_start_walk, knob: SESSION_START, seeds: 4096, steps: 300}
           - {harness: main_process_simulation, knob: MAIN_PROCESS, seeds: 512, steps: 400}
-          - {harness: http_session_sim, knob: HTTP_SESSION, seeds: 1024, steps: 400}
+          - {harness: http_session_sim, knob: HTTP_SESSION, seeds: 2048, steps: 400}
           # The seed says how long a scenario is: these have no steps.
           - {package: sozu-differential, harness: http1_on_both, knob: HTTP1_ON_BOTH, seeds: 1200, steps: 0}
           - {package: sozu-differential, harness: https1_on_both, knob: HTTPS1_ON_BOTH, seeds: 1200, steps: 0}

@@ -218,7 +218,9 @@ pub(super) fn stops_within(worker: &Worker, budget: Duration) -> bool {
 /// stopped first, so a failure does not hold the suite for a whole drain.
 pub(super) fn reap(mut worker: Worker) -> bool {
     if !worker.server_job.is_finished() {
-        worker.hard_stop();
+        // A worker that is leaving closes its end of the channel before its thread
+        // ends: nobody reads the order then, and nobody has to.
+        let _ = worker.try_hard_stop();
     }
     worker.wait_for_server_stop()
 }
@@ -934,4 +936,23 @@ fn test_drain_keeps_a_wss_session_until_the_client_closes() {
         ),
         State::Success,
     );
+}
+
+/// To SEE THIS RED: call `worker.hard_stop()` in [`reap`]. It panics with "Could not
+/// write message on command channel".
+#[test]
+fn a_worker_that_is_leaving_is_joined() {
+    let (config, listeners, state) = Worker::empty_config();
+    let mut worker = Worker::start_new_worker("LEAVING", config, &listeners, state);
+    worker.soft_stop();
+    // Its server closes the channel, and its thread ends later.
+    let server_job = std::mem::replace(&mut worker.server_job, thread::spawn(|| ()));
+    worker.server_job = thread::spawn(move || {
+        server_job.join().expect("the server stops");
+        thread::sleep(Duration::from_millis(200));
+    });
+    while worker.server_end.get().is_none() {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(reap(worker), "the worker stopped cleanly");
 }
