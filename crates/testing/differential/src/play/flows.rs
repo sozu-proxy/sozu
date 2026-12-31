@@ -344,9 +344,8 @@ impl<P: LocalProviders, U: Udp, W: Worker> Stage<'_, P, U, W> {
             let is_whole = answer.starts_with(b"HTTP/1.1 200 ") && answer.ends_with(b"there");
             is_whole.then_some(()).ok_or("another answer".to_owned())
         };
-        let (asked, served): (Result<(), Failure>, Result<(), Failure>) =
-            future::join(asks, serves).await;
-        asked.and(served)
+        // Who is refused says why at once, and does not wait for a backend that nobody asks.
+        future::try_join(asks, serves).await.map(drop)
     }
 
     /// The worker takes in every one of `words`, and does with each what the model says.
