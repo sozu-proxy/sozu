@@ -9,7 +9,10 @@
 //! table, and plays the embedder's half of the contract: it decides whether
 //! each reserved dial connects, releases a failed dial's reservation with
 //! `Backend::release_failed_dial`, records a connect's latency and success,
-//! and closes connections it opened. Reservation and resolution are separate
+//! and closes connections it opened. It also plays the pool of idle connections
+//! that a worker is about to have: half the requests are chosen a backend by
+//! `BackendMap::select_for_request`, go on a connection of their session or on one
+//! at rest when there is one, and dial otherwise. Reservation and resolution are separate
 //! steps, so the harness can remove, re-add and upsert backends while a dial or
 //! connection still holds the old `Rc`. Every load-balancing policy runs its
 //! real code, including `LoadMetric::ConnectionTime` over `PeakEWMA`.
@@ -46,7 +49,10 @@
 //!
 //! After every step, each backend's `active_connections` equals the shadow
 //! count this harness keeps: `+1` per reservation, `-1` per failed-dial release
-//! and per close. That is LIFECYCLE §9 invariant 14's "selection reserves,
+//! and per close. A connection that comes to rest, and one taken from there,
+//! move `Backend::connections_in_use` alone. Some clusters have a connection cap,
+//! which changes at run time: a backend is chosen only with room for what is
+//! asked, and nothing is refused while a backend that can open has some. That is LIFECYCLE §9 invariant 14's "selection reserves,
 //! failure releases" rule, observed from outside the core. Removing a backend
 //! with a pending reservation or live connection moves that exact allocation
 //! from `Closing` to `Closed` only after its count drains to zero; a replacement
@@ -139,7 +145,18 @@ struct SimSelector<'a> {
     slots: &'a mut Vec<Rc<RefCell<Backend>>>,
     retired: &'a [Rc<RefCell<Backend>>],
     selected_slot: &'a mut Option<usize>,
+    needs: Needs,
     now: Instant,
+}
+
+/// What a request needs of the backend it is given.
+#[derive(Clone, Copy, Debug)]
+enum Needs {
+    /// A new connection, reserved with the choice.
+    Connection,
+    /// What `BackendMap::select_for_request` says. Its session holds an HTTP/2
+    /// connection to the backend of this slot, with room for a stream.
+    Request { own: Option<usize> },
 }
 
 impl BackendSelector for SimSelector<'_> {
@@ -149,12 +166,28 @@ impl BackendSelector for SimSelector<'_> {
         affinity: Affinity<'_>,
         key: Option<u64>,
     ) -> Result<SelectedBackend, BackendError> {
-        let handle = match affinity {
-            Affinity::Sticky(Some(cookie)) => self
+        let cookie = match affinity {
+            Affinity::Sticky(cookie) => cookie,
+            Affinity::Unpinned => None,
+        };
+        let handle = match (self.needs, cookie) {
+            (Needs::Connection, Some(cookie)) => self
                 .map
                 .reserve_sticky_backend(cluster_id, cookie, key, self.now)?,
-            Affinity::Sticky(None) | Affinity::Unpinned => {
-                self.map.reserve_backend(cluster_id, key, self.now)?
+            (Needs::Connection, None) => self.map.reserve_backend(cluster_id, key, self.now)?,
+            (Needs::Request { own }, _) => {
+                let own = own.map(|slot| &self.slots[slot]);
+                let has_stream_room = |backend: &Rc<RefCell<Backend>>| {
+                    own.is_some_and(|own| Rc::ptr_eq(own, backend))
+                };
+                self.map.select_for_request(
+                    cluster_id,
+                    cookie,
+                    key,
+                    self.now,
+                    &[],
+                    &has_stream_room,
+                )?
             }
         };
         let (backend_id, address, cookie) = {
@@ -204,6 +237,14 @@ struct RunRecord {
     selections: usize,
     failed_dials: usize,
     closes: usize,
+    /// Requests that went on a connection at rest, and those of them whose
+    /// backend was at its cap.
+    reuses: usize,
+    reuses_at_cap: usize,
+    /// Requests that went on an HTTP/2 connection of their session.
+    streams: usize,
+    /// Requests of a cluster whose backends had no room.
+    refusals: usize,
     sticky_answers: usize,
     /// Cookies that led a request to a backend without a sticky id.
     followed_backend_ids: usize,
@@ -256,8 +297,12 @@ struct Harness {
     /// Slots of the connections this harness dialled successfully and has
     /// not closed yet, in dial order.
     open: Vec<usize>,
+    /// Slots of the connections at rest, in the order of their return.
+    idle: Vec<usize>,
     /// Slots reserved by selection whose dial has not resolved yet.
     pending: Vec<usize>,
+    /// The connection cap of each backend, per cluster.
+    caps: [Option<usize>; CLUSTERS.len()],
     /// Allocations removed from the live map while a pending dial or open
     /// connection still owns them.
     retired: Vec<Rc<RefCell<Backend>>>,
@@ -306,20 +351,105 @@ impl Harness {
                 );
             }
         }
-        Harness {
+        let mut harness = Harness {
             map,
             slots: Vec::new(),
             router: Router::new(Duration::from_secs(10), Duration::from_secs(10)),
             shadow: HashMap::new(),
             open: Vec::new(),
+            idle: Vec::new(),
             pending: Vec::new(),
+            caps: [None; CLUSTERS.len()],
             retired: Vec::new(),
             removed_identities: Vec::new(),
             next_dynamic_backend: 0,
             base,
             offset: Duration::ZERO,
             record,
+        };
+        for cluster in 0..CLUSTERS.len() {
+            harness.set_random_cap(ctx, cluster);
         }
+        harness
+    }
+
+    /// Give the backends of a cluster another cap, or none. The connections at
+    /// rest that it leaves no place for are closed, oldest first.
+    fn set_random_cap(&mut self, ctx: &SimContext, cluster: usize) {
+        let cap = ctx
+            .random()
+            .random_bool(0.6)
+            .then(|| ctx.random().random_range(1..6u32));
+        self.map
+            .set_max_connections_per_backend_for_cluster(CLUSTERS[cluster], cap);
+        self.caps[cluster] = cap.map(|cap| cap as usize);
+        self.trace(format_args!("cap {} -> {cap:?}", CLUSTERS[cluster]));
+        while let Some(index) = self.idle.iter().position(|&slot| {
+            self.cluster_of(slot) == Some(cluster)
+                && cap.is_some_and(|cap| self.count(slot) > cap as usize)
+        }) {
+            self.close_idle(index);
+        }
+    }
+
+    /// The cluster of a backend that the configuration still has.
+    fn cluster_of(&self, slot: usize) -> Option<usize> {
+        CLUSTERS.iter().position(|cluster| {
+            let backends = self.map.backends[*cluster].backends();
+            backends
+                .iter()
+                .any(|live| Rc::ptr_eq(live, &self.slots[slot]))
+        })
+    }
+
+    /// The connections to a backend that this harness counts, dials included.
+    fn count(&self, slot: usize) -> usize {
+        self.shadow.get(&slot).copied().unwrap_or(0)
+    }
+
+    /// Whether `backend` has room for a request that needs `needs`, as this
+    /// harness counts.
+    fn has_room(&self, cluster: usize, backend: &Rc<RefCell<Backend>>, needs: Needs) -> bool {
+        let known = |handle: &Rc<RefCell<Backend>>| Rc::ptr_eq(handle, backend);
+        let Some(slot) = self.slots.iter().position(known) else {
+            // Nothing was ever opened to it.
+            return true;
+        };
+        self.caps[cluster].is_none_or(|cap| self.count(slot) < cap)
+            || match needs {
+                Needs::Connection => false,
+                Needs::Request { own } => own == Some(slot) || self.idle.contains(&slot),
+            }
+    }
+
+    /// The connection at `index` of those at rest closes.
+    fn close_idle(&mut self, index: usize) {
+        let slot = self.idle.remove(index);
+        self.slots[slot].borrow_mut().resume_connection();
+        self.open.push(slot);
+        self.close_slot(slot);
+    }
+
+    /// One of the open connections comes to rest, unless its backend left
+    /// the configuration: it then closes.
+    fn rest_one(&mut self, ctx: &SimContext) {
+        if self.open.is_empty() {
+            return;
+        }
+        let slot = self.open[ctx.random().random_range(0..self.open.len())];
+        let Some(cluster) = self.cluster_of(slot) else {
+            self.close_slot(slot);
+            return;
+        };
+        if self.caps[cluster].is_some_and(|cap| self.count(slot) > cap) {
+            self.close_slot(slot);
+            return;
+        }
+        let open_index = self.open.iter().position(|open| *open == slot);
+        self.open.swap_remove(open_index.expect("just drawn"));
+        self.slots[slot].borrow_mut().rest_connection();
+        self.idle.push(slot);
+        self.trace(format_args!("rest slot={slot}"));
     }
 
     fn now(&self) -> Instant {
@@ -332,12 +462,26 @@ impl Harness {
     }
 
     /// Reserve one request through the real router and leave its dial pending.
-    fn reserve_request(
+    fn reserve_connection(
         &mut self,
         cluster: &str,
         sticks: bool,
         cookie: Option<String>,
     ) -> Option<usize> {
+        self.reserve_request(cluster, sticks, cookie, Needs::Connection)
+    }
+
+    /// Give one request a backend through the real router. Its dial is left
+    /// pending, unless it finds a connection as `needs` lets it.
+    fn reserve_request(
+        &mut self,
+        cluster: &str,
+        sticks: bool,
+        cookie: Option<String>,
+        needs: Needs,
+    ) -> Option<usize> {
+        let cluster_index = CLUSTERS.iter().position(|known| *known == cluster);
+        let cluster_index = cluster_index.expect("a known cluster");
         let mut context = HttpContext::new(
             Ulid::from(0u128),
             Ulid::from(0u128),
@@ -353,7 +497,7 @@ impl Harness {
 
         let now = self.now();
         // The backend the cookie names, by its sticky id or, when it has
-        // none, by its backend id. No backend here has a connection cap.
+        // none, by its backend id, if it has room.
         let named = cookie.as_deref().filter(|_| sticks).and_then(|cookie| {
             self.map
                 .backends
@@ -368,8 +512,16 @@ impl Harness {
                     }
                 })
                 .filter(|backend| backend.borrow().can_open(now))
+                .filter(|backend| self.has_room(cluster_index, backend, needs))
                 .cloned()
         });
+        // The backends that may be chosen while one of them has room.
+        let mut with_room = Vec::new();
+        for backend in self.map.backends[cluster].backends() {
+            if backend.borrow().can_open(now) && self.has_room(cluster_index, backend, needs) {
+                with_room.push(Rc::clone(backend));
+            }
+        }
         let mut selected_slot = None;
         let selected = {
             let mut selector = SimSelector {
@@ -377,6 +529,7 @@ impl Harness {
                 slots: &mut self.slots,
                 retired: &self.retired,
                 selected_slot: &mut selected_slot,
+                needs,
                 now,
             };
             self.router
@@ -385,6 +538,13 @@ impl Harness {
         let backend = match selected {
             Ok(backend) => backend,
             Err(_) => {
+                assert!(
+                    with_room.is_empty(),
+                    "seed={:#x}: {needs:?} was refused, and {} has room for it",
+                    current_sim_seed(),
+                    with_room[0].borrow().backend_id
+                );
+                self.record.refusals += 1;
                 self.trace(format_args!(
                     "select {cluster} stick={sticks} cookie={cookie:?} -> none"
                 ));
@@ -392,6 +552,16 @@ impl Harness {
             }
         };
         let slot = selected_slot.expect("the selector records the slot it minted");
+        assert!(
+            self.has_room(cluster_index, &self.slots[slot], needs)
+                && (with_room.is_empty()
+                    || with_room
+                        .iter()
+                        .any(|backend| Rc::ptr_eq(backend, &self.slots[slot]))),
+            "seed={:#x}: {} was selected, and has no room for {needs:?}",
+            current_sim_seed(),
+            backend.backend_id
+        );
         if let Some(named) = named {
             assert!(
                 Rc::ptr_eq(&named, &self.slots[slot]),
@@ -401,8 +571,7 @@ impl Harness {
             );
             self.record.followed_backend_ids += usize::from(named.borrow().sticky_id.is_none());
         }
-        self.pending.push(slot);
-        *self.shadow.entry(slot).or_default() += 1;
+        let how = self.connect(cluster_index, slot, needs);
         self.record.selections += 1;
         if context.sticky_session.is_some() {
             self.record.sticky_answers += 1;
@@ -420,10 +589,37 @@ impl Harness {
             current_sim_seed()
         );
         self.trace(format_args!(
-            "select {cluster} stick={sticks} cookie={cookie:?} -> slot={slot} backend={} sticky={:?}",
+            "select {cluster} stick={sticks} cookie={cookie:?} -> slot={slot} backend={} sticky={:?} \
+             {how}",
             backend.backend_id, context.sticky_session
         ));
         Some(slot)
+    }
+
+    /// Put on a connection the request that was given the backend of `slot`: on
+    /// that of its session, on the last one that came to rest, or on a new one.
+    fn connect(&mut self, cluster: usize, slot: usize, needs: Needs) -> &'static str {
+        if let Needs::Request { own } = needs {
+            if own == Some(slot) {
+                self.record.streams += 1;
+                return "on a stream";
+            }
+            if let Some(index) = self.idle.iter().rposition(|idle| *idle == slot) {
+                self.idle.remove(index);
+                self.slots[slot].borrow_mut().resume_connection();
+                self.open.push(slot);
+                self.record.reuses += 1;
+                let is_full = self.caps[cluster].is_some_and(|cap| self.count(slot) >= cap);
+                self.record.reuses_at_cap += usize::from(is_full);
+                return "reused";
+            }
+            self.map
+                .reserve_chosen(CLUSTERS[cluster], &self.slots[slot])
+                .expect("a chosen backend is in the configuration");
+        }
+        self.pending.push(slot);
+        *self.shadow.entry(slot).or_default() += 1;
+        "to dial"
     }
 
     /// Resolve one pending dial. A connected dial keeps the reservation until
@@ -461,12 +657,16 @@ impl Harness {
         }
     }
 
-    /// One request of a random cluster selects a backend, and its dial
-    /// connects or fails.
+    /// One request of a random cluster selects a backend, and its dial, if it
+    /// needs one, connects or fails.
     fn select_and_dial(&mut self, ctx: &SimContext) {
+        let dials = self.pending.len();
         let Some(slot) = self.reserve_random_request(ctx) else {
             return;
         };
+        if self.pending.len() == dials {
+            return;
+        }
         let outcome = if ctx.random().random_bool(0.2) {
             DialOutcome::Failed
         } else {
@@ -490,7 +690,14 @@ impl Harness {
             )),
             _ => Some("no-such-backend".to_owned()),
         };
-        self.reserve_request(cluster, sticks, cookie)
+        let needs = if ctx.random().random_bool(0.5) {
+            Needs::Connection
+        } else {
+            let holds_http2 = !self.open.is_empty() && ctx.random().random_bool(0.2);
+            let own = holds_http2.then(|| self.open[ctx.random().random_range(0..self.open.len())]);
+            Needs::Request { own }
+        };
+        self.reserve_request(cluster, sticks, cookie, needs)
     }
 
     fn live_identity_for_slot(&self, slot: usize) -> BackendIdentity {
@@ -645,7 +852,7 @@ impl Harness {
     /// still travels through `Router::backend_from_request`.
     fn exercise_membership_mutations(&mut self) {
         let pending_slot = self
-            .reserve_request("cluster-a", true, Some("cluster-a-sticky-0".to_owned()))
+            .reserve_connection("cluster-a", true, Some("cluster-a-sticky-0".to_owned()))
             .expect("the initial sticky backend is selectable");
         let pending_identity =
             self.upsert_slot(pending_slot, "cluster-a-sticky-0-pending-upsert".to_owned());
@@ -653,7 +860,7 @@ impl Harness {
         let first_replacement = self.readd_backend(&pending_identity);
         assert!(!Rc::ptr_eq(&retired_pending, &first_replacement));
         let replacement_slot = self
-            .reserve_request(
+            .reserve_connection(
                 &pending_identity.cluster_id,
                 true,
                 pending_identity.sticky_id.clone(),
@@ -680,7 +887,7 @@ impl Harness {
         let second_replacement = self.readd_backend(&active_identity);
         assert!(!Rc::ptr_eq(&retired_active, &second_replacement));
         let second_replacement_slot = self
-            .reserve_request(
+            .reserve_connection(
                 &active_identity.cluster_id,
                 true,
                 active_identity.sticky_id.clone(),
@@ -755,6 +962,10 @@ impl Harness {
         let slot = candidates[ctx.random().random_range(0..candidates.len())];
         let identity = self.live_identity_for_slot(slot);
         self.remove_slot(slot, &identity);
+        // Nothing more is asked of its connections at rest.
+        while let Some(index) = self.idle.iter().position(|idle| *idle == slot) {
+            self.close_idle(index);
+        }
         self.removed_identities.push(identity);
         self.record.random_backend_removes += 1;
     }
@@ -785,7 +996,7 @@ impl Harness {
     }
 
     fn seeded_step(&mut self, ctx: &SimContext, step: usize) {
-        match ctx.random().random_range(0..16u8) {
+        match ctx.random().random_range(0..19u8) {
             0..6 => {
                 if self.reserve_random_request(ctx).is_some() {
                     self.record.random_reservations += 1;
@@ -797,6 +1008,11 @@ impl Harness {
             11 => self.remove_random_live_backend(ctx),
             12 => self.add_random_backend(ctx),
             13 => self.select_and_dial(ctx),
+            14..16 => self.rest_one(ctx),
+            16 => {
+                let cluster = ctx.random().random_range(0..CLUSTERS.len());
+                self.set_random_cap(ctx, cluster);
+            }
             _ => {
                 // Advance the harness's clock: sometimes within a backoff
                 // window, sometimes past the longest one.
@@ -849,6 +1065,13 @@ impl Harness {
                 current_sim_seed(),
                 handle.borrow().backend_id
             );
+            let idle = self.idle.iter().filter(|idle| **idle == slot).count();
+            assert_eq!(
+                handle.borrow().connections_in_use(),
+                expected - idle,
+                "seed={:#x} step={step}: slot {slot} has {idle} connections at rest among {expected}",
+                current_sim_seed()
+            );
         }
     }
 }
@@ -886,6 +1109,9 @@ impl Workload for BackendSelectionWorkload {
         // every live and retired incarnation returns to zero.
         while let Some(slot) = harness.pending.last().copied() {
             harness.resolve_pending(slot, DialOutcome::Failed);
+        }
+        while !harness.idle.is_empty() {
+            harness.close_idle(0);
         }
         while let Some(slot) = harness.open.pop() {
             harness.slots[slot].borrow_mut().dec_connections();
@@ -1004,6 +1230,7 @@ fn backend_selection_simulation_is_deterministic() {
     // policy, including the ones that consume the map's own generator.
     let mut seeded_policies = 0;
     let mut followed_backend_ids = 0;
+    let (mut reuses, mut reuses_at_cap, mut streams, mut refusals) = (0, 0, 0, 0);
     let mut runs = Vec::new();
     for seed in 0x1684..0x1684 + 8 {
         let first = run(seed);
@@ -1067,6 +1294,10 @@ fn backend_selection_simulation_is_deterministic() {
         );
         seeded_policies += first.seeded_policies;
         followed_backend_ids += first.followed_backend_ids;
+        reuses += first.reuses;
+        reuses_at_cap += first.reuses_at_cap;
+        streams += first.streams;
+        refusals += first.refusals;
         runs.push(first.trace);
     }
     assert!(
@@ -1076,6 +1307,11 @@ fn backend_selection_simulation_is_deterministic() {
     assert!(
         followed_backend_ids > 0,
         "no cookie led to a backend without a sticky id"
+    );
+    assert!(
+        reuses > reuses_at_cap && reuses_at_cap > 0 && streams > 0 && refusals > 0,
+        "{reuses} requests went on a connection at rest, {reuses_at_cap} of them to a backend at \
+         its cap, {streams} on a stream, and {refusals} were refused"
     );
     runs.dedup();
     assert_eq!(
