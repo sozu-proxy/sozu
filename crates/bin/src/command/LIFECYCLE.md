@@ -72,7 +72,14 @@ Entry point: `begin_main_process` (`crates/bin/src/command/mod.rs`), called from
    `SPAWN_RETRY_MAX_INTERVAL` (thirty seconds). The workers that were launched
    together make one pause. The first worker that is ready ends it
    (`Server::mark_worker_ready`), and the count starts again. A worker that ends
-   after it was ready is replaced at once.
+   after it was ready is replaced at once. With `worker_automatic_restart`, the
+   main process never gives up.
+
+   A worker that cannot start, for instance because it cannot apply its initial state, answers its first
+   order with the reason, then exits (`refuse_to_start`, `crates/proto/src/server.rs`).
+   The main process logs this reason, gives it to the client that waits for the
+   worker, and to `sozu status` with the number of missing workers and the time left
+   until the next launch (`Server::explain_missing_workers`).
 5. Enters the master event loop via `CommandHub::run`
    (`crates/bin/src/command/server.rs`).
 

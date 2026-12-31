@@ -1851,7 +1851,7 @@ impl GatheringTask for UpgradeWorkerTask {
                     (old_worker_id, new_worker_id),
                     format!(
                         "Upgrade of worker {old_worker_id} aborted: new worker {new_worker_id} never confirmed it was ready ({})",
-                        if timed_out { "timeout" } else { "rejected" },
+                        server.why_not_ready(new_worker_id, timed_out),
                     ),
                 );
             }
@@ -2073,7 +2073,10 @@ impl Gatherer for UpgradeWorkerTask {
                         self.errors += 1;
                     }
                 }
-                InitialStatusVerdict::Rejected => self.errors += 1,
+                InitialStatusVerdict::Rejected => {
+                    server.note_start_refusal(worker_id, message.message.to_owned());
+                    self.errors += 1;
+                }
                 InitialStatusVerdict::Ignored => {
                     debug!(
                         "worker {}: ignoring response {} to the initial status of worker {}",

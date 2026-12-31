@@ -399,6 +399,7 @@ impl Server {
             // A worker can start: nothing holds the missing ones back any more.
             self.failed_starts = 0;
             self.spawn_retry_at = None;
+            self.start_refusal = None;
         }
         #[cfg(debug_assertions)]
         self.check_worker_invariants();
@@ -554,7 +555,10 @@ impl Gatherer for WorkerReadinessTask {
                     self.errors += 1;
                 }
             }
-            InitialStatusVerdict::Rejected => self.errors += 1,
+            InitialStatusVerdict::Rejected => {
+                server.note_start_refusal(worker_id, message.message);
+                self.errors += 1;
+            }
             InitialStatusVerdict::Ignored => {
                 debug!(
                     "worker {}: ignoring response {} to the initial status of worker {}",
@@ -594,10 +598,14 @@ impl GatheringTask for WorkerReadinessTask {
         if self.ok > 0 {
             return;
         }
+        if timed_out {
+            let silence = "it did not answer in time".to_owned();
+            server.note_start_refusal(self.worker_id, silence);
+        }
         error!(
             "worker {} never confirmed it was ready ({}): fencing it",
             self.worker_id,
-            if timed_out { "timeout" } else { "rejected" }
+            server.why_not_ready(self.worker_id, timed_out)
         );
         if !server.fence_worker(self.worker_id) {
             error!(
@@ -1267,6 +1275,59 @@ impl Server {
         }
     }
 
+    /// Keep what a worker answered in place of being ready, for the log, for the client
+    /// that waits for it, and for `sozu status`.
+    pub(crate) fn note_start_refusal(&mut self, worker_id: WorkerId, reason: String) {
+        self.start_refusal = Some((worker_id, reason));
+    }
+
+    /// Why `worker_id` was not ready in time, for the log and for clients.
+    pub(crate) fn why_not_ready(&self, worker_id: WorkerId, timed_out: bool) -> String {
+        match &self.start_refusal {
+            _ if timed_out => "timeout".to_owned(),
+            Some((refused, reason)) if *refused == worker_id => format!("rejected: {reason}"),
+            _ => "rejected".to_owned(),
+        }
+    }
+
+    /// How many of the workers that the configuration asks for are not there. A worker
+    /// that starts counts as there: during the upgrade of a worker, both it and its
+    /// replacement do, and can hide that another one is missing until the upgrade ends.
+    pub(crate) fn missing_workers(&self) -> u32 {
+        if self.run_state != ServerState::Running {
+            return 0;
+        }
+        let present = self.workers.values().filter(|worker| worker.is_active());
+        usize::from(self.config.worker_count)
+            .saturating_sub(present.count())
+            .try_into()
+            .unwrap_or(u32::MAX)
+    }
+
+    /// What `sozu status` says of the workers that are missing: how many, why the last
+    /// one did not start, and when the next one is launched. `None` if there are none.
+    pub(crate) fn explain_missing_workers(&self) -> Option<String> {
+        let missing = self.missing_workers();
+        if missing == 0 {
+            return None;
+        }
+        let mut said = format!("{missing} of {} workers missing", self.config.worker_count);
+        if self.failed_starts > 0
+            && let Some((worker_id, reason)) = &self.start_refusal
+        {
+            said += &format!(". Worker {worker_id} did not start: {reason}");
+        }
+        if !self.replaces_workers() {
+            said += ". No worker is launched in their place: worker_automatic_restart is off";
+        } else if let Some(retry_at) = self.spawn_retry_at
+            && let pause = retry_at.saturating_duration_since(self.now())
+            && !pause.is_zero()
+        {
+            said += &format!(". Next try in {} s", pause.as_secs_f32().ceil());
+        }
+        Some(said)
+    }
+
     /// Whether a worker that is missing is replaced.
     fn replaces_workers(&self) -> bool {
         self.config.worker_automatic_restart && self.run_state == ServerState::Running
@@ -1636,7 +1697,9 @@ mod tests {
     use nix::unistd::Pid;
     use sozu_command_lib::{
         config::Config,
-        proto::command::{Cluster, request::RequestType},
+        proto::command::{
+            Cluster, Request, Response, Status, request::RequestType, response_content::ContentType,
+        },
     };
 
     use super::*;
@@ -1808,6 +1871,99 @@ mod tests {
             pauses.push((system.now() - since).as_secs());
         }
         assert_eq!(pauses, [0, 1, 2, 4, 8, 16, 30, 30]);
+    }
+
+    /// Have a worker say why it does not start, then exit.
+    fn refuse_to_start(worker: &mut Channel<WorkerResponse, WorkerRequest>, reason: &str) {
+        worker.handle_events(Ready::READABLE | Ready::WRITABLE);
+        let first_order = extract_messages(worker).remove(0);
+        worker
+            .write_message(&WorkerResponse::error(first_order.id, reason))
+            .expect("the answer fits");
+        worker.run().expect("the answer leaves");
+        hang_up(worker);
+    }
+
+    /// Ask for `sozu status`, as a client does.
+    fn ask_for_status(hub: &mut CommandHub) -> (String, Option<u32>) {
+        let (peer, accepted) = UnixStream::pair().expect("a client");
+        hub.register_client(accepted);
+        let mut client: Channel<Request, Response> = Channel::new(peer, 4096, 65536);
+        client.handle_events(Ready::READABLE | Ready::WRITABLE);
+        client
+            .write_message(&RequestType::Status(Status {}).into())
+            .expect("the request fits");
+        client.run().expect("the request leaves");
+        for _ in 0..10 {
+            assert!(hub.turn().is_continue());
+            client.handle_events(Ready::READABLE);
+            for answer in extract_messages(&mut client) {
+                if let Some(ContentType::Workers(workers)) =
+                    answer.content.and_then(|content| content.content_type)
+                {
+                    return (answer.message, workers.missing);
+                }
+            }
+        }
+        panic!("no answer to the client");
+    }
+
+    /// `sozu status` says that a worker is missing, why the last one did not start, and
+    /// when the main process launches the next one. It said nothing: the list was one line
+    /// short.
+    ///
+    /// TO SEE THIS RED: in `WorkerReadinessTask`, delete the call of
+    /// `Server::note_start_refusal` in `on_message`, or the one in `on_finish`: the reason
+    /// is gone, or that of the worker before. In `StatusTask::on_finish`
+    /// (`crates/bin/src/command/requests.rs`), leave `explain_missing_workers` or
+    /// `missing_workers` out. In `Server::mark_worker_ready`, delete the reset of
+    /// `start_refusal`.
+    #[test]
+    fn the_status_says_why_a_worker_is_missing() {
+        let mut main_process = scripted_hub(one_worker());
+        main_process.0.status.set(exited());
+        assert_eq!(main_process.1.missing_workers(), 1, "none is launched yet");
+        let mut worker = launched(&mut main_process, 1).remove(0);
+        assert_eq!(main_process.1.missing_workers(), 0, "it starts");
+
+        let (_, hub) = &mut main_process;
+        refuse_to_start(&mut worker, "no way to bind tcp 0.0.0.0:7777");
+        while hub.failed_starts == 0 {
+            assert!(hub.turn().is_continue());
+        }
+        let id = hub.next_worker_id - 1;
+        assert_eq!(
+            hub.why_not_ready(id, false),
+            "rejected: no way to bind tcp 0.0.0.0:7777"
+        );
+        hub.spawn_retry_at = Some(hub.now() + Duration::from_millis(1500));
+        let (said, missing) = ask_for_status(hub);
+        assert_eq!(missing, Some(1));
+        assert_eq!(
+            said,
+            format!(
+                "Collected the status of workers. 1 of 1 workers missing. Worker {id} did not \
+                 start: no way to bind tcp 0.0.0.0:7777. Next try in 2 s"
+            )
+        );
+
+        let _silent = launched(&mut main_process, 1);
+        let (system, hub) = &mut main_process;
+        while hub.failed_starts == 1 {
+            assert!(hub.turn().is_continue());
+            // An order ends once the clock is past its deadline.
+            system.advance(Duration::from_nanos(1));
+        }
+        hub.spawn_retry_at = Some(hub.now());
+        let said = hub.explain_missing_workers().expect("a worker is missing");
+        let expected = format!("Worker {} did not start: it did not answer in time", id + 1);
+        assert!(said.ends_with(&expected), "{said}");
+
+        say_ready(&mut launched(&mut main_process, 1)[0]);
+        let (_, hub) = &mut main_process;
+        assert!(hub.turn().is_continue());
+        assert_eq!(hub.explain_missing_workers(), None);
+        assert_eq!(hub.start_refusal, None);
     }
 
     /// Once a worker is ready, the main process knows that they can start: it launches

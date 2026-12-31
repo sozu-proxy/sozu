@@ -1374,8 +1374,9 @@ fn list_workers(server: &mut Server, client: &mut ClientSession) {
         .collect();
 
     debug!("workers: {:?}", vec);
+    let missing = Some(server.missing_workers());
     client.finish_ok_with_content(
-        ContentType::Workers(WorkerInfos { vec }).into(),
+        ContentType::Workers(WorkerInfos { vec, missing }).into(),
         "Successfully listed workers",
     );
 }
@@ -7496,7 +7497,7 @@ impl GatheringTask for StatusTask {
 
     fn on_finish(
         mut self: Box<Self>,
-        _server: &mut Server,
+        server: &mut Server,
         client: &mut OptionalClient,
         _timed_out: bool,
     ) {
@@ -7526,12 +7527,14 @@ impl GatheringTask for StatusTask {
 
         let worker_info_vec = WorkerInfos {
             vec: self.worker_infos.into_values().collect(),
+            missing: Some(server.missing_workers()),
+        };
+        let message = match server.explain_missing_workers() {
+            Some(missing) => format!("Collected the status of workers. {missing}"),
+            None => "Successfully collected the status of workers".to_owned(),
         };
 
-        client.finish_ok_with_content(
-            ContentType::Workers(worker_info_vec).into(),
-            "Successfully collected the status of workers",
-        );
+        client.finish_ok_with_content(ContentType::Workers(worker_info_vec).into(), message);
     }
 }
 

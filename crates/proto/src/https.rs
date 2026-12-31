@@ -25,7 +25,10 @@ use rustls::{
     CipherSuite, ProtocolVersion, RootCertStore, ServerConfig as RustlsServerConfig,
     ServerConnection, SupportedCipherSuite,
     crypto::CryptoProvider,
-    pki_types::{CertificateDer, CertificateRevocationListDer, pem::PemObject},
+    pki_types::{
+        CertificateDer, CertificateRevocationListDer,
+        pem::{self, PemObject},
+    },
     server::WebPkiClientVerifier,
 };
 use rusty_ulid::Ulid;
@@ -1514,6 +1517,19 @@ impl L7ListenerHandler for HttpsListener {
     }
 }
 
+/// The refusal of the PEM text of an authority or of a revocation list, named `kind`. The
+/// error itself prints the faulty line, which is the whole text when it has no line break.
+fn invalid_client_auth_pem(kind: &str, error: &pem::Error) -> ListenerError {
+    let reason = match error {
+        pem::Error::MissingSectionEnd { .. } => "a section has no END line",
+        pem::Error::IllegalSectionStart { .. } => "a BEGIN line is malformed",
+        pem::Error::Base64Decode(_) => "the content of a section is not base64",
+        pem::Error::SectionTooLarge => "a section is too large",
+        _ => "it cannot be read",
+    };
+    ListenerError::ClientAuth(format!("invalid {kind} PEM: {reason}"))
+}
+
 impl HttpsListener {
     /// How long a soft stop lets the WebSocket sessions of this listener keep forwarding,
     /// from its `drain_timeout_seconds`: `None` when unset or `0`, the
@@ -1854,8 +1870,7 @@ impl HttpsListener {
         let mut index = 0;
         for pem in crls {
             for crl in CertificateRevocationListDer::pem_slice_iter(pem.as_bytes()) {
-                let crl =
-                    crl.map_err(|e| ListenerError::ClientAuth(format!("invalid CRL PEM: {e}")))?;
+                let crl = crl.map_err(|e| invalid_client_auth_pem("CRL", &e))?;
                 index += 1;
                 if let Some(next_update) = sozu_command::certificate::crl_next_update(crl.as_ref())
                     && next_update <= now
@@ -1922,8 +1937,7 @@ impl HttpsListener {
         for pem in &config.client_ca_certificates {
             let before = roots.len();
             for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-                let cert =
-                    cert.map_err(|e| ListenerError::ClientAuth(format!("invalid CA PEM: {e}")))?;
+                let cert = cert.map_err(|e| invalid_client_auth_pem("CA", &e))?;
                 roots
                     .add(cert)
                     .map_err(|e| ListenerError::ClientAuth(format!("untrusted CA: {e}")))?;
@@ -1948,9 +1962,7 @@ impl HttpsListener {
         for pem in &config.client_ca_crls {
             let before = crls.len();
             for crl in CertificateRevocationListDer::pem_slice_iter(pem.as_bytes()) {
-                crls.push(
-                    crl.map_err(|e| ListenerError::ClientAuth(format!("invalid CRL PEM: {e}")))?,
-                );
+                crls.push(crl.map_err(|e| invalid_client_auth_pem("CRL", &e))?);
             }
             if crls.len() == before {
                 return Err(ListenerError::ClientAuth(
@@ -6881,6 +6893,25 @@ mod listener_sibling_tests {
                 .expect("verifier build")
                 .is_some()
         );
+    }
+
+    /// An authority or a revocation list whose text lost its line breaks is refused without
+    /// that text: the error goes to the log and to the clients of the main process.
+    ///
+    /// TO SEE THIS RED: in `invalid_client_auth_pem`, print `{error}` in place of `reason`.
+    #[test]
+    fn client_cert_verifier_does_not_tell_the_pem_that_it_refuses() {
+        let provider = test_crypto_provider();
+        let one_line = TEST_CA_PEM.replace('\n', "");
+        let mode = ClientAuthMode::ClientAuthRequired;
+        for (authorities, lists) in [(&*one_line, &[][..]), (TEST_CA_PEM, &[&*one_line][..])] {
+            let config = https_config_with_client_auth(mode, &[authorities], lists);
+            let Err(refusal) = HttpsListener::client_cert_verifier(&config, &provider) else {
+                panic!("a malformed PEM is refused");
+            };
+            let said = refusal.to_string();
+            assert!(said.ends_with("PEM: a section has no END line"), "{said}");
+        }
     }
 
     #[test]
