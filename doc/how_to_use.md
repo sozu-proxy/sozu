@@ -204,10 +204,10 @@ connection is served throughout. The connections that a replaced worker holds en
 
 | Connection | What happens |
 |------------|--------------|
-| HTTP/1.1, response under way | The response is sent to its end, and the upgrade waits for it. |
-| HTTP/1.1, idle | It is closed at once. A client that sends its next request at that moment gets no answer, and has to send it again. |
+| HTTP/1.1, response under way | The response is sent to its end. `sozu upgrade` waits for it, for 60 seconds at least: after that, or after a longer `-t`, it exits with an error while the old worker finishes alone. |
+| HTTP/1.1, idle or just accepted | It is closed at once. A client that sends a request at that moment gets no answer, and has to send it again. |
 | HTTP/2 | It gets a `GOAWAY`. The requests under way have `h2_graceful_shutdown_deadline_seconds` to end, 5 by default, then they are cut. |
-| TCP, WebSocket | It is closed at once. `drain_timeout_seconds` changes that, but 2.3.8 does not know it: it counts from the next upgrade on. |
+| TCP, WebSocket | It is closed at once. `drain_timeout_seconds` changes that, but 2.3.8 does not know it. Once upgraded, set it with `sozu listener <protocol> update --drain-timeout-seconds`: it counts for the next upgrade. |
 | UDP | The socket of the listener is kept and the flows start again: a datagram on its way can be lost. |
 
 **Under systemd**, the unit can stay in the state `reloading` after an upgrade from 2.3.8,
@@ -221,7 +221,9 @@ leaves out. The main one is `position`: 2.3.8 made each frontend without it a `P
 where this version makes it a `TREE` one. After the upgrade such a frontend is still `PRE`,
 and `sozu reload` skips it and says so (see
 [Frontends on a reload](configure.md#frontends-on-a-reload)). To have it as a `TREE` rule,
-stop and start Sōzu, or remove the frontend and run `sozu reload`.
+stop and start Sōzu, or remove the frontend from the running one with
+`sozu frontend <protocol> remove`, then run `sozu reload`: its requests are not served in
+between.
 
 This was tested on 2026-12-31 with the published 2.3.8 archive for
 `x86_64-unknown-linux-gnu` with aws-lc-rs, and a release build of the commit `0aaf4041e`

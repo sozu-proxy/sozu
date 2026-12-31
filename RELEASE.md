@@ -63,7 +63,7 @@ workers hold end as the table of
 [Hot upgrade protocols and compatibility](doc/how_to_use.md#hot-upgrade-protocols-and-compatibility)
 says. An instance left
 over from another trial shares the ports (`SO_REUSEPORT`) and its part of the traffic
-sees no upgrade: check with `ss -ltn` that nothing listens there before you start.
+sees no upgrade: check with `ss -ltun` that nothing listens there before you start.
 
 Record the tested source SHA, binary checksums, platform and supervisor.
 Document controlled restart or rolling replacement steps for unsupported
