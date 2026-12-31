@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     fmt,
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Write},
     str,
     time::{Duration, Instant},
 };
@@ -72,9 +72,16 @@ pub struct NetworkDrain {
     pub use_tagged_metrics: bool,
     pub origin: String,
     created: Instant,
-    /// What [`Self::flush`] failed with last. It is in the log once, however
-    /// many times it comes back.
-    reported_flush_error: Option<ErrorKind>,
+    /// The kind of the last error of the socket that is in the log, see [`report_once`].
+    reported_error: Option<ErrorKind>,
+}
+
+/// Log `error`, unless it is of the kind that was logged last. While a collector cannot be
+/// reached, the same one comes back at every turn of the loop.
+fn report_once(reported: &mut Option<ErrorKind>, error: &io::Error) {
+    if reported.replace(error.kind()) != Some(error.kind()) {
+        error!("error flushing metrics socket: {:?}", error);
+    }
 }
 
 /// How long a counter or a gauge waits before it is written to the collector again.
@@ -101,7 +108,7 @@ impl NetworkDrain {
             use_tagged_metrics: false,
             origin: String::from("x"),
             created: clock::now(),
-            reported_flush_error: None,
+            reported_error: None,
         }
     }
 
@@ -246,11 +253,8 @@ impl NetworkDrain {
             Err(e) if e.kind() == ErrorKind::ConnectionRefused => self.flush_lines(),
             outcome => outcome,
         };
-        if let Err(e) = outcome
-            && self.reported_flush_error != Some(e.kind())
-        {
-            error!("error flushing metrics socket: {:?}", e);
-            self.reported_flush_error = Some(e.kind());
+        if let Err(e) = outcome {
+            report_once(&mut self.reported_error, &e);
         }
     }
 
@@ -398,8 +402,8 @@ impl NetworkDrain {
                             self.is_writable = false;
                             break;
                         }
-                        e => {
-                            error!("metrics socket write error={:?}", e);
+                        _ => {
+                            report_once(&mut self.reported_error, &e);
                             break;
                         }
                     },
@@ -512,8 +516,8 @@ impl NetworkDrain {
                             self.is_writable = false;
                             break;
                         }
-                        e => {
-                            error!("metrics socket write error={:?}", e);
+                        _ => {
+                            report_once(&mut self.reported_error, &e);
                             break;
                         }
                     },
@@ -618,8 +622,8 @@ impl NetworkDrain {
                             self.is_writable = false;
                             break;
                         }
-                        e => {
-                            error!("metrics socket write error={:?}", e);
+                        _ => {
+                            report_once(&mut self.reported_error, &e);
                             break;
                         }
                     },
@@ -710,8 +714,8 @@ impl NetworkDrain {
                             self.is_writable = false;
                             break;
                         }
-                        e => {
-                            error!("metrics socket write error={:?}", e);
+                        _ => {
+                            report_once(&mut self.reported_error, &e);
                             break;
                         }
                     },
@@ -864,14 +868,20 @@ impl Subscriber for NetworkDrain {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashMap,
+        io::{self, ErrorKind, IoSlice},
         net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
         time::{Duration, Instant},
     };
 
     use mio::net::UdpSocket;
 
     use super::{MetricLine, NetworkDrain, StoredMetricValue};
-    use crate::metrics::{MetricSocket, MetricValue};
+    use crate::metrics::{MetricSocket, MetricValue, StatsdSocket};
 
     fn loopback_socket() -> UdpSocket {
         UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
@@ -959,6 +969,76 @@ mod tests {
         drain.flush();
         assert_eq!(received(), "test.x.live:0|g");
         assert!(!drain.has_pending());
+    }
+
+    /// A collector out of reach costs the samples of the timings, and nothing else: each
+    /// counter is whole once it can be reached. The log says what is wrong once, and not at
+    /// every turn of the loop.
+    ///
+    /// TO SEE THIS RED: in `NetworkDrain::write_metrics`, reset a counter whose line was
+    /// refused, or in `report_once`, log every error.
+    #[test]
+    fn a_collector_out_of_reach_costs_no_count_and_one_line_of_log() {
+        use crate::metrics::Subscriber;
+
+        /// Refuses every packet until it is within reach.
+        struct Gate {
+            within_reach: Arc<AtomicBool>,
+            received: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl StatsdSocket for Gate {
+            fn send_packets(&mut self, packets: &[IoSlice<'_>]) -> io::Result<usize> {
+                if !self.within_reach.load(Ordering::Relaxed) {
+                    return Err(ErrorKind::NetworkUnreachable.into());
+                }
+                let mut received = self.received.lock().expect("nothing panicked");
+                received.extend(packets.iter().flat_map(|packet| packet.iter()));
+                Ok(packets.len())
+            }
+        }
+
+        const TURNS: usize = 20;
+        const CLUSTERS: usize = 100;
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let gate = Gate {
+            within_reach: Arc::default(),
+            received: Arc::clone(&received),
+        };
+        let log = crate::capture_test_logs_at_level("error", move || {
+            let within_reach = Arc::clone(&gate.within_reach);
+            let mut drain = NetworkDrain::new("test".to_string(), Box::new(gate));
+            // More lines than the writer holds: some wait in it, the others in the drain.
+            for _ in 0..TURNS {
+                for cluster in 0..CLUSTERS {
+                    let cluster = format!("cluster-{cluster}");
+                    drain.receive_metric("requests", Some(&cluster), None, MetricValue::Count(1));
+                }
+                drain.send_last_metrics();
+                drain.flush();
+            }
+            assert!(drain.has_pending(), "the writer took every line");
+
+            within_reach.store(true, Ordering::Relaxed);
+            drain.send_last_metrics();
+            drain.flush();
+            assert!(!drain.has_pending());
+        });
+
+        let received = received.lock().expect("nothing panicked");
+        let lines = std::str::from_utf8(&received).expect("text");
+        let mut counts = HashMap::new();
+        for line in lines.lines().filter(|line| !line.is_empty()) {
+            let (name, value) = line.split_once(':').expect("a name and a value");
+            let value = value.strip_suffix("|c").expect("a counter");
+            *counts.entry(name).or_insert(0) += value.parse::<usize>().expect("a number");
+        }
+        assert_eq!(counts.len(), CLUSTERS);
+        for (name, count) in counts {
+            assert_eq!(count, TURNS, "{name}");
+        }
+        assert_eq!(log.matches("metrics socket").count(), 1, "{log}");
     }
 
     /// The id of a backend that has none of its own holds its address, and the `:` of

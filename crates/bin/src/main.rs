@@ -208,11 +208,35 @@ fn register_panic_hook() {
     let original_panic_hook = panic::take_hook();
 
     panic::set_hook(Box::new(move |panic_info| {
-        incr!(names::misc::PANIC);
-        METRICS.with(|metrics| {
-            (*metrics.borrow_mut()).send_and_flush_last();
-        });
-
+        count_panic();
         (*original_panic_hook)(panic_info)
     }));
+}
+
+/// Count a panic of this thread, and send its last metrics.
+///
+/// The panic may come from the metrics themselves, and then they are not free. It goes
+/// uncounted, because a second panic here would abort the process before the first one says
+/// what went wrong.
+fn count_panic() {
+    let _ = METRICS.try_with(|metrics| {
+        if let Ok(mut metrics) = metrics.try_borrow_mut() {
+            metrics.count_add(names::misc::PANIC, 1);
+            metrics.send_and_flush_last();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// TO SEE THIS RED: in `count_panic`, borrow the metrics with `borrow_mut`.
+    #[test]
+    fn a_panic_in_the_metrics_still_says_what_went_wrong() {
+        METRICS.with(|metrics| {
+            let _in_use = metrics.borrow_mut();
+            count_panic();
+        });
+    }
 }

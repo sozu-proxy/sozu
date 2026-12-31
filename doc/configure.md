@@ -6871,6 +6871,10 @@ address = "127.0.0.1:8125"
 # detail = "cluster"
 ```
 
+`address` is on IPv4 or on IPv6, as in `"[2001:db8::1]:8125"`. Sōzu starts and
+serves even when no route leads to the collector: the log says so, the counters
+and the gauges wait, and they leave once the collector can be reached.
+
 Metrics are sent at most once per second per key (if updated). Cluster/backend
 metrics that have not been updated for 10 minutes are automatically dropped from
 the network drain.

@@ -20,6 +20,24 @@
 
 - **BREAKING (library API).** `sozu_lib::Token` and `sozu_lib::Interest` are types of Sōzu. They were those of `mio`. Code that only uses these two paths compiles as before. Code that gives a `mio::Token` to `HttpListener::new`, `HttpsListener::try_new`, `TimeoutContainer::new`, or to a method of `ProxySession`, `L7Proxy`, `SessionManager` or `transport::Network`, gives `Token(token.0)`. `Interest` keeps what Sōzu used of it: `READABLE`, `WRITABLE`, `add`, `|`, `is_readable`, `is_writable` and its `Debug` output. `remove`, `|=`, its order and the interests that only some systems have (`PRIORITY`, `AIO`, `LIO`) are gone. Sōzu behaves as before.
 
+<!-- changelog-slot:panic-in-the-metrics -->
+
+### Fixed
+
+- A panic that comes from the metrics says what went wrong. Its message was lost, because counting the panic was a second panic.
+
+<!-- changelog-slot:serve-without-the-statsd-collector -->
+
+### Fixed
+
+- Sōzu starts and serves when its statsd collector cannot be reached. Since 0.13.6 at least, the main process and each worker panicked as they started when no route led to the `address` of `[metrics]`. That stopped a proxy that started before the network of its machine, and a worker that was replaced while the monitoring network was down. An `address` on IPv6 never worked, for the same reason. The log only had `thread panicked while processing panic. aborting.` Sōzu now says in its log what keeps the metrics, and sends them once the collector can be reached. The counters and the gauges are whole, and the timing samples of the meantime are dropped, as when the collector refuses datagrams.
+- While the statsd collector cannot take the metrics, the log has each kind of error once per process, and no longer up to four lines at every turn of the event loop.
+- Outside Linux, the metrics leave on a connected socket without naming an address again. FreeBSD documents an error for that, `EISCONN`.
+
+### Changed
+
+- **BREAKING (library API).** A `sozu_lib::metrics::MetricSocket` is made by `MetricSocket::connect_to`, and no longer from its two fields.
+
 <!-- changelog-slot:worker-leaves-on-an-oversized-order -->
 
 ### Changed
