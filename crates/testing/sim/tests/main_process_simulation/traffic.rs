@@ -311,6 +311,8 @@ impl Street {
             _ => {
                 // Most of them know where a socket is.
                 let open: Vec<SocketAddr> = self.open_doors().into_iter().collect();
+                let open: Vec<SocketAddr> =
+                    open.into_iter().filter(|it| DOORS.contains(it)).collect();
                 let known = rng.pick(&open).filter(|_| rng.chance(3, 4));
                 let address = *known.or_else(|| rng.pick(&DOORS)).expect("not empty");
                 let port = 1_024 + rng.below(60_000) as u16;

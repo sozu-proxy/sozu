@@ -34,19 +34,26 @@ fn event_of(line: &Value) -> Option<Event> {
         "backend_added" | "backend_removed" => return None,
         "cluster_added" => EventKind::ClusterAdded,
         "cluster_removed" => EventKind::ClusterRemoved,
-        "http_frontend_added" | "tcp_frontend_added" | "udp_frontend_added" => {
-            EventKind::FrontendAdded
-        }
-        "http_frontend_removed" | "tcp_frontend_removed" | "udp_frontend_removed" => {
-            EventKind::FrontendRemoved
-        }
-        "http_frontend_replaced" => EventKind::FrontendReplaced,
-        "http_listener_added" | "tcp_listener_added" | "udp_listener_added" => {
-            EventKind::ListenerAdded
-        }
-        "http_listener_updated" | "tcp_listener_updated" | "udp_listener_updated" => {
-            EventKind::ListenerUpdated
-        }
+        "http_frontend_added"
+        | "https_frontend_added"
+        | "tcp_frontend_added"
+        | "udp_frontend_added" => EventKind::FrontendAdded,
+        "http_frontend_removed"
+        | "https_frontend_removed"
+        | "tcp_frontend_removed"
+        | "udp_frontend_removed" => EventKind::FrontendRemoved,
+        "http_frontend_replaced" | "https_frontend_replaced" => EventKind::FrontendReplaced,
+        "certificate_added" => EventKind::CertificateAdded,
+        "certificate_removed" => EventKind::CertificateRemoved,
+        "certificate_replaced" => EventKind::CertificateReplaced,
+        "http_listener_added"
+        | "https_listener_added"
+        | "tcp_listener_added"
+        | "udp_listener_added" => EventKind::ListenerAdded,
+        "http_listener_updated"
+        | "https_listener_updated"
+        | "tcp_listener_updated"
+        | "udp_listener_updated" => EventKind::ListenerUpdated,
         "listener_removed" => EventKind::ListenerRemoved,
         "listener_activated" => EventKind::ListenerActivated,
         "listener_deactivated" => EventKind::ListenerDeactivated,

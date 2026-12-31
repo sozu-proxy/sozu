@@ -25,7 +25,7 @@ const REQUEST_TIME: &str = "request_time";
 /// It comes with a histogram, which is what the main process can add up.
 const HISTOGRAM: &str = "request_time_histogram";
 /// The answers without a cluster. They are counted for the proxy.
-const REFUSALS: [u16; 3] = [401, 404, 408];
+const REFUSALS: [u16; 4] = [401, 404, 408, 421];
 
 fn refusals(status: u16) -> String {
     format!("http.status.{status}")

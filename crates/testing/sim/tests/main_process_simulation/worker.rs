@@ -1027,12 +1027,15 @@ impl Worker {
         let request = Request::from(order.to_owned());
         let undo = self.state.undo_for(order);
         // The proxies look a rule up at the position that the order says.
-        let is_elsewhere = matches!(
-            order,
-            RequestType::RemoveHttpFrontend(front)
-                if (self.state.http_fronts.get(&front.to_string()))
-                    .is_some_and(|known| known.position != front.position())
-        );
+        let removed = match order {
+            RequestType::RemoveHttpFrontend(front) => Some((front, &self.state.http_fronts)),
+            RequestType::RemoveHttpsFrontend(front) => Some((front, &self.state.https_fronts)),
+            _ => None,
+        };
+        let is_elsewhere = removed.is_some_and(|(front, fronts)| {
+            let known = fronts.get(&front.to_string());
+            known.is_some_and(|known| known.position != front.position())
+        });
         let is_there = self.has_already(order);
         let taken = self.state.dispatch(&request);
         if let Err(error) = &taken {
@@ -1043,10 +1046,12 @@ impl Worker {
             let is_new_listener = matches!(
                 order,
                 RequestType::AddHttpListener(_)
+                    | RequestType::AddHttpsListener(_)
                     | RequestType::AddTcpListener(_)
                     | RequestType::AddUdpListener(_)
             );
-            let is_frontend = listened_at(order).is_some();
+            let is_frontend = listened_at(order).is_some()
+                && !matches!(order, RequestType::ReplaceCertificate(_));
             if has_no_cluster || is_new_listener || (is_frontend && !is_there) {
                 return Err(error.to_string());
             }
@@ -1072,13 +1077,17 @@ impl Worker {
         self.listeners.iter().any(is_there)
     }
 
-    /// Whether `order` removes or replaces a frontend whose listener was removed. No proxy
-    /// has it: the configuration alone keeps it, for the listener that comes back.
+    /// Whether `order` removes or replaces a frontend or a certificate whose listener was
+    /// removed. No proxy has it: the configuration alone keeps it, for the listener that comes
+    /// back.
     fn changes_what_waits(&self, order: &RequestType) -> bool {
         let is_added = matches!(
             order,
             RequestType::AddHttpFrontend(_)
                 | RequestType::AddHttpFrontendWithPriority(_)
+                | RequestType::AddHttpsFrontend(_)
+                | RequestType::AddHttpsFrontendWithPriority(_)
+                | RequestType::AddCertificate(_)
                 | RequestType::AddTcpFrontend(_)
                 | RequestType::AddUdpFrontend(_)
         );
@@ -1108,10 +1117,12 @@ impl Worker {
                 RequestType::RemoveListener(_) => {
                     self.sockets.remove(&listener);
                     self.listeners.remove(&listener);
-                    // The removal of an HTTP one always succeeds.
-                    is_known || listener.0 == ListenerType::Http as i32
+                    // The removal of an HTTP or HTTPS one always succeeds.
+                    let always = [ListenerType::Http, ListenerType::Https];
+                    is_known || always.map(i32::from).contains(&listener.0)
                 }
                 RequestType::AddHttpListener(_)
+                | RequestType::AddHttpsListener(_)
                 | RequestType::AddTcpListener(_)
                 | RequestType::AddUdpListener(_) => self.listeners.insert(listener),
                 _ => is_known,

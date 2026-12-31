@@ -6,12 +6,15 @@ use std::{
 };
 
 use sozu_command_lib::{
+    certificate::Fingerprint,
     listener_key::ListenerKey,
     proto::command::{
-        AddBackend, ListenerType, RemoveBackend, ReplaceHttpFrontend, request::RequestType,
+        AddBackend, CertificateAndKey, ListenerType, RemoveBackend, ReplaceHttpFrontend,
+        SocketAddress, request::RequestType,
     },
     state::ConfigState,
 };
+use sozu_sim::certificates::{LEAVES, leaf_of};
 
 /// A listener: its type and its address.
 pub type Listener = (i32, ListenerKey);
@@ -33,6 +36,18 @@ pub fn are_alike(one: &ConfigState, other: &ConfigState) -> bool {
         && one.tcp_fronts == other.tcp_fronts
         && one.udp_fronts == other.udp_fronts
         && one.certificates == other.certificates
+        && expirations(one) == expirations(other)
+}
+
+/// The dates that orders gave to the certificates of `state`, instead of their own.
+fn expirations(state: &ConfigState) -> BTreeMap<(SocketAddr, Fingerprint), i64> {
+    let places = state.certificates.keys();
+    places
+        .flat_map(|address| {
+            let entries = state.ordered_certificate_entries(*address).into_iter();
+            entries.filter_map(|(leaf, _, given)| Some(((*address, leaf), given.expired_at?)))
+        })
+        .collect()
 }
 
 /// The objects that two configurations do not share, as each of them has them.
@@ -62,6 +77,7 @@ fn objects(state: &ConfigState) -> Objects {
             // Its activity is an object of its own.
             match &mut request {
                 RequestType::AddHttpListener(listener) => listener.active = false,
+                RequestType::AddHttpsListener(listener) => listener.active = false,
                 RequestType::AddTcpListener(listener) => listener.active = false,
                 RequestType::AddUdpListener(listener) => listener.active = false,
                 _ => {}
@@ -83,6 +99,7 @@ fn names(request: &RequestType) -> Vec<String> {
                 vec![activity]
             }
             RequestType::UpdateHttpListener(_)
+            | RequestType::UpdateHttpsListener(_)
             | RequestType::UpdateTcpListener(_)
             | RequestType::UpdateUdpListener(_) => vec![listener],
             _ => vec![activity, listener],
@@ -111,6 +128,20 @@ fn names(request: &RequestType) -> Vec<String> {
         | RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
             frontend: front, ..
         }) => vec![format!("Http frontend {front}")],
+        RequestType::AddHttpsFrontend(front)
+        | RequestType::AddHttpsFrontendWithPriority(front)
+        | RequestType::RemoveHttpsFrontend(front)
+        | RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
+            frontend: front, ..
+        }) => vec![format!("Https frontend {front}")],
+        RequestType::AddCertificate(add) => vec![certificate(add.address, &add.certificate)],
+        RequestType::RemoveCertificate(remove) => {
+            vec![certificate_of(remove.address, &remove.fingerprint)]
+        }
+        RequestType::ReplaceCertificate(replace) => vec![
+            certificate_of(replace.address, &replace.old_fingerprint),
+            certificate(replace.address, &replace.new_certificate),
+        ],
         RequestType::AddTcpFrontend(front) | RequestType::RemoveTcpFrontend(front) => {
             vec![format!(
                 "Tcp frontend {} {:?}",
@@ -123,6 +154,22 @@ fn names(request: &RequestType) -> Vec<String> {
         }
         _ => Vec::new(),
     }
+}
+
+/// The name of the certificate that an order calls by its `fingerprint`.
+fn certificate_of(address: SocketAddress, fingerprint: &str) -> String {
+    let fingerprint = fingerprint.parse().expect("a fingerprint");
+    name_of(address.into(), &fingerprint)
+}
+
+fn certificate(address: SocketAddress, certificate: &CertificateAndKey) -> String {
+    let fingerprint = certificate.fingerprint().expect("a certificate");
+    name_of(address.into(), &fingerprint)
+}
+
+fn name_of(address: SocketAddr, fingerprint: &Fingerprint) -> String {
+    let label = LEAVES[leaf_of(fingerprint)].label;
+    format!("certificate {label} at {address}")
 }
 
 /// Whether `request` has the workers open a listening socket, or close it.
@@ -138,9 +185,13 @@ pub fn listener_of(request: &RequestType) -> Option<Listener> {
     let key = |address| ListenerKey::from(SocketAddr::from(address));
     Some(match request {
         RequestType::AddHttpListener(config) => (ListenerType::Http.into(), config.listener_key()),
+        RequestType::AddHttpsListener(config) => {
+            (ListenerType::Https.into(), config.listener_key())
+        }
         RequestType::AddTcpListener(config) => (ListenerType::Tcp.into(), config.listener_key()),
         RequestType::AddUdpListener(config) => (ListenerType::Udp.into(), config.listener_key()),
         RequestType::UpdateHttpListener(patch) => (ListenerType::Http.into(), key(patch.address)),
+        RequestType::UpdateHttpsListener(patch) => (ListenerType::Https.into(), key(patch.address)),
         RequestType::UpdateTcpListener(patch) => (ListenerType::Tcp.into(), key(patch.address)),
         RequestType::UpdateUdpListener(patch) => (ListenerType::Udp.into(), key(patch.address)),
         RequestType::RemoveListener(remove) => (remove.proxy, remove.listener_key()),
@@ -152,8 +203,8 @@ pub fn listener_of(request: &RequestType) -> Option<Listener> {
     })
 }
 
-/// The type and the address of the listeners that serve the frontend that `request`
-/// changes.
+/// The type and the address of the listeners that have the frontend or the certificate that
+/// `request` changes.
 pub fn listened_at(request: &RequestType) -> Option<(i32, SocketAddr)> {
     let (kind, address) = match request {
         RequestType::AddHttpFrontend(front)
@@ -162,6 +213,15 @@ pub fn listened_at(request: &RequestType) -> Option<(i32, SocketAddr)> {
         | RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
             frontend: front, ..
         }) => (ListenerType::Http, front.address),
+        RequestType::AddHttpsFrontend(front)
+        | RequestType::AddHttpsFrontendWithPriority(front)
+        | RequestType::RemoveHttpsFrontend(front)
+        | RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
+            frontend: front, ..
+        }) => (ListenerType::Https, front.address),
+        RequestType::AddCertificate(add) => (ListenerType::Https, add.address),
+        RequestType::RemoveCertificate(remove) => (ListenerType::Https, remove.address),
+        RequestType::ReplaceCertificate(replace) => (ListenerType::Https, replace.address),
         RequestType::AddTcpFrontend(front) | RequestType::RemoveTcpFrontend(front) => {
             (ListenerType::Tcp, front.address)
         }
@@ -211,12 +271,17 @@ pub fn subject(request: &RequestType, is_replayed: bool) -> Option<(String, Undo
         RequestType::AddHttpFrontend(_)
         | RequestType::AddHttpFrontendWithPriority(_)
         | RequestType::ReplaceHttpFrontend(_)
+        | RequestType::AddHttpsFrontend(_)
+        | RequestType::AddHttpsFrontendWithPriority(_)
+        | RequestType::ReplaceHttpsFrontend(_)
         | RequestType::AddTcpFrontend(_)
         | RequestType::AddUdpFrontend(_)
         | RequestType::AddHttpListener(_)
+        | RequestType::AddHttpsListener(_)
         | RequestType::AddTcpListener(_)
         | RequestType::AddUdpListener(_)
         | RequestType::RemoveHttpFrontend(_)
+        | RequestType::RemoveHttpsFrontend(_)
         | RequestType::RemoveTcpFrontend(_)
         | RequestType::RemoveUdpFrontend(_) => Undo::Full,
         RequestType::ActivateListener(_) if !is_replayed => Undo::Full,
@@ -224,6 +289,7 @@ pub fn subject(request: &RequestType, is_replayed: bool) -> Option<(String, Undo
         | RequestType::RemoveListener(_)
         | RequestType::DeactivateListener(_)
         | RequestType::UpdateHttpListener(_)
+        | RequestType::UpdateHttpsListener(_)
         | RequestType::UpdateTcpListener(_)
         | RequestType::UpdateUdpListener(_) => Undo::None,
         _ => return None,
@@ -244,7 +310,9 @@ pub fn clusters(objects: &Objects) -> BTreeMap<&str, Vec<&RequestType>> {
             RequestType::AddCluster(cluster) => Some(&cluster.cluster_id),
             RequestType::AddBackend(backend) => Some(&backend.cluster_id),
             RequestType::AddHttpFrontend(front)
-            | RequestType::AddHttpFrontendWithPriority(front) => front.cluster_id.as_ref(),
+            | RequestType::AddHttpFrontendWithPriority(front)
+            | RequestType::AddHttpsFrontend(front)
+            | RequestType::AddHttpsFrontendWithPriority(front) => front.cluster_id.as_ref(),
             RequestType::AddTcpFrontend(front) => Some(&front.cluster_id),
             RequestType::AddUdpFrontend(front) => Some(&front.cluster_id),
             _ => None,
@@ -330,11 +398,19 @@ pub fn assert_same(
     (expected, actual)
 }
 
-/// The HTTP frontends of `state`, in the order of its replay. Those of one position
-/// (`files.rs`) answer in that order: the first one that matches wins.
+/// The HTTP and HTTPS frontends of `state` in the order of its replay, then its certificates in
+/// theirs. Of the frontends of one position (`files.rs`), the first one that matches wins, and
+/// of the certificates that expire together, the last one.
 pub fn rules(state: &ConfigState) -> Vec<(SocketAddr, String)> {
     let fronts = state.http_fronts_in_replay_order(None);
+    let fronts = fronts.chain(state.https_fronts_in_replay_order(None));
+    let places: BTreeSet<SocketAddr> = state.certificates.keys().copied().collect();
+    let certificates = places.into_iter().flat_map(|address| {
+        let entries = state.ordered_certificate_entries(address).into_iter();
+        entries.map(move |(fingerprint, ..)| (address, name_of(address, &fingerprint)))
+    });
     fronts
         .map(|front| (front.address, front.hostname.to_owned()))
+        .chain(certificates)
         .collect()
 }
