@@ -23,7 +23,6 @@ echo 'installing build dependencies ...'
 sudo dnf builddep "${spec_file}"
 
 # define internal variables
-arch=$(uname -m)
 output_dir=$(pwd)
 rpmbuild_root=$(mktemp -d)
 version=$(grep -P "^Version:" sozu.spec | cut -f2)
@@ -57,6 +56,6 @@ else
 fi
 
 # copy *.rpm files from build root to output directory (current)
-cp "${rpmbuild_root}"/RPMS/"${arch}"/*.rpm "${output_dir}"
+cp "${rpmbuild_root}"/RPMS/*/*.rpm "${output_dir}"
 rm -rf "${rpmbuild_root}"
 set +e

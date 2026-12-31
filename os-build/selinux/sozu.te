@@ -1,78 +1,203 @@
-policy_module(sozu, 0.2.1)
-require {
-	type init_t;
-	type sozu_exec_t;
-	type sozu_var_run_t;
-	type websm_port_t;
-	class file { create execute execute_no_trans getattr map open read rename unlink write };
-	class dir { add_name remove_name };
-	class sock_file { create setattr unlink };
-	class tcp_socket name_connect;
-}
+policy_module(sozu, 1.0.0)
 
-#============= init_t ==============
-allow init_t sozu_exec_t:file { execute execute_no_trans map open read };
-allow init_t sozu_var_run_t:dir { add_name remove_name };
-# `sozu state save` writes a new file and renames it over the saved state.
-allow init_t sozu_var_run_t:file { create getattr open read rename unlink write };
-allow init_t sozu_var_run_t:sock_file { create setattr unlink };
-allow init_t websm_port_t:tcp_socket name_connect;
+# SELinux policy of Sōzu. The service runs in `sozu_t`: the main process, its workers
+# and the process that replaces it on `sozu upgrade`. The `sozu` commands of an
+# administrator stay in the domain of the administrator.
+#
+# Every rule has its reason above it. doc/recipes.md says what to do for a port or a
+# path outside of the defaults. `check-policy.sh`, beside this file, compiles the module
+# and holds what it must allow and must refuse.
 
 ########################################
 #
-# Declarations
+# Booleans
 #
 
 ## <desc>
-##     <p>
-##     Determine whether sozu can
-##     connect to all TCP ports.
-##     </p>
+## <p>
+## Allow sozu to connect to a backend on any TCP port.
+## </p>
 ## </desc>
-gen_tunable(sozu_connect_any, false)
+gen_tunable(sozu_connect_any, true)
 
+## <desc>
+## <p>
+## Allow sozu to listen on any TCP or UDP port.
+## </p>
+## </desc>
+gen_tunable(sozu_bind_any, false)
+
+## <desc>
+## <p>
+## Allow sozu to read the processes of the users, to name in its audit trail the
+## command behind a client of the command socket.
+## </p>
+## </desc>
+gen_tunable(sozu_read_user_processes, false)
+
+########################################
+#
+# Types
+#
+
+gen_require(`
+	type init_t, init_tmp_t;
+')
+
+# systemd starts the binary in `sozu_t`, also under the `NoNewPrivileges=` of
+# hardening.conf, which refuses a transition without the second line.
 type sozu_t;
-domain_type(sozu_t)
-
 type sozu_exec_t;
-files_type(sozu_exec_t)
+init_daemon_domain(sozu_t, sozu_exec_t)
+init_nnp_daemon_domain(sozu_t)
 
-type sozu_var_run_t;
-files_type(sozu_var_run_t)
-
+# /var/lib/sozu: the saved state.
 type sozu_var_lib_t;
 files_type(sozu_var_lib_t)
 
+# /run/sozu and /run/sozu-<instance>: the command socket and the PID file.
+type sozu_var_run_t;
+files_pid_file(sozu_var_run_t)
+
+# /var/log/sozu: the `file://` targets of the logs.
+type sozu_log_t;
+logging_log_file(sozu_log_t)
+
+# The unnamed file through which the main process gives its state to a new worker.
+type sozu_tmp_t;
+files_tmp_file(sozu_tmp_t)
+
+# The packaged units. The module of 2.3.8 gave them this type: systemd refuses to stop a
+# unit whose file has a type that the loaded policy does not know.
 type sozu_unit_file_t;
 systemd_unit_file(sozu_unit_file_t)
 
-#============= sozu_t ==================
-allow sozu_t self:capability kill;
-allow sozu_t self:process fork;
+########################################
+#
+# Processes
+#
 
-allow sozu_t self:unix_stream_socket create_stream_socket_perms;
-allow sozu_t self:tcp_socket create_stream_socket_perms;
+# The main process executes its own binary, without a change of domain, for each worker
+# and for the process that replaces it.
+can_exec(sozu_t, sozu_exec_t)
 
-manage_dirs_pattern(sozu_t, sozu_var_run_t, sozu_var_run_t)
-manage_dirs_pattern(init_t, sozu_var_run_t, sozu_var_run_t)
-manage_files_pattern(sozu_t, sozu_var_run_t, sozu_var_run_t)
-manage_sock_files_pattern(sozu_t, sozu_var_run_t, sozu_var_run_t)
+# `max_connections` can raise the limit of open files, `handle_process_affinity` pins the
+# workers, and the main process kills a worker that does not answer any more.
+allow sozu_t self:process { setrlimit setsched sigkill };
 
+# The channels between the main process and its workers, the command and events sockets,
+# and `sozu reload`, which systemd runs in `sozu_t` as well.
+allow sozu_t self:unix_stream_socket { create_stream_socket_perms connectto };
+
+# `Type=notify`: the socket of systemd has the type of the kernel.
+kernel_dgram_send(sozu_t)
+
+# The audit trail names the user behind a client of the command socket.
+auth_read_passwd(sozu_t)
+
+# It names the command as well, from /proc/<pid>/comm. This is off by default, and the trail
+# then says `actor_comm=unknown`: SELinux has one label for all of /proc/<pid>, so the rule
+# also opens the environment of the shells of root, with the tokens that it can hold.
+tunable_policy(`sozu_read_user_processes',`
+	userdom_read_all_users_state(sozu_t)
+',`
+	domain_dontaudit_read_all_domains_state(sozu_t)
+')
+
+# /proc/sys/fs/file-max: the check of `max_connections` at the start.
+kernel_read_fs_sysctls(sozu_t)
+
+########################################
+#
+# Files
+#
+
+# The saved state is written beside the old one, then renamed over it.
 manage_dirs_pattern(sozu_t, sozu_var_lib_t, sozu_var_lib_t)
 manage_files_pattern(sozu_t, sozu_var_lib_t, sozu_var_lib_t)
+files_search_var_lib(sozu_t)
 
-corenet_sendrecv_unlabeled_packets(sozu_t)
+# `StateDirectory=` of hardening.conf: systemd gives the directory and what it contains to
+# the account of the service.
+allow init_t sozu_var_lib_t:dir setattr;
+allow init_t sozu_var_lib_t:file setattr;
+
+########################################
+#
+# Hot upgrade from an RPM up to 2.3.8
+#
+
+# Those ran in the domain of systemd, `init_t`. Until `sozu upgrade`, that process goes on
+# saving its state in a directory which has its own type now.
+manage_files_pattern(init_t, sozu_var_lib_t, sozu_var_lib_t)
+
+# The policy of those RPMs let `init_t` reach port 9090, that of the backends in the
+# examples. Without it, they would answer 503 from the installation of this package on.
+corenet_tcp_connect_websm_port(init_t)
+
+# A socket keeps the type of the process that opened it, and so do the connections which it
+# accepts. The listeners handed over by that process stay `init_t` until the next restart,
+# through any number of hot upgrades. This gives no access to the sockets of other
+# services: Sozu holds only the descriptors that were passed to it.
+allow sozu_t init_t:fd use;
+allow sozu_t init_t:{ tcp_socket unix_stream_socket } { rw_stream_socket_perms };
+allow sozu_t init_t:udp_socket rw_socket_perms;
+
+# A worker that this process starts again before `sozu upgrade` receives its configuration
+# in an open temporary file. Without it, the worker would start with no listener at all.
+allow sozu_t init_tmp_t:file rw_inherited_file_perms;
+
+manage_dirs_pattern(sozu_t, sozu_var_run_t, sozu_var_run_t)
+manage_files_pattern(sozu_t, sozu_var_run_t, sozu_var_run_t)
+manage_sock_files_pattern(sozu_t, sozu_var_run_t, sozu_var_run_t)
+files_search_pids(sozu_t)
+
+# The log files are in /var/log/sozu, or in /var/log itself as in the examples of
+# config.toml: a file that Sozu creates there gets the type of its logs.
+manage_files_pattern(sozu_t, sozu_log_t, sozu_log_t)
+logging_log_filetrans(sozu_t, sozu_log_t, file)
+
+manage_files_pattern(sozu_t, sozu_tmp_t, sozu_tmp_t)
+files_tmp_filetrans(sozu_t, sozu_tmp_t, file)
+
+# Certificates and private keys in /etc/pki and /etc/letsencrypt, and the certificates that
+# the system trusts. They are read and never written. What is in /etc/sozu has the type of
+# /etc, which every service may read.
+miscfiles_read_generic_certs(sozu_t)
+
+########################################
+#
+# Network
+#
+
+# Listeners, connections to the backends, UDP flows, statsd.
+allow sozu_t self:tcp_socket create_stream_socket_perms;
+allow sozu_t self:udp_socket create_socket_perms;
+corenet_tcp_bind_generic_node(sozu_t)
+corenet_udp_bind_generic_node(sozu_t)
+
+# The listeners on the ports of HTTP, some of which are below 1024.
+allow sozu_t self:capability net_bind_service;
 corenet_tcp_bind_http_port(sozu_t)
+corenet_udp_bind_http_port(sozu_t)
 corenet_tcp_bind_http_cache_port(sozu_t)
 
-dev_read_rand(sozu_t)
-dev_read_urand(sozu_t)
-
-sysnet_dns_name_resolve(sozu_t)
+# The backends on these same ports, which `sozu_connect_any` does not close.
+corenet_tcp_connect_http_port(sozu_t)
+corenet_tcp_connect_http_cache_port(sozu_t)
 
 tunable_policy(`sozu_connect_any',`
-    corenet_tcp_connect_all_ports(sozu_t)
-	corenet_tcp_bind_all_ports(sozu_t)
-	corenet_sendrecv_all_packets(sozu_t)
-	corenet_tcp_sendrecv_all_ports(sozu_t)
+	corenet_tcp_connect_all_ports(sozu_t)
 ')
+
+tunable_policy(`sozu_bind_any',`
+	corenet_tcp_bind_all_ports(sozu_t)
+	corenet_udp_bind_all_ports(sozu_t)
+')
+
+# The names of the backends in the configuration file, and the UDP and TCP targets of the
+# logs.
+sysnet_dns_name_resolve(sozu_t)
+
+# A `unix://` target of the logs that is the socket of syslog.
+logging_send_syslog_msg(sozu_t)

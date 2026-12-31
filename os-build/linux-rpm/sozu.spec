@@ -1,4 +1,5 @@
 %global	sozu_user	sozu
+%global	selinuxtype	targeted
 
 Summary:	A lightweight, fast, always-up reverse proxy server.
 Name:		sozu
@@ -15,7 +16,8 @@ BuildRequires: m4
 BuildRequires: selinux-policy-devel
 BuildRequires: systemd
 BuildRequires: protobuf
-BuildRequires: rust
+# The `rust-version` of Cargo.toml.
+BuildRequires: rust >= 1.98.0
 BuildRequires: cargo
 BuildRequires: protobuf-compiler
 BuildRequires: gcc
@@ -40,8 +42,18 @@ BuildRequires: python3
 
 BuildRoot:	%{_tmppath}/%{name}-%{version}-%{release}-root
 
+Requires:	(%{name}-selinux = %{epoch}:%{version}-%{release} if selinux-policy-%{selinuxtype})
+
 %description
 %{summary}
+
+%package selinux
+Summary:	The SELinux policy of Sōzu
+BuildArch:	noarch
+%{?selinux_requires}
+
+%description selinux
+Confines the service of Sōzu to a domain of its own, `sozu_t`.
 
 %prep
 %setup -n %{name}-%{version}
@@ -71,6 +83,10 @@ cargo build -p sozu --release --locked --no-default-features --features jemalloc
 python3 os-build/third_party_licenses.py --features jemallocator,simd,crypto-openssl --output target/THIRD-PARTY-LICENSES.txt
 %endif
 
+# The SELinux policy, against the one of the distribution.
+make -C os-build/selinux -f %{_datadir}/selinux/devel/Makefile %{name}.pp
+bzip2 -9 os-build/selinux/%{name}.pp
+
 %install
 rm -rf %{buildroot}
 
@@ -96,12 +112,8 @@ mkdir -p %{buildroot}%{_sharedstatedir}/%{name}
 touch %{buildroot}%{_sharedstatedir}/%{name}/state.json
 
 # selinux
-cd os-build/selinux
-make -f /usr/share/selinux/devel/Makefile
-bzip2 -z %{name}.pp
-mkdir -p %{buildroot}%{_datadir}/selinux/packages
-cp -p %{name}.pp.bz2 %{buildroot}%{_datadir}/selinux/packages
-cd ../../
+install -D -m 644 os-build/selinux/%{name}.pp.bz2 %{buildroot}%{_datadir}/selinux/packages/%{selinuxtype}/%{name}.pp.bz2
+install -D -m 755 os-build/selinux/check-ports.sh %{buildroot}%{_libexecdir}/%{name}/check-ports
 
 # runtime directory
 mkdir -p %{buildroot}%{_rundir}/%{name}
@@ -136,12 +148,6 @@ install -m 644 doc/why_you_should_use.md %{buildroot}%{_docdir}/%{name}/doc
 rm -rf %{buildroot}
 
 %post
-semodule -i %{_datadir}/selinux/packages/%{name}.pp.bz2
-chcon -t %{name}_unit_file_t %{_unitdir}/%{name}.service
-chcon -t %{name}_unit_file_t %{_unitdir}/%{name}@.service
-chcon -t %{name}_exec_t %{_bindir}/%{name}*
-chcon -R -t %{name}_var_run_t %{_sharedstatedir}/%{name}/
-chcon -R -t %{name}_var_run_t %{_rundir}/%{name}/
 # The RPMs up to 2.3.8 left the saved state readable by every account, and it can hold
 # private keys. rpm does not change the mode of a `%%ghost` that is already there.
 state=%{_sharedstatedir}/%{name}/state.json
@@ -158,6 +164,40 @@ if [ $1 -eq 0 ] && [ -d /run/systemd/system ]; then
   systemctl stop '%{name}@*.service' || :
 fi
 
+%pre selinux
+%selinux_relabel_pre -s %{selinuxtype}
+
+%post selinux
+# The RPMs up to 2.3.8 loaded a module of the same name with `semodule -i`, whose priority
+# (400) is above that of a package (200): it would hide this one.
+old_module=no
+if semodule -lfull 2>/dev/null | grep -Eq '^400 +%{name} '; then
+  old_module=yes
+  semodule -n -X 400 -r %{name} ||
+    echo 'ERROR: the SELinux module of the earlier RPM is still there and hides the new one: run `semodule -X 400 -r %{name}`' >&2
+fi
+%selinux_modules_install -s %{selinuxtype} %{_datadir}/selinux/packages/%{selinuxtype}/%{name}.pp.bz2
+# That module had a boolean of the same name, off and without effect. The kernel keeps the
+# value of a boolean when a policy is loaded, so the new default would wait for a reboot.
+if [ $old_module = yes ] && selinuxenabled; then
+  setsebool sozu_connect_any on || :
+fi
+
+%postun selinux
+if [ $1 -eq 0 ]; then
+  %selinux_modules_uninstall -s %{selinuxtype} %{name}
+fi
+
+%posttrans selinux
+%selinux_relabel_post -s %{selinuxtype}
+%{_libexecdir}/%{name}/check-ports || :
+
+%files selinux
+%dir %{_libexecdir}/%{name}
+%{_libexecdir}/%{name}/check-ports
+%{_datadir}/selinux/packages/%{selinuxtype}/%{name}.pp.bz2
+%ghost %verify(not md5 size mode mtime) %{_sharedstatedir}/selinux/%{selinuxtype}/active/modules/200/%{name}
+
 %files
 %defattr(-,root,root,-)
 %config(noreplace) %{_sysconfdir}/%{name}/config.toml
@@ -166,7 +206,6 @@ fi
 %dir %{_sharedstatedir}/%{name}
 %ghost %config(noreplace) %attr(0600,root,root) %{_sharedstatedir}/%{name}/state.json
 %{_datadir}/%{name}
-%{_datadir}/selinux/packages/%{name}.pp.bz2
 %{_unitdir}/%{name}.service
 %{_unitdir}/%{name}@.service
 

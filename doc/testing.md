@@ -310,6 +310,7 @@ A change confined to the site, `www/`, is the exception: `plan` answers `site` i
 | Push to `main` that the queue tested | `none`: the Docker image, and the jobs a pull request has beside its cell and `lint` | the nine cells, `lint`, seven `proc-observer` cells, `fuzz`, the release builds, `Parity (tests)` |
 | Push to `main` that the queue did not test | `full` | nothing |
 | Tag | `full` | the Docker image, which `release.yml` builds |
+| Any of the first three, when nothing changes under `os-build/` | the run above | `selinux-policy` |
 | Any of the first three, when every changed file is under `www/` | `site`: `Site (www)`, `Test hygiene`, `Doc citations`, `Parity (source)`, and the Docker image on the push | everything else |
 
 `Site (www)` is in every run: it takes seconds, and fails when a key or a command that the site names leaves the code.
@@ -360,6 +361,14 @@ skipped and there is no fallback.
 
 **`systemd-hardening`** runs `os-build/systemd/test-hardening.sh`, which installs the packaged units with the
 `hardening.conf` drop-in and drives them with `systemctl`. That needs `sudo` and a machine that systemd booted.
+
+**`selinux-policy`** runs `os-build/selinux/check-policy.sh` in a container of each distribution whose RPM is supported.
+The script compiles the SELinux policy, links it with that of the distribution and checks what the result allows and
+refuses. No CI job runs Sōzu under SELinux: `RELEASE.md` has the manual trial.
+The job installs packages from the mirrors of these distributions, so it runs only when the change touches `os-build/`,
+`ci.yml` or `ci_plan.sh`, on a pull request and in the merge queue alike: no other merge waits for a mirror. `plan`
+compares the files with the commit the change starts from, and runs the job when it cannot tell. The merge gate counts
+the skipped job as passed only on that answer of `plan`.
 
 ### Targeted runs
 
