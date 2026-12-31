@@ -1473,6 +1473,11 @@ jobs:
         with:
           components: clippy
 
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
       - name: Cache cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
@@ -1484,12 +1489,19 @@ jobs:
       - name: Clippy
         run: cargo clippy -p sozu-sim -p sozu-runtime-moonpool -p sozu-differential --all-targets --locked -- -D warnings
 
+      # Most programs play on one thread, so they run side by side: one after the
+      # other, they made this job the last one of a merge group. Those that play
+      # Sōzu on mio wait in real time, so they still take turns.
       # The lines dropped are those Sōzu logs, 10 MB of them for the H2 core.
       - name: Every simulation (debug, asserts live)
         run: |
           set -o pipefail
-          cargo test -p sozu-sim -p sozu-runtime-moonpool -p sozu-differential --locked \
-            | grep -a -v -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z '
+          packages=(-p sozu-sim -p sozu-runtime-moonpool -p sozu-differential)
+          python3 .github/scripts/test_side_by_side.py \
+            --in-turn crates/runtime-moonpool --in-turn crates/testing/differential \
+            -- "${packages[@]}" --locked \
+            | grep --line-buffered -a -v -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z '
+          cargo test "${packages[@]}" --locked --doc
 
       # The HTTP/1 parser of `kawa` is chosen in part when it is compiled. The step
       # above walks the strict one with its scalar scan, that of a processor
@@ -1499,20 +1511,20 @@ jobs:
         env:
           KAWA_REQUIRE_SIMD: '1'
         run: |
-          cargo test -p sozu-sim --locked --features simd \
-            --test kawa_h1_walk --test kawa_h2_walk
+          python3 .github/scripts/test_side_by_side.py -- -p sozu-sim --locked \
+            --features simd --test kawa_h1_walk --test kawa_h2_walk
 
       - name: The HTTP/1 of kawa with its tolerant parser
         run: |
-          cargo test -p sozu-sim --locked --features tolerant-http1-parser \
-            --test kawa_h1_walk --test kawa_h2_walk
+          python3 .github/scripts/test_side_by_side.py -- -p sozu-sim --locked \
+            --features tolerant-http1-parser --test kawa_h1_walk --test kawa_h2_walk
 
       - name: The HTTP/1 of kawa with its vector scan and its tolerant parser
         env:
           KAWA_REQUIRE_SIMD: '1'
         run: |
-          cargo test -p sozu-sim --locked --features simd,tolerant-http1-parser \
-            --test kawa_h1_walk --test kawa_h2_walk
+          python3 .github/scripts/test_side_by_side.py -- -p sozu-sim --locked \
+            --features simd,tolerant-http1-parser --test kawa_h1_walk --test kawa_h2_walk
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group C⁗ — in-tree connectors                                 │
