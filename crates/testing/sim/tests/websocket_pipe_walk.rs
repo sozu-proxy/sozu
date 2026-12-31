@@ -927,7 +927,7 @@ impl ProxySession for Session {
 
     fn yielded(&mut self) -> bool {
         match &mut self.state {
-            State::Mux(mux) => mux.take_loop_budget_yield(),
+            State::Mux(mux) => mux.yielded(),
             _ => false,
         }
     }

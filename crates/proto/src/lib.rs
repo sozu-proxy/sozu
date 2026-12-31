@@ -220,6 +220,9 @@ pub trait ProxySession {
     /// next poll, so a fast transfer neither holds the single-threaded worker
     /// nor stalls (sozu-proxy/sozu#1906). The mux-backed HTTP and HTTPS sessions
     /// yield, and the UDP listeners.
+    ///
+    /// So does a session whose request found no buffer for the connection to its
+    /// backend: the worker makes room for it first ([`Self::buffers_to_serve`]).
     fn yielded(&mut self) -> bool {
         false
     }
@@ -264,6 +267,9 @@ pub trait ProxySession {
     /// Of the streams that an HTTP/2 client opens at once, this counts the first.
     /// Those behind it take what the pool has left, and are refused with
     /// `REFUSED_STREAM` when that is nothing.
+    ///
+    /// The buffer that a request already read waits for counts too: the session
+    /// has yielded for it ([`Self::yielded`]).
     ///
     /// `Admission::may_lack_buffers` (`crates/proto/src/admission/mod.rs`) compares it
     /// with what the pool has left before the worker runs the session, and silent

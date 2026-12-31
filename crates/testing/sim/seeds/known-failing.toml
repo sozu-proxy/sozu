@@ -249,3 +249,39 @@ moonpool = "0.9.0"
 commit = "21c8d8349"
 issue = "https://github.com/sozu-proxy/sozu/pull/2239"
 note = "the same, once the cluster was back"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x100a"
+steps = 400
+moonpool = "0.9.0"
+commit = "0b554d165"
+issue = "https://github.com/sozu-proxy/sozu/issues/1960"
+note = "silent clients held the buffer that a kept client needed for a second backend: it got a 503"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x2311"
+steps = 400
+moonpool = "0.9.0"
+commit = "0b554d165"
+issue = "https://github.com/sozu-proxy/sozu/issues/1960"
+note = "the same, for a request sent behind another one"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x6e7"
+steps = 400
+moonpool = "0.9.0"
+commit = "0b554d165"
+issue = "https://github.com/sozu-proxy/sozu/issues/1960"
+note = "the model did not know that a client which reads its 408 slowly may be closed to make room"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x361a"
+steps = 400
+moonpool = "0.9.0"
+commit = "0b554d165"
+issue = "https://github.com/sozu-proxy/sozu/issues/1960"
+note = "the same, for another client"

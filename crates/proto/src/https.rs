@@ -1157,7 +1157,7 @@ impl<N: Network<Stream: HttpsStream> + 'static> ProxySession for HttpsSession<N>
 
     fn yielded(&mut self) -> bool {
         match &mut self.state {
-            HttpsStateMachine::Mux(mux) => mux.take_loop_budget_yield(),
+            HttpsStateMachine::Mux(mux) => mux.yielded(),
             _ => false,
         }
     }

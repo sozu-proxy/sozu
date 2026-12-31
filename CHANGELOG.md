@@ -43,6 +43,12 @@
 
 - The client of a WebSocket over TLS (`wss://`) is always told that the tunnel ends, once it has read what came before. When the last bytes filled its connection, Sōzu dropped the TLS `close_notify` behind them. The client had every byte, but it could not tell this end from a cut, and some libraries report an error (`UnexpectedEof`). The session now waits until the client has room for it, no longer than its timeouts allow. `ws://` and TCP are not concerned.
 
+<!-- changelog-slot:room-for-another-backend -->
+
+### Security
+
+- Connections that never send a byte could still have a request of a client that was already connected answered 503, which the entry "Connections that never send a byte can no longer lock a worker out" ([#1960](https://github.com/sozu-proxy/sozu/issues/1960)) set out to prevent. A request that opens an HTTP/2 connection to a backend takes a buffer of the worker's pool. When silent connections hold the last ones, Sōzu closes some to serve it, but it looked for that need in one case only: a client that is not connected to a backend yet. The client of several clusters was left out, on a connection that it keeps, with requests sent one behind the other, or with the streams of an HTTP/2 connection: the request that goes to a second backend, over HTTP/2, got a 503. It now waits for one turn of the event loop, while the worker makes room for it. That wait takes nothing from `max_connection_attempts`, and the answer is a 503, as before, when no silent connection holds a buffer.
+
 <!-- changelog-slot:core-and-runtime-crates -->
 
 ### Changed
