@@ -664,13 +664,15 @@ fn try_frontend_added_during_an_upgrade() -> State {
             "\r\n\r\npong",
             BUDGET,
         );
+    drop(new_client);
     new_worker.soft_stop();
+    let new_stopped = stops_within(&new_worker, STOP_BUDGET);
     let new_joined = reap(new_worker);
 
     println!(
         "draining: {draining}, old takes it: {old_takes_it}, new takes it: {new_takes_it}, \
          answered: {answered}, old stopped: {old_stopped}, old joined: {old_joined}, \
-         served: {served}, new joined: {new_joined}"
+         served: {served}, new stopped: {new_stopped}, new joined: {new_joined}"
     );
     verdict(
         draining
@@ -680,6 +682,7 @@ fn try_frontend_added_during_an_upgrade() -> State {
             && old_stopped
             && old_joined
             && served
+            && new_stopped
             && new_joined,
     )
 }
