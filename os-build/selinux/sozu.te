@@ -132,8 +132,10 @@ allow init_t sozu_var_lib_t:file setattr;
 #
 
 # Those ran in the domain of systemd, `init_t`. Until `sozu upgrade`, that process goes on
-# saving its state in a directory which has its own type now.
+# saving its state in a directory which has its own type now, and writing its log files,
+# which have theirs.
 manage_files_pattern(init_t, sozu_var_lib_t, sozu_var_lib_t)
+manage_files_pattern(init_t, sozu_log_t, sozu_log_t)
 
 # The policy of those RPMs let `init_t` reach port 9090, that of the backends in the
 # examples. Without it, they would answer 503 from the installation of this package on.

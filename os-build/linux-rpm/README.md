@@ -7,7 +7,7 @@ It writes `sozu` and `sozu-selinux`, the SELinux policy, which `sozu` requires o
 whose policy is `targeted`: install the two together. See
 [Running Sōzu from the RPM with SELinux](../../doc/recipes.md#running-sōzu-from-the-rpm-with-selinux).
 
-On 2026-12-31, for 3.0.0:
+On 2026-12-31, for 2.4.0:
 
 | System | Built | Installed and run, SELinux enforcing |
 |---|---|---|

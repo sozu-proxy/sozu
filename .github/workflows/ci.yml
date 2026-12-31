@@ -1751,8 +1751,9 @@ jobs:
   # script also reads what the result allows. It loads nothing in the kernel, which has no
   # SELinux on these runners: RELEASE.md has the trial of a running Sōzu.
   #
-  # The images follow their tag on purpose: a change of the policy of the distribution is
-  # what this job must see. GitHub-hosted because it needs Docker.
+  # The images follow their tag on purpose: each run uses the policy that the distribution
+  # has that day. Nothing runs it for a change of that policy alone. GitHub-hosted because
+  # it needs Docker.
   #
   # It runs only when `os-build/` changes, on a pull request and in the merge queue alike:
   # it needs the mirrors of the distributions, and no other merge should.

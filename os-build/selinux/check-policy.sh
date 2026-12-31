@@ -87,6 +87,7 @@ only_with sozu_read_user_processes false sozu_t unconfined_t file read
 # Files.
 allows sozu_t sozu_var_lib_t file rename
 allows sozu_t cert_t file read
+allows sozu_t sysfs_t file read
 refuses sozu_t cert_t file write
 refuses sozu_t etc_t file write
 refuses sozu_t shadow_t file read
@@ -107,6 +108,7 @@ allows sozu_t init_t tcp_socket accept
 allows sozu_t init_t udp_socket read
 allows sozu_t init_tmp_t file read
 allows init_t sozu_var_lib_t file rename
+allows init_t sozu_log_t file append
 
 # Labels. The script is that of the RPM macros, where the distribution has /run in place of
 # /var/run.

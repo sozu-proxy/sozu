@@ -78,9 +78,9 @@ explicitly accepted controlled restart procedure for that deployment.
 
 CI compiles the SELinux policy and checks its rules, and runs no Sōzu under it: that takes a
 kernel with SELinux. Do it by hand for each release that changes `os-build/selinux`,
-`os-build/systemd` or what Sōzu opens, on a virtual machine of each system that
-[the README of the RPM](os-build/linux-rpm/README.md) names, SELinux enforcing and
-`semodule -DB` run first, so that no refusal is silent:
+`os-build/systemd` or what Sōzu opens, on a virtual machine of each system on which the
+table of [the README of the RPM](os-build/linux-rpm/README.md) says that Sōzu ran, SELinux
+enforcing and `semodule -DB` run first, so that no refusal is silent:
 
 - install the previous RPM, start it with a listener of each protocol, install the new
   one, then run `sozu upgrade` twice;

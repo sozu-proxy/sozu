@@ -1,7 +1,7 @@
 #!/bin/bash
 # Names each port that a listener of Sōzu uses and that SELinux will not let it open, with
-# the command that allows it. The RPM runs it at the end of an installation; it changes
-# nothing and always succeeds.
+# the command that allows it if no other service has the port. The RPM runs it at the end of
+# an installation; it changes nothing and always succeeds.
 #
 #   check-ports [file...]
 #
@@ -45,28 +45,44 @@ any=$(getsebool sozu_bind_any 2> /dev/null) || exit 0
 wanted=$(for file; do [ -f "$file" ] && listener_ports "$file"; done | sort -u)
 [ -n "$wanted" ] || exit 0
 types=$(semanage port -l -n 2> /dev/null)
-[ -n "$types" ] || exit 0
+if [ -z "$types" ]; then
+  echo "check-ports: cannot read the types of the ports, run it as root" >&2
+  exit 0
+fi
+# SELinux asks nothing for a port of the range from which the kernel takes the port of a
+# connection.
+local_range=$(sysctl -n net.ipv4.ip_local_port_range 2> /dev/null)
 
-# For each port: nothing when it is allowed, its type when it has one of its own, `-` when
-# it has none.
-refused=$(awk '
+# For each port: nothing when it is allowed, the types that cover it when it belongs to
+# another service, `-` when it belongs to none.
+refused=$(awk -v local_range="$local_range" '
+  BEGIN { split(local_range, unchecked, /[ \t]+/) }
   NR == FNR {
     n = split($0, field, /[ \t,]+/)
-    allowed = $1 == "http_port_t" || ($1 == "http_cache_port_t" && $2 == "tcp")
+    # What the policy calls a port without a service.
+    if ($1 ~ /^((hi_)?reserved|unreserved|ephemeral)_port_t$/) next
     for (i = 3; i <= n; i++) {
       if (field[i] == "") continue
-      bounds = split(field[i], bound, "-")
-      if (bounds == 1) { own[$2, field[i]] = $1; bound[2] = bound[1] }
-      if (allowed) { ranges++; proto[ranges] = $2; low[ranges] = bound[1]; high[ranges] = bound[2] }
+      if (split(field[i], bound, "-") == 1) bound[2] = bound[1]
+      ranges++
+      type[ranges] = $1; proto[ranges] = $2; low[ranges] = bound[1] + 0; high[ranges] = bound[2] + 0
     }
     next
   }
   {
-    for (i = 1; i <= ranges; i++)
-      if (proto[i] == $1 && $2 + 0 >= low[i] + 0 && $2 + 0 <= high[i] + 0) next
-    print (($1, $2) in own ? own[$1, $2] : "-"), $1, $2
+    # `022` is 22.
+    port = $2 + 0
+    if (port < 1 || port > 65535) next
+    if (port >= 1024 && unchecked[1] != "" && port >= unchecked[1] + 0 && port <= unchecked[2] + 0) next
+    owners = ""
+    for (i = 1; i <= ranges; i++) {
+      if (proto[i] != $1 || port < low[i] || port > high[i]) continue
+      if (type[i] == "http_port_t" || (type[i] == "http_cache_port_t" && $1 == "tcp")) next
+      owners = owners (owners == "" ? "" : ",") type[i]
+    }
+    print (owners == "" ? "-" : owners), $1, port
   }
-' <(echo "$types") <(echo "$wanted"))
+' <(echo "$types") <(echo "$wanted") | sort -u)
 [ -n "$refused" ] || exit 0
 
 echo "WARNING: SELinux will not let Sōzu open these ports, which its configuration or its"
@@ -77,7 +93,7 @@ while read -r type protocol port; do
   if [ "$type" = - ]; then
     echo "  semanage port -a -t http_port_t -p $protocol $port"
   else
-    # A command to paste would take the port from the service that it was given to.
+    # `semanage port -a` would take the port from this service, and succeed.
     echo "  $protocol port $port has the type $type, which another service can need: see"
     echo "    \"Running Sōzu from the RPM with SELinux\" in doc/recipes.md"
   fi
