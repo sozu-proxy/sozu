@@ -644,9 +644,19 @@ async fn a_certificate_that_sozu_refuses_does_not_cost_the_former_one() {
     bench.sozu.restart();
     let connector = bench.start();
     until("former certificate", || is_held(&bench, &old)).await;
-    a_while().await;
+    until("two checks", || bench.sozu.run().refused.len() >= 3).await;
     let store = bench.store();
     assert!(is_held(&bench, &old), "it is not removed");
+    let [add_new, replace, add_old] = [
+        loader::message(listener(), &new, None),
+        loader::message(listener(), &new, Some(&old.fingerprint)),
+        loader::message(listener(), &old, None),
+    ];
+    {
+        let run = bench.sozu.run();
+        assert_eq!(run.refused[..3], [add_new.to_owned(), replace, add_new]);
+        assert!(run.accepted.iter().all(|order| *order == add_old));
+    }
     assert_eq!(store.accepted("site").expect("to read"), Some(old));
     assert_eq!(
         store.obtained("site").expect("to read").as_ref(),
@@ -658,6 +668,35 @@ async fn a_certificate_that_sozu_refuses_does_not_cost_the_former_one() {
     assert_eq!(accepted(&bench, "site").await, new);
     connector.stop().await;
     assert_eq!(bench.acme.directory().attempts, 1, "one order for all this");
+}
+
+/// Sōzu can refuse the former certificate too, for example when a worker does not answer in
+/// time. It still serves that one, which stays until another one is accepted.
+#[tokio::test]
+async fn a_sozu_that_refuses_every_certificate_keeps_the_former_one() {
+    let mut bench = Bench::new().await;
+    bench.propagation_delay = 1;
+    let old = write_due_certificate(&bench, "site", "www.example.com");
+
+    let connector = bench.start();
+    until("certificate in Sōzu", || {
+        !bench.sozu.run().held().is_empty()
+    })
+    .await;
+    bench.sozu.run().takes_only = Some(vec![]);
+    let add_old = loader::message(listener(), &old, None);
+    until("refusal", || bench.sozu.run().refused.contains(&add_old)).await;
+    a_while().await;
+    assert_eq!(bench.sozu.run().accepted, [add_old], "no removal");
+    assert_eq!(bench.sozu.run().held(), [old.fingerprint]);
+
+    bench.sozu.run().takes_only = None;
+    let new = accepted(&bench, "site").await;
+    until("removal", || {
+        bench.sozu.run().held() == [new.fingerprint.to_owned()]
+    })
+    .await;
+    connector.stop().await;
 }
 
 /// A Sōzu that is not there refuses nothing: the new certificate waits for it on disk, and

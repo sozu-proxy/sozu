@@ -120,7 +120,8 @@ The file of a certificate holds its private key, then its chain.
 The connector creates the directories with the mode 0700 and the files with the mode
 0600. It writes a file whole under another name, then renames it. When the mode of one of
 them gives a right to the group or to the other accounts, the connector does not start,
-and the error says which one to change.
+and the error says which one to change. It looks at those of every ACME server, the ones
+that it does not use any more too.
 
 A certificate that cannot be read, whatever is in its file, is ordered again. The log has
 an error with the path. With an `account.json` that cannot be read, the connector still
@@ -144,10 +145,12 @@ count.
   the same orders as [`sozu-pki-connector`](../pki/). When Sōzu refuses to replace the
   former one, for example because another client removed the last certificate of the
   listener, the connector adds the new one at once, then removes the former one.
-- It keeps the former certificate on disk until Sōzu accepts the new one. If Sōzu refuses
-  the new one, the connector logs an error, offers it again at each check, and gives Sōzu
-  the former one when it does not have it any more. If Sōzu does not answer, the new one
-  waits for it.
+- It keeps the former certificate on disk until Sōzu accepts the new one. While Sōzu
+  refuses the new one, the connector sends three orders at each check: replace the former
+  one, add the new one, add the former one. It logs an error for each of the first two.
+  The third changes nothing when Sōzu still has the former one. The first check after a
+  start, of Sōzu or of the connector, has nothing to replace, and without a former one the
+  only order is to add the new one. If Sōzu does not answer, the new one waits for it.
 - It removes the DNS records of an order when the order ends, whatever its end, and
   before it stops. If a removal fails, it logs an error with the name of the record,
   which you can then remove by hand. A connector that is killed leaves the records of its

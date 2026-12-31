@@ -25,6 +25,8 @@ pub(crate) const GROUP_AND_OTHERS: u32 = 0o077;
 /// The rights of the accounts that are not in the group.
 pub(crate) const OTHERS: u32 = 0o007;
 
+/// Where the key of the account is.
+const ACCOUNT: &str = "account.json";
 /// Where the last certificate that Sōzu accepted is.
 const ACCEPTED: &str = "certificates";
 /// Where a new certificate is until Sōzu accepts it.
@@ -72,8 +74,8 @@ pub struct Store {
 
 impl Store {
     /// Open the directory of the ACME server `url` in `state`, and create both if they
-    /// are not there. Refuse them, and each file that the connector has there, when
-    /// another account has a right on them.
+    /// are not there. Refuse what the connector has in `state`, for this ACME server and
+    /// for the others, when another account has a right on it.
     pub fn open(state: &Path, url: &str) -> Result<Self, Error> {
         let directory = state.join(directory_name(url));
         DirBuilder::new()
@@ -82,17 +84,13 @@ impl Store {
             .create(&directory)
             .map_err(|err| Error::CreateDirectory(directory.to_owned(), err))?;
 
-        let store = Self { directory };
-        let mut paths = vec![
-            state.to_owned(),
-            store.directory.to_owned(),
-            store.account_path(),
-        ];
-        for directory in [ACCEPTED, OBTAINED] {
-            let directory = store.directory.join(directory);
-            let entries = fs::read_dir(&directory).into_iter().flatten().flatten();
-            paths.extend(entries.map(|entry| entry.path()));
-            paths.push(directory);
+        let mut paths = vec![state.to_owned()];
+        for server in entries(state).filter(|path| path.is_dir()) {
+            for certificates in [ACCEPTED, OBTAINED].map(|name| server.join(name)) {
+                paths.extend(entries(&certificates));
+                paths.push(certificates);
+            }
+            paths.extend([server.join(ACCOUNT), server]);
         }
         for path in paths {
             // One that is not there has no rights. What reads one that cannot be read gives
@@ -101,7 +99,7 @@ impl Store {
                 refuse_rights(&path, &metadata, GROUP_AND_OTHERS)?;
             }
         }
-        Ok(store)
+        Ok(Self { directory })
     }
 
     /// The ACME account, if there is one.
@@ -166,7 +164,7 @@ impl Store {
     }
 
     fn account_path(&self) -> PathBuf {
-        self.directory.join("account.json")
+        self.directory.join(ACCOUNT)
     }
 
     /// Put `content` in the file `path`, whole or not at all: it is written beside, then
@@ -203,6 +201,12 @@ fn directory_name(url: &str) -> String {
             _ => '_',
         })
         .collect()
+}
+
+/// What is in `directory`: nothing when it is not there.
+fn entries(directory: &Path) -> impl Iterator<Item = PathBuf> {
+    let entries = fs::read_dir(directory).into_iter().flatten().flatten();
+    entries.map(|entry| entry.path())
 }
 
 fn create_parent(path: &Path) -> io::Result<()> {
@@ -400,7 +404,11 @@ mod tests {
             let closed = mode(&path);
             fs::set_permissions(&path, Permissions::from_mode(open)).expect("to open");
 
-            let mut refusals = vec![Store::open(&state, URL).err()];
+            // The files of a former ACME server hold secrets too.
+            let mut refusals = vec![
+                Store::open(&state, URL).err(),
+                Store::open(&state, "https://other.example/directory").err(),
+            ];
             // They can change while the connector runs.
             if path.is_file() {
                 refusals.push(match path {

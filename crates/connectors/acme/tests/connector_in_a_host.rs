@@ -2,6 +2,7 @@
 //! Sōzu, which follows `log_target` and `log_level`. They hold nothing of the text of a
 //! configuration that cannot be read, which can be a credential.
 
+mod example;
 mod host_logger;
 
 use std::fs;
@@ -21,14 +22,9 @@ fn the_connector_logs_to_the_logger_of_the_process() {
     let directory = tempfile::tempdir().expect("a directory");
     let config = directory.path().join("connector.toml");
     let sozu = directory.path().join("sozu.toml");
+    let state = directory.path().join("state");
     fs::write(&sozu, format!("key = \"{SECRET}\" oops\n")).expect("to write");
-    let example = include_str!("../example.config.toml")
-        .split_once("# Optional. Fill in the `dsn`")
-        .expect("the section of Sentry is the last one")
-        .0
-        .replace("service = false", "service = true")
-        .replace("path/to/sozu/config.toml", &sozu.display().to_string());
-    fs::write(&config, example).expect("to write");
+    fs::write(&config, example::configuration(&state, &sozu)).expect("to write");
 
     let outcome = run(Some(config), Output::Host);
 
@@ -39,6 +35,7 @@ fn the_connector_logs_to_the_logger_of_the_process() {
         ),
         "the configuration of Sōzu cannot be read, got {outcome:?}"
     );
+    assert!(state.is_dir(), "the connector writes there");
     for (text, level, target) in [
         (
             "Load Sōzu configuration",

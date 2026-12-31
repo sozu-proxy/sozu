@@ -1,6 +1,8 @@
 //! The `sozu-acme-connector` program has no logger but its own, and writes to its
 //! standard output, with a `[sentry]` section and without.
 
+mod example;
+
 use std::{fs, process::Command};
 
 #[test]
@@ -8,12 +10,8 @@ fn the_program_logs_to_its_standard_output() {
     let directory = tempfile::tempdir().expect("a directory");
     let config = directory.path().join("connector.toml");
     let no_sozu = directory.path().join("sozu.toml");
-    let (example, _) = include_str!("../example.config.toml")
-        .split_once("# Optional. Fill in the `dsn`")
-        .expect("the section of Sentry is the last one");
-    let example = example
-        .replace("service = false", "service = true")
-        .replace("path/to/sozu/config.toml", &no_sozu.display().to_string());
+    let state = directory.path().join("state");
+    let example = example::configuration(&state, &no_sozu);
 
     for sentry in ["", "[sentry]\ndsn = \"\"\nenvironment = \"test\"\n"] {
         fs::write(&config, format!("{example}\n{sentry}")).expect("to write");
@@ -39,4 +37,5 @@ fn the_program_logs_to_its_standard_output() {
             );
         }
     }
+    assert!(state.is_dir(), "the connector writes there");
 }

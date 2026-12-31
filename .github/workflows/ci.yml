@@ -922,16 +922,17 @@ jobs:
   # │   sozu-client, the four companion connectors, poule and kawa  │
   # └──────────────────────────────────────────────────────────────┘
   # No job named `sozu-client`, `poule` and the connectors for pki,
-  # Prometheus and Pulsar until this one (sozu#2003). `default-members` leaves out `sozu-client` and the
-  # connectors (`Cargo.toml`), so the root `cargo build` and `cargo clippy`
-  # steps of `pipeline` never compiled them; and its test steps name only
-  # `-p sozu-command-lib`, `-p sozu-lib`, `-p sozu` and `-p sozu-e2e`, with
-  # no `cargo test --workspace` anywhere, so `poule`'s own tests
-  # (`crates/poule/test/{test,buffer}.rs`) never ran either. A `sozu-command-lib`
-  # change or a dependency bump could therefore break a connector with every
-  # job green — the same shape of gap that was closed for `sozu-command-lib`
-  # itself (sozu#1539, see `Test sozu-command-lib` above) and, before that,
-  # package by package for whatever crate the fix at hand was about.
+  # Prometheus and Pulsar until this one (sozu#2003). `default-members`
+  # leaves out `sozu-client` and the connectors (`Cargo.toml`), so the root
+  # `cargo build` and `cargo clippy` steps of `pipeline` never compiled them;
+  # and its test steps name only `-p sozu-command-lib`, `-p sozu-lib`,
+  # `-p sozu` and `-p sozu-e2e`, with no `cargo test --workspace` anywhere,
+  # so `poule`'s own tests (`crates/poule/test/{test,buffer}.rs`) never ran
+  # either. A `sozu-command-lib` change or a dependency bump could therefore
+  # break a connector with every job green — the same shape of gap that was
+  # closed for `sozu-command-lib` itself (sozu#1539, see
+  # `Test sozu-command-lib` above) and, before that, package by package for
+  # whatever crate the fix at hand was about.
   #
   # Pointing the gate at them turned up two things, both fixed in the commits
   # that precede this job: six `clippy::result_large_err` errors across three
