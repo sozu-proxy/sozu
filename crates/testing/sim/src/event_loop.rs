@@ -1,6 +1,6 @@
 //! The event loop of a worker, over the network of [`crate::net`].
 //!
-//! `Server::run` (`crates/lib/src/server.rs`) does more: it takes orders, accepts
+//! `Worker::turn` (`crates/lib/src/server.rs`) does more: it takes orders, accepts
 //! connections and probes backends. What decides there whether a session sleeps with
 //! work to do is in [`sozu_lib::turn`], and this loop takes the same steps in the same
 //! order.
@@ -260,7 +260,7 @@ impl EventLoop {
         was_busy || !self.network.is_quiet()
     }
 
-    /// `Server::shut_down_sessions`, which asks a session once for each of its tokens.
+    /// `Worker::shut_down_sessions`, which asks a session once for each of its tokens.
     fn ask_to_end(&self, since: Duration, mut serve: impl FnMut(Cause, &SharedSession)) {
         for token in self.client_sessions() {
             // The answer for another token may have closed it.
@@ -299,7 +299,7 @@ impl EventLoop {
         self.settle(session, after)
     }
 
-    /// `Server::settle`.
+    /// `Worker::settle`.
     fn settle(&self, session: &SharedSession, after: AfterRun) -> bool {
         match after {
             AfterRun::Wait => false,

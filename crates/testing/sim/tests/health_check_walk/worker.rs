@@ -82,7 +82,7 @@ impl Worker {
         }
     }
 
-    /// Apply an order of the main process, as `Server::notify_proxys` does.
+    /// Apply an order of the main process, as `Worker::notify_proxys` does.
     /// `Err` when the worker refuses it.
     pub fn order(&mut self, mut order: RequestType, now: Duration) -> Result<(), String> {
         let backends = &mut *self.backends.borrow_mut();
@@ -247,7 +247,7 @@ pub struct Choice {
     pub address: SocketAddr,
 }
 
-/// `Server::add_cluster`, for what a health check depends on.
+/// `Worker::add_cluster`, for what a health check depends on.
 fn add_cluster(backends: &mut BackendMap, cluster: &Cluster) {
     let id = &cluster.cluster_id;
     backends.set_fail_open_for_cluster(id, cluster.effective_fail_open());
@@ -259,7 +259,7 @@ fn add_cluster(backends: &mut BackendMap, cluster: &Cluster) {
     backends.set_cluster_http2(id, cluster.http2.unwrap_or(false));
 }
 
-/// `Server::remove_backend`.
+/// `Worker::remove_backend`.
 fn remove_backend(backends: &mut BackendMap, cluster: &str, id: &str, address: &SocketAddr) {
     backends.remove_backend(cluster, id, address);
     if !backends.has_backend_id(cluster, id) {

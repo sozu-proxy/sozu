@@ -121,7 +121,7 @@ const AT_LIMIT: &str = "a source reaches its limit on a cluster";
 const PAUSED: &str = "a client connects while the listeners are paused";
 const STOPPED: &str = "a soft stop finds connections in the queue";
 
-/// `Server::poll_timeout`: how long a poll waits when nothing happens.
+/// `Worker::poll_timeout`: how long a poll waits when nothing happens.
 const POLL_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long it waits in a worker that is told to stop.
@@ -532,9 +532,9 @@ struct Worker {
     /// The sessions of the slab.
     entries: BTreeMap<Id, Rc<RefCell<Entry>>>,
     /// Those that wait for buffers until every event of the poll was delivered,
-    /// `Server::starved_sessions`.
+    /// `Worker::starved_sessions`.
     starved: Later,
-    /// Those that had no time for their clients, `Server::yielded_sessions`.
+    /// Those that had no time for their clients, `Worker::yielded_sessions`.
     yielded: Later,
     /// When an accept failed, the first since the worker last tried again.
     accept_failed_at: Option<Duration>,
@@ -728,7 +728,7 @@ impl Worker {
         }
     }
 
-    /// `Server::shut_down_sessions_by_frontend_tokens`, for one session.
+    /// `Worker::shut_down_sessions_by_frontend_tokens`, for one session.
     fn close(&mut self, client: Id, cx: &mut Cx<'_, Self>) {
         let gone = self.clients.remove(&client).expect("a client to close");
         let Place::Served(session) = gone.place else {
@@ -807,7 +807,7 @@ impl Worker {
         self.choose_poll_timeout(deferred);
     }
 
-    /// `Server::reset_loop_time_and_get_timeout`. Whoever the worker owes a
+    /// `Worker::reset_loop_time_and_get_timeout`. Whoever the worker owes a
     /// session behind a closed gate does not wait for long. A connection kept
     /// for the next turn, or a session with work left, does not wait at all.
     fn choose_poll_timeout(&mut self, deferred: bool) {
@@ -878,7 +878,7 @@ impl Worker {
         }
     }
 
-    /// `Server::ready_if_same_socket`, for an event of `fd`, which `client` had
+    /// `Worker::ready_if_same_socket`, for an event of `fd`, which `client` had
     /// under `token` when the poll returned.
     fn dispatch(&mut self, token: Token, fd: Fd, client: Option<Id>, cx: &mut Cx<'_, Self>) {
         let delivered = self.sessions.borrow().slab.was_polled(token);
@@ -933,7 +933,7 @@ impl Worker {
             .expect("a backend connection belongs to a session")
     }
 
-    /// `Server::ready`: the session is told of an event, on the connection of its
+    /// `Worker::ready`: the session is told of an event, on the connection of its
     /// client or on `backend`, and runs now or after the others.
     fn ready(&mut self, client: Id, backend: Option<u64>, cx: &mut Cx<'_, Self>) {
         let now = self.clock();
@@ -972,7 +972,7 @@ impl Worker {
         }
     }
 
-    /// `Server::resume`: each session the worker comes back to is served in this
+    /// `Worker::resume`: each session the worker comes back to is served in this
     /// turn, once, unless it was closed since.
     fn resume(&mut self, later: Later, what: &'static str, cx: &mut Cx<'_, Self>) {
         let Later {
@@ -997,7 +997,7 @@ impl Worker {
         );
     }
 
-    /// `Server::serve`: close the sessions that hold the buffers this one may
+    /// `Worker::serve`: close the sessions that hold the buffers this one may
     /// need, then run it.
     fn serve(&mut self, client: Id, cx: &mut Cx<'_, Self>) {
         let entry = Rc::clone(&self.entries[&client]);
@@ -1333,7 +1333,7 @@ impl Worker {
 
     // ── Accepting ────────────────────────────────────────────────────────
 
-    /// `Server::handle_remaining_readiness`.
+    /// `Worker::handle_remaining_readiness`.
     fn accept_from_parked_listeners(&mut self, cx: &mut Cx<'_, Self>) {
         if self.paused {
             return;
@@ -1416,7 +1416,7 @@ impl Worker {
         }
     }
 
-    /// `Server::accept`.
+    /// `Worker::accept`.
     fn accept(&mut self, number: u64, cx: &mut Cx<'_, Self>) {
         if self.paused {
             sometimes!(!self.listeners[&number].backlog.is_empty(), PAUSED);
@@ -1475,7 +1475,7 @@ impl Worker {
 
     // ── Giving sessions ──────────────────────────────────────────────────
 
-    /// `Server::create_sessions`. Returns whether a connection was kept for the
+    /// `Worker::create_sessions`. Returns whether a connection was kept for the
     /// next turn.
     fn create_sessions(&mut self, cx: &mut Cx<'_, Self>) -> bool {
         let mut deferred = false;
@@ -1854,7 +1854,7 @@ impl Worker {
         );
     }
 
-    /// `Server::shut_down_sessions`: a session that serves nothing is closed.
+    /// `Worker::shut_down_sessions`: a session that serves nothing is closed.
     fn close_idle_sessions(&mut self, cx: &mut Cx<'_, Self>) {
         let idle: Vec<Id> = self
             .served()

@@ -1997,7 +1997,7 @@ mod tests {
                         let applied: sozu_command_lib::proto::command::Request =
                             RequestType::AddCluster(cluster.to_owned()).into();
                         let _ = self.state.dispatch(&applied);
-                        // As the real worker's `Server::add_cluster`: the
+                        // As the real worker's `Worker::add_cluster`: the
                         // values kept survive only for the exact headers.
                         self.backends.set_health_check_config(
                             &cluster.cluster_id,

@@ -28,7 +28,8 @@
 //!
 //! # What is left out
 //!
-//! - **A Unix socket**: `moonpool-core` 0.9 has none. A dial to one is refused.
+//! - **A Unix socket, or a UDP one**: `moonpool-core` 0.9 has none. A dial to the first
+//!   and a bind of the second are refused.
 //! - **A reset by the worker**: a stream of `moonpool-core` can be dropped, not reset, and
 //!   a peer may see an end of stream where Linux gives it a reset. See
 //!   [`MoonpoolNetwork::reset_with`].
@@ -45,6 +46,7 @@ use std::{
     future::Future,
     io::{self, ErrorKind},
     net::SocketAddr,
+    os::fd::RawFd,
     pin::{Pin, pin},
     rc::{Rc, Weak},
     sync::Arc,
@@ -57,13 +59,29 @@ use moonpool_core::{
     LocalNetworkProvider, LocalProviders, LocalTcpListener, LocalTimeProvider, RandomProvider,
 };
 use sozu_command_lib::ready::Ready;
-use sozu_lib::{Interest, Token, socket::ServerBindError, transport::Network};
-use sozu_sim::net::{ConnectionId, Ending, Phase, SimListener, SimNetwork, SimStream};
+use sozu_lib::{
+    Interest, Token,
+    runtime::WorkerNetwork,
+    socket::ServerBindError,
+    transport::Network,
+    udp::{UdpNetwork, UdpProbeNetwork},
+};
+use sozu_sim::{
+    Socket,
+    net::{ConnectionId, Ending, Phase, SimListener, SimNetwork, SimStream},
+};
 
 use crate::alarm::Alarm;
 
 /// How many bytes one poll of a stream carries at most.
 const CHUNK: usize = 16 * 1024;
+
+/// The number of a listening socket: it goes to no other worker (`Nothing`,
+/// `crates/runtime-moonpool/src/worker.rs`).
+const NO_DESCRIPTOR: RawFd = -1;
+
+/// The token of the channel to the main process.
+const CHANNEL: Token = Token(0);
 
 /// The calls that the worker makes on its sockets before the second part of what arrived
 /// shows, at most.
@@ -82,6 +100,8 @@ pub struct MoonpoolNetwork<P: LocalProviders> {
     /// The sockets of the worker, and the epoll that watches them.
     kernel: SimNetwork,
     wire: Rc<Wire<P>>,
+    /// What the worker hears its main process on, under [`CHANNEL`].
+    channel: Rc<RefCell<Option<Socket>>>,
 }
 
 /// What lies between the kernel of the worker and the other machines.
@@ -161,7 +181,11 @@ impl<P: LocalProviders> MoonpoolNetwork<P> {
                 wire.while_the_worker_works(kernel);
             }
         });
-        MoonpoolNetwork { kernel, wire }
+        MoonpoolNetwork {
+            kernel,
+            wire,
+            channel: Rc::default(),
+        }
     }
 
     /// Reset a stream with `reset`, instead of dropping it, when the worker's side resets
@@ -213,12 +237,54 @@ impl<P: LocalProviders> MoonpoolNetwork<P> {
         self.wire.alarm.set_sleeper(cx.waker());
         loop {
             let holds = self.carry();
-            let events = self.kernel.epoll_wait();
+            let channel = self.channel.borrow();
+            let channel = channel.as_ref().map_or(Ready::EMPTY, Socket::poll);
+            let channel = (!channel.is_empty()).then_some((CHANNEL, channel));
+            let mut events = self.kernel.epoll_wait();
+            events.extend(channel);
             // What is held would arrive on its own while the worker sleeps.
             if !(events.is_empty() && holds) {
                 return events;
             }
         }
+    }
+
+    /// Wait until everything that the worker wrote has left, once its sockets are closed.
+    /// A kernel goes on by itself: its sockets outlive the process.
+    pub(crate) async fn drain(&self) {
+        future::poll_fn(|cx| {
+            self.wire.alarm.set_sleeper(cx.waker());
+            self.carry();
+            let links = self.wire.links.borrow();
+            if links.values().all(|link| link.outgoing == Outgoing::Closed) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    /// Have [`Self::epoll_wait`] report the events of `channel`, to the main process. Who
+    /// writes on its other end wakes the [`Self::alarm`].
+    pub(crate) fn watch_channel(&self, channel: Socket) {
+        channel.watch();
+        *self.channel.borrow_mut() = Some(channel);
+    }
+
+    /// Close what [`Self::watch_channel`] was given.
+    pub(crate) fn close_channel(&self) {
+        self.channel.borrow_mut().take();
+    }
+
+    /// What has the network look again at what there is to carry.
+    pub(crate) fn alarm(&self) -> Arc<Alarm> {
+        Arc::clone(&self.wire.alarm)
+    }
+
+    /// The clock of the providers.
+    pub(crate) fn time(&self) -> &P::Time {
+        self.wire.providers.time()
     }
 
     /// Carry what can be carried now, without taking the events, and say whether part of
@@ -234,6 +300,7 @@ impl<P: LocalProviders> Clone for MoonpoolNetwork<P> {
         MoonpoolNetwork {
             kernel: self.kernel.clone(),
             wire: Rc::clone(&self.wire),
+            channel: Rc::clone(&self.channel),
         }
     }
 }
@@ -291,6 +358,88 @@ impl<P: LocalProviders> Network for MoonpoolNetwork<P> {
 
     fn accept(&self, listener: &SimListener) -> io::Result<(SimStream, SocketAddr)> {
         Network::accept(&self.kernel, listener)
+    }
+}
+
+/// A UDP socket. There is none: `moonpool-core` 0.9 has no datagram.
+#[derive(Debug)]
+pub enum NoDatagram {}
+
+impl<P: LocalProviders> UdpProbeNetwork for MoonpoolNetwork<P> {
+    type Datagram = NoDatagram;
+
+    fn connect_datagram(&self, _address: SocketAddr) -> io::Result<NoDatagram> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    fn register_datagram(&self, socket: &mut NoDatagram, _token: Token) -> io::Result<()> {
+        match *socket {}
+    }
+
+    fn deregister_datagram(&self, socket: &mut NoDatagram) -> io::Result<()> {
+        match *socket {}
+    }
+
+    fn send(&self, socket: &NoDatagram, _payload: &[u8]) -> io::Result<usize> {
+        match *socket {}
+    }
+
+    fn recv(&self, socket: &NoDatagram, _buffer: &mut [u8]) -> io::Result<usize> {
+        match *socket {}
+    }
+}
+
+impl<P: LocalProviders> UdpNetwork for MoonpoolNetwork<P> {
+    fn bind_datagram(
+        &self,
+        _address: SocketAddr,
+        _interface: Option<&str>,
+    ) -> Result<NoDatagram, ServerBindError> {
+        let error = ErrorKind::Unsupported.into();
+        Err(ServerBindError::SocketCreationError(error))
+    }
+
+    fn datagram_address(&self, socket: &NoDatagram) -> io::Result<SocketAddr> {
+        match *socket {}
+    }
+
+    fn reregister_datagram(
+        &self,
+        socket: &mut NoDatagram,
+        _token: Token,
+        _interest: Interest,
+    ) -> io::Result<()> {
+        match *socket {}
+    }
+
+    fn send_to(&self, socket: &NoDatagram, _: &[u8], _: SocketAddr) -> io::Result<usize> {
+        match *socket {}
+    }
+
+    fn recv_from(&self, socket: &NoDatagram, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match *socket {}
+    }
+
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(self.clone())
+    }
+}
+
+impl<P: LocalProviders> WorkerNetwork for MoonpoolNetwork<P> {
+    fn listener_fd(&self, _listener: &SimListener) -> RawFd {
+        NO_DESCRIPTOR
+    }
+
+    fn datagram_fd(&self, datagram: &NoDatagram) -> RawFd {
+        match *datagram {}
+    }
+
+    unsafe fn listener_from_fd(&self, _fd: RawFd) -> SimListener {
+        unreachable!("a worker on Moonpool is handed no socket")
+    }
+
+    unsafe fn datagram_from_fd(&self, _fd: RawFd) -> NoDatagram {
+        unreachable!("a worker on Moonpool is handed no socket")
     }
 }
 

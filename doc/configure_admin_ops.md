@@ -387,7 +387,7 @@ the bound down with it. A response whose frame is larger than
 drained: `Channel::write_delimited_message` refuses it with `MessageTooLarge`
 before buffering a byte, and the refusal is final. An unfiltered
 `QueryMetrics` on a worker with many clusters and backends is the realistic
-way to produce one. `Server::send_queue` (`crates/lib/src/server.rs`) logs the
+way to produce one. `Worker::send_queue` (`crates/lib/src/server.rs`) logs the
 refusal and drops that response. If it was a terminal answer (`Ok` or
 `Failure`), the worker answers the same request id with a short `Failure`
 whose message gives the size of the frame and names `max_command_buffer_size`;

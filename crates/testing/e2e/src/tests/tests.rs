@@ -2905,7 +2905,7 @@ fn abandon_worker(mut worker: Worker, reason: String) -> State {
 ///
 /// The production code under test is `Mux::shutting_down`
 /// (`crates/lib/src/protocol/mux/mod.rs`), reached through `HttpSession::shutting_down`
-/// (`crates/lib/src/http.rs`) from `Server::shut_down_sessions` (`crates/lib/src/server.rs`):
+/// (`crates/lib/src/http.rs`) from `Worker::shut_down_sessions` (`crates/lib/src/server.rs`):
 /// a quiesced, unlinked H1 stream must report that it can stop.
 ///
 /// KNOWN LIMITATION: [`confirm_open_and_idle`] proves the session was open at

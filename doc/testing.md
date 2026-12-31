@@ -644,7 +644,7 @@ The world also moves in the middle of a pass: `SimNetwork::meanwhile` runs a ste
 the harness before each call of the proxy.
 
 `tcp_session_walk.rs` is the example. `EventLoop` (`crates/testing/sim/src/event_loop.rs`)
-serves the events as `Server::run` does, with the functions of `sozu_lib::turn`, and
+serves the events as `Worker::turn` does, with the functions of `sozu_lib::turn`, and
 the harness asks two questions that hold for any session. Did each peer get what the
 other one sent? And once no event is left, does every session that stays wait for
 something that only a peer can do?
@@ -685,6 +685,13 @@ Two rules keep it from hiding a bug:
 send a reset, a peer that closed answers nothing to what still comes, and a reset takes
 back bytes that had arrived. These tests fail the day it changes, and then the comparison
 can play less by itself.
+
+`MoonpoolWorker` is a whole worker over that network: `sozu_lib::server::Worker`, the one
+that `Server` runs on mio, with the clock of the providers and a channel held in memory.
+`MainProcess` is the other end of that channel, and gives it orders. Its loop fails when a
+wait ends with neither an event nor its deadline, so the first rule holds in every run.
+A worker leaves its timers and its metrics to its thread: give each one a thread.
+`tests/worker.rs` is the example.
 
 ```bash
 cargo test -p sozu-runtime-moonpool

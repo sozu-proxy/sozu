@@ -1101,7 +1101,7 @@ impl Default for Worker {
 }
 
 impl Worker {
-    /// `Server::notify_proxys` (`crates/lib/src/server.rs`).
+    /// `Worker::notify_proxys` (`crates/lib/src/server.rs`).
     fn apply(&mut self, request: &Request) -> Result<(), RouterError> {
         let order = request.request_type.as_ref().expect("an order");
         let owned = match order {

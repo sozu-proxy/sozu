@@ -6982,7 +6982,7 @@ impl ConfigBuilder {
         }
 
         // A worker accepts a connection while `max_connections` leaves room for
-        // it and the pool for its buffers (`Server::create_sessions`,
+        // it and the pool for its buffers (`Worker::create_sessions`,
         // `crates/lib/src/server.rs`). A limit too low for one session therefore
         // closes every client. UDP flows are bound by neither, so a file that
         // only serves UDP keeps such limits, and so does one without a

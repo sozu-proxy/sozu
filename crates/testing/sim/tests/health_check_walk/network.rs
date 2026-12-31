@@ -6,6 +6,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
+    fmt,
     io::{self, ErrorKind},
     net::SocketAddr,
     rc::Rc,
@@ -603,6 +604,12 @@ pub struct Datagram {
 impl Datagram {
     fn with<R>(&self, call: impl FnOnce(&mut Connection) -> R) -> R {
         call(&mut self.network.0.borrow_mut().connections[self.index])
+    }
+}
+
+impl fmt::Debug for Datagram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Datagram").field(&self.index).finish()
     }
 }
 

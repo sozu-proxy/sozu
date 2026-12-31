@@ -26,7 +26,7 @@
 //! `mio::Registry` of the worker, or those of a runtime that simulates them.
 //!
 //! UDP never goes through `accept()` / `create_session()`: a `Protocol::UDP`
-//! listener readable event falls through `Server::ready`'s generic arm into
+//! listener readable event falls through `Worker::ready`'s generic arm into
 //! `ProxySession::ready`.
 //!
 //! Long-form lifecycle (datapath, NAT return, teardown, control plane,
@@ -37,7 +37,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
     io::{self, ErrorKind},
     net::SocketAddr,
-    os::unix::io::{AsRawFd, RawFd},
+    os::fd::RawFd,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -67,6 +67,7 @@ use crate::{
             Output, UdpManager,
         },
     },
+    runtime::WorkerNetwork,
     server::{SessionManager, TIMER},
     socket::ServerBindError,
     sozu_command::{ready::Ready, state::ClusterId},
@@ -488,7 +489,7 @@ impl<S> UdpListener<S> {
     }
 
     /// Bind (or adopt an SCM-passed) socket and register it `READABLE`. The
-    /// READABLE registration is what drives `Server::ready` for this listener —
+    /// READABLE registration is what drives `Worker::ready` for this listener —
     /// there is no accept path.
     pub fn activate<N: UdpNetwork<Datagram = S>>(
         &mut self,
@@ -919,7 +920,7 @@ impl<N: UdpNetwork> UdpProxy<N> {
     ///
     /// `listener_sessions` is populated by `build_session` alone and emptied by
     /// `give_back_listener` (deactivate), `remove_listener` and soft/hard stop,
-    /// so membership tracks the installed session exactly. `Server` reads it to
+    /// so membership tracks the installed session exactly. `Worker` reads it to
     /// tell a first `ActivateListener` from a repeat: `UdpListener::activate`
     /// answers `Ok(token)` for an already-active listener without doing any
     /// work, and rebuilding on that answer would destroy the live session.
@@ -936,7 +937,7 @@ impl<N: UdpNetwork> UdpProxy<N> {
     ///
     /// A listener owns exactly one slab slot for its whole `AddListener` ->
     /// `RemoveListener` lifetime, and no `remove_listener` implementation
-    /// touches the session slab. `Server` therefore reads the token here
+    /// touches the session slab. `Worker` therefore reads the token here
     /// BEFORE dropping the listener, so that reserved slot is released exactly
     /// once, at the end of the lifetime.
     pub fn listener_token(&self, address: &ListenerKey) -> Option<Token> {
@@ -947,7 +948,7 @@ impl<N: UdpNetwork> UdpProxy<N> {
     }
 
     /// The cluster the listener at `address` routes to, for tests that drive
-    /// the proxy through `Server::notify_proxys` (`crates/lib/src/server.rs`).
+    /// the proxy through `Worker::notify_proxys` (`crates/lib/src/server.rs`).
     #[cfg(test)]
     pub(crate) fn listener_cluster(&self, address: &ListenerKey) -> Option<ClusterId> {
         let token = self.listener_token(address)?;
@@ -990,14 +991,14 @@ impl<N: UdpNetwork> UdpProxy<N> {
 
     pub(crate) fn listener_fds(&self) -> Vec<(ListenerKey, RawFd)>
     where
-        N::Datagram: AsRawFd,
+        N: WorkerNetwork,
     {
         self.listeners
             .values()
             .filter_map(|listener| {
                 let listener = listener.borrow();
                 let socket = listener.socket.as_ref()?;
-                Some((listener.key(), socket.as_raw_fd()))
+                Some((listener.key(), self.network.datagram_fd(socket)))
             })
             .collect()
     }
@@ -1063,7 +1064,7 @@ impl<N: UdpNetwork> UdpProxy<N> {
     /// listener inactive: its socket deregistered, and either closed or kept
     /// parked for the next activation, as follows.
     ///
-    /// `Server::notify_activate_listener` binds and registers the socket first
+    /// `Worker::notify_activate_listener` binds and registers the socket first
     /// and builds the listener's session second. A failure of the second step
     /// (`UdpNetwork::try_clone` answers `EMFILE` once the worker is out of
     /// descriptors) is reported to the control plane as a failed activation, and
@@ -1513,7 +1514,7 @@ fn apply_udp_knobs(cfg: &mut ClusterConfig, udp: &sozu_command::proto::command::
 /// none: no `udp.health` block, or a block whose mode is `HEALTH_OFF`.
 ///
 /// The one definition of "this cluster has an armed UDP prober":
-/// `UdpProxy::apply_cluster` arms the prober from it, and `Server::add_cluster`
+/// `UdpProxy::apply_cluster` arms the prober from it, and `Worker::add_cluster`
 /// (`crates/lib/src/server.rs`) records the same answer in the `BackendMap`
 /// (`BackendMap::set_udp_health_prober`, `crates/lib/src/backends.rs`), so the reset
 /// of a cluster's backends that follows the loss of its HTTP/TCP health check
@@ -1964,7 +1965,7 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
         // Multi-token pattern, templated on the back-token allocation in
         // `TcpSession::connect_to_backend` (`crates/lib/src/tcp.rs`): a fresh slab
         // slot under the SAME listener-session Rc, registered READABLE so its
-        // readiness reaches `Server::ready` → demuxed back to this session by
+        // readiness reaches `Worker::ready` → demuxed back to this session by
         // `update_readiness`. The flow-table cap (`max_flows`) already bounds
         // how many upstream sockets/slots can exist, so the slab cannot grow
         // unbounded here.
@@ -1974,7 +1975,7 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
             // own: `RemoveListener` frees it (`server.rs`'s `slab.try_remove`)
             // without this session ever being told. A deactivate does NOT —
             // it re-arms the slot with the inert `ListenSession` placeholder
-            // (`Server::reserve_listen_token`) — so `RemoveListener` is the
+            // (`Worker::reserve_listen_token`) — so `RemoveListener` is the
             // only path that empties the key under us. Indexing a freed key
             // panics the whole worker, so read it fallibly and shed the flow
             // instead — an upstream socket registered under a slot nothing
@@ -2349,7 +2350,7 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
 
     /// Map the single manager-wide `ArmTimer(deadline)` onto the thread-local
     /// `TIMER`, keyed by the **listener token**: when it fires, the run loop
-    /// calls `Server::timeout(listener_token)` → `session.timeout(token)` →
+    /// calls `Worker::timeout(listener_token)` → `session.timeout(token)` →
     /// `manager.handle_timeout(now)`.
     fn arm_timer(&mut self, deadline: Instant, now: Instant) {
         let delay = deadline.saturating_duration_since(now);
@@ -2629,7 +2630,7 @@ mod tests {
     use super::*;
     use crate::socket::{register, udp_connect};
 
-    use std::cell::Cell;
+    use std::{cell::Cell, os::fd::AsRawFd};
 
     #[test]
     fn effective_max_flows_explicit_value_is_used() {
@@ -2792,11 +2793,11 @@ mod tests {
     /// multi-token pattern). That slot belongs to the SERVER, not to this
     /// session: `RemoveListener` frees it with `slab.try_remove` and tells the
     /// session nothing (a deactivate does not — it re-arms the slot with the
-    /// inert placeholder, see `Server::reserve_listen_token`). Indexing a freed
+    /// inert placeholder, see `Worker::reserve_listen_token`). Indexing a freed
     /// slab key panics, and this one runs on the datagram path of a listener
     /// the operator just touched.
     ///
-    /// No datagram sequence reaches the pairing on its own -- `Server::ready`
+    /// No datagram sequence reaches the pairing on its own -- `Worker::ready`
     /// will not dispatch to a session whose slab entry is gone, so the flow
     /// that would call this never starts -- which is exactly why the slot is
     /// read fallibly rather than trusted: nothing else re-validates
@@ -4625,7 +4626,7 @@ mod tests {
             "precondition: a datagram waits for the listener to become writable"
         );
 
-        // The SCM hand-off: `Server::return_listen_sockets` deregisters the
+        // The SCM hand-off: `Worker::return_listen_sockets` deregisters the
         // sockets and drops them once sent, the session stays installed.
         let handed_over = proxy.give_back_listeners();
         assert_eq!(
@@ -4652,7 +4653,7 @@ mod tests {
         });
 
         // The run loop for this listener: dispatch what the poll reports to the
-        // session, as `Server::ready` does, until the client has the reply.
+        // session, as `Worker::ready` does, until the client has the reply.
         let mut events = mio::Events::with_capacity(16);
         let mut buffer = [0u8; 64];
         let mut received: Vec<Vec<u8>> = Vec::new();
@@ -5038,7 +5039,7 @@ mod activation_abandon_tests {
         (proxy, address, address.into())
     }
 
-    /// `Server::notify_activate_listener` abandons an activation whose session
+    /// `Worker::notify_activate_listener` abandons an activation whose session
     /// it cannot build. The socket the listener bound for that activation is
     /// closed: the address is released, so the worker takes no share of the
     /// datagrams sent to it and a retried activation binds again.
@@ -5140,6 +5141,8 @@ mod activation_abandon_tests {
 /// so. A real socket takes every datagram that these tests could send.
 #[cfg(test)]
 mod network_tests {
+    use std::fmt;
+
     use sozu_command::config::ListenerBuilder;
 
     use super::*;
@@ -5177,6 +5180,12 @@ mod network_tests {
     struct Wires(Rc<RefCell<Vec<Wire>>>);
 
     struct Socket(Wires, usize);
+
+    impl fmt::Debug for Socket {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_tuple("Socket").field(&self.1).finish()
+        }
+    }
 
     impl Drop for Socket {
         fn drop(&mut self) {

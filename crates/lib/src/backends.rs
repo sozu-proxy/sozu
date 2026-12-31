@@ -4,6 +4,7 @@ use std::{
     io,
     net::SocketAddr,
     ops::Deref,
+    os::fd::{AsRawFd, FromRawFd, RawFd},
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
@@ -12,10 +13,7 @@ use mio::{
     Registry,
     net::{TcpListener, TcpStream, UdpSocket},
 };
-use rand::{
-    Rng, SeedableRng,
-    rngs::{StdRng, SysRng},
-};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use sozu_command::{
     proto::command::{
         Event, EventKind, HealthCheckConfig, LoadBalancingAlgorithms, LoadBalancingParams,
@@ -34,6 +32,7 @@ use crate::{
         outranks_at_address,
     },
     retry::{self, RetryPolicy},
+    runtime::WorkerNetwork,
     server::{self, push_event},
     socket::{ServerBindError, register, reregister, server_bind, udp_bind, udp_connect},
     transport::Network,
@@ -632,6 +631,27 @@ impl UdpNetwork for Registry {
 
     fn try_clone(&self) -> io::Result<Registry> {
         Registry::try_clone(self)
+    }
+}
+
+impl WorkerNetwork for Registry {
+    fn listener_fd(&self, listener: &TcpListener) -> RawFd {
+        listener.as_raw_fd()
+    }
+
+    fn datagram_fd(&self, datagram: &UdpSocket) -> RawFd {
+        datagram.as_raw_fd()
+    }
+
+    unsafe fn listener_from_fd(&self, fd: RawFd) -> TcpListener {
+        // SAFETY: the caller vouches that `fd` is a listening socket that nothing else
+        // owns. It is closed when the `TcpListener` is dropped.
+        unsafe { TcpListener::from_raw_fd(fd) }
+    }
+
+    unsafe fn datagram_from_fd(&self, fd: RawFd) -> UdpSocket {
+        // SAFETY: as for `listener_from_fd`, of a UDP socket.
+        unsafe { UdpSocket::from_raw_fd(fd) }
     }
 }
 
@@ -1421,17 +1441,12 @@ pub struct BackendMap {
     /// every cluster's load-balancing policy and supplies the jitter of every
     /// backoff window a failed connection arms.
     ///
-    /// [`Self::new`] seeds it from the OS once, so each worker draws an
-    /// independent keystream, as the thread-local RNG it replaces did;
+    /// [`Self::new`] seeds it once from `clock::entropy`: from the OS, so each
+    /// worker draws an independent keystream, as the thread-local RNG it
+    /// replaces did, or from the order of the draws under a `GivenClock`.
     /// [`Self::with_seed`] makes the whole map reproducible for a simulator
     /// (#1684). Taken at construction, never on the datapath.
     rng: StdRng,
-}
-
-/// A generator seeded from the OS, for the production defaults of
-/// [`BackendMap::new`] and [`BackendList::new`].
-fn os_rng() -> StdRng {
-    StdRng::try_from_rng(&mut SysRng).expect("failed to seed random number generator from system")
 }
 
 impl Default for BackendMap {
@@ -1441,9 +1456,10 @@ impl Default for BackendMap {
 }
 
 impl BackendMap {
-    /// A backend map whose randomness is seeded from the OS.
+    /// A backend map whose randomness is seeded from the OS, or by the clock that a
+    /// simulation gave to this thread.
     pub fn new() -> BackendMap {
-        Self::with_rng(os_rng())
+        Self::with_rng(clock::entropy())
     }
 
     /// A backend map whose every policy seed and backoff jitter derives from
@@ -2406,7 +2422,7 @@ pub struct BackendList {
     /// can take a connection, `true` routes to the `Normal` backends whose
     /// retry policy allows a try, health ignored, and `false` selects
     /// nothing. `true` until [`Self::set_fail_open`] says otherwise, which
-    /// `Server::add_cluster` (`crates/lib/src/server.rs`) does on every `AddCluster`
+    /// `Worker::add_cluster` (`crates/lib/src/server.rs`) does on every `AddCluster`
     /// from `Cluster::effective_fail_open` (`crates/command/src/proto/mod.rs`).
     fail_open: bool,
     /// Latches the fail-closed `warn!` as `fail_open_warned` latches the
@@ -2512,9 +2528,9 @@ impl Default for BackendList {
 }
 
 impl BackendList {
-    /// An empty list whose default `Random` policy is seeded from the OS.
+    /// An empty list whose default `Random` policy is seeded as [`BackendMap::new`].
     pub fn new() -> BackendList {
-        Self::with_seed(os_rng().next_u64())
+        Self::with_seed(clock::entropy().next_u64())
     }
 
     /// An empty list whose default `Random` policy is seeded with `seed`.
@@ -3945,7 +3961,7 @@ mod network_tests {
 #[cfg(test)]
 mod backends_test {
 
-    use std::{net::TcpListener, sync::mpsc::*, thread};
+    use std::{net::TcpListener, sync::mpsc::*, thread, time::SystemTime};
 
     use super::*;
 
@@ -5296,7 +5312,7 @@ mod backends_test {
     /// #1684: a map built from a seed seeds every policy it creates from it,
     /// so one seed yields one sequence of picks.
     ///
-    /// TO SEE THIS RED: build `BackendMap::with_seed` from `os_rng()` and
+    /// TO SEE THIS RED: build `BackendMap::with_seed` from `clock::entropy()` and
     /// ignore the seed; two maps of one seed then disagree.
     #[test]
     fn one_map_seed_yields_one_selection_sequence() {
@@ -5317,6 +5333,24 @@ mod backends_test {
                 "{policy:?}: the picks must come from the map's seed, so another seed differs"
             );
         }
+    }
+
+    /// A worker makes its map itself, so a simulation that gives it the time has no seed
+    /// to give. Two workers of one simulation do not pick alike.
+    ///
+    /// TO SEE THIS RED: answer `StdRng::from_rng(&mut rand::rng())` from
+    /// `clock::entropy`, whatever the clock, or seed `BackendMap::new` from it.
+    #[test]
+    fn a_given_clock_seeds_the_map_the_same_way_again() {
+        let now = Instant::now();
+        let picks = || {
+            let _clock = clock::GivenClock::new(now, SystemTime::UNIX_EPOCH);
+            let policy = LoadBalancingAlgorithms::Random;
+            [(); 2].map(|()| draws(&mut BackendMap::new(), "c", policy, now, 48))
+        };
+        let first = picks();
+        assert_eq!(picks(), first);
+        assert_ne!(first[0], first[1]);
     }
 
     /// The addresses of `draws` selections at `now` from `cluster_id`.

@@ -22,6 +22,8 @@ futures = { workspace = true }
 # The traits that a runtime of Moonpool gives: network, time, tasks, randomness.
 # Without its default features, which bring tokio.
 moonpool-core = { workspace = true }
+# The random source that a pair of sockets of `sozu-sim` asks for.
+moonpool-walk = { workspace = true }
 sozu-command-lib = { workspace = true }
 # The worker. Its TLS provider is the one of the workspace, as in `sozu-sim`.
 sozu-lib = { workspace = true, features = ["crypto-aws-lc-rs"] }

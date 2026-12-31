@@ -6,7 +6,7 @@
 //! Unit tests in `crates/lib/src/metrics/local_drain.rs` and
 //! `network_drain.rs` cover the data-structure methods directly. These
 //! e2e tests exercise the IPC wiring: master scatters `RemoveCluster`,
-//! worker dispatches into `Server::notify_proxys`, the metrics removal
+//! worker dispatches into `Worker::notify_proxys`, the metrics removal
 //! fires from there, and a subsequent `QueryMetrics` returns NoMetrics
 //! for the removed cluster. The integration point that previously
 //! silently regressed (10-min idle GC lingering after a `RemoveCluster`)
@@ -709,7 +709,7 @@ fn try_remove_cluster_drops_metric_row() -> State {
     }
 
     // Send RemoveCluster; the metrics removal happens inside the IPC
-    // dispatch in `Server::notify_proxys`.
+    // dispatch in `Worker::notify_proxys`.
     worker.send_proxy_request_type(RequestType::RemoveCluster(cluster_id.to_owned()));
     worker.read_to_last();
 
@@ -2823,7 +2823,7 @@ fn try_abandoned_lease_expires_without_a_command() -> State {
 
     // Reading the worker channel is passive. From this point until the
     // observation deadline, only HTTP traffic enters the worker; no command can
-    // accidentally invoke `Server::notify` and become the janitor trigger.
+    // accidentally invoke `Worker::notify` and become the janitor trigger.
     let deadline = Instant::now() + ttl + Duration::from_secs(5);
     let observation_started = Instant::now();
     let mut expired = None;

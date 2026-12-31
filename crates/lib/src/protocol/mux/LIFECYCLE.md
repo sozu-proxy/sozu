@@ -1826,7 +1826,7 @@ Two independent per-stream deadlines, both from
   `connect_timeout`: no byte of any request reached the backend. The
   backend-token branch of `Mux::timeout_inner` flags its readiness `ERROR`, as
   the kernel flags a refused dial, and returns; `Mux::needs_ready_pass`
-  makes `Server::timeout` run `ready` (`ProxySession::needs_ready_pass`), whose
+  makes `Worker::timeout` run `ready` (`ProxySession::needs_ready_pass`), whose
   dead-backend branch counts the failure (`failures`, `retry_policy`,
   `backend.down`), records the address in each stream's
   `Stream::tried_backends`, and closes the connection, so its streams are
@@ -1897,8 +1897,8 @@ Two independent per-stream deadlines, both from
    breaks out with every readiness bit left as it is, sets
    `Context::loop_budget_yielded`, counts `http.mux.loop_budget_yield`, and
    returns `Continue`. The session reports the flag through
-   `ProxySession::yielded`; `Server::ready` and `Server::timeout` queue it,
-   the next poll does not block, and `Server::resume_yielded_sessions` runs
+   `ProxySession::yielded`; `Worker::ready` and `Worker::timeout` queue it,
+   the next poll does not block, and `Worker::resume_yielded_sessions` runs
    `ready` again after that poll's events, with no new readiness merged in.
    No epoll edge would come back for work the pass left, and the worker
    serves every other descriptor between two budgets. Closing there instead

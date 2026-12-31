@@ -334,7 +334,7 @@ impl command::Cluster {
     ///
     /// Read this rather than the generated `Cluster::fail_open` getter, which
     /// answers the field's `[default = true]` when it is unset and so ignores
-    /// the UDP fallback. `Server::add_cluster` (`crates/lib/src/server.rs`) hands the
+    /// the UDP fallback. `Worker::add_cluster` (`crates/lib/src/server.rs`) hands the
     /// answer to the worker's backend list, and the cluster table of
     /// `sozu cluster list` prints it.
     pub fn effective_fail_open(&self) -> bool {

@@ -77,8 +77,9 @@ pub fn tls_time() -> Arc<dyn TimeProvider> {
     Arc::new(TlsTime)
 }
 
-/// Where the random bits of the identifiers of one session come from: the system, or
-/// how many sessions came before it under a [`GivenClock`]. No two are the same.
+/// Where the random bits of a worker come from, those of the identifiers of a session
+/// and those that choose a backend: the system, or how many times this was called before
+/// under a [`GivenClock`]. No two calls answer the same bits.
 pub(crate) fn entropy() -> StdRng {
     let Some(time) = GIVEN.get() else {
         return StdRng::from_rng(&mut rand::rng());

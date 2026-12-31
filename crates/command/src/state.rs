@@ -3946,7 +3946,7 @@ impl ConfigState {
     /// Whether `request` adds a frontend or a certificate to an address where this state
     /// holds no listener that takes it. The state keeps both when their listener is
     /// removed, and a worker gives them to the listener that comes back
-    /// (`Server::notify_add_https_listener`, `crates/lib/src/server.rs`).
+    /// (`Worker::notify_add_https_listener`, `crates/lib/src/server.rs`).
     pub fn waits_for_its_listener(&self, request: &RequestType) -> bool {
         fn is_absent<T>(listeners: &BTreeMap<ListenerKey, T>, address: SocketAddress) -> bool {
             let address = SocketAddr::from(address);
@@ -11178,7 +11178,7 @@ pub(crate) mod tests {
         );
 
         // A listener added back is replayed from the worker's own state, for
-        // its address alone (`Server::notify_add_http_listener`,
+        // its address alone (`Worker::notify_add_http_listener`,
         // `crates/lib/src/server.rs`).
         let hostnames = |fronts: Vec<&HttpFrontend>| -> Vec<String> {
             fronts

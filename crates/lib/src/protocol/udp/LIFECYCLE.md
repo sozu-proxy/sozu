@@ -26,9 +26,9 @@ UDP is **connectionless** and therefore **one-listener-many-flows**. A single
 bound socket (`UdpListener`, `udp.rs`) serves every client.
 A readable event means "datagrams are waiting", **not** "a new connection"
 (the module doc of `udp.rs`). There is no accept loop and no `create_session()`
-call: a `Protocol::UDP` listener falls through `Server::ready`'s generic arm
+call: a `Protocol::UDP` listener falls through `Worker::ready`'s generic arm
 into `ProxySession::ready` (`UdpListenerSession`'s impl, `udp.rs`;
-`Server::ready`'s generic session arm, `crates/lib/src/server.rs`). Because there is no
+`Worker::ready`'s generic session arm, `crates/lib/src/server.rs`). Because there is no
 kernel-level connection, Sōzu reconstructs the notion of a "connection" itself —
 a **virtual flow** keyed on the client source address. That flow table is, in
 effect, a **userland UDP conntrack** living inside the single-threaded worker
@@ -36,7 +36,7 @@ effect, a **userland UDP conntrack** living inside the single-threaded worker
 
 `UdpProxy` (`udp.rs`) does **not** implement `ProxyConfiguration` / `L7Proxy`
 — those signatures are `TcpStream`-bound. The server calls its inherent `notify`
-(`udp.rs`) directly (`Server::notify_proxys`, `crates/lib/src/server.rs`).
+(`udp.rs`) directly (`Worker::notify_proxys`, `crates/lib/src/server.rs`).
 
 ---
 
@@ -612,8 +612,8 @@ Results feed `Backend::health` through rise/fall hysteresis
 (`HealthState`), steering only **new** selections — a flow already pinned to a
 now-unhealthy backend stays until idle-timeout (the flow table pins it). Probes
 run **non-blocking in the event loop** (`UdpProxy::health_poll` `udp.rs`,
-called once per event-loop turn by `Server::run`, `crates/lib/src/server.rs`; `health_owns_token`/`health_ready` route readiness,
-`udp.rs`, `Server::ready`'s UDP health arm, `crates/lib/src/server.rs`). No background threads — consistent with the
+called once per event-loop turn by `Worker::turn`, `crates/lib/src/server.rs`; `health_owns_token`/`health_ready` route readiness,
+`udp.rs`, `Worker::ready`'s UDP health arm, `crates/lib/src/server.rs`). No background threads — consistent with the
 single-threaded worker model. The per-turn call borrows the proxy's `Registry`
 and allocates no descriptor: cloning it there cost an `fcntl(F_DUPFD_CLOEXEC)`
 and a `close` on every event-loop turn, and skipped probing outright when the
@@ -623,11 +623,11 @@ The prober outlives an `AddCluster`. `UdpProxy::apply_cluster` (`crates/lib/src/
 re-arms it from `udp_health_settings` (`crates/lib/src/udp.rs`) and only replaces its
 settings, and the verdict it wrote into the shared `Backend::health` stays. The
 health of a UDP cluster usually comes from its `udp.health` block alone. It may
-carry a `health_check` too; without one, `Server::add_cluster`
+carry a `health_check` too; without one, `Worker::add_cluster`
 (`crates/lib/src/server.rs`) clears the cluster's HTTP/TCP health check on every
 `AddCluster`, and clearing it resets the backends' health, since no probe would
 mark a backend UP again. That premise is false while a prober is armed:
-`Server::add_cluster` records the answer of `udp_health_settings` with
+`Worker::add_cluster` records the answer of `udp_health_settings` with
 `BackendMap::set_udp_health_prober` (`crates/lib/src/backends.rs`) first, and
 `BackendMap::reset_cluster_health` leaves the state of such a cluster alone. A
 backend the prober marked DOWN, such as by a reload that re-sends the cluster,
@@ -642,7 +642,7 @@ before.
 ## 11. Control Plane: Config, Hot-Reconfig, SCM, Upgrade
 
 Worker requests reach UDP via `UdpProxy::notify` (`udp.rs`), routed from
-`Server::notify_proxys` (`crates/lib/src/server.rs`). The relevant edges:
+`Worker::notify_proxys` (`crates/lib/src/server.rs`). The relevant edges:
 
 - **Add / activate listener**: `UdpProxy::add_listener` (`udp.rs`) →
   `notify_add_udp_listener` (`crates/lib/src/server.rs`); `UdpProxy::activate_listener` (`udp.rs`)
@@ -703,7 +703,7 @@ Worker requests reach UDP via `UdpProxy::notify` (`udp.rs`), routed from
   `ActivateListener` per active listener, and until 2026-09-20 it ran first, so
   `UdpListener::activate` took the `udp_bind` branch — succeeding only because of
   `SO_REUSEPORT` — and the inherited descriptor, with everything already queued in
-  its receive buffer, was dropped unused (sozu#1342). `Server::notify_activate_listener`
+  its receive buffer, was dropped unused (sozu#1342). `Worker::notify_activate_listener`
   additionally asks `UdpProxy::inherited_socket_fate` (`udp.rs`) before
   `Listeners::get_udp` (`crates/command/src/scm_socket.rs`), so a descriptor leaves the SCM
   table only when a listener will actually take it. With no listener yet at the

@@ -36,23 +36,30 @@ backend sockets, the metrics socket, the command channel — with that one
 poller, then loops in `Server::run`:
 
 1. one `epoll_wait(2)`, whose timeout is the next timer date capped by
-   `poll_timeout` (1 s), or zero when work is left from the last turn;
+   `poll_timeout` (1 s), or zero when work is left from the last turn
+   (`Worker::before_wait`);
 2. the command channel (token 0), the timer wheel (token 1), the metrics socket
    (token 2), the TCP and UDP health checkers, then every other token through
-   `Server::ready` to the session that owns it, unless the token was given since
-   `epoll_wait` returned: `Server::ready_if_same_socket` drops the event of a
+   `Worker::ready` to the session that owns it, unless the token was given since
+   `epoll_wait` returned: `Worker::ready_if_same_socket` drops the event of a
    socket that closed earlier in the same result (§11);
 3. `handle_remaining_readiness`, `create_sessions` (the accept queue, §3.2),
    `zombie_check`, the health checkers' `poll` and `UdpProxy::health_poll`;
 4. the gauges, the metrics flush, and — during a soft stop — one
    `shut_down_sessions` pass (§10).
 
+`Server` only waits. Steps 2 to 4 are `Worker::turn`, which gets the events and does
+not know what waited for them: `Worker<R>` is generic over a `Runtime`
+(`crates/lib/src/runtime.rs`), which gives it its network, the channel to the main
+process and the hand-off of the listening sockets. `Mio` is the runtime of
+production, on the sockets of the kernel.
+
 What a turn does with a session is in `crates/lib/src/turn.rs`, apart from the
 sockets, so that a simulated worker does the same: how long to wait, what a run
 or a deadline leaves to do, which sessions to come back to, how to close one.
 
 Nothing in steps 2 to 4 issues a system call per turn unless a socket has work:
-`UdpProxy::health_poll` borrows the worker's `Registry` instead of cloning it,
+`UdpProxy::health_poll` borrows the network of the proxy instead of cloning it,
 which used to cost an `fcntl(F_DUPFD_CLOEXEC)` and a `close(2)` on every turn
 whether or not a UDP cluster existed
 ([#1553](https://github.com/sozu-proxy/sozu/pull/1553)). The checkers keep the
@@ -173,7 +180,7 @@ the registration. This slab is also the unit of bookkeeping that enforces
 `client.connections_max`, `client.connections_percent`,
 `slab.{entries,listener_entries,capacity,usage_percent,accept_threshold_percent}` and
 `buffer.{in_use,capacity,usage_percent}`, all sampled once per loop turn in
-`Server::run`.
+`Worker::turn`.
 
 Listeners live in the same slab, on a different clock. A listener is given
 one slab slot by `add-listener` and keeps that exact slot — and therefore that
@@ -189,13 +196,13 @@ slot back: it puts the inert `ListenSession` placeholder back in it, because
 the proxies keep the token inside the listener and hand the very same one back
 out of a later `activate-listener`. A slot released on deactivation would leave
 the reactivated socket registered under a token the slab no longer knows, and
-`Server::ready` silently drops an event whose token has no slab entry.
-`Server::reserve_listen_token` (`crates/lib/src/server.rs`) holds this invariant.
+`Worker::ready` silently drops an event whose token has no slab entry.
+`Worker::reserve_listen_token` (`crates/lib/src/server.rs`) holds this invariant.
 
-In `Server::notify_activate_listener` (`crates/lib/src/server.rs`), a repeated activation
+In `Worker::notify_activate_listener` (`crates/lib/src/server.rs`), a repeated activation
 of a live HTTP, HTTPS, or TCP listener acknowledges the request and leaves the
 socket's backlog to normal readiness handling. A newly activated stream
-listener runs through `Server::ready` (`crates/lib/src/server.rs`) immediately to drain
+listener runs through `Worker::ready` (`crates/lib/src/server.rs`) immediately to drain
 any backlog when capacity is available. While accepts are paused, that path
 parks the listener token so the event loop can drain the backlog when accepts
 resume.
@@ -233,7 +240,7 @@ not yet become sessions. `Admission::accept_queue` (§3.2) identifies the listen
 of each parked socket by its token alone, and the slab hands the token just
 freed to the next `add-listener`, so a socket left in the queue would be
 resolved against that new listener and served with its configuration and
-routes. `Server::notify_proxys` drops those entries in the same step that
+routes. `Worker::notify_proxys` drops those entries in the same step that
 releases the slot and purges `Admission::accept_ready`
 (`Admission::listener_removed`); their clients see the connection close.
 
@@ -267,7 +274,7 @@ promote a session from one protocol layer to the next.
 Listen sockets are created with `SO_REUSEPORT` (`server_bind`,
 `crates/lib/src/socket.rs`); several workers share each listener address and the
 kernel spreads accepts across them. Hot reconfiguration adds and removes
-listeners at runtime through the command channel (`Server::notify_proxys`).
+listeners at runtime through the command channel (`Worker::notify_proxys`).
 
 `TCP_NODELAY` is set once per listener, when it is activated
 (`ListenSockets::open`, `crates/lib/src/listen_socket.rs`), on whichever socket it activates: freshly bound, inherited over SCM_RIGHTS at
@@ -298,7 +305,7 @@ its own `accept` (`ProxySourceGate::refuse`,
 next one, so such a connection never reaches the queue. For an admitted
 connection the check reads no socket and makes no system call.
 
-Sessions are *not* created inside the accept loop. `Server::create_sessions`
+Sessions are *not* created inside the accept loop. `Worker::create_sessions`
 drains the queue later in the same turn, newest first, and drops connections
 that waited longer than `accept_queue_timeout`. An entry names the listener
 that accepted it by its token only, so `remove-listener` drops the entries of
@@ -317,13 +324,13 @@ kernel completed but the batch did not reach raises no further event. An
 descriptors run out, `ECONNABORTED`) ends the batch the same way, so
 `Admission::accept_failed` (`crates/lib/src/admission/mod.rs`) leaves the listener in
 `Admission::accept_ready` instead of dropping it.
-`Server::handle_remaining_readiness` visits each token of
+`Worker::handle_remaining_readiness` visits each token of
 `accept_ready` once per turn and tries it again, no sooner than
 `ACCEPT_RETRY_DELAY` (250 ms) after the failure, so a failure that lasts costs
 a few `accept4(2)` calls and error lines per second and does not spin the loop.
 The pause is shared by the whole deferred pass and a failure during it does not
 extend it, so a healthy listener parked behind the gate waits out the rest of
-that pause too; a readiness event reaching `Server::ready` is never delayed by
+that pause too; a readiness event reaching `Worker::ready` is never delayed by
 it. The pause arms no timer: the retry runs on the first turn after it has
 elapsed, and the loop wakes at least once per `poll_timeout` (1 s), so a worker
 with no traffic retries, and drives that parked listener, within about 1.25 s
@@ -334,9 +341,9 @@ handed back for an upgrade) is not retried: its token leaves `accept_ready`.
 ### 3.3 Backpressure and `max_connections`
 
 Before it creates a session for a queued connection,
-`Server::create_sessions` asks `Admission::next_step`
+`Worker::create_sessions` asks `Admission::next_step`
 (`crates/lib/src/admission/mod.rs`) whether the worker can take one more. The decision
-is made there, from the time, the sessions and the buffers left, and `Server` applies
+is made there, from the time, the sessions and the buffers left, and `Worker` applies
 it: it owns the sockets, the module owns none. Three caps answer
 (`SessionManager::has_room_for_a_session`, a probe that neither logs nor touches the
 accept gate): `max_connections` and the slab (`SessionManager::check_limits`),
@@ -357,11 +364,11 @@ the next request of its client, sent and not read yet, may take more buffers tha
 the pool has left (`ProxySession::buffers_to_serve`, compared in
 `Admission::may_lack_buffers`) and silent sessions hold some. It waits until every
 event of the poll has been delivered, so that a client whose first bytes came
-with that poll is not taken for a silent one; `Server::run_starved_sessions` then
+with that poll is not taken for a silent one; `Worker::run_starved_sessions` then
 closes silent sessions as below, and runs it before any new connection is
 accepted. The event need not be one of its client: a session that stopped reading
 an upload for want of room reads on when its backend takes some of it, and finds
-the client's next stream behind. `Server::serve` makes room the same way for a
+the client's next stream behind. `Worker::serve` makes room the same way for a
 session that runs after a yield or a timeout. A session that needs no more
 buffers, such as an HTTP/1.1 one whose backends speak HTTP/1.1, is never held
 back. Room is made for one request at a time: of the streams that an HTTP/2
@@ -380,7 +387,7 @@ queue, dropping one queued connection per pass with nothing logged, counted
 or evicted. The `accept_queue.backpressure` gauge flips to 1 in that state; a
 1 Hz ticker also bumps
 `accept_queue.saturated_seconds` so dashboards can plot how long the worker
-spent backpressured (the `ACCEPT_SATURATION_TICK` block of `Server::run`). The
+spent backpressured (the `ACCEPT_SATURATION_TICK` block of `Worker::turn`). The
 gate reopens only below 90 % of `max_connections`, to avoid flapping, when a
 counted session closes (the `can_accept` branch of `SessionManager::decr`). The
 threshold is never less than one session, so a worker with `max_connections = 1`
@@ -393,7 +400,7 @@ test of `check_limits` (`10 + 2 * max_connections` entries) counts every slab
 entry but the listener slots, UDP flows included, which take a slot without
 consulting it, and the buffer pool can run dry with no counted session left
 to hand buffers back. Every turn,
-`Server::handle_remaining_readiness` therefore calls
+`Worker::handle_remaining_readiness` therefore calls
 `SessionManager::reopen_accept_gate`, whose first half
 (`SessionManager::reopen_stranded_accept_gate`) reopens a closed gate when no
 session is counted and `check_limits` would admit a connection (room under
@@ -451,7 +458,7 @@ since its backend may be the one that speaks first; a TCP session waiting for
 a PROXY header or for a ClientHello to preread does.
 
 A silent session accepted during the current turn, after its `epoll_wait`
-returned (`Server::loop_start`), is never evicted: it has not had a poll to
+returned (`Worker::loop_start`), is never evicted: it has not had a poll to
 show its first bytes, and a burst of legitimate connections accepted in one
 pass would otherwise evict one another. When such sessions are left and no
 older silent one is, the connection goes back to the head of the queue
@@ -459,7 +466,7 @@ older silent one is, the connection goes back to the head of the queue
 `accept_queue_timeout`; an active session is not evicted in their stead, unless
 `evict_on_queue_full` is on and they are few enough to be spared, as below. The
 worker does not wait for that turn: after a deferral its next `epoll_wait` does
-not block (`Server::reset_loop_time_and_get_timeout`), since nothing else may
+not block (`Worker::reset_loop_time_and_get_timeout`), since nothing else may
 wake it with its listeners parked behind the closed gate.
 
 With `evict_on_queue_full`, a client also has a moment to speak once its turn is
@@ -484,7 +491,7 @@ sessions to close on their own. `sessions.evicted` counts every eviction,
 
 ### 3.4 Zombie detection
 
-A periodic "zombie checker" pass (`Server::zombie_check`) walks the slab and
+A periodic "zombie checker" pass (`Worker::zombie_check`) walks the slab and
 closes sessions that look stuck — typically because of a logic bug elsewhere.
 It is a safety net, not a lifecycle mechanism.
 
@@ -737,7 +744,7 @@ already failed for that request (`Stream::tried_backends`), and the cluster's
 the first attempt: a retry reuses its decisions and does not edit the request a
 second time, so an operator request header reaches the backend that finally
 serves it once. A connect timeout
-reaches the session through the timer alone, so `Server::timeout` runs the
+reaches the session through the timer alone, so `Worker::timeout` runs the
 `ready` pass that does this (`ProxySession::needs_ready_pass`).
 
 ### 6.4 Forward the request, read the response
@@ -1068,7 +1075,7 @@ and an ERROR still closes at once.
    to a connecting socket, since that write could take the refusal and close the
    session without a retry. A connect still unanswered when `connect_timeout`
    expires reaches the session through the backend timer alone, and
-   `Server::timeout` runs no `ready` pass for TCP: `TcpSession::timeout`
+   `Worker::timeout` runs no `ready` pass for TCP: `TcpSession::timeout`
    charges the backend itself with the same `TcpSession::fail_backend_connection`
    and closes the session, without a retry. A connect that completes
    resets the retry policy (`TcpSession::set_back_connected`). The gate and
@@ -1268,8 +1275,8 @@ can the session that closed the socket: an HTTP/2 client resets a request and
 sends another in one segment. Read as an event of the new socket, a HUP is a
 failed dial, and the backend is put aside for its back-off. So `SessionSlab`
 (`crates/lib/src/session_slab.rs`) notes the turn in which it gives each key,
-`Server::run` begins a turn each time `epoll_wait` returns, and
-`Server::ready_if_same_socket` drops an event whose token was given in the
+`Worker::turn` begins one each time `epoll_wait` returns, and
+`Worker::ready_if_same_socket` drops an event whose token was given in the
 current turn: the socket behind it was not in the epoll set when the result
 was made. Nothing duplicates a session socket: there is no `dup` or `try_clone`
 of one, a worker never forks, and SCM_RIGHTS (`crates/command/src/scm_socket.rs`)
@@ -1300,7 +1307,7 @@ A soft stop (`sozu shutdown`, a worker upgrade, or `SIGTERM` to the main
 process, [#1555](https://github.com/sozu-proxy/sozu/issues/1555)) stops the
 listeners from accepting — each proxy's `soft_stop` (`HttpProxy::soft_stop`
 and its siblings) deregisters and drops its listener sockets — then calls
-`Server::shut_down_sessions` once per event-loop turn: each session's
+`Worker::shut_down_sessions` once per event-loop turn: each session's
 `ProxySession::soft_stop_drain` says whether it may close now. For every session
 but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
 
@@ -1351,9 +1358,9 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   of them: what arrives in between can still reset the connection.
 - **Targeted close.** A `CloseSessions` request applies
   `ProxySession::shutting_down` to the sessions holding a backend connection to
-  one cluster or backend (`Server::close_sessions`), and
-  `Server::drive_closing_sessions` asks those still draining again on every
-  100 ms tick, as `Server::shut_down_sessions` does for a soft stop. The worker
+  one cluster or backend (`Worker::close_sessions`), and
+  `Worker::drive_closing_sessions` asks those still draining again on every
+  100 ms tick, as `Worker::shut_down_sessions` does for a soft stop. The worker
   keeps serving everything else. It never asks `soft_stop_drain`, so it closes a
   TCP or WebSocket session at once whatever its listener's
   `drain_timeout_seconds`.
@@ -1369,7 +1376,7 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   `HttpsSession::soft_stop_drain` for a WebSocket, answer through
   `SoftStopDrain::for_pipe` (`crates/lib/src/lib.rs`): `Draining` until
   `drain_timeout_seconds` after the `SoftStop` reached the worker
-  (`Server::soft_stop_at`), then `Expired`, which closes the session. Until
+  (`Worker::soft_stop_at`), then `Expired`, which closes the session. Until
   then the pipe forwards both ways as usual and ends when a peer closes it
   (`Pipe::check_connections`). The timeout is read from the listener on every
   pass (`TcpListener::drain_timeout`, `HttpListener::drain_timeout`,
@@ -1389,15 +1396,15 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
 When the last session is gone the worker answers the main process and leaves
 its event loop, flushing the log backends first so a `file://` access log keeps
 its buffered records ([#1554](https://github.com/sozu-proxy/sozu/pull/1554)).
-"The last session" is a slab length test: `Server::shut_down_sessions` finishes
-once the slab holds no more entries than `Server::base_sessions_count`, the
+"The last session" is a slab length test: `Worker::shut_down_sessions` finishes
+once the slab holds no more entries than `Worker::base_sessions_count`, the
 slots that are not client sessions: the channel, timer and metrics slots
 reserved when the worker is built, and one slot per added listener, which the
 drain never closes (`ListenSession` and `UdpListenerSession` both answer `false`
 to `shutting_down`).
 A soft stop empties each proxy's listener map but leaves those slots in the
 slab, so they stay counted until the worker exits. `RemoveListener`
-(`Server::notify_proxys`) releases a listener's slot and lowers the count in the
+(`Worker::notify_proxys`) releases a listener's slot and lowers the count in the
 same step, and only when the proxy still holds the listener at that address. A
 `RemoveListener` for an address the proxy does not hold, such as a listener this
 worker refused to add or one a soft stop already dropped from the map, releases
@@ -1407,11 +1414,11 @@ the slots still in the slab, and the worker would never answer the `SoftStop`.
 A soft stop is terminal, so a draining worker takes no listener back. The main
 process scatters listener orders to a `Stopping` worker as it does to the others,
 and the emptied listener maps accept an `AddListener` for a new address. Its
-`ActivateListener` is refused (`Server::notify_activate_listener`, whatever the
+`ActivateListener` is refused (`Worker::notify_activate_listener`, whatever the
 protocol, before any socket is bound or taken from the SCM table) with a failure
 naming the address: activating it would bind a fresh `SO_REUSEPORT` socket, the
 kernel would hand the worker a share of the address's new connections, and the
-same turn's `Server::shut_down_sessions` would close each one before a byte is
+same turn's `Worker::shut_down_sessions` would close each one before a byte is
 read. The refusal rolls the worker's own `ConfigState` back, so the listener stays
 inactive there, and the listener the worker added holds the slab slot
 `base_sessions_count` already counts, so the drain still ends. The main process
@@ -1437,14 +1444,14 @@ through this channel without touching live sessions. The hot
 across `execve` (`crates/bin/src/upgrade.rs`), so a new binary takes over the same
 listening sockets without dropping accepted connections. The master/worker
 lifecycle, the `HardStop` / `SoftStop` arms of
-`Server::read_channel_messages_and_notify` and the audit log are in
+`Worker::read_channel_messages_and_notify` and the audit log are in
 [`crates/bin/src/command/LIFECYCLE.md`](../crates/bin/src/command/LIFECYCLE.md). Data-plane
 sessions never emit audit-log lines; to answer "where did this 502 come from",
 read the per-cluster metrics and the protocol logs.
 
 A reversible batched worker upgrade keeps the same listening sockets open
-in the old worker after commit. `Server::accept` parks TCP accepts and
-`Server::ready` suppresses UDP listener reads while the transfer is paused.
+in the old worker after commit. `Worker::accept` parks TCP accepts and
+`Worker::ready` suppresses UDP listener reads while the transfer is paused.
 The UDP session can still handle upstream replies and writable events.
 The replacement uses the same pause during configuration replay. The main
 authorizes replacement ingress after readiness. If the acknowledgement is
@@ -1495,7 +1502,7 @@ minimum set to read a session's life from a dashboard:
   the run loop for `_max` and `_percent`).
 - `accept_queue.backpressure`, `accept_queue.saturated_seconds` — binary
   backpressure and time-integrated saturation (`SessionManager::check_limits`,
-  `SessionManager::decr`, the `ACCEPT_SATURATION_TICK` block of `Server::run`).
+  `SessionManager::decr`, the `ACCEPT_SATURATION_TICK` block of `Worker::turn`).
 - `backend.pool.size` — open backend connections (`+1` in
   `Mux::attach_dialed`; `-1` in `Mux::close` for the backends still open at
   session teardown, in `Connection::pre_close_client_bookkeeping` for a backend

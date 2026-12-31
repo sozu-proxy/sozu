@@ -511,7 +511,7 @@ fn query_worker_metrics(worker: &mut Worker) -> WorkerMetricSnapshot {
 ///
 /// Returning `None` rather than asserting on `response.id` is deliberate. The
 /// worker answers `SoftStop` only once the last session is gone
-/// (`Server::shut_down_sessions`), so no interleaved response is expected
+/// (`Worker::shut_down_sessions`), so no interleaved response is expected
 /// while a drain is still in flight — but a poll loop must not be the thing
 /// that discovers otherwise by panicking. A skipped sample just costs one
 /// more iteration.

@@ -891,7 +891,7 @@ impl<S> FrontRustls<S> {
     /// `recv` proved before, bytes may have arrived since. The HTTPS session
     /// calls it for every event on its frontend token, whatever its state
     /// (`HttpsSession::update_readiness`, `crates/lib/src/https.rs`), which is the
-    /// only way events reach a session (`Server::ready`, `crates/lib/src/server.rs`).
+    /// only way events reach a session (`Worker::ready`, `crates/lib/src/server.rs`).
     pub fn readiness_delivered(&mut self, events: Ready) {
         self.recv_memory.event_delivered(events);
     }

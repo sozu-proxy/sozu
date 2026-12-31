@@ -26,6 +26,12 @@
 
 - A panic that comes from the metrics says what went wrong. Its message was lost, because counting the panic was a second panic.
 
+<!-- changelog-slot:worker-on-any-runtime -->
+
+### Added
+
+- Library API: `sozu_lib::server::Worker<R>` is what a worker does between two waits, over a network, a channel and a hand-off of listening sockets that a `sozu_lib::runtime::Runtime` gives it. `Server` is the one that runs on mio, with the constructors and the `run` it had. What else it did is on `Worker`, which it dereferences to. A worker of Sōzu holds one more file descriptor, its own copy of the one of `epoll`.
+
 <!-- changelog-slot:serve-without-the-statsd-collector -->
 
 ### Fixed

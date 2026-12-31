@@ -27,7 +27,7 @@
 //! `Worker::upgrade` builds the next worker from
 //! `ConfigState::produce_initial_state`, the replay every one of the main
 //! process paths uses. A listener added back is replayed by
-//! `Server::notify_add_http_listener` and `Server::notify_add_https_listener`
+//! `Worker::notify_add_http_listener` and `Worker::notify_add_https_listener`
 //! (`crates/lib/src/server.rs`) from the worker's own state.
 //!
 //! A worker refuses to remove a frontend while no listener is on its address, and puts it
@@ -414,7 +414,7 @@ fn test_a_worker_built_from_the_state_keeps_protecting_admin() {
     );
 }
 
-/// To SEE THIS RED: in `Server::notify_add_http_listener`
+/// To SEE THIS RED: in `Worker::notify_add_http_listener`
 /// (`crates/lib/src/server.rs`), collect `retained_frontends` from
 /// `self.config_state.http_fronts.values()`, filtered by address, again. The
 /// worker protects `/admin` on every hostname until its listener is removed,
@@ -660,7 +660,7 @@ pub(super) fn https_worker_with(
     worker
 }
 
-/// To SEE THIS RED: in `Server::notify_add_https_listener`
+/// To SEE THIS RED: in `Worker::notify_add_https_listener`
 /// (`crates/lib/src/server.rs`), collect `retained_frontends` from
 /// `self.config_state.https_fronts.values()`, filtered by address, again. The
 /// worker protects `/admin` and `/pre/admin` until its listener is removed,
@@ -781,7 +781,7 @@ fn prioritised_frontends(front_address: SocketAddr, hostname: &str) -> [RequestH
 /// To SEE THIS RED: in `RequestHttpFrontend::to_frontend`
 /// (`crates/command/src/request.rs`), store no priority: the running worker
 /// already serves `/admin` without credentials. Or in
-/// `Server::notify_add_http_listener` (`crates/lib/src/server.rs`), clear the
+/// `Worker::notify_add_http_listener` (`crates/lib/src/server.rs`), clear the
 /// priority of the `retained_frontends`: only the listener added back serves it.
 /// Or in `ConfigState::produce_initial_state` (`crates/command/src/state.rs`),
 /// clear the priority of the frontends: only the worker built from the state
@@ -856,7 +856,7 @@ fn test_an_http_priority_keeps_protecting_admin() {
 }
 
 /// To SEE THIS RED: as [`try_an_http_priority_keeps_protecting_admin`], the last
-/// change in `Server::notify_add_https_listener`. The certificate's name is
+/// change in `Worker::notify_add_https_listener`. The certificate's name is
 /// `localhost`, so the two rules are on it.
 fn try_an_https_priority_keeps_protecting_admin() -> State {
     let front_address = create_local_address();

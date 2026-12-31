@@ -278,7 +278,7 @@ impl<L: fmt::Debug> ListenSockets<L> {
     ///
     /// A connection from a peer that `sources` does not admit is closed here and the
     /// next one is taken, so the caller never sees it: no session, buffer or timer is
-    /// spent on it, and the edge-triggered drain of `Server::accept`
+    /// spent on it, and the edge-triggered drain of `Worker::accept`
     /// (`crates/lib/src/server.rs`) still runs until `WouldBlock`.
     pub(crate) fn accept<N: Network<Listener = L>>(
         &mut self,

@@ -359,6 +359,7 @@ pub mod protected_health_check;
 pub mod protocol;
 pub mod retry;
 pub mod router;
+pub mod runtime;
 pub mod socket;
 pub mod system_roots;
 pub mod timer;
@@ -456,7 +457,7 @@ pub trait ProxySession {
     /// if the session handles HTTP requests, it will not close until the response
     /// is completely sent back to the client
     fn shutting_down(&mut self) -> SessionIsToBeClosed;
-    /// Answer one pass of a soft stop's drain (`Server::shut_down_sessions`,
+    /// Answer one pass of a soft stop's drain (`Worker::shut_down_sessions`,
     /// `crates/lib/src/server.rs`), `soft_stop_at` being the instant the worker
     /// received its `SoftStop` and `now` the instant of this pass.
     ///
@@ -469,7 +470,7 @@ pub trait ProxySession {
     /// closes them on the first pass, as `shutting_down` does.
     ///
     /// Only a soft stop asks this. A `CloseSessions` request
-    /// (`Server::close_sessions`) still asks `shutting_down`, so it closes a
+    /// (`Worker::close_sessions`) still asks `shutting_down`, so it closes a
     /// TCP or WebSocket session at once whatever the listener's drain.
     fn soft_stop_drain(&mut self, _soft_stop_at: Instant, _now: Instant) -> SoftStopDrain {
         if self.shutting_down() {
@@ -500,7 +501,7 @@ pub trait ProxySession {
     /// Whether the session has work that only a [`Self::ready`] pass can do
     /// although no socket event will arrive to trigger one.
     ///
-    /// Asked by `Server::timeout` after a timeout that left the session open.
+    /// Asked by `Worker::timeout` after a timeout that left the session open.
     /// A backend whose connect timed out is one case: the timer is the only
     /// signal a blackholed dial ever produces, and failing it over to another
     /// backend (dialling, registering the new socket) needs the `ready` path
@@ -516,8 +517,8 @@ pub trait ProxySession {
     /// while still forwarding bytes, with work left that no socket event will
     /// announce again. Reading it clears it.
     ///
-    /// `Server::ready` and `Server::timeout` queue such a session, and
-    /// `Server::resume_yielded_sessions` runs its `ready` pass again after the
+    /// `Worker::ready` and `Worker::timeout` queue such a session, and
+    /// `Worker::resume_yielded_sessions` runs its `ready` pass again after the
     /// next poll, so a fast transfer neither holds the single-threaded worker
     /// nor stalls (sozu-proxy/sozu#1906). Only the mux-backed HTTP and HTTPS
     /// sessions yield.
@@ -1239,7 +1240,7 @@ pub enum AcceptError {
 /// What a proxy would do with a listening socket handed to its
 /// `activate_listener(address)`.
 ///
-/// `Server::notify_activate_listener` asks BEFORE it pulls a descriptor out of
+/// `Worker::notify_activate_listener` asks BEFORE it pulls a descriptor out of
 /// the SCM table, because `Listeners::get_*` removes the entry as it hands it
 /// over while the activation of an active listener returns without
 /// consuming anything. Taking a descriptor that nothing will consume drops the

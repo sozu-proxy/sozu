@@ -3,11 +3,11 @@
 //! `remove-listener` cycle driven over the command channel against a real
 //! worker and real sockets.
 //!
-//! `Server::ready` dispatches an event only when the session slab still
+//! `Worker::ready` dispatches an event only when the session slab still
 //! contains its token (`crates/lib/src/server.rs`, the `slab.contains` gate at the
 //! top of `ready`). A listener keeps ONE slab slot for its whole lifetime:
 //! `deactivate-listener` re-arms the inert `ListenSession` placeholder
-//! (`Server::reserve_listen_token`) instead of freeing the slot, and
+//! (`Worker::reserve_listen_token`) instead of freeing the slot, and
 //! `remove-listener` is the sole release point.
 //!
 //! Freeing the slot on deactivate made a REACTIVATED listener deaf: the
@@ -72,12 +72,12 @@ const ROUND_TRIP: Duration = Duration::from_millis(1500);
 /// both worker responses. Returns `true` when both answered `Ok`.
 ///
 /// `to_scm: false` is the one of the two that means anything:
-/// `Server::notify_deactivate_listener` reads it, and false drops the socket
+/// `Worker::notify_deactivate_listener` reads it, and false drops the socket
 /// rather than handing it to a supervisor.
 ///
-/// `from_scm: false` is inert. `Server::notify_activate_listener` never reads
+/// `from_scm: false` is inert. `Worker::notify_activate_listener` never reads
 /// the field (sozu#1382); whether a listener adopts a descriptor is decided
-/// solely by whether `Server::scm_listeners` holds one for the address. This
+/// solely by whether `Worker::scm_listeners` holds one for the address. This
 /// worker was started with no SCM listeners, so the reactivation binds a fresh
 /// socket (`server_bind` sets `SO_REUSEADDR` + `SO_REUSEPORT`) — and would do
 /// so with `from_scm: true` just the same. The retained listen token is what
@@ -223,7 +223,7 @@ fn udp_payload(reply: &[u8]) -> Option<Vec<u8>> {
 /// To SEE THIS RED: in `crates/lib/src/server.rs`, in `notify_deactivate_listener`'s
 /// HTTP arm, replace `self.reserve_listen_token(token, Protocol::HTTPListen);`
 /// with `self.sessions.borrow_mut().slab.remove(token.0);` — the reactivated
-/// listener's readiness event is then dropped by `Server::ready`, it accepts
+/// listener's readiness event is then dropped by `Worker::ready`, it accepts
 /// nothing, and `after` is `None`.
 fn try_http_listener_serves_after_reactivation() -> State {
     let front_address = create_local_address();
@@ -288,7 +288,7 @@ fn test_http_listener_serves_after_reactivation() {
 /// To SEE THIS RED: in `crates/lib/src/server.rs`, in `notify_deactivate_listener`'s
 /// HTTPS arm, replace `self.reserve_listen_token(token, Protocol::HTTPSListen);`
 /// with `self.sessions.borrow_mut().slab.remove(token.0);` — the reactivated
-/// listener's readiness event is then dropped by `Server::ready`, it accepts
+/// listener's readiness event is then dropped by `Worker::ready`, it accepts
 /// nothing, and `after` is `None`.
 fn try_https_listener_serves_after_reactivation() -> State {
     let front_address = create_local_address();
@@ -395,7 +395,7 @@ fn test_https_listener_serves_after_reactivation() {
 /// To SEE THIS RED: in `crates/lib/src/server.rs`, in `notify_deactivate_listener`'s
 /// TCP arm, replace `self.reserve_listen_token(token, Protocol::TCPListen);`
 /// with `self.sessions.borrow_mut().slab.remove(token.0);` — the reactivated
-/// listener's readiness event is then dropped by `Server::ready`, it accepts
+/// listener's readiness event is then dropped by `Worker::ready`, it accepts
 /// nothing, and `after` is `None`.
 fn try_tcp_listener_serves_after_reactivation() -> State {
     let front_address = create_local_address();
@@ -532,7 +532,7 @@ fn test_udp_listener_serves_after_reactivation() {
 // `remove_listener` touches the session slab, so before the fix removing a
 // listener that had NOT been deactivated first stranded its slot — and for UDP
 // the stranded entry held the last `UdpListenerSession` reference, keeping the
-// listener's `UdpSocket` open and keeping `Server::ready` dispatching to a
+// listener's `UdpSocket` open and keeping `Worker::ready` dispatching to a
 // listener the control plane had removed.
 //
 // Three cycles at the SAME address: each one must serve while the listener is
@@ -544,7 +544,7 @@ fn test_udp_listener_serves_after_reactivation() {
 /// arm, delete the `self.sessions.borrow_mut().slab.try_remove(token.0);` line
 /// from the `if let Some(token) = listen_token` block. The removed listener's
 /// `UdpListenerSession` then stays in the slab holding the listener's
-/// `UdpSocket` open and registered, so `Server::ready` keeps dispatching to a
+/// `UdpSocket` open and registered, so `Worker::ready` keeps dispatching to a
 /// listener the control plane removed: the datagram sent after the first
 /// `remove-listener` is still answered and `silenced` is `[false, …]`.
 fn try_udp_add_remove_cycles_do_not_leak_a_listener() -> State {

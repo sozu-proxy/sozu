@@ -427,10 +427,10 @@ fn test_a_replacement_applies_to_the_next_stream_of_an_http2_connection() {
 /// The response ends as that backend wrote it, and the next request of the connection goes
 /// to the new one.
 ///
-/// To SEE THIS RED: in `Server::notify_proxys_inner` (`crates/lib/src/server.rs`), give the
+/// To SEE THIS RED: in `Worker::notify_proxys_inner` (`crates/lib/src/server.rs`), give the
 /// tokens of the sessions of `current_cluster_id` to
-/// `Server::shut_down_sessions_by_frontend_tokens`. The second half of the response never
-/// comes. With `Server::close_sessions`, which lets the response end, the next request of
+/// `Worker::shut_down_sessions_by_frontend_tokens`. The second half of the response never
+/// comes. With `Worker::close_sessions`, which lets the response end, the next request of
 /// the connection is not answered.
 fn try_a_replacement_lets_a_response_end(proxy: ListenerType) -> State {
     let front_address = create_local_address();

@@ -6,7 +6,7 @@
 //! `drain_timeout_seconds` keeps forwarding both ways until a peer closes it
 //! or the deadline, counted from the soft stop, elapses
 //! (`SoftStopDrain::for_pipe`, `crates/lib/src/lib.rs`, driven by
-//! `Server::shut_down_sessions`, `crates/lib/src/server.rs`). Without the key, or
+//! `Worker::shut_down_sessions`, `crates/lib/src/server.rs`). Without the key, or
 //! with `0`, such a session closes on the first pass, as before; a hard stop
 //! ends the worker at once either way. The `server.drain.*_sessions` gauges
 //! count the sessions still draining.

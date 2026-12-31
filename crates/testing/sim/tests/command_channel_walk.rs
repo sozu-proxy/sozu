@@ -1018,7 +1018,7 @@ impl Worker {
 
     fn answer(&mut self, main: &RefCell<Main>, rng: &mut Rng) -> WorkerResponse {
         let mut main = main.borrow_mut();
-        // `Server::send_queue` sends a failure in the place of an answer that
+        // `Worker::send_queue` sends a failure in the place of an answer that
         // is over the ceiling.
         let response: WorkerResponse = main.from_peer.draw(rng, self.sizes, false);
         let (by, text, len) = ("worker", response.message.to_owned(), frame_len(&response));
@@ -1044,7 +1044,7 @@ impl Worker {
         true
     }
 
-    /// `Server::await_initial_status`.
+    /// `Worker::await_initial_status`.
     fn answer_initial(&mut self, main: &RefCell<Main>, rng: &mut Rng) -> bool {
         let is_idle = {
             let main = main.borrow();
@@ -1105,7 +1105,7 @@ impl Worker {
         }
     }
 
-    /// `Server::read_channel_messages_and_notify`.
+    /// `Worker::read_channel_messages_and_notify`.
     fn read_requests(&mut self, main: &RefCell<Main>, rng: &mut Rng) -> bool {
         if !self.channel.readiness().is_readable() {
             return false;
@@ -1151,7 +1151,7 @@ impl Worker {
         sometimes!(has_answers, STOPPED);
     }
 
-    /// `Server::send_queue`.
+    /// `Worker::send_queue`.
     fn send_queue(&mut self) {
         if !self.channel.readiness.is_writable() {
             return;

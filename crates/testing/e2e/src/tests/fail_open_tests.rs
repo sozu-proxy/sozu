@@ -531,7 +531,7 @@ fn test_tcp_fail_closed_closes_until_a_backend_recovers() {
 /// fail-open — the request reaches a backend — and re-sending it with
 /// `false` refuses again.
 ///
-/// TO SEE THIS RED: in `Server::add_cluster` (`crates/lib/src/server.rs`), call
+/// TO SEE THIS RED: in `Worker::add_cluster` (`crates/lib/src/server.rs`), call
 /// `set_fail_open_for_cluster` only when the cluster carries `fail_open`;
 /// the re-added cluster then keeps refusing.
 fn try_re_adding_a_cluster_toggles_fail_open() -> State {

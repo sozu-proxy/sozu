@@ -19,7 +19,7 @@ use std::{
 };
 
 use futures::io::{AsyncRead, AsyncWrite};
-use moonpool_core::NetworkProvider;
+use moonpool_core::{NetworkProvider, TimeProvider};
 use moonpool_sim::{NetworkConfiguration, SimNetworkProvider, SimProviders, SimWorld};
 use sozu_command_lib::ready::Ready;
 use sozu_lib::Token;
@@ -70,6 +70,17 @@ impl Machines {
         });
     }
 
+    /// The network, as the peers have it.
+    pub fn peers(&self) -> SimNetworkProvider {
+        self.peers.clone()
+    }
+
+    /// A pause of a peer.
+    pub async fn sleep(&self, pause: Duration) {
+        let time = self.world.borrow().time_provider();
+        time.sleep(pause).await.expect("the world is there");
+    }
+
     pub fn now(&self) -> Duration {
         self.world.borrow().now()
     }
@@ -108,22 +119,31 @@ impl Machines {
         }
     }
 
-    /// The worker waits, and the world moves. As in a runtime, it only looks again when
-    /// something woke it.
+    /// The worker waits, and the world moves.
     ///
     /// # Panics
     ///
     /// As [`Self::wait`].
     pub fn worker_waits(&self, timeout: Option<Duration>) -> Vec<(Token, Ready)> {
+        self.run(self.network.epoll_wait(timeout))
+    }
+
+    /// What `future` gives, while the world moves. As in a runtime, it is only polled when
+    /// something woke it.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::wait`].
+    pub fn run<T>(&self, future: impl Future<Output = T>) -> T {
         let bell = Arc::new(Bell::default());
         let waker = Waker::from(Arc::clone(&bell));
-        let mut wait = pin!(self.network.epoll_wait(timeout));
+        let mut future = pin!(future);
         loop {
-            if let Poll::Ready(events) = wait.as_mut().poll(&mut Context::from_waker(&waker)) {
-                return events;
+            if let Poll::Ready(value) = future.as_mut().poll(&mut Context::from_waker(&waker)) {
+                return value;
             }
             while !bell.take() {
-                assert!(self.step(), "nothing moves, and the worker sleeps");
+                assert!(self.step(), "nothing moves, and everybody sleeps");
             }
         }
     }

@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
     io::ErrorKind,
     net::{Shutdown, SocketAddr},
-    os::unix::io::{AsRawFd, RawFd},
+    os::fd::RawFd,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -46,6 +46,7 @@ use crate::{
         },
         tcp_preread::{AlpnMatcher, PrereadConfig, shell::SniPreread},
     },
+    runtime::WorkerNetwork,
     server::{BUFFERS_PER_SESSION, ListenToken, SessionManager},
     sozu_command::{
         proto::command::{
@@ -1865,7 +1866,7 @@ impl<N: Network> TcpSession<N> {
         // `epoll_wait`, so no later result carries the freed token for it.
         // The result being dispatched may still hold one of its events, and
         // another socket can take the freed key before that event's turn:
-        // `Server::ready_if_same_socket` (`crates/lib/src/server.rs`) drops it.
+        // `Worker::ready_if_same_socket` (`crates/lib/src/server.rs`) drops it.
         // From `close()`, the server drops the session right after. From
         // `ready_inner`'s retry, `dial_backend` either replaces the socket
         // (`set_back_socket` drops the old one) or closes the session
@@ -2395,7 +2396,7 @@ impl<N: Network> ProxySession for TcpSession<N> {
             // `Connecting`, this firing is a connect that timed out: charge
             // it to the backend like a refused one, or a blackholed backend
             // never reaches its retry policy and every client routed to it
-            // waits the full `connect_timeout`. `Server::timeout`
+            // waits the full `connect_timeout`. `Worker::timeout`
             // (`crates/lib/src/server.rs`) runs no `ready` pass for TCP
             // (`ProxySession::needs_ready_pass` in `crates/lib/src/lib.rs` is
             // `false`), and the session closes right after (the documented
@@ -3332,7 +3333,7 @@ impl<N: Network> TcpProxy<N> {
     ///
     /// A listener owns exactly one slab slot for its whole `AddListener` ->
     /// `RemoveListener` lifetime, and no `remove_listener` implementation
-    /// touches the session slab. `Server` therefore reads the token here
+    /// touches the session slab. `Worker` therefore reads the token here
     /// BEFORE dropping the listener, so that reserved slot is released exactly
     /// once, at the end of the lifetime.
     pub fn listener_token(&self, address: &ListenerKey) -> Option<Token> {
@@ -3343,7 +3344,7 @@ impl<N: Network> TcpProxy<N> {
     }
 
     /// The no-SNI cluster the listener at `address` routes to, for tests
-    /// that drive the proxy through `Server::notify_proxys` (`crates/lib/src/server.rs`).
+    /// that drive the proxy through `Worker::notify_proxys` (`crates/lib/src/server.rs`).
     #[cfg(test)]
     pub(crate) fn listener_cluster(&self, address: &ListenerKey) -> Option<ClusterId> {
         let token = self.listener_token(address)?;
@@ -3515,11 +3516,11 @@ impl<N: Network> TcpProxy<N> {
 }
 
 /// What another worker is handed of the sockets.
-impl<N: Network<Listener: AsRawFd>> TcpProxy<N> {
+impl<N: WorkerNetwork> TcpProxy<N> {
     pub(crate) fn listener_fds(&self) -> Vec<(ListenerKey, RawFd)> {
         self.sockets
             .serving()
-            .map(|(key, socket)| (key.clone(), socket.as_raw_fd()))
+            .map(|(key, socket)| (key.clone(), self.registry.listener_fd(socket)))
             .collect()
     }
 }
@@ -3663,7 +3664,7 @@ impl<N: Network + 'static> ProxyConfiguration for TcpProxy<N> {
         let (front_buffer, back_buffer) = match (pool.checkout(), pool.checkout()) {
             (Some(fb), Some(bb)) => (fb, bb),
             _ => {
-                // `Server::create_sessions` (`crates/lib/src/server.rs`) checks the
+                // `Worker::create_sessions` (`crates/lib/src/server.rs`) checks the
                 // pool before it hands a socket over, so this is a fallback;
                 // it closes the accept gate on this error itself, the same way
                 // for every protocol.
@@ -6409,7 +6410,7 @@ mod sni_routing_tests {
     /// session's own container `triggered()` -- discarding its handle without
     /// cancelling -- and closes the session. If the clone's entry fired first,
     /// the session's entry stays in the wheel with no owner left to cancel it
-    /// and later fires under the same token, which `Server::timeout` hands to
+    /// and later fires under the same token, which `Worker::timeout` hands to
     /// whichever session has inherited that slab key. TCP does not re-check a
     /// deadline on timeout, so that session is killed.
     ///
@@ -6632,7 +6633,7 @@ mod sni_routing_tests {
     /// and is charged to the backend like any other failed connect, so the
     /// retry policy can back a blackholed backend off.
     ///
-    /// `Server::timeout` (`crates/lib/src/server.rs`) hands the backend token to
+    /// `Worker::timeout` (`crates/lib/src/server.rs`) hands the backend token to
     /// `TcpSession::timeout` and, for TCP, runs no `ready` pass afterwards
     /// (`ProxySession::needs_ready_pass` in `crates/lib/src/lib.rs` is `false`), so
     /// the accounting has to happen in the `timeout` arm itself.
@@ -6787,7 +6788,7 @@ mod sni_routing_tests {
             "precondition: both sockets are in the epoll set"
         );
 
-        // What `Server::shut_down_sessions_by_frontend_tokens` does.
+        // What `Worker::shut_down_sessions_by_frontend_tokens` does.
         let removed = session
             .borrow()
             .proxy
