@@ -241,7 +241,7 @@ pub enum Does {
     HearsNothingFor(Duration),
     /// The same, or the end of the stream.
     HearsNoByteFor(Duration),
-    /// The 28 bytes of a PROXY header, version 2, for TCP over IPv4.
+    /// A PROXY header, version 2.
     HearsAProxyHeader,
     Ends,
     /// It ends its stream without the `close_notify` of TLS.
@@ -625,7 +625,7 @@ impl Who {
         Step::Peer(self, Does::HearsNoByteFor(time))
     }
 
-    /// Read the header that the worker writes. Whose addresses it has is in the record.
+    /// Read a PROXY header. Whose addresses it has is in the record.
     pub fn hears_a_proxy_header(self) -> Step {
         Step::Peer(self, Does::HearsAProxyHeader)
     }

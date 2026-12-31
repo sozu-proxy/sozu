@@ -759,10 +759,16 @@ with the endpoint of `sozu_sim::peer::http2`, which shares nothing with `kawa` b
 coder. The number of DATA and WINDOW_UPDATE frames depends on who is faster, so it is not
 compared: the messages are, and the bytes that each side wrote and read.
 
-`http1_on_both`, `https1_on_both` and `http2_on_both` also check that a seed tells one story:
-another process plays the same seeds on Moonpool, and each worker gets the same events at the
-same times. The keys of TLS are drawn from the system, and nothing that the worker sees depends
-on them.
+`tcp_on_both` relays bytes for two peers that speak at the same time and end in every way. A
+PROXY header comes from the client, goes to the backend, or both: handed over, or replaced by
+another one that has to name the same client. Two times in three the listener chooses the
+cluster by the name in a ClientHello. The peers then have a session of TLS, of which the
+worker opens nothing, or the client goes on behind that message without a wait. In the three
+other comparisons, one time in four the clients come through a proxy that sends such a header.
+
+Each of the four also checks that a seed tells one story: another process plays the same
+seeds on Moonpool, and each worker gets the same events at the same times. The keys of TLS are
+drawn from the system, and nothing that the worker sees depends on them.
 
 ```bash
 cargo test -p sozu-differential

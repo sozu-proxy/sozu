@@ -13,7 +13,7 @@ use futures::{
 use moonpool_core::{LocalNetworkProvider, LocalProviders, LocalTcpListener, LocalTimeProvider};
 use sozu_command_lib::proto::command::{HardStop, ResponseStatus, SoftStop, request::RequestType};
 
-use super::talk::{PROXY_HEADER, read_proxy_header};
+use super::talk::read_proxy_header;
 use super::{
     Ear, Ending, LAST_ACCEPT, Listener, Mouth, Side, Worker, World,
     frames::Frames,
@@ -386,13 +386,13 @@ impl<P: LocalProviders> Listens<'_, P> {
                 self.held.clear();
                 Ok("some bytes".to_owned())
             }
-            Does::HearsAProxyHeader => {
-                while self.held.len() < PROXY_HEADER {
-                    self.more().await?;
+            Does::HearsAProxyHeader => loop {
+                if let Some((said, length)) = read_proxy_header(&self.held) {
+                    self.held.drain(..length);
+                    break Ok(said);
                 }
-                let header: Vec<u8> = self.held.drain(..PROXY_HEADER).collect();
-                Ok(read_proxy_header(&header))
-            }
+                self.more().await?;
+            },
             Does::HearsNothingFor(time) | Does::HearsNoByteFor(time) => {
                 let world = self.ear.world;
                 // What a side acknowledges by itself is nothing.

@@ -2,7 +2,7 @@
 
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use sozu_command_lib::proto::command::CertificateAndKey;
-use sozu_sim::tls;
+use sozu_sim::tls::{self, TlsServer};
 
 /// One that the worker is given.
 #[derive(Clone, Copy, Debug)]
@@ -39,6 +39,11 @@ impl Certificate {
             .iter()
             .find(is_it)
             .map_or("nobody", |its| its.name)
+    }
+
+    /// A server that shows it.
+    pub(crate) fn server(self) -> TlsServer {
+        TlsServer::new(self.certificate, self.key)
     }
 
     pub fn with_its_key(self) -> CertificateAndKey {

@@ -53,7 +53,8 @@ fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestTy
         builder
             .with_front_timeout(Some(timeouts.front))
             .with_back_timeout(Some(timeouts.back))
-            .with_request_timeout(Some(timeouts.request));
+            .with_request_timeout(Some(timeouts.request))
+            .with_expect_proxy(scenario.traffic.is_proxied());
         builder
     };
     let activate = |proxy: ListenerType| {
@@ -119,14 +120,15 @@ fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestTy
         }
         orders
     };
-    let tcp = |proxied: Proxied| {
+    let tcp = |proxied: Proxied, name: Option<&str>| {
         let mut its = listener(ListenerBuilder::new_tcp(front.into()));
-        let from_client = matches!(proxied, Proxied::FromClient | Proxied::Through);
-        let its = its.with_expect_proxy(from_client).to_tcp(None);
+        let its = its
+            .with_expect_proxy(proxied.comes_from_clients())
+            .to_tcp(None);
         let proxy_protocol = match proxied {
             Proxied::Nowhere => None,
             Proxied::FromClient => Some(ProxyProtocolConfig::ExpectHeader),
-            Proxied::ToBackend => Some(ProxyProtocolConfig::SendHeader),
+            Proxied::ToBackend | Proxied::Replaced => Some(ProxyProtocolConfig::SendHeader),
             Proxied::Through => Some(ProxyProtocolConfig::RelayHeader),
         };
         vec![
@@ -140,6 +142,7 @@ fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestTy
             RequestType::AddTcpFrontend(RequestTcpFrontend {
                 cluster_id: TCP.to_owned(),
                 address: front.into(),
+                sni: name.map(ToOwned::to_owned),
                 ..Default::default()
             }),
             backend(TCP, places.backend),
@@ -152,11 +155,14 @@ fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestTy
             speak_http2(&mut orders, calls.served.is_http2());
             orders
         }
-        Traffic::Tcp(proxied, _) => tcp(*proxied),
+        Traffic::Tcp(proxied, relays) => {
+            let is_by_name = relays.iter().any(|relay| relay.asks.is_some());
+            tcp(*proxied, is_by_name.then_some(SERVED))
+        }
         Traffic::Written(conversation) => {
             let mut orders = match conversation.front {
                 Front::Http | Front::Https => http(1),
-                Front::Tcp(proxied) => tcp(proxied),
+                Front::Tcp(proxied) => tcp(proxied, None),
             };
             if scenario.traffic.has_http2() {
                 speak_http2(&mut orders, conversation.is_served_in_http2);
