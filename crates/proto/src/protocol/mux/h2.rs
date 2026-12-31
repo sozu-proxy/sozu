@@ -6937,6 +6937,14 @@ impl ConnectionH2 {
         self.stream_table.len()
     }
 
+    /// Whether `stream` is one of the streams of this connection.
+    pub(super) fn carries(&self, stream: GlobalStreamId) -> bool {
+        self.stream_table
+            .streams()
+            .values()
+            .any(|&carried| carried == stream)
+    }
+
     pub fn create_stream<L>(
         &mut self,
         stream_id: StreamId,
@@ -28034,6 +28042,37 @@ pub(super) mod tests {
             0,
             "applying the ledger must return active_requests to zero"
         );
+    }
+
+    /// A stream that ends while its connection is being dropped gives its charge
+    /// back, as the client side does when it writes the last byte of a response
+    /// between the failure of the backend and the sweep that removes it. That sweep
+    /// counts the streams that are still linked, and misses this one. A stream that
+    /// the connection does not carry owes nothing.
+    ///
+    /// TO SEE THIS RED: in `Connection::pre_end_stream_client_bookkeeping`
+    /// (`crates/proto/src/protocol/mux/connection.rs`), answer `false` for a
+    /// connection that is `Disconnecting`; or `true` whatever it carries.
+    #[test]
+    fn a_stream_that_ends_on_a_connection_being_dropped_gives_its_charge_back() {
+        let pool = make_pool_for_invariant_16();
+        let mut context = test_context(&pool);
+        let mut fixture = ledger_fixture(&pool);
+        let gids = open_streams(&mut fixture, &mut context, 2);
+        let elsewhere = context
+            .create_stream(Ulid::generate(), 65_535)
+            .expect("the test pool must hand out stream buffers");
+
+        fixture.connection.force_disconnect();
+        fixture.connection.end_stream(gids[0], &mut context);
+        assert_eq!(
+            reconcile(&context.backend_deltas),
+            (1, 0),
+            "one stream is left to the sweep"
+        );
+        fixture.connection.end_stream(elsewhere, &mut context);
+        assert_eq!(reconcile(&context.backend_deltas), (1, 0));
+        assert_eq!(settle(&mut fixture, &mut context), 1);
     }
 
     /// A backend says how many streams it takes at once after the router gave

@@ -3836,6 +3836,15 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `invariant_14_a_backend_provoked_stream_reset_releases_its_charge`
     (`h2.rs`).
 
+    A connection that Sōzu drops (`force_disconnect`) is
+    `BackendStatus::Disconnecting` until the sweep of the next iteration, and the
+    client side can end a stream of it in between, when it writes the last byte
+    of a response that was whole. `Connection::end_stream` releases that charge as
+    well, for a stream that the connection carries: the sweep counts the ones that
+    are still linked, and misses it. Pinned by
+    `a_stream_that_ends_on_a_connection_being_dropped_gives_its_charge_back`
+    (`h2.rs`).
+
     The release must also be recorded **while the stream is still in the
     reverse index**, or by the site that removes it: `Mux::close_backend_connections`
     and the dead-backend sweep of `Mux::ready_inner` count their

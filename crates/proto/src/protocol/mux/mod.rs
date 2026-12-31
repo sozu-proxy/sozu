@@ -3831,7 +3831,7 @@ impl<
                 // nothing to release. Emitting the release explicitly, under
                 // the same guard the charge uses, makes the pair hold however
                 // the status is reached rather than by accident.
-                connection.release_start_stream_charge(context);
+                connection.release_start_stream_charge(stream_id, context);
                 proxy.borrow().remove_session(token);
                 return Err(BackendConnectionError::MaxSessionsMemory);
             }
