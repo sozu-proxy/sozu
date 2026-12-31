@@ -143,12 +143,20 @@ The following metrics count the responses by status, those that Sōzu answers it
 
 There are global `sozu.bytes_in` and `sozu.bytes_out` metrics counting the front traffic
 for sozu.
-These metrics can also have a backend ID and cluster ID. They would then indicate
-bytes in and out from the point of view of the backend server.
+These metrics can also have a backend ID and cluster ID. They then count the traffic
+with the backend server: `bytes_in` is what Sōzu received from it, and `bytes_out` what
+Sōzu sent to it. A download is thus in the global `sozu.bytes_out`, and in the `bytes_in`
+of its backend.
 
 #### Response time
 
-?
+`sozu.request_time` is the whole time of a request, and `sozu.service_time` the part that
+Sōzu spent on it. With a cluster ID and a backend ID, `backend_connection_time`,
+`backend_header_time` and `backend_response_time` tell how long the backend server took to
+accept the connection, to send the headers of its response, and to end it. The backends of
+a TCP listener have only the first one, and `sozu.request_time` with their cluster ID tells
+how long their sessions lasted. They are described in
+[`configure.md`](./configure.md#timing--latency).
 
 #### Protocols
 

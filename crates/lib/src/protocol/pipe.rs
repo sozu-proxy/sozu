@@ -651,7 +651,31 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         let listener = self.listener.borrow();
         let context = self.log_context();
         let endpoint = self.log_endpoint();
-        metrics.register_end_of_session_for_incarnation(&context, self.cluster_metrics_incarnation);
+        // How long a connection lasts is its request time, not a latency.
+        let response_time = None;
+        metrics.register_end_of_session_for_incarnation(
+            &context,
+            response_time,
+            self.cluster_metrics_incarnation,
+        );
+        // A TCP session is a request of its backend, with its bytes. The request that opened a
+        // WebSocket counted when the backend switched protocols, with the bytes before that.
+        if self.protocol != Protocol::TCP {
+            count!(
+                names::backend::BYTES_IN,
+                metrics.backend_bin as i64,
+                context.cluster_id,
+                context.backend_id,
+                self.cluster_metrics_incarnation
+            );
+            count!(
+                names::backend::BYTES_OUT,
+                metrics.backend_bout as i64,
+                context.cluster_id,
+                context.backend_id,
+                self.cluster_metrics_incarnation
+            );
+        }
         // TCP SNI-preread sessions carry the matched frontend's own tags
         // key (`set_tags_key`); every other path keeps the historical
         // bare-address lookup.
@@ -670,7 +694,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             client_rtt: self.frontend.rtt(),
             server_rtt: self.backend_socket.as_ref().and_then(transport::Transport::rtt),
             service_time: metrics.service_time(),
-            response_time: metrics.backend_response_time(),
+            response_time,
             request_time: metrics.request_time(),
             start_time_ns: metrics.start_wall_ns(),
             bytes_in: metrics.bin,
@@ -4992,6 +5016,55 @@ mod tests {
                 "{message:?} in {lines:?}"
             );
         }
+    }
+
+    /// What a WebSocket exchanges with its backend counts for this backend and its cluster,
+    /// once, when the pipe ends. The request that opened it is not counted again.
+    ///
+    /// To SEE THIS RED: delete the two `count!` of `Pipe::log_request`. The cluster then has
+    /// none of these bytes.
+    #[test]
+    fn the_bytes_of_a_websocket_count_for_its_backend() {
+        use crate::backends::max_connections_tests::cluster_count;
+
+        const CLUSTER: &str = "of-a-websocket";
+        let [from_the_client, from_the_backend] = [&b"a question"[..], b"a longer answer"];
+        let [front, back] = [from_the_client, from_the_backend].map(|arrived| MemoryTransport {
+            arrived: arrived.to_vec(),
+            room: 100,
+            ..Default::default()
+        });
+        let mut pool = Pool::with_capacity(2, 2, 4096);
+        let mut pipe = pipe_between(&mut pool, Protocol::HTTP, front, back);
+        pipe.set_cluster_id(Some(CLUSTER.into()));
+        pipe.set_cluster_metrics_incarnation(crate::metrics::capture_cluster_metrics(CLUSTER));
+        pipe.set_backend_id(Some("its-backend".to_owned()));
+        let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+        let counted = || {
+            let names = [names::backend::BYTES_IN, names::backend::BYTES_OUT];
+            names.map(|name| cluster_count(CLUSTER, name))
+        };
+
+        let both = Ready::READABLE | Ready::WRITABLE;
+        pipe.restore_readiness_events(both, both);
+        let (session, proxy) = unused_handles();
+        assert_eq!(
+            pipe.ready(session, proxy, &mut metrics),
+            SessionResult::Continue
+        );
+        assert_eq!(
+            pipe.frontend.sent, from_the_backend,
+            "premise: the client has it"
+        );
+        assert_eq!(counted(), [0, 0], "the pipe did not end");
+
+        for _ in 0..2 {
+            SessionState::close(&mut pipe, unused_handles().1, &mut metrics);
+            let expected = [from_the_backend, from_the_client].map(|bytes| bytes.len() as i64);
+            assert_eq!(counted(), expected);
+        }
+        assert_eq!(cluster_count(CLUSTER, names::backend::REQUESTS), 0);
+        assert_eq!(cluster_count(CLUSTER, names::access_logs::COUNT), 1);
     }
 
     /// Write to `stream` until its kernel send buffer refuses more, so the

@@ -208,8 +208,9 @@ pub struct TcpSession<N: Network = Registry> {
     /// access log, and the `Pipe` receives a clone at upgrade time for the
     /// post-upgrade log.
     tags_key: Option<String>,
-    /// Set when an `ERROR` readiness event reached the established backend
-    /// connection: a reset, or a socket error the kernel reported. Read by
+    /// Set when the established backend connection was reset, or ended by a socket
+    /// error the kernel reported: an `ERROR` readiness event said so, or its
+    /// shutdown found it over ([`Self::close_backend`]). Read by
     /// [`Self::observe_backend_close`] for passive failure detection
     /// (`observe = layer4`), cleared whenever a new backend connection starts.
     backend_socket_error: bool,
@@ -481,8 +482,13 @@ impl<N: Network> TcpSession<N> {
         }
         let listener = self.listener.borrow();
         let context = self.log_context();
-        self.metrics
-            .register_end_of_session_for_incarnation(&context, self.cluster_metrics_incarnation);
+        // As for a `Pipe`, there is no response to time.
+        let response_time = None;
+        self.metrics.register_end_of_session_for_incarnation(
+            &context,
+            response_time,
+            self.cluster_metrics_incarnation,
+        );
         // SNI-routed sessions carry the matched front's own tags key
         // (`sni_tags_key`, stashed by `readable`); everything
         // else keeps the historical bare-address key.
@@ -512,7 +518,7 @@ impl<N: Network> TcpSession<N> {
             tls_alpn: self.routed_alpn_label,
             xff_chain: None,
             service_time: self.metrics.service_time(),
-            response_time: self.metrics.backend_response_time(),
+            response_time,
             request_time: self.metrics.request_time(),
             start_time_ns: self.metrics.start_wall_ns(),
             bytes_in: self.metrics.bin,
@@ -1207,6 +1213,8 @@ impl<N: Network> TcpSession<N> {
         );
 
         if status == BackendConnectionStatus::Connected {
+            let now = clock::now();
+            self.metrics.backend_connected = Some(now);
             gauge_add!(names::backend::CONNECTIONS, 1);
             gauge_add!(
                 names::backend::CONNECTIONS_PER_BACKEND,
@@ -1232,8 +1240,6 @@ impl<N: Network> TcpSession<N> {
 
             if let Some(backend) = self.backend.as_ref() {
                 let mut backend = backend.borrow_mut();
-                let now = clock::now();
-
                 if let BackendConnectionStatus::Connecting(start) = last {
                     backend.set_connection_time(now - start, now);
                 }
@@ -1278,7 +1284,7 @@ impl<N: Network> TcpSession<N> {
 
     /// Passive failure detection of the established backend connection this
     /// session is releasing (`observe = layer4`; the TCP proxy reads no HTTP
-    /// response, so `layer7` observes the same): an `ERROR` event on it
+    /// response, so `layer7` observes the same): a reset or a socket error
     /// counts a layer-4 failure, and a connection that delivered data and
     /// closed without one is a success at the cluster's observed level.
     /// A connection that never delivered a byte proves nothing either way.
@@ -1879,10 +1885,6 @@ impl<N: Network> TcpSession<N> {
                 .slab
                 .try_remove(token.0);
         }
-        // Before `remove_backend` drops the handle the verdict is charged to.
-        self.observe_backend_close();
-        self.remove_backend();
-
         let back_connected = self.back_connected();
         if back_connected != BackendConnectionStatus::NotConnected {
             if let Some(r) = self.back_readiness() {
@@ -1895,16 +1897,25 @@ impl<N: Network> TcpSession<N> {
                 // buffer to truncate, so `Shutdown::Both` is the right call.
                 // If the TCP listener ever gains an inline TLS upgrade,
                 // switch to `Shutdown::Write` here.
-                if let Err(e) = sock.shutdown(Shutdown::Both)
-                    && e.kind() != ErrorKind::NotConnected
-                {
-                    error!(
+                match sock.shutdown(Shutdown::Both) {
+                    Ok(()) => {}
+                    // Sōzu ends its side nowhere else, so this connection did not
+                    // end well: a reset, or the kernel gave it up. A read or a write
+                    // that meets a reset closes the session before the event that
+                    // tells of it.
+                    Err(e) if e.kind() == ErrorKind::NotConnected => {
+                        self.backend_socket_error = true;
+                    }
+                    Err(e) => error!(
                         "{} Error closing back socket({:?}): {:?}",
                         log_context, sock, e
-                    );
+                    ),
                 }
             }
         }
+        // Before `remove_backend` drops the handle the verdict is charged to.
+        self.observe_backend_close();
+        self.remove_backend();
 
         // The -1 here pairs with the +1 in `set_back_connected(Connected)`:
         // we decrement the gauge exactly once, iff this session had actually
@@ -4332,18 +4343,23 @@ mod sni_routing_tests {
     use std::{
         net::{IpAddr, Ipv4Addr, UdpSocket},
         thread,
+        time::SystemTime,
     };
 
     use sozu_command::{
-        config::ListenerBuilder,
+        config::{ListenerBuilder, MetricDetailLevel},
         logging::{AccessLogFormat, Logger},
-        proto::command::SocketAddress,
+        proto::command::{
+            QueryMetricsOptions, SocketAddress, filtered_metrics::Inner,
+            response_content::ContentType,
+        },
     };
 
     use super::*;
     use crate::{
         DrainedSession, SoftStopDrain,
         backends::max_connections_tests::cluster_count,
+        metrics::METRICS,
         protocol::proxy_protocol::header::{Command, HeaderV2},
         retry::RetryPolicy,
         socket::tests::proxy_count,
@@ -7390,21 +7406,16 @@ mod sni_routing_tests {
     const NAMED_CLIENT: SocketAddr =
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 51_234);
 
-    /// A session has one access log line, whoever ends it and whatever its cluster does
-    /// with the PROXY protocol. The line names the last backend that was called, and says
-    /// why Sōzu ended the session. When a peer ended it there is nothing to say.
-    ///
-    /// To SEE THIS RED: delete a call to `log_end`, in `TcpSession::timeout`,
-    /// `dial_backend` or `close`. The line then says "session close", or is not there.
-    #[test]
-    fn a_session_has_one_access_log_line_whoever_ends_it() {
+    /// Opens a session that has so many backends to call.
+    type Open = fn(u8) -> MemorySession;
+
+    /// A session for each use that a cluster makes of the PROXY protocol, and one that is
+    /// routed by name. Each comes with the client that Sōzu knows.
+    fn kinds_of_session() -> [(SocketAddr, Open); 5] {
         use ProxyProtocolConfig::{ExpectHeader, RelayHeader, SendHeader};
 
-        type Open = fn(u8) -> MemorySession;
-        type End = fn(&MemorySession);
-
         let [peer, _] = MemorySession::ENDS;
-        let sessions: [(SocketAddr, Open); 5] = [
+        [
             (peer, |backends| MemorySession::new(b"ping", backends)),
             (peer, |backends| {
                 MemorySession::behind(Some(SendHeader), MemorySession::client(b"ping"), backends)
@@ -7419,7 +7430,19 @@ mod sni_routing_tests {
                 let client = named_client(&minimal_client_hello_wire("example.com"));
                 MemorySession::routed_by_name(test_listener(), None, client, backends)
             }),
-        ];
+        ]
+    }
+
+    /// A session has one access log line, whoever ends it and whatever its cluster does
+    /// with the PROXY protocol. The line names the last backend that was called, and says
+    /// why Sōzu ended the session. When a peer ended it there is nothing to say.
+    ///
+    /// To SEE THIS RED: delete a call to `log_end`, in `TcpSession::timeout`,
+    /// `dial_backend` or `close`. The line then says "session close", or is not there.
+    #[test]
+    fn a_session_has_one_access_log_line_whoever_ends_it() {
+        type End = fn(&MemorySession);
+
         // The message, the last backend called, how many the cluster has, and the end.
         let ends: [(Option<&str>, Option<u8>, u8, End); 15] = [
             (None, Some(1), 1, |memory| {
@@ -7506,7 +7529,7 @@ mod sni_routing_tests {
             (Some("session close"), Some(1), 1, MemorySession::dial),
         ];
 
-        for (client, open) in sessions {
+        for (client, open) in kinds_of_session() {
             for (message, backend, backends_count, end) in ends {
                 let output = crate::capture_test_logs(move || {
                     let memory = open(backends_count);
@@ -7528,6 +7551,98 @@ mod sni_routing_tests {
                     line.contains(level) && line.ends_with(&end),
                     "{level} and {end:?} in {line:?}"
                 );
+            }
+        }
+    }
+
+    /// What this thread recorded for a backend of the cluster `memory`: a counter, or the
+    /// milliseconds of a time that it measured once.
+    fn backend_metric(backend_id: &str, name: &str) -> Option<i64> {
+        let options = QueryMetricsOptions {
+            cluster_ids: vec!["memory".to_owned()],
+            metric_names: vec![name.to_owned()],
+            ..Default::default()
+        };
+        let answer = METRICS.with_borrow_mut(|metrics| metrics.query(&options));
+        let Some(ContentType::WorkerMetrics(worker)) = answer.expect("metrics").content_type else {
+            panic!("a worker answers with its metrics");
+        };
+        let mut backends = worker.clusters["memory"].backends.iter();
+        let backend = backends.find(|backend| backend.backend_id == backend_id)?;
+        match backend.metrics.get(name)?.inner.as_ref()? {
+            Inner::Count(count) => Some(*count),
+            Inner::Percentiles(times) => {
+                assert_eq!(times.samples, 1, "{name} of {backend_id}");
+                Some(times.p_100 as i64)
+            }
+            other => panic!("{name} of {backend_id} is {other:?}"),
+        }
+    }
+
+    /// For the metrics of the backend that accepted it, a session is one request, with the
+    /// bytes that they exchanged and the time that the backend took to accept. It has no
+    /// response time, and neither does the access log: how long a connection lasts is not a
+    /// latency. A backend that was called and did not accept has no request.
+    ///
+    /// To SEE THIS RED: do not set `backend_connected` of the metrics in
+    /// `TcpSession::set_back_connected`, and the backend has no metric. Or give their
+    /// `backend_response_time` to one of the two functions named `log_request`, of
+    /// `TcpSession` for a session that still sends a PROXY header, or of `Pipe`.
+    #[test]
+    fn a_session_is_a_request_of_the_backend_that_accepted_it() {
+        use names::backend::{BYTES_IN, BYTES_OUT, CONNECTION_TIME, REQUESTS, RESPONSE_TIME};
+
+        for (_, open) in kinds_of_session() {
+            // The second backend does not accept, or it takes only the first two bytes, which
+            // are those of the PROXY header if there is one, or it takes them all.
+            for room in [None, Some(2), Some(4_096)] {
+                let output = crate::capture_test_logs(move || {
+                    METRICS.with_borrow_mut(|metrics| {
+                        metrics.set_up_detail(MetricDetailLevel::Backend);
+                    });
+                    let clock = clock::GivenClock::new(Instant::now(), SystemTime::now());
+                    let memory = open(2);
+                    memory.dial();
+                    clock.advance(Duration::from_millis(7));
+                    assert!(memory.refuse());
+                    clock.advance(Duration::from_millis(20));
+                    if let Some(room) = room {
+                        memory.with_backend(|backend| backend.room = room);
+                        assert!(memory.event(memory.back_token(), Ready::WRITABLE));
+                    }
+                    clock.advance(Duration::from_millis(300));
+                    let expected = if room.is_some() {
+                        memory.with_backend(|backend| {
+                            backend.arrived = b"pong!".to_vec();
+                            backend.ended = true;
+                        });
+                        assert!(!memory.event(memory.back_token(), Ready::READABLE | Ready::HUP));
+                        let (read, written) = memory.with_backend(|backend| {
+                            (5 - backend.arrived.len(), backend.sent.len())
+                        });
+                        [Some(1), Some(read), Some(written), Some(20), None]
+                    } else {
+                        memory.time_out(memory.back_token());
+                        [None; 5]
+                    };
+                    memory.session.borrow_mut().close();
+
+                    let names = [
+                        REQUESTS,
+                        BYTES_IN,
+                        BYTES_OUT,
+                        CONNECTION_TIME,
+                        RESPONSE_TIME,
+                    ];
+                    for (name, expected) in names.into_iter().zip(expected) {
+                        let expected = expected.map(|value| value as i64);
+                        assert_eq!(backend_metric("memory-1", name), None, "{name}");
+                        assert_eq!(backend_metric("memory-2", name), expected, "{name}");
+                    }
+                });
+
+                let line = access_log_line(&output);
+                assert!(line.contains(" 327ms/0ns/-/-/- "), "{room:?}: {line:?}");
             }
         }
     }
@@ -7668,6 +7783,61 @@ mod sni_routing_tests {
                 remaining: Duration::from_secs(20),
             }
         );
+    }
+
+    /// With `observe = layer4`, a backend that resets a connection it had accepted fails
+    /// once, whatever tells the session, and does not get the success of a connection that
+    /// delivered its data. The calls behind an event from before the reset can meet it, and
+    /// close the session before the event that tells of it.
+    ///
+    /// To SEE THIS RED: in `TcpSession::close_backend`, ignore a shutdown that finds the
+    /// connection over. Only a reset that its event told is then a failure, and the others
+    /// are a success once the backend sent something.
+    #[test]
+    fn a_reset_of_the_backend_is_a_failure_whatever_meets_it() {
+        use crate::backends::PassiveDetection;
+
+        let before = Ready::READABLE | Ready::WRITABLE;
+        let its_event = Some(before | Ready::HUP | Ready::ERROR);
+        let resets = [
+            ("its event", its_event, false),
+            ("its event, on a Unix socket", its_event, true),
+            ("a call behind an older event", Some(before), false),
+            ("nothing before the end", None, false),
+        ];
+        let counted = || cluster_count("memory", names::backend::PASSIVE_ERRORS_LAYER4);
+        for response in [&b""[..], b"pong"] {
+            for reset in resets.map(Some).into_iter().chain([None]) {
+                let memory = MemorySession::new(b"ping", 1);
+                let backend = &memory.backends[0];
+                backend
+                    .borrow_mut()
+                    .set_passive_detection(PassiveDetection {
+                        observe: ObserveMode::Layer4,
+                        ..Default::default()
+                    });
+                memory.connect();
+                memory.with_backend(|backend| backend.arrived = response.to_vec());
+                assert!(memory.event(memory.back_token(), Ready::READABLE));
+
+                let failures = counted();
+                if let Some((_, event, is_unix)) = reset {
+                    memory.with_backend(|backend| {
+                        (backend.reset, backend.ended, backend.is_unix) = (true, true, is_unix);
+                        backend.error.set(Some(ErrorKind::ConnectionReset));
+                    });
+                    let is_open =
+                        event.is_none_or(|event| memory.event(memory.back_token(), event));
+                    assert_eq!(is_open, event.is_none(), "{reset:?}");
+                }
+                memory.session.borrow_mut().close();
+
+                let expected = usize::from(reset.is_some());
+                assert_eq!(counted() - failures, expected as i64, "{reset:?}");
+                let failures = backend.borrow().retry_policy.current_tries();
+                assert_eq!(failures, expected, "{reset:?}");
+            }
+        }
     }
 
     /// A backend refuses the connect, and the worker hears of the client's first

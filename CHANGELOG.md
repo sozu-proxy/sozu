@@ -768,6 +768,24 @@
 
 - The access log has a line for each TCP session that Sōzu ends itself: one that reaches `front_timeout`, `back_timeout` or `connect_timeout`, that finds no backend, whose client is at its limit of connections, or that a soft stop or `sozu cluster close-sessions` closes. A WebSocket session that one of these last two closes has its line too. None of them left a trace there, nor in `access_logs.count`, `request_time` and `service_time`. The message of the line says what ended the session: see [`doc/configure.md`](doc/configure.md#access-log-message-field-on-timeout). A session whose client leaves while Sōzu calls the backend that its server name chose has a line as well.
 
+<!-- changelog-slot:proxy-metrics-without-labels -->
+
+### Fixed
+
+- With `metrics.detail = "process"` or `"frontend"`, `bytes_in` and `bytes_out` of the proxy count the bytes of the clients only, as at the other levels, and `request_time` and `service_time` have one sample for each request. Without its labels, what Sōzu records for a backend under the same names was added to them: an HTTP request and its answer counted on both sides, and each request twice in the two times. `back_bytes_in` and `back_bytes_out` have the bytes of the backends at every level.
+
+<!-- changelog-slot:metrics-of-tcp-backends -->
+
+### Fixed
+
+- The clusters and the backends of TCP listeners have the metrics `requests`, `bytes_in`, `bytes_out` and `backend_connection_time`, which nothing recorded for them since 0.11.11: `sozu top` showed a TCP backend without traffic. A session is one request of the backend that accepted it, counted when it ends, so a dashboard that adds up `requests` over all the clusters now counts the TCP sessions too. They still have no `backend_response_time`, because how long a connection lasts is not a latency: the `request_time` of the cluster gives it.
+
+<!-- changelog-slot:bytes-of-a-websocket -->
+
+### Fixed
+
+- `bytes_in` and `bytes_out` of a cluster and of a backend count what its WebSocket sessions carry, once each session ends. They only had the bytes of the request that opened it and of its `101` response, so `sozu top` showed a backend of WebSocket sessions almost without traffic.
+
 <!-- changelog-slot:late-listener-copies -->
 
 ### Fixed

@@ -930,8 +930,11 @@ impl Stream {
             #[cfg(not(feature = "opentelemetry"))]
             otel: None,
         };
-        self.metrics
-            .register_end_of_session_for_incarnation(&context.log_context(), metric_incarnation);
+        self.metrics.register_end_of_session_for_incarnation(
+            &context.log_context(),
+            self.metrics.backend_response_time(),
+            metric_incarnation,
+        );
 
         events
     }
@@ -1073,13 +1076,17 @@ fn borrowed_str<'a>(store: &kawa::Store, buf: &'a [u8]) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::{
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        time::{Instant, SystemTime},
+    };
 
     use rusty_ulid::Ulid;
-    use sozu_command::proto::command::filtered_metrics;
+    use sozu_command::{config::MetricDetailLevel, proto::command::filtered_metrics};
 
     use super::*;
     use crate::{
+        clock::GivenClock,
         metrics::METRICS,
         pool::Pool,
         protocol::mux::{
@@ -1683,6 +1690,53 @@ mod tests {
             });
             assert!(output.contains(expected), "{expected}: {output}");
         }
+    }
+
+    /// The end of a request gives the metrics of its backend the three times that this
+    /// backend took, and the last one, its response time, to the access log.
+    ///
+    /// TO SEE THIS RED: in `Stream::generate_access_log`, register the end of the request
+    /// with `None` for its response time.
+    #[test]
+    fn a_request_records_how_long_its_backend_took() {
+        let ms = Duration::from_millis;
+        let output = crate::capture_test_logs(move || {
+            // This level keeps no label, so the request needs no cluster.
+            METRICS.with_borrow_mut(|metrics| metrics.set_up_detail(MetricDetailLevel::Process));
+            let clock = GivenClock::new(Instant::now(), SystemTime::now());
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 2, 4096)));
+            let mut stream = test_stream(&pool);
+            stream.metrics.backend_id = Some("a-backend".into());
+            stream.metrics.backend_start();
+            clock.advance(ms(20));
+            stream.metrics.backend_connected();
+            clock.advance(ms(100));
+            stream.metrics.backend_headers_received();
+            clock.advance(ms(200));
+            stream.metrics.backend_stop();
+            clock.advance(ms(1_000));
+            let _ = stream.generate_access_log(
+                false,
+                None,
+                Rc::new(RefCell::new(TestListener::new())),
+                None,
+                None,
+            );
+
+            let recorded = METRICS.with_borrow_mut(|metrics| metrics.dump_local_proxy_metrics());
+            for (name, expected) in [
+                (names::backend::CONNECTION_TIME, 20),
+                (names::backend::HEADER_TIME, 100),
+                (names::backend::RESPONSE_TIME, 300),
+            ] {
+                let metric = recorded.get(name).and_then(|metric| metric.inner.as_ref());
+                let Some(filtered_metrics::Inner::Percentiles(times)) = metric else {
+                    panic!("{name} has no sample: {metric:?}");
+                };
+                assert_eq!((times.samples, times.p_100), (1, expected), "{name}");
+            }
+        });
+        assert!(output.contains(" 1320ms/0ns/300ms/-/- "), "{output}");
     }
 
     // ── The access log of an H2 request whose field block was refused ──

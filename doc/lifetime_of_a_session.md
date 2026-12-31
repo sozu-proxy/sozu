@@ -1508,7 +1508,10 @@ minimum set to read a session's life from a dashboard:
   session still pools when it upgrades).
 - `requests`, `bytes_in`, `bytes_out`, `backend_response_time`,
   `backend_header_time` — per-cluster and per-backend counters and timings
-  (`names::backend`, `crates/lib/src/metrics/names.rs`).
+  (`names::backend`, `crates/lib/src/metrics/names.rs`). A raw TCP session that a
+  backend accepted (`TcpSession::set_back_connected`) is one request, without these two
+  times, recorded with its access log line (`TcpSession::log_request`). A WebSocket
+  pipe adds the bytes that it carried when it ends (`Pipe::log_request`).
 - `h2.flood.violation.<kind>` — flood-detector trips
   (`ConnectionH2::handle_flood_violation`).
 - `h2.{goaway,rst_stream}.{sent,received}.<code>` — H2 error attribution (the

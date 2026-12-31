@@ -65,6 +65,9 @@ pub mod backend {
     /// headers parsed. nginx's `$upstream_header_time` (sozu-proxy/sozu#426).
     /// L7 only — raw TCP has no headers and emits nothing under this key.
     pub const HEADER_TIME: &str = "backend_header_time";
+    /// Backend response time: established connection -> end of the response.
+    /// L7 only, like [`HEADER_TIME`]: how long a raw TCP connection lasts is in
+    /// the `request_time` of its cluster.
     pub const RESPONSE_TIME: &str = "backend_response_time";
     pub const REQUESTS: &str = "requests";
     pub const FAIL_OPEN: &str = "backends.fail_open";
