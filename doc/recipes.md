@@ -208,13 +208,14 @@ confines the service, instances of `sozu@.service` included, to the domain `sozu
 By default, the service:
 
 - connects to a backend on any TCP port;
-- listens on the ports of HTTP only, those that `semanage port -l` lists for
-  `http_port_t` (80, 443, 8008, 8009, 8443 and others) and `http_cache_port_t` (8080 and
-  others);
+- listens on the ports of HTTP: those that `semanage port -l` lists for `http_port_t` (80,
+  443, 8008, 8009, 8443 and others), and for TCP those of `http_cache_port_t` (8080 and
+  others). It is refused any other one outside of `net.ipv4.ip_local_port_range`;
 - reads the certificates and keys of `/etc/sozu`, `/etc/pki` and `/etc/letsencrypt`;
 - writes under `/var/lib/sozu`, `/run/sozu`, `/run/sozu-<instance>` and `/var/log/sozu`,
   and its log files in `/var/log` itself;
-- does not read the processes of the users: the audit trail says `actor_comm=unknown`.
+- does not read the processes of the users: the audit trail says `actor_comm=unknown`,
+  and still has the user, the UID, the GID and the PID of the client.
 
 It also runs without the capability that lets root ignore the mode of a file. A key that
 belongs to another account and is closed to the others, such as `-rw------- acme`, is
@@ -224,21 +225,36 @@ refused, although Sōzu runs as root: give the file to root.
 
 The policy of those RPMs confined nothing. **If a listener uses a port outside of the
 list above, declare this port before you install the new package**, for each protocol
-that it uses:
+that it uses.
+
+Look first at the type that the port has now, among the single ports and the ranges of
+`semanage port -l`. The command below does not refuse a port of another service: it takes
+the port from it, and succeeds. A port whose only type is `reserved_port_t`,
+`hi_reserved_port_t`, `unreserved_port_t` or `ephemeral_port_t` belongs to no service. With
+any other type, such as `ssh_port_t` for 22 or `vnc_port_t` for 5900 to 5983:
+
+- if a program of this machine listens on this port, or connects to it on another one,
+  leave the type alone, and let Sōzu listen on any port: `setsebool -P sozu_bind_any on`;
+- otherwise, the command does no harm.
 
 ```sh
 sudo semanage port -a -t http_port_t -p tcp 7777 # `-p udp` for a UDP listener
 ```
 
-A port that has a type of its own (`semanage port -l | grep -w 9090`) belongs to another
-service in the policy, and `-a` refuses it. If this machine does not run that service, use
-`-m` in place of `-a`. If it does, leave the type alone and let Sōzu listen on any port:
-`setsebool -P sozu_bind_any on`.
+`semanage port -d -p tcp 7777` gives the port back.
 
-The installation of `sozu-selinux` ends with a warning that names each such
-port that it finds in the configuration files of `/etc/sozu` or in the states saved in
-`/var/lib/sozu`. `/usr/libexec/sozu/check-ports` prints it again, and reads the files that
-you name if yours are elsewhere. It does not know a listener that was added with
+On EL 9, `http_port_t` has no UDP port at all: a UDP listener needs this command for 443
+as well.
+
+For a port of `net.ipv4.ip_local_port_range`, 32768 to 60999 by default, the kernel does
+not ask SELinux, for TCP or for UDP. Sōzu, like any other service, can listen there
+without this command, and no rule or boolean of the policy prevents it.
+
+The installation of `sozu-selinux` ends with a warning that names each port that SELinux
+would refuse, and that it finds in the configuration files of `/etc/sozu` or in the states saved in
+`/var/lib/sozu`. It gives a command for the ports of no service only. As root,
+`/usr/libexec/sozu/check-ports` prints it again, and reads the files that you name if
+yours are elsewhere. It does not know a listener that was added with
 `sozu listener` and not saved.
 
 Without the command, nothing breaks at the installation, nor at the `sozu upgrade` that
@@ -247,7 +263,9 @@ later cannot open the port any more, and logs `failed to activate listener with 
 0.0.0.0:7777: … Permission denied`:
 
 - Sōzu, at its next restart, serves the other listeners;
-- a worker that crashes is not replaced, and Sōzu runs with one worker less;
+- a worker that crashes is missing: Sōzu goes on with the others, and launches one again
+  after a second, then less and less often, up to every 30 seconds, until SELinux allows
+  the port. `sozu status` says that a worker is missing, and why;
 - a worker of 2.3.8 that crashes before `sozu upgrade` is started again without end.
 
 So if the warning shows, do what it says first, then `sozu upgrade`.
@@ -259,10 +277,10 @@ Look for its counterpart below.
 
 | Need | Command |
 |---|---|
-| listen on another port | `semanage port -a -t http_port_t -p tcp 7777` (see above for a port that has a type of its own) |
+| listen on another port | `semanage port -a -t http_port_t -p tcp 7777` (see above: it takes the port from the service that has it) |
 | listen on any port, TCP and UDP | `setsebool -P sozu_bind_any on` |
 | reach backends on the ports of HTTP only | `setsebool -P sozu_connect_any off` |
-| name the command behind a client in the audit trail | `setsebool -P sozu_read_user_processes on`: Sōzu can then also read the environment of the shells of root |
+| name the command behind a client in the audit trail | `setsebool -P sozu_read_user_processes on`, for a client in the session of a user: Sōzu can then also read the environment of the shells of root |
 | certificates in another directory | `semanage fcontext -a -t cert_t '/srv/certs(/.*)?'`, then `restorecon -R /srv/certs` |
 | saved state in another directory | the same with `sozu_var_lib_t` |
 | log files in another directory | the same with `sozu_log_t` |

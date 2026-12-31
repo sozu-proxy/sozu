@@ -837,7 +837,11 @@ surfaces:
      accept time). `unknown` when NSS has no match for the UID.
    - `actor_comm` — `/proc/<pid>/comm` at accept time (up to 15 chars), lets
      SOC distinguish the `sozu` binary running with the `command` sub-command
-     from ad-hoc shells that share a UID.
+     from ad-hoc shells that share a UID. `unknown` when Sōzu may not read it, which is
+     the default of the RPM under SELinux: the other fields of the actor stay, and
+     `setsebool -P sozu_read_user_processes on` brings the name back for a client
+     in the session of a user
+     ([what else it opens](recipes.md#ports-and-paths-outside-of-the-defaults)).
    - `client_id` — per-accept monotonic counter. Distinct from the
      `session_ulid` bracket slot, which survives as a grep-correlation key
      across every verb a single sozu CLI invocation emits.

@@ -107,6 +107,10 @@ tunable_policy(`sozu_read_user_processes',`
 # /proc/sys/fs/file-max: the check of `max_connections` at the start.
 kernel_read_fs_sysctls(sozu_t)
 
+# /sys: the allocator asks whether the kernel has transparent huge pages, and the clock
+# which source it has. Fedora gives this to every domain, EL 9 does not.
+dev_read_sysfs(sozu_t)
+
 ########################################
 #
 # Files
@@ -128,8 +132,10 @@ allow init_t sozu_var_lib_t:file setattr;
 #
 
 # Those ran in the domain of systemd, `init_t`. Until `sozu upgrade`, that process goes on
-# saving its state in a directory which has its own type now.
+# saving its state in a directory which has its own type now, and writing its log files,
+# which have theirs.
 manage_files_pattern(init_t, sozu_var_lib_t, sozu_var_lib_t)
+manage_files_pattern(init_t, sozu_log_t, sozu_log_t)
 
 # The policy of those RPMs let `init_t` reach port 9090, that of the backends in the
 # examples. Without it, they would answer 503 from the installation of this package on.
