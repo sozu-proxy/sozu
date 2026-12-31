@@ -7,7 +7,12 @@ tests = [
   "sozu_lib::protocol::proxy_protocol::parser::test::*",
   "sozu_lib::protocol::proxy_protocol::expect::expect_test::*",
 ]
-runtimes = ["proxy_header_cut", "proxy_header_with_the_payload", "proxy_header_invalid"]
+runtimes = [
+  "proxy_header_cut",
+  "proxy_header_with_the_payload",
+  "proxy_header_in_front_of_a_client_hello",
+  "proxy_header_invalid",
+]
 
 [[behaviour]]
 name = "A header is written byte for byte as the protocol says"
@@ -15,7 +20,12 @@ tests = [
   "sozu_lib::protocol::proxy_protocol::header::test_v2::*",
   "sozu_lib::protocol::proxy_protocol::send::send_test::*",
 ]
-runtimes = ["proxy_header_to_the_backend"]
+runtimes = [
+  "proxy_header_to_the_backend",
+  "backend_that_speaks_before_its_proxy_header",
+  "proxy_header_replaced",
+  "proxy_header_replaced_in_front_of_a_long_opening",
+]
 
 [[behaviour]]
 name = "A relayed header reaches the backend unchanged, before the payload behind it"
@@ -23,7 +33,7 @@ tests = [
   "sozu_lib::protocol::proxy_protocol::relay::relay_test::*",
   "sozu_e2e::tests::proxy_protocol_payload_tests::*",
 ]
-runtimes = ["proxy_header_relayed"]
+runtimes = ["proxy_header_relayed", "backend_that_speaks_before_a_relayed_header"]
 
 [[behaviour]]
 name = "A `LOCAL` header gives no source address"
