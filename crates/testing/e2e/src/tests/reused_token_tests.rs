@@ -223,7 +223,7 @@ fn cancel_as_the_backend_closes() -> Option<Outcome> {
 }
 
 /// To SEE THIS RED: make `SessionSlab::was_polled`
-/// (`crates/lib/src/session_slab.rs`) answer `self.sessions.contains(token.0)`.
+/// (`crates/proto/src/session_slab.rs`) answer `self.sessions.contains(token.0)`.
 /// One failed dial is counted, and the second request and the other client are
 /// both answered `503`.
 #[test]

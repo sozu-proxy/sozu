@@ -19,10 +19,11 @@ Everyone who takes part in the project follows the [code of conduct](CODE_OF_CON
 The proxy is designed to have a minimal core that you drive through external tooling.
 The crates of the Cargo workspace live under `crates/`:
 
-- `crates/lib` is the event loop handling network communication and parsing. Workers are small wrappers around this.
+- `crates/proto` is the core of a worker: the parsing, the protocols and the sessions, without a socket nor a system call. `crates/runtime-mio` runs it in production, with the event loop and the sockets.
+- `crates/lib` is the library that a program links: these two under one name. Workers are small wrappers around this.
 - `crates/bin` is the main executable, providing a master/workers multiprocess architecture and exposing a unix socket to receive configuration changes. It also contains the command-line interface.
 - `crates/command` is a library wrapping the communication protocol of the unix socket. You'd typically use it to make tools to drive the proxy.
-- `crates/kawa` is the HTTP representation and HTTP/1.1 parser `lib` is built on, and `crates/poule` its buffer pool.
+- `crates/kawa` is the HTTP representation and HTTP/1.1 parser `proto` is built on, and `crates/poule` its buffer pool.
 - `crates/testing/e2e` is the integration test harness that spawns real workers plus mock clients and backends.
 - `crates/testing/sim` holds the deterministic simulations, `crates/runtime-moonpool` runs a worker on a simulated network, and `crates/testing/differential` compares it with the worker of production. All three are for tests only.
 - `crates/client` is an async client for that unix socket, and `crates/connectors/{pki,prometheus,pulsar}` are the applications built on it.

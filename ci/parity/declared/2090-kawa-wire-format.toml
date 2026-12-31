@@ -3,7 +3,7 @@
 
 [[moved]]
 from = "sozu_lib::protocol::mux::hpack::tests::the_h2_converter_signals_the_smallest_table_size_first"
-to = "sozu_lib::protocol::mux::hpack_state::tests::the_h2_converter_signals_the_smallest_table_size_first"
+to = "sozu_proto::protocol::mux::hpack_state::tests::the_h2_converter_signals_the_smallest_table_size_first"
 reason = "it drives `HpackState` and the converter, which stay in `sozu-lib`"
 
 [[moved]]

@@ -10,7 +10,7 @@
 //! not, and one that speaks HTTP/2 never can.
 //!
 //! TO SEE THESE RED, leave `HttpContext::client_is_http10`
-//! (`crates/lib/src/protocol/kawa_h1/editor.rs`) `false`: a connection that has to
+//! (`crates/proto/src/protocol/kawa_h1/editor.rs`) `false`: a connection that has to
 //! close stays open, and the client reads chunks in the content.
 //!
 //! ## Test list

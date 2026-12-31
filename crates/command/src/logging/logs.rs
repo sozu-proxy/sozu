@@ -511,24 +511,18 @@ impl InnerLogger {
 
     pub fn enabled(&self, meta: Metadata) -> bool {
         // The longest module name that matches decides: `read_logging_spec` puts it last.
-        for directive in self.directives.iter().rev() {
-            match &directive.name {
-                Some(name) if !meta.target.starts_with(name) => {}
-                Some(_) | None => return meta.level <= directive.level,
-            }
-        }
-        false
+        let mut directives = self.directives.iter().rev();
+        directives
+            .find(|directive| directive.is_about(meta.target))
+            .is_some_and(|directive| meta.level <= directive.level)
     }
 
     fn compat_enabled(&self, meta: &log::Metadata) -> bool {
         // The longest module name that matches decides: `read_logging_spec` puts it last.
-        for directive in self.directives.iter().rev() {
-            match &directive.name {
-                Some(name) if !meta.target().starts_with(name) => {}
-                Some(_) | None => return LogLevel::from(meta.level()) <= directive.level,
-            }
-        }
-        false
+        let mut directives = self.directives.iter().rev();
+        directives
+            .find(|directive| directive.is_about(meta.target()))
+            .is_some_and(|directive| LogLevel::from(meta.level()) <= directive.level)
     }
 }
 
@@ -763,6 +757,28 @@ pub struct Metadata {
 pub struct LogDirective {
     name: Option<String>,
     level: LogLevelFilter,
+}
+
+/// The crates whose modules were in `sozu_lib` until it was split.
+const ONCE_IN_SOZU_LIB: [&str; 2] = ["sozu_proto", "sozu_runtime_mio"];
+
+impl LogDirective {
+    /// Whether it decides for the lines of the module `target`. A directive on a module of
+    /// `sozu_lib` holds for that module wherever it is now.
+    fn is_about(&self, target: &str) -> bool {
+        let Some(name) = self.name.as_deref() else {
+            return true;
+        };
+        let was_in_sozu_lib = |module: &str| match name.strip_prefix("sozu_lib") {
+            Some(name) => module.starts_with(name),
+            None => "sozu_lib".starts_with(name),
+        };
+        target.starts_with(name)
+            || ONCE_IN_SOZU_LIB
+                .iter()
+                .filter_map(|moved| target.strip_prefix(moved))
+                .any(was_in_sozu_lib)
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -1508,6 +1524,59 @@ mod tests {
             }),
             "the last one written wins between two of the same name"
         );
+    }
+
+    /// An operator wrote `sozu_lib::protocol::mux=debug` when that module was in `sozu_lib`.
+    /// It says the same of the crates that `sozu_lib` was split into, and nothing of another.
+    ///
+    /// TO SEE THIS RED: take a crate out of `ONCE_IN_SOZU_LIB`.
+    #[test]
+    fn a_filter_on_a_module_of_sozu_lib_follows_it_to_its_new_crate() {
+        for (filter, target, is_logged) in [
+            ("sozu_lib", "sozu_lib::protocol::mux", true),
+            ("sozu_lib", "sozu_proto", true),
+            ("sozu_lib", "sozu_proto::protocol::mux::h2", true),
+            ("sozu_lib", "sozu_runtime_mio::socket", true),
+            ("sozu_li", "sozu_proto::server", true),
+            (
+                "sozu_lib::protocol::mux",
+                "sozu_proto::protocol::mux::h2",
+                true,
+            ),
+            (
+                "sozu_lib::protocol::mux",
+                "sozu_proto::protocol::pipe",
+                false,
+            ),
+            ("sozu_lib::socket", "sozu_runtime_mio::socket", true),
+            ("sozu_lib::socket", "sozu_runtime_mio::server", false),
+            ("sozu_lib", "sozu::command", false),
+            ("sozu_lib", "sozu_command_lib::channel", false),
+            // The crates have names of their own, too.
+            ("sozu_proto::protocol", "sozu_proto::protocol::mux", true),
+            ("sozu_proto", "sozu_runtime_mio::socket", false),
+            ("sozu_proto", "sozu_lib::socket", false),
+        ] {
+            let (directives, errors) = read_logging_spec(&format!("error,{filter}=debug"));
+            assert!(errors.is_empty(), "{filter}: {errors:?}");
+            let mut logger = Logger::new();
+            logger.set_directives(directives);
+
+            let line = Metadata {
+                level: LogLevel::Debug,
+                target,
+            };
+            assert_eq!(logger.enabled(line), is_logged, "{filter}: {target}");
+            let line = log::Metadata::builder()
+                .target(target)
+                .level(log::Level::Debug)
+                .build();
+            assert_eq!(
+                logger.compat_enabled(&line),
+                is_logged,
+                "{filter}: {line:?}"
+            );
+        }
     }
 
     /// Counts the calls a record arrives in, and records every chunk.

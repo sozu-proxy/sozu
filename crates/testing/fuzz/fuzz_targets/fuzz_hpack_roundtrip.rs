@@ -1,6 +1,6 @@
 #![no_main]
 //! Round-trip fuzz target for the HPACK encoder and decoder of
-//! `sozu_lib::protocol::mux::hpack` (RFC 7541).
+//! `sozu_proto::protocol::mux::hpack` (RFC 7541).
 //!
 //! The input is read as a script: each field takes a control octet (the
 //! representation, the Huffman flag, and whether a table size update opens a
@@ -11,7 +11,7 @@
 //! Corpus + run instructions live in `crates/testing/fuzz/README.md`.
 
 use libfuzzer_sys::fuzz_target;
-use sozu_lib::protocol::mux::hpack::{Decoder, Encoder, Representation, encode_integer, huffman};
+use sozu_proto::protocol::mux::hpack::{Decoder, Encoder, Representation, encode_integer, huffman};
 
 fuzz_target!(|data: &[u8]| {
     let mut encoder = Encoder::new();

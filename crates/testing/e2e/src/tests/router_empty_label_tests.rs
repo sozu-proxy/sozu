@@ -1,9 +1,9 @@
 //! End-to-end coverage for a request host whose leftmost label is empty.
 //!
 //! `Host: .secret.svc.example.com` passes `hostname_and_port`
-//! (`crates/lib/src/protocol/kawa_h1/parser.rs`) and reaches the routing trie.
+//! (`crates/proto/src/protocol/kawa_h1/parser.rs`) and reaches the routing trie.
 //! Once the exact child missed, `TrieNode::lookup_recursive`
-//! (`crates/lib/src/router/pattern_trie.rs`) read `.secret` as the single label
+//! (`crates/proto/src/router/pattern_trie.rs`) read `.secret` as the single label
 //! `secret`: the `*.svc.example.com` wildcard answered, `$HOST[1]` was
 //! `secret`, and its `rewrite_host = "$HOST[1].internal"` sent the backend
 //! `Host: secret.internal`, the name the exact `secret.svc.example.com`
@@ -347,7 +347,7 @@ fn h2(proxy: &Proxy, authority: &str, authorization: Option<&str>) -> Answer {
 }
 
 /// To SEE THIS RED: in `TrieNode::lookup_recursive`
-/// (`crates/lib/src/router/pattern_trie.rs`), delete the `pos == Some(0)` early
+/// (`crates/proto/src/router/pattern_trie.rs`), delete the `pos == Some(0)` early
 /// return. On all three legs `.secret.svc.example.com` then answers
 /// `(Some(200), Some("WILDCARD host=secret.internal"))`, and the wildcard
 /// backend logs `secret.internal` three times.

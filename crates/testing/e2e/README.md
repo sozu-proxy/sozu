@@ -56,7 +56,7 @@ truncation regression.
 
 The tests run in parallel in one process, each with its own worker thread. An
 `e2e-hooks` injection is global to that process, so it names its target:
-`__test_force_h2_client_failure` (`crates/lib/src/protocol/mux/connection.rs`)
+`__test_force_h2_client_failure` (`crates/proto/src/protocol/mux/connection.rs`)
 takes the address of the backend whose next connection fails.
 
 # How to run

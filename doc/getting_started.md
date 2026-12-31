@@ -68,7 +68,7 @@ TLS crypto provider. Crypto-provider selection is documented in detail under
 [Choosing a crypto provider](#choosing-a-crypto-provider) below; the four
 providers (`crypto-ring`, `crypto-aws-lc-rs`, `crypto-openssl`, `fips`) are
 mutually exclusive at runtime via the precedence chain in
-`crates/lib/src/crypto.rs::default_provider()`.
+`crates/proto/src/crypto.rs::default_provider()`.
 
 | Feature | Crate(s) | Effect |
 |---------|----------|--------|

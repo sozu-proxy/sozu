@@ -29,7 +29,7 @@ fn pages() -> Vec<(String, String)> {
         root.join("README.md"),
         root.join("crates/bin/README.md"),
         root.join("crates/bin/src/command/LIFECYCLE.md"),
-        root.join("crates/lib/src/protocol/mux/LIFECYCLE.md"),
+        root.join("crates/proto/src/protocol/mux/LIFECYCLE.md"),
     ];
     for entry in std::fs::read_dir(root.join("doc")).expect("the directory doc") {
         let path = entry.expect("an entry of doc").path();

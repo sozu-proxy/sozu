@@ -1,6 +1,6 @@
 # `Server` no longer holds what it decides on: the accept queue, the listeners
 # parked behind the accept gate and the pause after a failed `accept(2)` are in
-# its `admission` (`crates/lib/src/admission/mod.rs`). Its tests read the same
+# its `admission` (`crates/proto/src/admission/mod.rs`). Its tests read the same
 # fields there, and assert the same thing about them.
 
 [[renamed]]

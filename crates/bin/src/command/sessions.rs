@@ -1548,7 +1548,7 @@ impl<S: ChannelStream> WorkerSession<S> {
     /// Whether the worker can still answer an order. One that drains its sessions
     /// (`RunState::Stopping`) does. One that answered `Ok` to an order to stop does
     /// not: it exits without reading its channel again (`Server::run`,
-    /// `crates/lib/src/server.rs`), and the main may learn of its end much later.
+    /// `crates/proto/src/server.rs`), and the main may learn of its end much later.
     pub(super) fn takes_orders(&self) -> bool {
         self.run_state != RunState::Stopped && !self.stop_finished
     }

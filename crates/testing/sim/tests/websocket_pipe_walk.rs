@@ -64,7 +64,7 @@ use sozu_command_lib::{
     ready::Ready,
     state::ClusterId,
 };
-use sozu_lib::{
+use sozu_proto::{
     DrainedSession, Interest, L7Proxy, Protocol, ProxySession, SessionMetrics, SessionResult,
     SoftStopDrain, StateResult, Token,
     backends::{Backend, BackendMap},
@@ -738,8 +738,8 @@ impl Passed {
     }
 }
 
-/// A session, which drives its state as `HttpSession` (`crates/lib/src/http.rs`) and
-/// `HttpsSession` (`crates/lib/src/https.rs`) do.
+/// A session, which drives its state as `HttpSession` (`crates/proto/src/http.rs`) and
+/// `HttpsSession` (`crates/proto/src/https.rs`) do.
 struct Session {
     client: usize,
     token: Token,

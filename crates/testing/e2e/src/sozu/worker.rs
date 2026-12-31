@@ -212,7 +212,7 @@ impl Worker {
     /// override it. A capture test asks for a level precisely in order to
     /// assert on what that level emits; an ambient `RUST_LOG=error` silently
     /// emptying the capture would be a failure about the environment rather
-    /// than about the code. `crates/lib/src/lib.rs`'s `capture_test_logs_at_level`
+    /// than about the code. `crates/proto/src/lib.rs`'s `capture_test_logs_at_level`
     /// calls `Logger::init` directly for the same reason.
     pub fn start_new_worker_with_logging<S: Into<String>>(
         name: S,

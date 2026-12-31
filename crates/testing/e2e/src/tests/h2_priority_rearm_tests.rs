@@ -2,13 +2,13 @@
 //! at the boundary between `signal_pending_write` and `Ready::WRITABLE`.
 //! Each test pins one previously-broken interaction so a regression
 //! manifests as a wall-clock stall the harness can catch. See
-//! `crates/lib/src/protocol/mux/LIFECYCLE.md` invariants 15/16/17 for the
+//! `crates/proto/src/protocol/mux/LIFECYCLE.md` invariants 15/16/17 for the
 //! underlying readiness invariants.
 //!
 //! * [`test_h2_backend_silent_triggers_504_within_back_timeout`] —
 //!   defence-in-depth for invariant 15 on the `set_default_answer` path.
 //!   On HEAD the synchronous `should_write` drain loop in
-//!   `Mux::timeout_inner` (`crates/lib/src/protocol/mux/mod.rs`) already
+//!   `Mux::timeout_inner` (`crates/proto/src/protocol/mux/mod.rs`) already
 //!   flushes the 504 body before the session closes, so this test is a
 //!   lock-in regression guard rather than a RED-to-green flip. The
 //!   matching RED that exercises `set_default_answer` directly lives in
@@ -172,12 +172,12 @@ fn teardown_simple<T>(tls: T, front_port: u16, mut worker: Worker) -> bool {
 /// Single H2 stream → backend that accepts the TCP connection and never
 /// replies. `back_timeout = 2 s` on the listener. After the timeout, the
 /// `timeout_backend` branch of `Mux::timeout_inner`
-/// (`crates/lib/src/protocol/mux/mod.rs`) must:
+/// (`crates/proto/src/protocol/mux/mod.rs`) must:
 ///
 /// 1. Render a 504 default answer via `set_default_answer`.
 /// 2. Queue the response bytes into the H2 out buffer.
 /// 3. Either (a) rely on the synchronous `should_write` drain loop in
-///    `Mux::timeout_inner` (`crates/lib/src/protocol/mux/mod.rs`) to flush
+///    `Mux::timeout_inner` (`crates/proto/src/protocol/mux/mod.rs`) to flush
 ///    before teardown, or (b) arm the writable readiness + signal so
 ///    the next scheduler tick delivers the body.
 ///

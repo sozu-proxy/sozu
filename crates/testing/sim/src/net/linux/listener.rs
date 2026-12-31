@@ -13,11 +13,8 @@ use mio::{Events, Poll, net::TcpListener};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use socket2::SockRef;
 use sozu_command_lib::ready::Ready;
-use sozu_lib::{
-    network::MioNetwork,
-    socket::MioStream,
-    transport::{Network, Transport},
-};
+use sozu_proto::transport::{Network, Transport};
+use sozu_runtime_mio::{network::MioNetwork, socket::MioStream};
 
 use super::{PATIENCE, TOKEN, address, queued_bytes, simulated_state, state, tcp_info};
 use crate::{

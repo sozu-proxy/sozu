@@ -482,7 +482,7 @@ macro_rules! audit_verb {
 /// otherwise — see [`sozu_command_lib::logging::ansi_palette`]). Bracketed
 /// fields are emitted only when set on [`AuditEntry`] / the caller.
 ///
-/// Bracket layout mirrors `log_context!` (`crates/lib/src/protocol/mux/mod.rs`) so
+/// Bracket layout mirrors `log_context!` (`crates/proto/src/protocol/mux/mod.rs`) so
 /// operators can grep `AUDIT` alongside `MUX` / `RUSTLS` / `PIPE` / `TCP`.
 /// Uses the `Command(...)` keyword (vs. `Session(...)` in MUX lines) because
 /// the payload describes a control-plane command, not a proxy session. The
@@ -1157,7 +1157,7 @@ fn certificates_by_address(
 /// `ConfigState::get_certificates` filters `--domain` with `Vec::contains`,
 /// i.e. exact SAN equality, while the certificate that actually serves a
 /// handshake is chosen by `CertificateResolver::domain_lookup`
-/// (`crates/lib/src/tls.rs`) — a [`TrieNode`] lookup resolving `*.` wildcard and
+/// (`crates/proto/src/tls.rs`) — a [`TrieNode`] lookup resolving `*.` wildcard and
 /// regex labels. The two disagreed for every certificate not bound by an
 /// exact name, so `--domain foo.example.com` reported nothing while TLS for
 /// that host succeeded on a `*.example.com` certificate (sozu#1383).
@@ -1181,7 +1181,7 @@ fn certificates_by_address(
 ///   drift — `ConfigState::add_certificate` resolves the SAN/CN set exactly as
 ///   `CertifiedKeyWrapper::try_from` does — but the resolver lowercases that
 ///   set and `ConfigState` does not, so the query and the stored names are
-///   folded here instead. `crates/lib/src/https.rs`'s `query_certificate_for_domain`
+///   folded here instead. `crates/proto/src/https.rs`'s `query_certificate_for_domain`
 ///   folds the query the same way.
 /// - **At most one certificate per listener**, because a trie lookup resolves
 ///   to one entry. The exact-equality filter could answer with several, so a
@@ -2065,7 +2065,7 @@ impl FrontendReplacements {
 
 /// Whether `front` forwards no request without credentials: a worker refuses it,
 /// redirects it, answers it, or asks for credentials
-/// (`crates/lib/src/protocol/mux/router.rs`). The settings of its cluster do not count.
+/// (`crates/proto/src/protocol/mux/router.rs`). The settings of its cluster do not count.
 fn is_closed(front: &HttpFrontend) -> bool {
     let redirect = front
         .redirect
@@ -5114,7 +5114,7 @@ pub(crate) fn judge_tls_client(
 /// [`validate_cluster_request`] compiles those of a cluster, and `sozu config
 /// check` (`check_answer_pages` in `crates/bin/src/ctl/mod.rs`) both kinds. The
 /// gate of a listener, [`validate_listener_request`], merges them on its own
-/// in `sozu-lib` (`HttpListener::validate_config` in `crates/lib/src/http.rs`
+/// in `sozu-lib` (`HttpListener::validate_config` in `crates/proto/src/http.rs`
 /// and its HTTPS twin): the test
 /// `config_check_compiles_the_pages_the_start_compiles` holds the two
 /// together.
@@ -6520,7 +6520,7 @@ impl GatheringTask for SetMetricDetailTask {
         // Per-worker status: each worker now returns its own
         // `WorkerMetricDetailStatus` payload via
         // `ContentType::WorkerMetricDetailStatus` in the SetMetricDetail
-        // ok-with-content response (crates/lib/src/server.rs::notify). Pull
+        // ok-with-content response (crates/proto/src/server.rs::notify). Pull
         // each worker's actual quartet — workers hold independent
         // `Aggregator`s, so the master's view is NOT a reliable
         // stand-in for the per-worker state. Workers that returned an
@@ -12457,7 +12457,7 @@ mod certificate_domain_filter_tests {
     //! bug.
     //!
     //! The worker-side half of the same question is already correct and is
-    //! pinned in `crates/lib/src/https.rs`
+    //! pinned in `crates/proto/src/https.rs`
     //! (`query_certificate_for_domain_answers_any_spelling_of_the_name`).
 
     use std::{
@@ -12538,7 +12538,7 @@ mod certificate_domain_filter_tests {
         let state = state_with(&[("127.0.0.1:8443", &[(0xaa, &["*.example.com"])])]);
 
         // `*` is a single-label wildcard and does not cover the apex — the same
-        // boundaries `keep_resolving_with_wildcard` (`crates/lib/src/tls.rs`) asserts
+        // boundaries `keep_resolving_with_wildcard` (`crates/proto/src/tls.rs`) asserts
         // against the resolver's own trie.
         for host in [
             "deep.foo.example.com",

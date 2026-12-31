@@ -2,7 +2,7 @@
 //! trace events are compiled, the `peer=` slot of the H2 mux's `MUX-H2` log
 //! envelope, on a PROXY-protocol v2 frontend.
 //!
-//! `log_context!` / `log_context_stream!` (`crates/lib/src/protocol/mux/h2.rs`) render
+//! `log_context!` / `log_context_stream!` (`crates/proto/src/protocol/mux/h2.rs`) render
 //! `peer=` from `SocketHandler::peer_addr()` — the address the handler cached
 //! at accept/handshake time — rather than from a live `getpeername(2)` on the
 //! raw socket. Two consequences, and this file pins the second:
@@ -11,7 +11,7 @@
 //!    actually reads still name a host instead of `None`;
 //! 2. on a frontend with `expect_proxy = true`, `upgrade_expect` adopts the
 //!    PROXY-advertised source into `HttpsSession::peer_address`
-//!    (`crates/lib/src/https.rs`) and `upgrade_handshake` seeds `FrontRustls` from
+//!    (`crates/proto/src/https.rs`) and `upgrade_handshake` seeds `FrontRustls` from
 //!    that same field, so `MUX-H2` names the advertised CLIENT and not the
 //!    load balancer whose TCP connection carries it. Before the fix the two
 //!    disagreed: for one request id the `HTTPS` line named the client and the
@@ -144,7 +144,7 @@ fn proxy_protocol_v2_header(source_port: u16, destination_port: u16) -> Vec<u8> 
 // macro that rendered `None`.
 // =========================================================================
 
-/// To SEE THIS RED: in `crates/lib/src/protocol/mux/h2.rs`, revert the `peer` slot of
+/// To SEE THIS RED: in `crates/proto/src/protocol/mux/h2.rs`, revert the `peer` slot of
 /// BOTH `log_context!` and `log_context_stream!` from
 /// `peer = $self.peer_address,` to the pre-fix
 /// `peer = $self.socket.socket_ref().peer_addr().ok(),`. Measured on one
@@ -339,7 +339,7 @@ fn try_h2_proxy_protocol_peer_is_the_advertised_client() -> State {
     let mux_lines = capture.lines_containing(MUX_H2_TAG);
     let advertised = format!("peer=Some(127.0.0.1:{PROXY_ADVERTISED_CLIENT_PORT})");
     let raw = format!("peer=Some({raw_peer})");
-    // `log_module_context!` (`crates/lib/src/protocol/mux/h2.rs`) renders the bare
+    // `log_module_context!` (`crates/proto/src/protocol/mux/h2.rs`) renders the bare
     // `MUX-H2` tag with no session block, so not every tagged line carries a
     // `peer=` slot. Only the ones that do are under test.
     let peer_slot_lines: Vec<&String> = mux_lines.iter().filter(|l| l.contains("peer=")).collect();

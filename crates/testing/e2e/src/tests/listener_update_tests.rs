@@ -1086,7 +1086,7 @@ fn test_http_answers_replace_preserves_cluster_overrides() {
     // the routing path. Instead, we confirm the patch did not crash the worker
     // (success=true) and the listener stayed alive. The codex HIGH finding is
     // tested at the unit level in `crates/command/src/state.rs` and
-    // `crates/lib/src/protocol/kawa_h1/answers.rs`. The e2e confirms the path is wired.
+    // `crates/proto/src/protocol/kawa_h1/answers.rs`. The e2e confirms the path is wired.
     assert!(success, "worker clean stop");
 }
 
@@ -1175,8 +1175,8 @@ fn test_timeout_patch() {
 ///
 /// Guards against the `active` flag stale-state fragility noted in
 /// `HttpProxy::activate_listener` and `HttpProxy::hard_stop`
-/// (`crates/lib/src/http.rs`) and `Worker::notify_activate_listener`
-/// (`crates/lib/src/server.rs`).
+/// (`crates/proto/src/http.rs`) and `Worker::notify_activate_listener`
+/// (`crates/proto/src/server.rs`).
 ///
 /// Steps:
 /// 1. Deactivate the HTTPS listener.
@@ -1421,7 +1421,7 @@ fn test_alpn_validation() {
             l.alpn_protocols
         );
         // Empty in the stored config means "use runtime default"; runtime
-        // default in `HttpsListener::try_new` (`crates/lib/src/https.rs`) is
+        // default in `HttpsListener::try_new` (`crates/proto/src/https.rs`) is
         // ["h2", "http/1.1"].
     }
 
@@ -1793,7 +1793,7 @@ fn test_load_state_merge_semantics() {
 /// `both` to `rfc7239` (sozu#322).
 ///
 /// An H1 connection snapshots the listener once, when it opens
-/// (`Context::create_stream`, `crates/lib/src/protocol/mux/mod.rs`), so the first
+/// (`Context::create_stream`, `crates/proto/src/protocol/mux/mod.rs`), so the first
 /// request and the patched second one each ride a connection of their own.
 /// The first reaches the backend with both families and the client
 /// `X-Forwarded-For` extended; the second with only the extended

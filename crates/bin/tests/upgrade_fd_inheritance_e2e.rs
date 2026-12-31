@@ -237,7 +237,7 @@ fn scan_process(
 /// Wait until the worker that accepted `probe` has closed its end of it.
 ///
 /// A TCP listener without a cluster accepts a connection and drops it at once
-/// (`TcpProxy::create_session`, `crates/lib/src/tcp.rs`), but in the worker's own
+/// (`TcpProxy::create_session`, `crates/proto/src/tcp.rs`), but in the worker's own
 /// time. A probe dropped as soon as it connects therefore leaves the accepted
 /// socket in flight in a worker, and a scan that runs meanwhile can list its
 /// descriptor in `/proc/<pid>/fd` and see it gone at `read_link` (ENOENT): a

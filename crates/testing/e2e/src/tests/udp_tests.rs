@@ -1,7 +1,7 @@
 //! End-to-end tests for Sōzu's UDP load-balancing datapath (issue #1273).
 //!
 //! These are the first tests to exercise the *integrated* UDP datapath
-//! (`crates/lib/src/udp.rs` shell + the sans-io core in `crates/lib/src/protocol/udp/` +
+//! (`crates/proto/src/udp.rs` shell + the sans-io core in `crates/proto/src/protocol/udp/` +
 //! the `server.rs` mio wiring) against real sockets. They drive a real worker
 //! over the command channel exactly like `tcp_tests.rs`, but the data plane is
 //! connectionless: a client `UdpSocket` → the proxy front → a per-flow
@@ -231,7 +231,7 @@ fn test_udp_basic_forward_and_return() {
 /// nothing listened is lost, and the first one sent once the backend is back arrives.
 ///
 /// TO SEE THIS RED: in `UdpListenerSession::update_readiness`
-/// (`crates/lib/src/udp.rs`), return as soon as the event is not readable.
+/// (`crates/proto/src/udp.rs`), return as soon as the event is not readable.
 fn try_udp_backend_restart_loses_one_datagram() -> State {
     let (mut worker, backends, front) = setup_udp_test(
         "UDP-BACKEND-RESTART",
@@ -335,7 +335,7 @@ fn test_udp_round_robin_distribution() {
 /// four clients that keep their flows are split evenly between two backends.
 ///
 /// TO SEE THIS RED: make `BackendMap::backend_from_cluster_id_with_key`
-/// (`crates/lib/src/backends.rs`) select in `RequestUnit::Request`.
+/// (`crates/proto/src/backends.rs`) select in `RequestUnit::Request`.
 fn try_udp_least_loaded_distribution() -> State {
     let (mut worker, backends, front) = setup_udp_test(
         "UDP-LEAST-LOADED",

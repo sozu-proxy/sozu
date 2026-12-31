@@ -4,7 +4,7 @@
 //! worker and real sockets.
 //!
 //! `Worker::ready` dispatches an event only when the session slab still
-//! contains its token (`crates/lib/src/server.rs`, the `slab.contains` gate at the
+//! contains its token (`crates/proto/src/server.rs`, the `slab.contains` gate at the
 //! top of `ready`). A listener keeps ONE slab slot for its whole lifetime:
 //! `deactivate-listener` re-arms the inert `ListenSession` placeholder
 //! (`Worker::reserve_listen_token`) instead of freeing the slot, and
@@ -20,7 +20,7 @@
 //!
 //! The reactivation tests below therefore send their traffic AFTER the
 //! `activate-listener` response has been read, so no backlog can mask a deaf
-//! listener. The unit test in `crates/lib/src/server.rs` covers TCP only; these
+//! listener. The unit test in `crates/proto/src/server.rs` covers TCP only; these
 //! cover all four protocols on real sockets.
 //!
 //! ## Test list
@@ -220,7 +220,7 @@ fn udp_payload(reply: &[u8]) -> Option<Vec<u8>> {
 // Test 1: an HTTP listener still serves after deactivate -> activate
 // =========================================================================
 
-/// To SEE THIS RED: in `crates/lib/src/server.rs`, in `notify_deactivate_listener`'s
+/// To SEE THIS RED: in `crates/proto/src/server.rs`, in `notify_deactivate_listener`'s
 /// HTTP arm, replace `self.reserve_listen_token(token, Protocol::HTTPListen);`
 /// with `self.sessions.borrow_mut().slab.remove(token.0);` — the reactivated
 /// listener's readiness event is then dropped by `Worker::ready`, it accepts
@@ -285,7 +285,7 @@ fn test_http_listener_serves_after_reactivation() {
 // Test 2: an HTTPS listener still serves after deactivate -> activate
 // =========================================================================
 
-/// To SEE THIS RED: in `crates/lib/src/server.rs`, in `notify_deactivate_listener`'s
+/// To SEE THIS RED: in `crates/proto/src/server.rs`, in `notify_deactivate_listener`'s
 /// HTTPS arm, replace `self.reserve_listen_token(token, Protocol::HTTPSListen);`
 /// with `self.sessions.borrow_mut().slab.remove(token.0);` — the reactivated
 /// listener's readiness event is then dropped by `Worker::ready`, it accepts
@@ -392,7 +392,7 @@ fn test_https_listener_serves_after_reactivation() {
 // Test 3: a TCP listener still serves after deactivate -> activate
 // =========================================================================
 
-/// To SEE THIS RED: in `crates/lib/src/server.rs`, in `notify_deactivate_listener`'s
+/// To SEE THIS RED: in `crates/proto/src/server.rs`, in `notify_deactivate_listener`'s
 /// TCP arm, replace `self.reserve_listen_token(token, Protocol::TCPListen);`
 /// with `self.sessions.borrow_mut().slab.remove(token.0);` — the reactivated
 /// listener's readiness event is then dropped by `Worker::ready`, it accepts
@@ -481,7 +481,7 @@ fn test_tcp_listener_serves_after_reactivation() {
 // it and every datagram was dropped while the request answered `ok`.
 // =========================================================================
 
-/// To SEE THIS RED: in `crates/lib/src/server.rs`, in `notify_deactivate_listener`'s
+/// To SEE THIS RED: in `crates/proto/src/server.rs`, in `notify_deactivate_listener`'s
 /// UDP arm, replace `self.reserve_listen_token(token, Protocol::UDPListen);`
 /// with `self.sessions.borrow_mut().slab.remove(token.0);` — the reactivation
 /// then cannot install its `UdpListenerSession`, so the activate arm answers
@@ -540,7 +540,7 @@ fn test_udp_listener_serves_after_reactivation() {
 // accepting on the last one.
 // =========================================================================
 
-/// To SEE THIS RED: in `crates/lib/src/server.rs`, in `notify_proxys`' `RemoveListener`
+/// To SEE THIS RED: in `crates/proto/src/server.rs`, in `notify_proxys`' `RemoveListener`
 /// arm, delete the `self.sessions.borrow_mut().slab.try_remove(token.0);` line
 /// from the `if let Some(token) = listen_token` block. The removed listener's
 /// `UdpListenerSession` then stays in the slab holding the listener's

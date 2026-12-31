@@ -2840,7 +2840,7 @@ fn test_wss_backend_close_sends_tls_close_notify() {
 /// Pass 5 Medium #4 of the security audit: without this gate, a client that
 /// omits ALPN would silently be handed to the HTTP/1.1 state machine on an
 /// H2-only listener, bypassing H2-specific protections. The server-side
-/// behaviour lives at `crates/lib/src/https.rs` (`upgrade_handshake` None-ALPN arm):
+/// behaviour lives at `crates/proto/src/https.rs` (`upgrade_handshake` None-ALPN arm):
 /// on `disable_http11 = true` it bumps `https.alpn.rejected.http11_disabled`,
 /// logs a `warn!`, and returns `None` — the session transitions to
 /// `FailedUpgrade` and is torn down without emitting an H1 response.
@@ -3064,7 +3064,7 @@ enum ClientIdentity {
 /// `client_auth = mode`, then send an HTTP/1.1 request and report whether a
 /// response came back from the backend.
 ///
-/// This exercises what the unit tests in `crates/lib/src/https.rs` structurally
+/// This exercises what the unit tests in `crates/proto/src/https.rs` structurally
 /// cannot: those only assert that `client_cert_verifier` builds or errors for
 /// a given config. The failure mode that matters is an auth bypass at
 /// handshake time — e.g. `allow_unauthenticated()` applied on the wrong
@@ -3393,7 +3393,7 @@ fn test_mtls_optional_accepts_client_without_cert() {
 /// the client.
 ///
 /// A rejection here does not say why the handshake failed. The reason is
-/// pinned by the `client_revocation_*` unit tests in `crates/lib/src/https.rs`, on
+/// pinned by the `client_revocation_*` unit tests in `crates/proto/src/https.rs`, on
 /// the rustls error itself; these tests prove the configured CRLs reach the
 /// listener and decide the handshake.
 fn try_mtls_required_with_crls(worker_name: &str, crls: &[&str], accepted: bool) -> State {
@@ -3605,7 +3605,7 @@ fn test_refused_handshake_ends_with_its_alert() {
 /// The listener's `groups_list` only filters, and a preferred group the
 /// client sent no key share for costs a HelloRetryRequest. Gated on
 /// aws-lc-rs being the provider the precedence chain in `default_provider`
-/// (`crates/lib/src/crypto.rs`) selects: with `crypto-ring` also on, ring wins and
+/// (`crates/proto/src/crypto.rs`) selects: with `crypto-ring` also on, ring wins and
 /// offers no ML-KEM group.
 #[cfg(all(
     feature = "crypto-aws-lc-rs",

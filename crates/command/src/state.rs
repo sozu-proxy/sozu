@@ -330,7 +330,7 @@ pub enum StateError {
         reason: &'static str,
     },
     /// Mirrors the worker's `ProxyError::InvalidTcpFrontend`
-    /// (`crates/lib/src/tcp.rs`): the master rejects an `AddTcpFrontend` for the
+    /// (`crates/proto/src/tcp.rs`): the master rejects an `AddTcpFrontend` for the
     /// same reasons `validate_new_tcp_front` would, so a route never lands
     /// in `ConfigState` only to be NACKed by every worker on the next
     /// fan-out (sozu-proxy/sozu#1290).
@@ -342,7 +342,7 @@ pub enum StateError {
     /// which is why this is not an unimplemented feature but an unanswerable
     /// question, and why TCP legitimately hosts several frontends per address
     /// while UDP cannot. The worker agrees by construction:
-    /// `UdpProxy::add_udp_front` (`crates/lib/src/udp.rs`) overwrites
+    /// `UdpProxy::add_udp_front` (`crates/proto/src/udp.rs`) overwrites
     /// `listener.cluster_id` and the listener's tags, and
     /// `cluster_for_listener` maps one listener token to exactly one cluster.
     ///
@@ -820,8 +820,8 @@ impl ConfigState {
     /// first match, whatever the hostname, and in the trie a hostname's later
     /// rule can win over an earlier one. A trie node tries its regex segments in
     /// the order they were created (`Router::add_pre_rule`, `Router::add_tree_rule`,
-    /// `crates/lib/src/router/mod.rs`; `TrieNode::lookup_recursive`,
-    /// `crates/lib/src/router/pattern_trie.rs`). Every replay of the frontends into a
+    /// `crates/proto/src/router/mod.rs`; `TrieNode::lookup_recursive`,
+    /// `crates/proto/src/router/pattern_trie.rs`). Every replay of the frontends into a
     /// router goes through this or [`Self::https_fronts_in_replay_order`],
     /// never through `http_fronts`, whose iteration order is the route key's.
     pub fn http_fronts_in_replay_order(
@@ -2563,7 +2563,7 @@ impl ConfigState {
     /// carry the patched listener default (sozu-proxy/sozu#1715). The
     /// `enabled` check makes the main process refuse the same patch every
     /// worker refuses (`ListenerError::HstsEnabledRequired` in
-    /// `HttpsListener::update_config`, `crates/lib/src/https.rs`) instead of
+    /// `HttpsListener::update_config`, `crates/proto/src/https.rs`) instead of
     /// recording its fields while no worker applies them.
     fn update_https_listener(
         &mut self,
@@ -3326,7 +3326,7 @@ impl ConfigState {
         };
 
         // Mirror `CertificateResolver::remove_certificate`'s
-        // `name_fingerprint_idx` cleanup (`crates/lib/src/tls.rs`, #1202): an
+        // `name_fingerprint_idx` cleanup (`crates/proto/src/tls.rs`, #1202): an
         // address bucket emptied by removing its last certificate must not
         // linger as a dangling `self.certificates[address] == {}` entry.
         // That leftover was reachable through ordinary
@@ -3353,7 +3353,7 @@ impl ConfigState {
     /// - only then remove the old certificate, using the old fingerprint
     ///
     /// Add-before-remove ordering, mirroring the fix applied to
-    /// `CertificateResolver::replace_certificate` in `crates/lib/src/tls.rs` for
+    /// `CertificateResolver::replace_certificate` in `crates/proto/src/tls.rs` for
     /// the same defect (sozu-proxy/sozu#1202, closing #774): computing the
     /// new fingerprint is fallible, so nothing is removed until the
     /// replacement is safely stored. A malformed PEM therefore leaves the
@@ -3412,7 +3412,7 @@ impl ConfigState {
         let mut metadata = self.take_certificate_metadata_for_state_change(replace_address);
         // Nothing new: the certificate keeps its place, as it does in the
         // resolver of a worker, which compares the effective expirations
-        // (`CertificateResolver::replace_certificate`, `crates/lib/src/tls.rs`).
+        // (`CertificateResolver::replace_certificate`, `crates/proto/src/tls.rs`).
         // An override that says what the certificate says is recorded all the
         // same, so that `diff` reaches the state it was asked for.
         let new_material_already_stored = stored_material_matches
@@ -3478,7 +3478,7 @@ impl ConfigState {
     }
 
     /// Admission control mirrors the worker's `validate_new_tcp_front`
-    /// (`crates/lib/src/tcp.rs`) so the master never persists a route its own
+    /// (`crates/proto/src/tcp.rs`) so the master never persists a route its own
     /// workers reject on the next fan-out (sozu-proxy/sozu#1290): the
     /// command server mutates master state before dispatching to workers,
     /// and a worker NACK never rolls the master back. Every check below
@@ -3738,7 +3738,7 @@ impl ConfigState {
     /// equivalent.
     ///
     /// The worker cannot represent a second claim either:
-    /// `UdpProxy::add_udp_front` (`crates/lib/src/udp.rs`) overwrites
+    /// `UdpProxy::add_udp_front` (`crates/proto/src/udp.rs`) overwrites
     /// `listener.cluster_id` and `listener.set_tags(address, ...)`, and
     /// `cluster_for_listener: HashMap<Token, ClusterId>` holds strictly one
     /// cluster per listener token, one listener per address. So the state used
@@ -3946,7 +3946,7 @@ impl ConfigState {
     /// Whether `request` adds a frontend or a certificate to an address where this state
     /// holds no listener that takes it. The state keeps both when their listener is
     /// removed, and a worker gives them to the listener that comes back
-    /// (`Worker::notify_add_https_listener`, `crates/lib/src/server.rs`).
+    /// (`Worker::notify_add_https_listener`, `crates/proto/src/server.rs`).
     pub fn waits_for_its_listener(&self, request: &RequestType) -> bool {
         fn is_absent<T>(listeners: &BTreeMap<ListenerKey, T>, address: SocketAddress) -> bool {
             let address = SocketAddr::from(address);
@@ -3989,10 +3989,10 @@ impl ConfigState {
     /// Releases before #1983 accepted the pair, so a state a running proxy
     /// holds may carry it; a worker replays its initial state through
     /// `dispatch` and stops at the first refusal (`InitialStateReplay`,
-    /// `crates/lib/src/server.rs`), so a refusal there would stop every worker a
+    /// `crates/proto/src/server.rs`), so a refusal there would stop every worker a
     /// hot upgrade starts. Replayed, the pair is harmless: the TCP proxy
     /// reads `REQUESTS` as `CONNECTIONS` (`BackendMap::backend_from_cluster_id`,
-    /// `crates/lib/src/backends.rs`).
+    /// `crates/proto/src/backends.rs`).
     pub fn tcp_requests_metric_conflict(&self, request: &RequestType) -> Option<&'static str> {
         let reads_requests =
             |cluster: &Cluster| cluster.load_metric == Some(LoadMetric::Requests as i32);
@@ -4224,7 +4224,7 @@ impl ConfigState {
         // The path rules of one address and hostname in the order they were
         // added: a worker appends them as they come, and which one answers a
         // request depends on that order (`Router::add_tree_rule`,
-        // `Router::add_pre_rule`, `crates/lib/src/router/mod.rs`).
+        // `Router::add_pre_rule`, `crates/proto/src/router/mod.rs`).
         for front in self.http_fronts_in_replay_order(None) {
             v.push(RequestType::add_http_frontend(front.clone().into()).into());
         }
@@ -5759,8 +5759,8 @@ pub fn validate_h2_flood_knobs_https_listener(
 }
 
 /// Give a listener the pages of a patch. The main process records them with this, and the
-/// workers serve them with this (`HttpListener::update_config` in `crates/lib/src/http.rs`,
-/// `HttpsListener::update_config` in `crates/lib/src/https.rs`).
+/// workers serve them with this (`HttpListener::update_config` in `crates/proto/src/http.rs`,
+/// `HttpsListener::update_config` in `crates/proto/src/https.rs`).
 ///
 /// A listener holds its pages twice, and those of its configuration file are in both:
 /// `http_answers` has one field per status, `answers` is a map, and the page of the map is
@@ -5953,7 +5953,7 @@ pub fn validate_forwarded_headers(value: i32) -> Result<(), StateError> {
 ///   source filter by accident.
 ///
 /// The main process and the workers both call this, the workers when they
-/// build a listener (`HttpListener::new` in `crates/lib/src/http.rs`, and its HTTPS
+/// build a listener (`HttpListener::new` in `crates/proto/src/http.rs`, and its HTTPS
 /// and TCP counterparts), so both refuse the same lists.
 ///
 /// The reason is a fixed text, as for every [`StateError::InvalidValue`]:
@@ -6055,13 +6055,13 @@ fn front_order_group(front: &HttpFrontend) -> String {
 /// labels in ASCII ([`ascii_labels`]), because the router takes all the
 /// spellings of a name for one, and its regex labels (`/…/`) verbatim, because
 /// the trie tells two regex segments apart by their source
-/// (`tree_hostname_to_ascii`, `crates/lib/src/router/mod.rs`;
-/// `TrieNode::insert_recursive`, `crates/lib/src/router/pattern_trie.rs`). A
+/// (`tree_hostname_to_ascii`, `crates/proto/src/router/mod.rs`;
+/// `TrieNode::insert_recursive`, `crates/proto/src/router/pattern_trie.rs`). A
 /// hostname without a regex label, or outside that grammar, which the trie
 /// refuses, is converted whole.
 ///
 /// A trailing dot is kept, although the trie keys `x.example.net.` under
-/// `x.example.net` (`tree_rule_key`, `crates/lib/src/router/mod.rs`): the two
+/// `x.example.net` (`tree_rule_key`, `crates/proto/src/router/mod.rs`): the two
 /// spellings are two groups of [`front_order_group`], replayed in key order,
 /// the dotted one first, and the trie selects the rules declared without the
 /// dot before the others (`select_tree_rule`), so that order decides no
@@ -6095,7 +6095,7 @@ fn ascii_labels(labels: &str) -> String {
 }
 
 /// The labels of `hostname`, left to right, each with whether it is a regex
-/// label, split as `tree_hostname_to_ascii` (`crates/lib/src/router/mod.rs`) splits
+/// label, split as `tree_hostname_to_ascii` (`crates/proto/src/router/mod.rs`) splits
 /// them: a regex label runs from a `/` that starts a label to the next `/`, and
 /// may hold a `.`. `None` when `hostname` is not of that grammar: an empty
 /// hostname, a trailing `.`, an unclosed `/`, or a regex label followed by
@@ -6144,7 +6144,7 @@ fn trie_labels(hostname: &str) -> Option<Vec<(&str, bool)>> {
 /// hostname from that label to its end, spelled as [`trie_hostname`] spells
 /// it. The trie keeps one entry per segment, whichever hostname created it,
 /// and tries the regex entries of one node in the order they were created
-/// (`TrieNode::lookup_recursive`, `crates/lib/src/router/pattern_trie.rs`).
+/// (`TrieNode::lookup_recursive`, `crates/proto/src/router/pattern_trie.rs`).
 ///
 /// Empty for a `PRE` or `POST` rule, which never enters the trie, and for a
 /// hostname without a regex label: a node tries its literal child before its
@@ -6431,7 +6431,7 @@ fn forget_front_order(order: &mut BTreeMap<String, u64>, key: &str) {
 /// Number the regex segments the frontend stored under `key`, just added,
 /// creates in the trie of its address: those `segments` does not number yet,
 /// which the worker's add pushes to the end of their trie node's list
-/// (`TrieNode::insert_recursive`, `crates/lib/src/router/pattern_trie.rs`). Each
+/// (`TrieNode::insert_recursive`, `crates/proto/src/router/pattern_trie.rs`). Each
 /// takes the arrival number `order` gave the frontend. A segment another rule
 /// crosses already has its place and keeps its number: once one segment is
 /// numbered, every segment a stored trie rule crosses is
@@ -6553,7 +6553,7 @@ fn number_inherited_segments(
 /// `rules` holds ([`ConfigState::http_regex_segment_rules`]), and forget the
 /// number in `segments` of each of their regex segments no rule left crosses:
 /// the worker's trie prunes a segment with the last rule below it
-/// (`TrieNode::remove_recursive`, `crates/lib/src/router/pattern_trie.rs`), and one
+/// (`TrieNode::remove_recursive`, `crates/proto/src/router/pattern_trie.rs`), and one
 /// created again takes the end of its node's list, where
 /// [`record_segments_order`] numbers it again. Only the segments `removed`
 /// crossed can have lost their last rule. A count that reaches zero is dropped,
@@ -6684,7 +6684,7 @@ fn domain_check(
 
 /// Canonicalize a TCP frontend's ALPN list into its sorted, deduplicated set
 /// representation. ALPN matching (the worker's `AlpnMatcher::OneOf` in
-/// `crates/lib/src/tcp.rs`) is semantically a *set* of protocol names, not an
+/// `crates/proto/src/tcp.rs`) is semantically a *set* of protocol names, not an
 /// ordered list: comparing `Vec`s directly treats `["h2", "http/1.1"]` and
 /// `["http/1.1", "h2"]` as distinct identities, silently admitting a
 /// duplicate/overlapping frontend the worker rejects on the next fan-out
@@ -6988,7 +6988,7 @@ pub(crate) mod tests {
 
     /// When `ReplaceCertificate` resubmits the SAME PEM (an operator or
     /// ACME retry loop), the old and new fingerprints are equal.
-    /// Mirrors `crates/lib/src/tls.rs`'s
+    /// Mirrors `crates/proto/src/tls.rs`'s
     /// `replace_certificate_with_same_fingerprint_is_noop`: an
     /// unconditional "insert new, then remove old" must not delete the
     /// entry the caller meant to retain merely because old == new.
@@ -8113,7 +8113,7 @@ pub(crate) mod tests {
     /// into a fresh `ConfigState` never recreates the entry -- it already
     /// broke `generate_requests`'s own round-trip debug_assert before this
     /// fix. Mirrors the `name_fingerprint_idx` empty-entry leak
-    /// `CertificateResolver::remove_certificate` (`crates/lib/src/tls.rs`) was
+    /// `CertificateResolver::remove_certificate` (`crates/proto/src/tls.rs`) was
     /// fixed for in #1202.
     #[test]
     fn remove_certificate_evicts_the_address_when_its_last_certificate_is_removed() {
@@ -10314,7 +10314,7 @@ pub(crate) mod tests {
     ///   live order is never the durable one.
     /// - On the fixed build the same replay yields the corrected routing
     ///   with no state rewrite, because both orders now build the same
-    ///   table (`crates/lib/src/router/mod.rs`'s
+    ///   table (`crates/proto/src/router/mod.rs`'s
     ///   `hostname_routing_does_not_depend_on_declaration_order`).
     ///
     /// To SEE THIS RED: in `fronts_in_replay_order`, rank the trie groups in
@@ -10418,7 +10418,7 @@ pub(crate) mod tests {
 
     /// The `PRE` rules of every hostname of a listener address compete in
     /// one list, and so do its `POST` rules: `Router::lookup`
-    /// (`crates/lib/src/router/mod.rs`) answers with the first one that matches,
+    /// (`crates/proto/src/router/mod.rs`) answers with the first one that matches,
     /// whatever its hostname. A protected rule on `app.test` declared before
     /// an open rule on `*.test`, a regex hostname or `*` therefore protects
     /// `app.test` on a running worker, and only as long as a worker built
@@ -10524,7 +10524,7 @@ pub(crate) mod tests {
     /// the key order, so a worker started, restarted or upgraded from the
     /// state, or a state saved then loaded, chose the open rule. The replay
     /// lists the `PRE` rules first, then the trie rules, then the `POST`
-    /// rules, the order `Router::lookup` (`crates/lib/src/router/mod.rs`) consults
+    /// rules, the order `Router::lookup` (`crates/proto/src/router/mod.rs`) consults
     /// them in.
     ///
     /// To SEE THIS RED: in `fronts_in_replay_order`, rank every frontend
@@ -11136,7 +11136,7 @@ pub(crate) mod tests {
 
     /// The routing trie tries the regex segments of one node in the order they
     /// entered it (`TrieNode::lookup_recursive`,
-    /// `crates/lib/src/router/pattern_trie.rs`), so a protected `PREFIX /admin` on
+    /// `crates/proto/src/router/pattern_trie.rs`), so a protected `PREFIX /admin` on
     /// `/app[0-9]+/.example.com` added before an open `REGEX /.*` on
     /// `/[a-z0-9]+/.example.com` sends `app1.example.com/admin` to the
     /// protected rule on a running worker. The replay used to list the trie
@@ -11179,7 +11179,7 @@ pub(crate) mod tests {
 
         // A listener added back is replayed from the worker's own state, for
         // its address alone (`Worker::notify_add_http_listener`,
-        // `crates/lib/src/server.rs`).
+        // `crates/proto/src/server.rs`).
         let hostnames = |fronts: Vec<&HttpFrontend>| -> Vec<String> {
             fronts
                 .into_iter()
@@ -11225,7 +11225,7 @@ pub(crate) mod tests {
     }
 
     /// The trie prunes a regex segment with the last rule below it
-    /// (`TrieNode::remove_recursive`, `crates/lib/src/router/pattern_trie.rs`), and a
+    /// (`TrieNode::remove_recursive`, `crates/proto/src/router/pattern_trie.rs`), and a
     /// rule added to that hostname again creates the segment at the end of its
     /// node's list. The open hostname, added first, removed, then added again,
     /// comes after the protected one on a running worker, and the replay
@@ -11320,7 +11320,7 @@ pub(crate) mod tests {
     /// (the router folds the case of a literal label), and
     /// `/app[0-9]+/.example.com`, added after the open hostname, reuses it
     /// ahead of the open hostname's segment (`TrieNode::insert_recursive`,
-    /// `crates/lib/src/router/pattern_trie.rs`). The segment keeps that place while
+    /// `crates/proto/src/router/pattern_trie.rs`). The segment keeps that place while
     /// either hostname crosses it, whichever is removed and added again, and
     /// loses it once neither does: added again, it comes last. A number per
     /// hostname would put the protected hostname after the open one as soon as
@@ -11973,7 +11973,7 @@ pub(crate) mod tests {
     }
 
     /// The trie tells two regex segments apart by their source, ASCII case
-    /// included (`anchored_segment`, `crates/lib/src/router/pattern_trie.rs`), so
+    /// included (`anchored_segment`, `crates/proto/src/router/pattern_trie.rs`), so
     /// `/App[0-9]+/` and `/app[0-9]+/` are two segments of one trie node, and
     /// their hostnames two trie groups. Added around an open hostname, on a
     /// running worker the node tries `/App[0-9]+/`, then `/[a-z0-9]+/`, then
@@ -12020,7 +12020,7 @@ pub(crate) mod tests {
     }
 
     /// The router takes `bücher.test` and `xn--bcher-kva.test` for one hostname
-    /// (`tree_hostname_to_ascii`, `crates/lib/src/router/mod.rs`), whose path
+    /// (`tree_hostname_to_ascii`, `crates/proto/src/router/mod.rs`), whose path
     /// rules answer by the order they were added in. The replay kept each
     /// spelling apart, sorted by key: an open `REGEX /.*` on the second, added
     /// before a protected `EQUALS /admin` on the first, came after it, and
@@ -13094,7 +13094,7 @@ pub(crate) mod tests {
     // The command server mutates master `ConfigState` before fanning a
     // request out to workers, and a worker NACK never rolls the master back.
     // These tests prove the master rejects everything the worker's
-    // `validate_new_tcp_front` (`crates/lib/src/tcp.rs`) would reject, BEFORE any
+    // `validate_new_tcp_front` (`crates/proto/src/tcp.rs`) would reject, BEFORE any
     // mutation -- every rejection case asserts `hash_state()` and
     // `count_tcp_frontends_raw()` (plus the relevant bucket lengths) are
     // byte-for-byte unchanged, not just that the call returned `Err`.
@@ -15536,7 +15536,7 @@ pub(crate) mod tests {
 
     /// sozu-proxy/sozu#1715: the `answers` map of an HTTP listener patch is
     /// recorded in the main state as the workers apply it
-    /// (`HttpListener::update_config`, `crates/lib/src/http.rs`): a non-empty body
+    /// (`HttpListener::update_config`, `crates/proto/src/http.rs`): a non-empty body
     /// replaces the stored template for its status, an empty body preserves
     /// it, and the other statuses are untouched. Without it `SaveState`,
     /// `ListListeners` and the replay to an upgraded worker lose the patch.
@@ -15686,7 +15686,7 @@ pub(crate) mod tests {
 
     /// sozu-proxy/sozu#1715: an HTTPS listener patch records its `answers`
     /// map and its `hsts` block in the main state as the workers apply them
-    /// (`HttpsListener::update_config`, `crates/lib/src/https.rs`). `hsts` is a
+    /// (`HttpsListener::update_config`, `crates/proto/src/https.rs`). `hsts` is a
     /// full-object replacement, and a patch without it keeps the recorded
     /// policy.
     #[test]
@@ -16983,7 +16983,7 @@ pub(crate) mod tests {
     /// one frontend per address, across every cluster.
     ///
     /// Both shapes refused here were admitted before and neither could be
-    /// represented by the worker: `UdpProxy::add_udp_front` (`crates/lib/src/udp.rs`)
+    /// represented by the worker: `UdpProxy::add_udp_front` (`crates/proto/src/udp.rs`)
     /// overwrites `listener.cluster_id` and the listener's tags, and
     /// `cluster_for_listener: HashMap<Token, ClusterId>` maps one listener
     /// token to exactly one cluster. The second of a same-address pair simply
@@ -17446,7 +17446,7 @@ pub(crate) mod tests {
     /// already routes frontends yields only that listener's add and
     /// activation. The frontends are not sent again — they already sit on the
     /// address — so the worker must give the new listener its sibling's routes
-    /// (`HttpProxy::add_listener`, `crates/lib/src/http.rs`).
+    /// (`HttpProxy::add_listener`, `crates/proto/src/http.rs`).
     #[test]
     fn reload_adding_an_interface_listener_sends_only_that_listener() {
         let addr = SocketAddress::new_v4(0, 0, 0, 0, 8080);

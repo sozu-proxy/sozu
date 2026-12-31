@@ -27,7 +27,7 @@
 //! reported as established makes it fail.
 //!
 //! The verdicts are read from the worker's `health_check.*` counters
-//! (`HealthChecker::record_check_result`, `crates/lib/src/health_check.rs`), which
+//! (`HealthChecker::record_check_result`, `crates/proto/src/health_check.rs`), which
 //! count every probe result and every UP/DOWN transition. The counters are
 //! thread-local to the worker, so each test reads only its own probes.
 

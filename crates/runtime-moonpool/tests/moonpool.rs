@@ -18,7 +18,7 @@ use std::{
 use moonpool_core::TcpListenerTrait;
 use moonpool_sim::set_sim_seed;
 use sozu_command_lib::ready::Ready;
-use sozu_lib::{
+use sozu_proto::{
     Interest, Token,
     socket::SocketResult,
     transport::{Network, Transport},

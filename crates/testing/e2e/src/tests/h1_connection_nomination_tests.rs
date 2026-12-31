@@ -13,7 +13,7 @@
 //! and the client (measured through Go's `httputil.ReverseProxy`), and
 //! would to HSTS.
 //!
-//! `strip_connection_nominated_fields` (`crates/lib/src/protocol/kawa_h1/editor.rs`)
+//! `strip_connection_nominated_fields` (`crates/proto/src/protocol/kawa_h1/editor.rs`)
 //! now removes the nominated fields before routing and forwards only the
 //! options Sōzu acts on itself. Every test here reads the raw head a
 //! backend received, or what the client received, on a plain HTTP listener
@@ -373,7 +373,7 @@ fn values(head: &str, name: &str) -> Vec<String> {
 /// them. The control without a nomination is extended as before.
 ///
 /// TO SEE THIS RED, drop the `strip_connection_nominated_fields` call from
-/// `HttpContext::on_request_headers` (`crates/lib/src/protocol/kawa_h1/editor.rs`):
+/// `HttpContext::on_request_headers` (`crates/proto/src/protocol/kawa_h1/editor.rs`):
 /// the client's list reaches the backend, `6.6.6.6` heads the chain and the
 /// forged `X-Edge-Verified` sits beside the edit.
 #[test]
@@ -631,7 +631,7 @@ fn test_h1_header_predicate_sees_the_fields_the_backend_receives() {
 /// carries bytes both ways.
 ///
 /// TO SEE THIS RED, drop `upgrade` from `is_own_connection_option`
-/// (`crates/lib/src/protocol/kawa_h1/editor.rs`): the upgrade is no longer asked,
+/// (`crates/proto/src/protocol/kawa_h1/editor.rs`): the upgrade is no longer asked,
 /// and the 101 is refused.
 #[test]
 fn test_h1_websocket_upgrade_survives_a_dropped_connection_option() {
@@ -710,7 +710,7 @@ fn test_h1_websocket_upgrade_survives_a_dropped_connection_option() {
 /// and its own `X-Forwarded-Proto` says `https`.
 ///
 /// TO SEE THIS RED, drop the `strip_connection_nominated_fields` call from
-/// `HttpContext::on_request_headers` (`crates/lib/src/protocol/kawa_h1/editor.rs`):
+/// `HttpContext::on_request_headers` (`crates/proto/src/protocol/kawa_h1/editor.rs`):
 /// the client's list reaches the backend, `6.6.6.6` heads the chain and the
 /// forged `X-Edge-Verified` sits beside the edit.
 #[test]

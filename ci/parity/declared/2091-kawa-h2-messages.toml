@@ -4,12 +4,12 @@
 
 [[moved]]
 from = "sozu_lib::protocol::mux::converter::tests::a_length_framed_trailer_block_reaches_an_h2_peer"
-to = "sozu_lib::protocol::mux::converter::tests::a_length_framed_trailer_block_reaches_an_h2_peer"
+to = "sozu_proto::protocol::mux::converter::tests::a_length_framed_trailer_block_reaches_an_h2_peer"
 reason = "it stays: it drives the trailer list or the converter events of `sozu-lib`"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::converter::tests::reclaim_hands_the_converter_events_out_and_the_allocation_back"
-to = "sozu_lib::protocol::mux::converter::tests::reclaim_hands_the_converter_events_out_and_the_allocation_back"
+to = "sozu_proto::protocol::mux::converter::tests::reclaim_hands_the_converter_events_out_and_the_allocation_back"
 reason = "it stays: it drives the trailer list or the converter events of `sozu-lib`"
 
 [[moved]]
@@ -23,97 +23,97 @@ reason = "the HTTP/2 converter moves to `kawa`"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::a_connect_refused_for_another_field_keeps_one_reason"
-to = "sozu_lib::protocol::mux::pkawa::tests::a_connect_refused_for_another_field_keeps_one_reason"
+to = "sozu_proto::protocol::mux::pkawa::tests::a_connect_refused_for_another_field_keeps_one_reason"
 reason = "it stays: it reads the metric that `sozu-lib` gives a refusal"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::a_connect_request_is_refused_whatever_its_pseudo_headers"
-to = "sozu_lib::protocol::mux::pkawa::tests::a_connect_request_is_refused_whatever_its_pseudo_headers"
+to = "sozu_proto::protocol::mux::pkawa::tests::a_connect_request_is_refused_whatever_its_pseudo_headers"
 reason = "it stays: it reads the metric that `sozu-lib` gives a refusal"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::a_content_length_repeated_with_another_value_is_still_refused"
-to = "sozu_lib::protocol::mux::pkawa::tests::a_content_length_repeated_with_another_value_is_still_refused"
+to = "sozu_proto::protocol::mux::pkawa::tests::a_content_length_repeated_with_another_value_is_still_refused"
 reason = "it stays: it reads the metric that `sozu-lib` gives a refusal"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::a_header_rejection_is_returned_not_recorded"
-to = "sozu_lib::protocol::mux::pkawa::tests::a_header_rejection_is_returned_not_recorded"
+to = "sozu_proto::protocol::mux::pkawa::tests::a_header_rejection_is_returned_not_recorded"
 reason = "it stays: it reads the metric that `sozu-lib` gives a refusal"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::a_method_that_is_not_connect_is_still_accepted"
-to = "sozu_lib::protocol::mux::pkawa::tests::a_method_that_is_not_connect_is_still_accepted"
+to = "sozu_proto::protocol::mux::pkawa::tests::a_method_that_is_not_connect_is_still_accepted"
 reason = "it stays: it reads the metric that `sozu-lib` gives a refusal"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::a_repeated_content_length_is_stored_once"
-to = "sozu_lib::protocol::mux::pkawa::tests::a_repeated_content_length_is_stored_once"
+to = "sozu_proto::protocol::mux::pkawa::tests::a_repeated_content_length_is_stored_once"
 reason = "it stays: it reads the metric that `sozu-lib` gives a refusal"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::a_repeated_content_length_that_is_not_digits_is_still_refused"
-to = "sozu_lib::protocol::mux::pkawa::tests::a_repeated_content_length_that_is_not_digits_is_still_refused"
+to = "sozu_proto::protocol::mux::pkawa::tests::a_repeated_content_length_that_is_not_digits_is_still_refused"
 reason = "it stays: it reads the metric that `sozu-lib` gives a refusal"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::a_padded_authorization_value_authenticates_as_on_http1"
-to = "sozu_lib::protocol::mux::pkawa::tests::a_padded_authorization_value_authenticates_as_on_http1"
+to = "sozu_proto::protocol::mux::pkawa::tests::a_padded_authorization_value_authenticates_as_on_http1"
 reason = "it stays: it drives the Basic-auth check of `sozu-lib`"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_drops_each_spoof_header_individually"
-to = "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_drops_each_spoof_header_individually"
+to = "sozu_proto::protocol::mux::pkawa::tests::handle_trailer_drops_each_spoof_header_individually"
 reason = "it stays: it drives the list of trailer fields that `sozu-lib` drops"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_elides_spoof_vector_headers"
-to = "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_elides_spoof_vector_headers"
+to = "sozu_proto::protocol::mux::pkawa::tests::handle_trailer_elides_spoof_vector_headers"
 reason = "it stays: it drives the list of trailer fields that `sozu-lib` drops"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_filters_and_keeps_a_length_framed_block"
-to = "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_filters_and_keeps_a_length_framed_block"
+to = "sozu_proto::protocol::mux::pkawa::tests::handle_trailer_filters_and_keeps_a_length_framed_block"
 reason = "it stays: it drives the list of trailer fields that `sozu-lib` drops"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_keeps_grpc_status"
-to = "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_keeps_grpc_status"
+to = "sozu_proto::protocol::mux::pkawa::tests::handle_trailer_keeps_grpc_status"
 reason = "it stays: it drives the list of trailer fields that `sozu-lib` drops"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_with_every_field_elided_ends_the_chunked_body_on_h1"
-to = "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_with_every_field_elided_ends_the_chunked_body_on_h1"
+to = "sozu_proto::protocol::mux::pkawa::tests::handle_trailer_with_every_field_elided_ends_the_chunked_body_on_h1"
 reason = "it stays: it drives the list of trailer fields that `sozu-lib` drops"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elided_fields_count_against_the_bound"
-to = "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elided_fields_count_against_the_bound"
+to = "sozu_proto::protocol::mux::pkawa::tests::test_handle_trailer_elided_fields_count_against_the_bound"
 reason = "it stays: it drives the list of trailer fields that `sozu-lib` drops"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elides_a_forbidden_name_from_the_dynamic_table"
-to = "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elides_a_forbidden_name_from_the_dynamic_table"
+to = "sozu_proto::protocol::mux::pkawa::tests::test_handle_trailer_elides_a_forbidden_name_from_the_dynamic_table"
 reason = "it stays: it drives the list of trailer fields that `sozu-lib` drops"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elides_forbidden_request_fields"
-to = "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elides_forbidden_request_fields"
+to = "sozu_proto::protocol::mux::pkawa::tests::test_handle_trailer_elides_forbidden_request_fields"
 reason = "it stays: it drives the list of trailer fields that `sozu-lib` drops"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elides_te_trailers"
-to = "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elides_te_trailers"
+to = "sozu_proto::protocol::mux::pkawa::tests::test_handle_trailer_elides_te_trailers"
 reason = "it stays: it drives the list of trailer fields that `sozu-lib` drops"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_keeps_forbidden_names_in_responses"
-to = "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_keeps_forbidden_names_in_responses"
+to = "sozu_proto::protocol::mux::pkawa::tests::test_handle_trailer_keeps_forbidden_names_in_responses"
 reason = "it stays: it drives the list of trailer fields that `sozu-lib` drops"
 
 [[moved]]
 from = "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_still_refuses_connection_specific_fields"
-to = "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_still_refuses_connection_specific_fields"
+to = "sozu_proto::protocol::mux::pkawa::tests::test_handle_trailer_still_refuses_connection_specific_fields"
 reason = "it stays: it drives the list of trailer fields that `sozu-lib` drops"
 
 [[moved]]

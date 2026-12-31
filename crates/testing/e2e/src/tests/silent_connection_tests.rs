@@ -3,8 +3,8 @@
 //!
 //! A plain HTTP session checks its request and response buffers out of the
 //! worker's pool when it is accepted, before the client has sent anything:
-//! `HttpSession::new` (`crates/lib/src/http.rs`) builds the first mux stream there,
-//! and `Stream::new` (`crates/lib/src/protocol/mux/stream.rs`) takes two buffers. A
+//! `HttpSession::new` (`crates/proto/src/http.rs`) builds the first mux stream there,
+//! and `Stream::new` (`crates/proto/src/protocol/mux/stream.rs`) takes two buffers. A
 //! pool of `max_buffers` buffers therefore backs `max_buffers / 2` such
 //! sessions, which is below `max_connections` whenever
 //! `max_buffers < 2 * max_connections`, the default ratio (1000 against

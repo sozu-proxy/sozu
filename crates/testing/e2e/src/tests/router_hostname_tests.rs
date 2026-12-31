@@ -1,7 +1,7 @@
 //! End-to-end coverage for malformed frontend hostnames reaching the
 //! worker's route table.
 //!
-//! `TrieNode::insert` (`crates/lib/src/router/pattern_trie.rs`) used to
+//! `TrieNode::insert` (`crates/proto/src/router/pattern_trie.rs`) used to
 //! `assert_ne!(insert_result, InsertResult::Failed)`, so a hostname the
 //! trie grammar rejects — anything ending in `/` with no openable regex
 //! segment (`example.com/`), a regex segment that is not `.`-anchored
@@ -232,17 +232,17 @@ fn request_with_host(
 /// and no configuration fixed it, because declaring the frontend in
 /// uppercase got lowercased on the way in too.
 ///
-/// The unit tests in `crates/lib/src/router/mod.rs` pin `Router::lookup` itself.
+/// The unit tests in `crates/proto/src/router/mod.rs` pin `Router::lookup` itself.
 /// This one closes the gap the issue called out explicitly — the defect
 /// had only ever been traced through source and exercised through
 /// `hostname_and_port` plus `Router::lookup`, never against a live proxy
 /// over a real socket. It goes through the whole live H1 stack:
-/// `mux::Connection::new_h1_server` (`crates/lib/src/http.rs`) → kawa parse →
+/// `mux::Connection::new_h1_server` (`crates/proto/src/http.rs`) → kawa parse →
 /// `HttpContext::on_request_headers` → `mux::router::route_from_request`
 /// → `HttpProxyListener::frontend_from_request` → `hostname_and_port` →
 /// `Router::lookup`.
 ///
-/// To SEE THIS RED: in `Router::lookup` (`crates/lib/src/router/mod.rs`),
+/// To SEE THIS RED: in `Router::lookup` (`crates/proto/src/router/mod.rs`),
 /// replace `let normalized_hostname = normalize_hostname(hostname);`
 /// with `let normalized_hostname = Cow::Borrowed(hostname);`.
 /// `upper` and `mixed` turn false while `lower` and `unrelated` stay

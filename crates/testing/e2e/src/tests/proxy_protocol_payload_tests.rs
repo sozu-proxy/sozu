@@ -241,7 +241,7 @@ fn refused_without_dial(
 // =========================================================================
 
 /// To SEE THIS RED: restore the staged read in
-/// `ExpectProxyProtocol::readable` (`crates/lib/src/protocol/proxy_protocol/expect.rs`),
+/// `ExpectProxyProtocol::readable` (`crates/proto/src/protocol/proxy_protocol/expect.rs`),
 /// i.e. read up to 28, then 52, then 232 bytes instead of `16 + len`. The
 /// coalesced `LOCAL` case then delivers `MNOP...` (12 bytes short), the
 /// coalesced IPv4 + TLV case `QRST...` (16 bytes short), and the IPv6 + TLV
@@ -531,7 +531,7 @@ fn https_exchange(front_address: SocketAddr, header: &[u8], coalesced: bool) -> 
 /// To SEE THE 232-BYTE CASE RED: in `ExpectProxyProtocol::readable`, restore
 /// the `if self.index == self.frontend_buffer.len()` branch that removes
 /// READABLE from the frontend interest once the 232-byte buffer is full.
-/// `HttpsSession::upgrade_expect` (`crates/lib/src/https.rs`) copies that interest
+/// `HttpsSession::upgrade_expect` (`crates/proto/src/https.rs`) copies that interest
 /// into the TLS handshake, which then never reads the ClientHello: both the
 /// coalesced and the split 232-byte cases answer nothing, while every shorter
 /// header still completes.

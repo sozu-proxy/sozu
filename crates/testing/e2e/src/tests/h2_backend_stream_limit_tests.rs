@@ -109,7 +109,7 @@ fn serve(mut stream: TcpStream, refused: &AtomicUsize) -> std::io::Result<()> {
 /// backend refused.
 ///
 /// TO SEE THIS RED: in `ConnectionH2::handle_settings_frame`
-/// (`crates/lib/src/protocol/mux/h2.rs`), drop the call to
+/// (`crates/proto/src/protocol/mux/h2.rs`), drop the call to
 /// `relink_excess_streams`.
 fn try_requests_past_the_stream_limit_of_a_backend_go_elsewhere() -> State {
     const STREAMS: [u32; 3] = [1, 3, 5];

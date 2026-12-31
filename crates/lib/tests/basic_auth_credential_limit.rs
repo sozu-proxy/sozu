@@ -21,7 +21,7 @@ fn is_taken(size: usize) -> bool {
 }
 
 /// TO SEE THIS RED: drop the call to `set_max_decoded_credential_bytes` from
-/// `Server::try_new_from_config` (`crates/lib/src/server.rs`).
+/// `Server::try_new_from_config` (`crates/proto/src/server.rs`).
 #[test]
 fn the_largest_credentials_are_those_of_the_configuration() {
     assert_eq!([41, 4096, 4097].map(is_taken), [true, true, false]);

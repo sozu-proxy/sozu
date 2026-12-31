@@ -1,0 +1,53 @@
+[package]
+name = "sozu-runtime-mio"
+description = "The runtime of a sozu worker in production: the sockets of the kernel, watched by mio"
+repository = "https://github.com/sozu-proxy/sozu"
+documentation = "https://docs.rs/sozu-runtime-mio"
+homepage = "https://sozu.io"
+readme = "README.md"
+version = "2.3.8"
+license = "AGPL-3.0"
+authors = [
+  "Clément Delafargue <clement@delafargue.name>",
+  "Geoffroy Couprie <geo.couprie@gmail.com>",
+  "Eloi Demolis <eloi.demolis@clever-cloud.com>",
+  "Emmanuel Bosquet <emmanuel.bosquet@clever-cloud.com>",
+  "Florentin Dubois <florentin.dubois@clever-cloud.com>",
+]
+categories = ["network-programming"]
+edition = "2024"
+rust-version = "1.98.0"
+include = ["./README.md", "Cargo.toml", "src/**/*"]
+
+# Its unit tests run in those of `sozu-proto`, which includes these sources (`mod kernel` of
+# `crates/proto/src/lib.rs`): the types that they share are one type only there.
+[lib]
+test = false
+bench = false
+
+[dependencies]
+anyhow = { workspace = true }
+libc = { workspace = true }
+mio = { workspace = true, features = ["os-poll", "os-ext", "net"] }
+rustls = { workspace = true }
+rusty_ulid = { workspace = true }
+slab = { workspace = true }
+socket2 = { workspace = true, features = ["all"] }
+
+sozu-command-lib = { workspace = true }
+sozu-proto = { workspace = true }
+
+# Those of `sozu-proto`, under the same names. The provider of TLS is described there.
+[features]
+default = ["crypto-aws-lc-rs"]
+e2e-hooks = ["sozu-proto/e2e-hooks"]
+crypto-ring = ["sozu-proto/crypto-ring"]
+crypto-aws-lc-rs = ["sozu-proto/crypto-aws-lc-rs"]
+crypto-openssl = ["sozu-proto/crypto-openssl"]
+fips = ["sozu-proto/fips"]
+logs-debug = ["sozu-proto/logs-debug"]
+logs-trace = ["sozu-proto/logs-trace"]
+opentelemetry = ["sozu-proto/opentelemetry"]
+simd = ["sozu-proto/simd"]
+splice = ["sozu-proto/splice"]
+tolerant-http1-parser = ["sozu-proto/tolerant-http1-parser"]

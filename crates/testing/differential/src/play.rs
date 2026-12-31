@@ -201,7 +201,7 @@ pub async fn play<P: LocalProviders>(
     if scenario.cuts_an_answer() {
         // Before it closes behind such an answer, the worker waits for a client that may
         // still be sending (`ConnectionH1::linger_behind`, in
-        // `crates/lib/src/protocol/mux/h1.rs`), and this only counts a close without that
+        // `crates/proto/src/protocol/mux/h1.rs`), and this only counts a close without that
         // wait. An event that the socket has yet to tell is enough for one, so it depends
         // on who is faster.
         counters.remove(names::h2::CLOSE_WITH_ACTIVE_STREAMS);

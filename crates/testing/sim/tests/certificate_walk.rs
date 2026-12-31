@@ -49,7 +49,7 @@ use sozu_command_lib::{
     },
     state::ConfigState,
 };
-use sozu_lib::{
+use sozu_proto::{
     crypto::default_provider,
     tls::{MutexCertificateResolver, build_validated_certificate},
 };
@@ -418,7 +418,7 @@ impl Worker {
     }
 
     /// Hand an order to the resolver alone, as `HttpsProxy` does
-    /// (`crates/lib/src/https.rs`).
+    /// (`crates/proto/src/https.rs`).
     fn resolve(&self, request: &Request) -> Result<(), String> {
         let mut resolver = self.resolver.0.lock().expect("no other thread");
         let outcome = match request.request_type.as_ref().expect("an order") {

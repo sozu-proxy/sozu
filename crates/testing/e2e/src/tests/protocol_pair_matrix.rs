@@ -543,7 +543,7 @@ protocol_pair_matrix!(basic_auth, try_basic_auth_cell, "basic auth");
 /// for, as from the main process.
 ///
 /// To SEE THIS RED: drop the arm of `AddHttpsFrontendWithExtendedRedirect` in
-/// `HttpsProxy::notify` (`crates/lib/src/https.rs`). The 303 and 307 cells fail.
+/// `HttpsProxy::notify` (`crates/proto/src/https.rs`). The 303 and 307 cells fail.
 fn try_redirect_cell_inner(
     log_tag: &str,
     cluster_id: &str,
@@ -727,7 +727,7 @@ fn try_custom_503_template_cell(frontend_h2: bool, backend_h2: bool) -> State {
             let mut answers = std::collections::BTreeMap::new();
             // The template engine rejects literal `Content-Length`
             // and injects the real value at fill time; see
-            // `crates/lib/src/protocol/kawa_h1/answers.rs`. The X-Sozu-Stamp
+            // `crates/proto/src/protocol/kawa_h1/answers.rs`. The X-Sozu-Stamp
             // header is the load-bearing signal that the operator
             // template ran (the listener default does not emit it).
             answers.insert(

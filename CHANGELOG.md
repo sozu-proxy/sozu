@@ -8,6 +8,14 @@
 
 - `sozu upgrade` waits for each worker as long as `--timeout` or `ctl_command_timeout` says, when that is more than 60 seconds, and without a limit with `0`. A shorter value does not shorten this wait. It waited 60 seconds in every case: a worker with a longer drain was reported as failed, and the command exited with an error, though its upgrade went on.
 
+<!-- changelog-slot:core-and-runtime-crates -->
+
+### Changed
+
+- **BREAKING (library API).** `sozu-lib` is split in two crates, and Sōzu behaves as before. `sozu-proto` is the core of a worker, which opens no socket. `sozu-runtime-mio` runs it on the sockets of the kernel, with mio. `sozu-lib` gives both at the paths that it had.
+  - In `sozu_lib`, a type that is generic over the network of a worker, such as `http::HttpProxy`, `tcp::TcpSession` or `protocol::mux::Router`, is the one of production, without a parameter. Name that of `sozu_proto` to run it on another network.
+  - A `DEBUG` or `TRACE` line names the module that writes it: `sozu_proto::protocol::mux` where it was `sozu_lib::protocol::mux`. A filter of `log_level` or `RUST_LOG` that names a module of `sozu_lib` goes on choosing the same lines.
+
 <!-- changelog-slot:kernel-types-of-our-own -->
 
 ### Changed

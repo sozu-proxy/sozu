@@ -1,7 +1,7 @@
 //! What a worker held in memory runs on: the connections of [`crate::net`], and a
 //! channel to a main process that the harness plays.
 //!
-//! It is the runtime of `sozu_lib::server::Worker` here, as `Mio` is in production. Who
+//! It is the runtime of `sozu_proto::server::Worker` here, as `Mio` is in production. Who
 //! waits for the events and gives them to the worker is [`crate::worker`].
 
 use std::{
@@ -12,7 +12,7 @@ use std::{
 };
 
 use sozu_command_lib::scm_socket::{Listeners, ScmSocketError};
-use sozu_lib::{
+use sozu_proto::{
     Interest, Token,
     runtime::{Handoff, Runtime, WorkerNetwork},
     socket::ServerBindError,

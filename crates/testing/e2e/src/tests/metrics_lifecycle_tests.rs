@@ -3,7 +3,7 @@
 //! `Aggregator::remove_cluster` / `remove_backend`) and the follow-up
 //! tombstone (`AddCluster` → `Aggregator::add_cluster`).
 //!
-//! Unit tests in `crates/lib/src/metrics/local_drain.rs` and
+//! Unit tests in `crates/proto/src/metrics/local_drain.rs` and
 //! `network_drain.rs` cover the data-structure methods directly. These
 //! e2e tests exercise the IPC wiring: master scatters `RemoveCluster`,
 //! worker dispatches into `Worker::notify_proxys`, the metrics removal
@@ -2064,11 +2064,11 @@ fn websocket_sessions_each_release_their_own_backend_connection() {
 
 // ── TLS twins of the two WebSocket accounting tests above ───────────────────
 //
-// The plain-HTTP tests reach `HttpSession::upgrade_mux` (`crates/lib/src/http.rs`).
+// The plain-HTTP tests reach `HttpSession::upgrade_mux` (`crates/proto/src/http.rs`).
 // An HTTPS listener has its own, `HttpsSession::upgrade_mux`
-// (`crates/lib/src/https.rs`), and its own pipe protocol (`protocol.wss`): the tests
+// (`crates/proto/src/https.rs`), and its own pipe protocol (`protocol.wss`): the tests
 // below reach that one, through a TLS client that negotiates ALPN `http/1.1`. Both
-// hand the session over through `Pipe::from_mux` (`crates/lib/src/protocol/pipe.rs`).
+// hand the session over through `Pipe::from_mux` (`crates/proto/src/protocol/pipe.rs`).
 
 /// [`setup_worker_with_cluster`] for an HTTPS listener: the same cluster,
 /// frontend and backend, plus the `localhost` certificate the listener needs
@@ -2236,7 +2236,7 @@ fn wait_for_tls_termination(client: &mut TlsClient) -> bool {
 /// `Backend::active_connections`, the reservation selection took, and not the
 /// proxy-level `backend.connections` and `backend.pool.size`. Deleting
 /// `self.apply_backend_deltas();` from `Mux::release_backend_connections_except`
-/// (`crates/lib/src/protocol/mux/mod.rs`), which is what gives the reservation back,
+/// (`crates/proto/src/protocol/mux/mod.rs`), which is what gives the reservation back,
 /// leaves this test green.
 /// `a_websocket_upgrade_releases_the_pooled_connections_but_not_the_kept_one`
 /// (same file) is the test that pins the reservation.
@@ -2245,7 +2245,7 @@ fn wait_for_tls_termination(client: &mut TlsClient) -> bool {
 /// end whatever the barriers did, so a failure says whether the proxy never
 /// reached the hand-off or reached it and kept the unit.
 ///
-/// TO SEE THIS RED: in `Pipe::from_mux` (`crates/lib/src/protocol/pipe.rs`), delete
+/// TO SEE THIS RED: in `Pipe::from_mux` (`crates/proto/src/protocol/pipe.rs`), delete
 /// the `mux.release_backend_connections_except(kept, proxy);` statement. The
 /// connection to cluster A is still dropped (`pooled_connection_gone=true`),
 /// but its gauge never leaves 1: `gauge_after_upgrade` is `None` and
@@ -2432,7 +2432,7 @@ fn websocket_upgrade_over_tls_releases_the_other_pooled_backend_connections() {
 /// `backend.pool.size`: deleting `backend.dec_connections();` from
 /// `Pipe::close` alone leaves it green.
 /// `closing_a_websocket_pipe_releases_its_backend_connection`
-/// (`crates/lib/src/protocol/pipe.rs`) is the test that pins the reservation and the
+/// (`crates/proto/src/protocol/pipe.rs`) is the test that pins the reservation and the
 /// pool size.
 ///
 /// Each stage is a separate barrier, including the `protocol.wss` gauge that
@@ -2440,7 +2440,7 @@ fn websocket_upgrade_over_tls_releases_the_other_pooled_backend_connections() {
 /// once more at the end whatever the barriers did, so a failure names the first
 /// stage that did not settle and shows the counts the proxy was left holding.
 ///
-/// TO SEE THIS RED: in `Pipe::close` (`crates/lib/src/protocol/pipe.rs`), delete the
+/// TO SEE THIS RED: in `Pipe::close` (`crates/proto/src/protocol/pipe.rs`), delete the
 /// `backend.dec_connections();` call and the three `gauge_add!(.., -1, ..)`
 /// statements that follow it, so the body is back to the single
 /// `active_requests` decrement. Both sessions upgrade (`first_upgraded=true

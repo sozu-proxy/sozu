@@ -1029,7 +1029,7 @@ impl App {
             self.cluster_rps.insert(id.clone(), rate as u64);
             live_rate_keys.insert(key);
             // Per-backend bytes-in / bytes-out rates. `record_backend_metrics!`
-            // (`crates/lib/src/metrics/mod.rs`) emits the cumulative byte counters
+            // (`crates/proto/src/metrics/mod.rs`) emits the cumulative byte counters
             // per (cluster, backend) at request end; the RateCalculator
             // turns those cumulative counts into a per-second delta the
             // BACKENDS pane renders as Mbps. First observation returns

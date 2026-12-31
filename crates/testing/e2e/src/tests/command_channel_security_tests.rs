@@ -104,7 +104,7 @@ fn channel_short_delimiter_does_not_panic_worker() {
 /// The main end is closed with the worker's answer still in its receive
 /// queue, so the kernel resets the connection and the worker sees an
 /// error on the channel (`EPOLLERR`) rather than a plain hang-up. The
-/// error branch of `Server::run` (`crates/lib/src/server.rs`) used to log and
+/// error branch of `Server::run` (`crates/proto/src/server.rs`) used to log and
 /// continue; with the channel registered edge-triggered no further event
 /// came, so the worker thread ran forever and a join on it never returned.
 #[test]

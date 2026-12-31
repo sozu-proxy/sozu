@@ -1,7 +1,7 @@
 //! End-to-end regression guards for the stream slot a frontend H2 stream
 //! reset by Sōzu must give back.
 //!
-//! `ConnectionH2::reset_stream` (`crates/lib/src/protocol/mux/h2.rs`) answers a
+//! `ConnectionH2::reset_stream` (`crates/proto/src/protocol/mux/h2.rs`) answers a
 //! stream error the client provoked with RST_STREAM, and its callers then
 //! drop the stream's wire id. Before the fix the slot was left
 //! `StreamState::Unlinked` off the stream table: nothing recycled it while
@@ -23,7 +23,7 @@
 //!
 //! A slot given back is not yet a buffer given back: a recycled slot keeps
 //! its two buffers for the request that reuses it, and before
-//! `Context::release_idle_slots` (`crates/lib/src/protocol/mux/mod.rs`) only
+//! `Context::release_idle_slots` (`crates/proto/src/protocol/mux/mod.rs`) only
 //! `Context::create_stream` ever dropped one. A connection that opened many
 //! streams and then none kept every slot until it closed.
 //!
@@ -53,12 +53,12 @@ type Frame = (u8, u8, u32, Vec<u8>);
 /// More resets than a 1000-buffer pool holds orphaned slots for (two
 /// buffers each, so about 499 with the connection's own buffer), and few
 /// enough that no limit a provoked reset counts against ends the connection
-/// first (`ConnectionH2::account_emitted_rst`, `crates/lib/src/protocol/mux/h2.rs`):
+/// first (`ConnectionH2::account_emitted_rst`, `crates/proto/src/protocol/mux/h2.rs`):
 /// the emitted RST_STREAM floor, 10 000 by default
 /// (`max_rst_stream_emitted_lifetime`); the glitch budget, 2000 per window
 /// (`max_glitch_count`), which each provoked reset charges one glitch; and the
 /// pending RST_STREAM queue bound, at least `MIN_PENDING_RST_STREAMS` (4000,
-/// `crates/lib/src/protocol/mux/h2_control_tx.rs`).
+/// `crates/proto/src/protocol/mux/h2_control_tx.rs`).
 const RESETS: u32 = 600;
 
 /// How long one wait on the frontend may last.

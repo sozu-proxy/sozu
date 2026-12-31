@@ -4,7 +4,7 @@
 //! A worker appends the rules it receives, and which rule answers depends on
 //! that order: in the trie a method-less `EQUALS`, `REGEX` or `REGEX_PATH`
 //! rule loses to a later match of its hostname (`TreeSelection::offer`,
-//! `crates/lib/src/router/mod.rs`), and the `PRE` rules of an address, like its
+//! `crates/proto/src/router/mod.rs`), and the `PRE` rules of an address, like its
 //! `POST` rules, answer with the first match whatever its hostname
 //! (`Router::lookup`). The main process kept its frontends in a map sorted by
 //! route key and replayed them in that order to every worker it built from its
@@ -28,7 +28,7 @@
 //! `ConfigState::produce_initial_state`, the replay every one of the main
 //! process paths uses. A listener added back is replayed by
 //! `Worker::notify_add_http_listener` and `Worker::notify_add_https_listener`
-//! (`crates/lib/src/server.rs`) from the worker's own state.
+//! (`crates/proto/src/server.rs`) from the worker's own state.
 //!
 //! A worker refuses to remove a frontend while no listener is on its address, and puts it
 //! back in its state (`ConfigState::undo`, `crates/command/src/state.rs`). It used to come
@@ -415,7 +415,7 @@ fn test_a_worker_built_from_the_state_keeps_protecting_admin() {
 }
 
 /// To SEE THIS RED: in `Worker::notify_add_http_listener`
-/// (`crates/lib/src/server.rs`), collect `retained_frontends` from
+/// (`crates/proto/src/server.rs`), collect `retained_frontends` from
 /// `self.config_state.http_fronts.values()`, filtered by address, again. The
 /// worker protects `/admin` on every hostname until its listener is removed,
 /// and serves it without credentials on every one once the listener is added
@@ -661,7 +661,7 @@ pub(super) fn https_worker_with(
 }
 
 /// To SEE THIS RED: in `Worker::notify_add_https_listener`
-/// (`crates/lib/src/server.rs`), collect `retained_frontends` from
+/// (`crates/proto/src/server.rs`), collect `retained_frontends` from
 /// `self.config_state.https_fronts.values()`, filtered by address, again. The
 /// worker protects `/admin` and `/pre/admin` until its listener is removed,
 /// and serves both without credentials once the listener is added back.
@@ -781,7 +781,7 @@ fn prioritised_frontends(front_address: SocketAddr, hostname: &str) -> [RequestH
 /// To SEE THIS RED: in `RequestHttpFrontend::to_frontend`
 /// (`crates/command/src/request.rs`), store no priority: the running worker
 /// already serves `/admin` without credentials. Or in
-/// `Worker::notify_add_http_listener` (`crates/lib/src/server.rs`), clear the
+/// `Worker::notify_add_http_listener` (`crates/proto/src/server.rs`), clear the
 /// priority of the `retained_frontends`: only the listener added back serves it.
 /// Or in `ConfigState::produce_initial_state` (`crates/command/src/state.rs`),
 /// clear the priority of the frontends: only the worker built from the state

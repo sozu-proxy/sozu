@@ -3,9 +3,9 @@
 //! A client that sends `Upgrade: h2c` with `Connection: Upgrade,
 //! HTTP2-Settings` and an `HTTP2-Settings` field asks its server to switch the
 //! connection to HTTP/2 (RFC 7540 §3.2; RFC 9113 §3.1 deprecates the token).
-//! Sōzu never answers it itself (`HttpListener`, `crates/lib/src/http.rs`), but it
+//! Sōzu never answers it itself (`HttpListener`, `crates/proto/src/http.rs`), but it
 //! used to forward it: an h2c-capable backend then answered 101, the request
-//! having asked for one, and `HttpSession::upgrade_mux` (`crates/lib/src/http.rs`)
+//! having asked for one, and `HttpSession::upgrade_mux` (`crates/proto/src/http.rs`)
 //! turned the client connection into a raw `Pipe` to that backend. Over it the
 //! client spoke HTTP/2 straight to the backend and could reach any of its
 //! routes, past Sōzu's per-frontend routing, `required_auth` and path rules,
@@ -20,7 +20,7 @@
 //! `Upgrade: h2c` back, gets the 502 of an unsolicited 101
 //! (`crates/testing/e2e/src/tests/h1_unsolicited_upgrade_tests.rs`), whose two-cluster probe
 //! these tests reuse. `HttpContext::on_response_headers`
-//! (`crates/lib/src/protocol/kawa_h1/editor.rs`) also refuses a 101 whose own `Upgrade` lists h2c, even to a request
+//! (`crates/proto/src/protocol/kawa_h1/editor.rs`) also refuses a 101 whose own `Upgrade` lists h2c, even to a request
 //! that asked: a lenient spelling of h2c the strip leaves in place, or an
 //! operator edit offering h2c beside WebSocket, cannot open an h2c tunnel.
 //!
@@ -247,7 +247,7 @@ fn test_http2_settings_without_upgrade_is_stripped() {
     );
 }
 
-/// The HTTPS listener (`HttpsSession::upgrade_mux`, `crates/lib/src/https.rs`): h2c
+/// The HTTPS listener (`HttpsSession::upgrade_mux`, `crates/proto/src/https.rs`): h2c
 /// is the cleartext token, but a client can send it over TLS all the same.
 #[test]
 fn test_a_101_to_an_h2c_upgrade_over_tls_is_refused() {

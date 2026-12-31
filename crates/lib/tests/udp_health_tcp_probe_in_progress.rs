@@ -4,13 +4,13 @@
 //! `Transport::connect_outcome` has a three-state contract: `Ok(true)` when
 //! connected, `Ok(false)` while the non-blocking connect is still in progress
 //! on an early/spurious readiness event, and `Err(_)` when it failed. Unlike
-//! the HTTP/TLS health checkers (`crates/lib/src/health_check.rs`,
-//! `crates/lib/src/health_check/tls.rs`) and its own sibling `ProbeSocket::Udp`
+//! the HTTP/TLS health checkers (`crates/proto/src/health_check.rs`,
+//! `crates/proto/src/health_check/tls.rs`) and its own sibling `ProbeSocket::Udp`
 //! arm, `UdpHealthChecker::progress` collapsed `Ok(false)` into failure,
 //! deregistering the socket and counting a false failure against `fall`.
 //!
 //! TO SEE THIS RED: replace the `match stream.connect_outcome()` in
-//! `UdpHealthChecker::progress` (`crates/lib/src/udp/health.rs`) with
+//! `UdpHealthChecker::progress` (`crates/proto/src/udp/health.rs`) with
 //! `matches!(stream.connect_outcome(), Ok(true))`.
 
 use std::{

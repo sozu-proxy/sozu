@@ -72,7 +72,7 @@ const BACKEND_BODY: &str = "pong-answer";
 const ANSWER_PATH: &str = "/broken";
 
 /// The metric the 500 answer increments (`names::http::ERR_500`,
-/// `crates/lib/src/metrics/names.rs`).
+/// `crates/proto/src/metrics/names.rs`).
 const ERR_500_METRIC: &str = "http.500.errors";
 
 /// The answering frontend: `localhost` + [`ANSWER_PATH`], bound to
@@ -838,7 +838,7 @@ fn test_answer_to_head_has_no_body() {
 /// timeout.
 ///
 /// TO SEE THIS RED, drop `stream.front.consume(0)` from the keep-alive arm of
-/// `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`).
+/// `ConnectionH1::handle_write` (`crates/proto/src/protocol/mux/h1.rs`).
 fn try_answers_go_on_past_the_size_of_the_buffer() -> State {
     const REQUESTS: usize = 40;
     // No `Connection: close`, so the connection is kept.
@@ -907,7 +907,7 @@ fn test_answers_go_on_past_the_size_of_the_buffer() {
 ///
 /// TO SEE THIS RED, replace `states_its_length(&rendered)` with `true` in
 /// `set_default_answer_with`
-/// (`crates/lib/src/protocol/mux/answers.rs`).
+/// (`crates/proto/src/protocol/mux/answers.rs`).
 fn try_answer_without_a_length_ends_with_the_connection() -> State {
     const HEAD: &str = "HTTP/1.1 500 Internal Server Error\r\nX-Page: unframed\r\n\r\n";
     let page = format!("{HEAD}{LISTENER_500_TAG}");

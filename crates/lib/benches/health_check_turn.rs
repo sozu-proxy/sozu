@@ -5,8 +5,8 @@
 //! Each of them used to go through every cluster that has a check, to find those that
 //! are due, and through every probe in flight, to find a free token for each new one.
 //! The clusters are now kept in the order of their dates (`ProbeSchedule`,
-//! `crates/lib/src/probe_schedule.rs`), and a turn looks at the first one. The tokens
-//! that are lent are now remembered (`ProbeTokens`, `crates/lib/src/probe_tokens.rs`).
+//! `crates/proto/src/probe_schedule.rs`), and a turn looks at the first one. The tokens
+//! that are lent are now remembered (`ProbeTokens`, `crates/proto/src/probe_tokens.rs`).
 //!
 //! This bench is the measurement behind those two changes, kept so the claims "a turn
 //! costs the same however many clusters have a check" and "a new probe does not pay for

@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 
 use moonpool_walk::Rng;
-use sozu_lib::protocol::mux::hpack::Decoder;
+use sozu_proto::protocol::mux::hpack::Decoder;
 
 /// How much of an answer a probe reads before it gives up on it
 /// (`doc/health_checks.md`).

@@ -1,5 +1,5 @@
 # A rule of the router's `PRE` and `POST` lists is a struct, `ListedRule`
-# (`crates/lib/src/router/mod.rs`), where it was a tuple: it gained a priority.
+# (`crates/proto/src/router/mod.rs`), where it was a tuple: it gained a priority.
 # The tests read the same field by its name, and assert the same thing about it.
 
 [[renamed]]

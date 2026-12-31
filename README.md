@@ -95,13 +95,15 @@ target/release/sozu start -c crates/bin/config.toml
 
 The Cargo workspace keeps every crate under `crates/` (Rust 2024 edition, MSRV 1.98.0, except `kawa`: edition 2021, MSRV 1.80.0):
 
-- `crates/lib/`: the `sozu-lib` reverse proxy library hosts the single-threaded mio event loop, the HTTP/1.1 (Kawa) and HTTP/2 multiplexer, TCP, UDP, and TLS protocols, routing, per-IP rate limiting, sockets, metrics, and the buffer pool.
+- `crates/lib/`: the `sozu-lib` reverse proxy library, to build a proxy on. It gives the next two crates one name, and holds the examples and the benchmarks.
+- `crates/proto/`: `sozu-proto`, the core of a worker: the HTTP/1.1 (Kawa) and HTTP/2 multiplexer, TCP, UDP, and TLS protocols, routing, per-IP rate limiting, metrics, and the buffer pool. It opens no socket.
+- `crates/runtime-mio/`: `sozu-runtime-mio`, what production runs that core on: the single-threaded mio event loop and the sockets.
 - `crates/bin/`: the `sozu` binary wraps the library in a master/worker supervisor, exposes the unix command socket, orchestrates hot reconfiguration and zero-downtime upgrades, and ships the optional `sozu top` TUI behind the `tui` feature.
 - `crates/command/`: the `sozu-command-lib` ships the protobuf IPC schema, configuration parser, replicated state, length-prefixed channels, and SCM FD-passing helpers used by both `lib` and `bin`.
 - `crates/client/`: `sozu-client`, an async client for the command socket, which the connectors are built on.
 - `crates/connectors/{pki,prometheus,pulsar}/`: the companion connectors, for filesystem certificate loading, metrics over HTTP and Pulsar-driven hot reload. The features `connector-pki` and `connector-pulsar` of `crates/bin/`, on by default, run the first and the last [from the `sozu` binary](doc/configure_cli.md#run-a-companion-connector), and `exporter-prometheus`, on by default too, [the one for the metrics](doc/configure_cli.md#serve-the-metrics-to-prometheus).
-- `crates/kawa/`: `kawa`, the zero-copy representation of HTTP messages, with the HTTP/1.1 parser, that `sozu-lib` parses and forwards with.
-- `crates/poule/`: `poule`, the buffer pool `sozu-lib` wraps.
+- `crates/kawa/`: `kawa`, the zero-copy representation of HTTP messages, with the HTTP/1.1 parser, that `sozu-proto` parses and forwards with.
+- `crates/poule/`: `poule`, the buffer pool `sozu-proto` wraps.
 - `crates/testing/e2e/`: the `sozu-e2e` integration harness spawns real workers plus mock clients and backends to exercise the H1, H2, TLS, PROXY-protocol, command-channel hardening, and listener/upgrade hot-reconfig paths.
 - `crates/testing/sim/`: the `sozu-sim` test-only crate (`publish = false`) hosts the deterministic simulations, driven by moonpool. Only `sozu-runtime-moonpool` and `sozu-differential` depend on it, so moonpool enters neither `lib` nor `bin`. `doc/testing.md` lists what they cover.
 - `crates/runtime-moonpool/`: `sozu-runtime-moonpool`, a second runtime for a worker, for tests only (`publish = false`): moonpool stands where mio does in production.
@@ -109,13 +111,13 @@ The Cargo workspace keeps every crate under `crates/` (Rust 2024 edition, MSRV 1
 
 The `crates/testing/fuzz/` crate (seven targets, `fuzz_frame_parser` and `fuzz_kawa_h1` among them) lives outside the Cargo workspace and is built from the repository root with `cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz <target>`.
 
-HTTP/2 support (frontend and backend) is driven through the multiplexer in `crates/lib/src/protocol/mux/` and TLS ALPN negotiation in `crates/lib/src/protocol/rustls.rs`; the multiplexer includes flood mitigations for CVE-2023-44487 (Rapid Reset), CVE-2024-27316 (CONTINUATION flood), and CVE-2025-8671 (MadeYouReset), plus PING/SETTINGS/priority floods.
+HTTP/2 support (frontend and backend) is driven through the multiplexer in `crates/proto/src/protocol/mux/` and TLS ALPN negotiation in `crates/proto/src/protocol/rustls.rs`; the multiplexer includes flood mitigations for CVE-2023-44487 (Rapid Reset), CVE-2024-27316 (CONTINUATION flood), and CVE-2025-8671 (MadeYouReset), plus PING/SETTINGS/priority floods.
 
 ## License
 
 Sōzu itself is covered by the GNU Affero General Public License (AGPL) version 3.0 and above. Traffic going through Sōzu doesn't consider Clients and Servers as "covered work" hence don't have to be placed under the same license. A "covered work" in the Licence terms, will consider a service using Sōzu's code, methods or specific algorithms. This service can be a self managed software or an online service. The "covered work" will not consider a specific control plane you could have develop to control or use Sōzu. In simple terms, Sōzu is a Free and Open Source software you can use for both infrastructure and business but in case of a business based on Sōzu (e.g. a Load Balancer product), you should either give back your contributions to the project, or contact Clever Cloud for a specific Business Agreement.
 
-### sozu-lib, sozu
+### sozu-lib, sozu-proto, sozu-runtime-mio, sozu
 
 This program is free software: you can redistribute it and/or modify it under
 the terms of the GNU Affero General Public License as published by the Free

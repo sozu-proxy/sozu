@@ -151,7 +151,7 @@ jobs:
         run: node --test www/test/*.test.mjs
 
       # `www/lib/garden.wasm` is built by hand from `www/wasm`, which compiles
-      # kawa and files of `crates/lib/src/`: a change there must not break it.
+      # kawa and files of `crates/proto/src/`: a change there must not break it.
       # The same tests pass on the module that is committed and on a new one.
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.98.0
@@ -293,7 +293,7 @@ jobs:
       # command lib was in scope neither time.
       #
       # It guards the configuration parser and validator, the protobuf
-      # request/response types, `Channel` and the state model that `sozu-lib`
+      # request/response types, `Channel` and the state model that `sozu-proto`
       # and `sozu` are both built on, plus `tests/state_compat_v1_1_1.rs` —
       # a forward-compat regression pinning the `SaveState` / `LoadState` JSON
       # contract that `proxy-manager` and other tools pinned to
@@ -317,8 +317,10 @@ jobs:
         if: matrix.cell == 'msrv-full'
         run: cargo test -p sozu-command-lib --locked --verbose
 
-      - name: Test sozu-lib
-        run: cargo test -p sozu-lib --locked ${{ matrix.flags }} --verbose
+      # The core, whose unit tests include those of `sozu-runtime-mio`, and the library
+      # that gives both to a program.
+      - name: Test sozu-proto and sozu-lib
+        run: cargo test -p sozu-proto -p sozu-lib --locked ${{ matrix.flags }} --verbose
 
       # The `sozu` binary crate carries the master-side command-server unit
       # tests (command/requests.rs, command/server.rs): the rollback, response
@@ -543,6 +545,10 @@ jobs:
       - name: Format check
         run: cargo +nightly fmt --all -- --check
 
+      # No runtime in the core of a worker, no moonpool in what ships.
+      - name: Dependencies of the crates
+        run: .github/scripts/check_dependencies.sh
+
       - name: Lint (clippy)
         run: cargo clippy --all-targets --locked $FLAGS -- -D warnings
 
@@ -551,7 +557,7 @@ jobs:
       # `debug!`/`trace!` call, which release builds compile out, is dead or
       # redundant in release and nothing reported it: on 2026-09-28
       # `cargo clippy --all-targets --release -- -D warnings` failed on five
-      # such items in `crates/lib/src/protocol/mux/` and one `if_same_then_else` in
+      # such items in `crates/proto/src/protocol/mux/` and one `if_same_then_else` in
       # `crates/bin/src/command/server.rs`. `debug_assertions` is orthogonal to the
       # crypto provider, so one set of flags is enough.
       - name: Lint (clippy, release profile)

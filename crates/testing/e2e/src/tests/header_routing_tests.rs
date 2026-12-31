@@ -4,13 +4,13 @@
 //! A canary by header: two clusters share one hostname and path, the canary
 //! frontend carrying an `exact` header predicate. Over HTTP/1.1 and HTTP/2
 //! (both over TLS, so the H2 stream reaches the same `route_from_request` as
-//! the H1 request — `crates/lib/src/protocol/mux/router.rs`), a request carrying the
+//! the H1 request — `crates/proto/src/protocol/mux/router.rs`), a request carrying the
 //! header must reach the canary backend and every other request the stable
 //! one. Removing the canary frontend — which must name the same predicate —
 //! must leave the stable frontend serving every request.
 //!
 //! Unit coverage of the selection rules lives beside `select_tree_rule`
-//! (`crates/lib/src/router/mod.rs`); this test proves the request's headers really
+//! (`crates/proto/src/router/mod.rs`); this test proves the request's headers really
 //! reach the router on both protocols.
 //!
 //! ## Test list
@@ -126,7 +126,7 @@ fn check_phase(front_port: u16, expect_canary: bool, phase: &str) -> bool {
     ok
 }
 
-/// To SEE THIS RED: in `crates/lib/src/protocol/mux/router.rs`, pass
+/// To SEE THIS RED: in `crates/proto/src/protocol/mux/router.rs`, pass
 /// `&crate::router::NoHeaders` instead of `&FrontRequestHeaders(front)` to
 /// `frontend_from_request` in `route_from_request`; every header-carrying
 /// request of the first phase then reaches the stable backend.
@@ -252,7 +252,7 @@ fn h2_get_headers(header: Option<(&str, &str)>) -> Vec<u8> {
     block
 }
 
-/// To SEE THIS RED: in `crates/lib/src/protocol/mux/router.rs`, pass
+/// To SEE THIS RED: in `crates/proto/src/protocol/mux/router.rs`, pass
 /// `&crate::router::NoHeaders` instead of `&FrontRequestHeaders(front)` to
 /// `frontend_from_request` in `route_from_request`; the predicated
 /// silent-close frontend is then never selected, so the matching H1 request

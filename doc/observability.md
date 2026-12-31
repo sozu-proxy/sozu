@@ -38,7 +38,7 @@ observability surfaces:
 Three properties shape every extension:
 
 1. **Single-threaded per worker** — no `Arc<Mutex>` inside the loop. `METRICS`
-   is `thread_local!` (`crates/lib/src/metrics/mod.rs`).
+   is `thread_local!` (`crates/proto/src/metrics/mod.rs`).
 2. **Edge-triggered epoll via mio** — anything queued from the read path must
    `signal_pending_write` on the readiness tracker: under edge-triggered epoll
    the WRITABLE event bit must be live for `filter_interest` to return
@@ -73,11 +73,11 @@ teardown after this exact bug went unnoticed for a while.
 `h2.streams.ready_incremental.by_urgency` was added later in the old style and
 repeated it verbatim — a per-connection `gauge!` on a global key — and now
 rides the same delta funnel as a fourth component of that snapshot. The
-structural guard against the next one is `crates/lib/tests/metric_names.rs`: every
-metric key in `crates/lib/src` must be a `metrics::names` constant, so a new key is
+structural guard against the next one is `crates/proto/tests/metric_names.rs`: every
+metric key in `crates/proto/src` must be a `metrics::names` constant, so a new key is
 visible in one file instead of being spelled out at its single emit site. Read
-that test's header before relying on it — it scans `sozu-lib`'s own `src` and
-nothing else, so `crates/bin/` and `crates/command/` are ungated (`config.load_skipped_invalid`
+that test's header before relying on it — it scans the `src` of `sozu-proto` and of
+`sozu-runtime-mio` and nothing else, so `crates/bin/` and `crates/command/` are ungated (`config.load_skipped_invalid`
 in `crates/bin/src/command/requests.rs` is still a literal), and a key assembled by
 `concat!` inside a helper macro is invisible to it by construction. It closes
 the shape that has actually bitten us, not every shape.
@@ -115,7 +115,7 @@ StatsD (UDP) is forgiving but Prometheus / influxdb is not. Two rules:
 1. **Static keys only.** A key is `&'static str` — synthesised at compile
    time via `concat!`, a literal, or `LazyLock`-leaked at startup. Per-IP
    labels MUST hash into a bounded bucket table (see
-   `crates/lib/src/server.rs::PER_SOURCE_BUCKETS` for the canonical 256-bucket
+   `crates/proto/src/server.rs::PER_SOURCE_BUCKETS` for the canonical 256-bucket
    pattern with `LazyLock` static-string array).
 2. **Opt-in granularity.** `MetricDetail` (proto) /
    `MetricDetailLevel` (config) lets operators choose
@@ -125,7 +125,7 @@ StatsD (UDP) is forgiving but Prometheus / influxdb is not. Two rules:
 
 ### Local drain reset cadence
 
-The local drain (`LocalDrain` in `crates/lib/src/metrics/local_drain.rs`) keeps two
+The local drain (`LocalDrain` in `crates/proto/src/metrics/local_drain.rs`) keeps two
 maps: `proxy_metrics` (proxy-wide) and `cluster_metrics` (per-cluster +
 per-backend). **Both are cumulative since worker start.** There is no
 automatic timer that resets them — the wall-clock `if now.minute() == 0
@@ -148,7 +148,7 @@ hard-coded in `NetworkDrain::send_metrics`).
 HashSet<String>`) so subsequent emissions for the removed cluster are
 dropped on the floor rather than resurrecting the row via
 `entry().or_default()`. This matters in production: the per-proxy
-`remove_cluster` paths in `crates/lib/src/http.rs` / `https.rs` / `tcp.rs`
+`remove_cluster` paths in `crates/proto/src/http.rs` / `https.rs` / `tcp.rs`
 drop cluster config, and `Worker::notify_proxys` drops the cluster's
 frontends and backends, but none of them closes in-flight sessions, so long-lived
 H2 / WebSocket / TCP sessions continue emitting access-log /
@@ -270,7 +270,7 @@ the cumulative counters to roll over in their dashboard math instead.
 
 `http.forwarded_malformed_elided` is a proxy-scoped counter with no label. It
 is incremented once for each client `Forwarded` line that
-`HttpContext::on_request_headers` (`crates/lib/src/protocol/kawa_h1/editor.rs`)
+`HttpContext::on_request_headers` (`crates/proto/src/protocol/kawa_h1/editor.rs`)
 removes because its value is not a well-formed RFC 7239 §4 list, which happens
 only in the `both` and `rfc7239` `forwarded_headers` modes. The request is
 still forwarded, with Sōzu's own element on an earlier well-formed line or on a
@@ -306,7 +306,7 @@ Structured prefixes via per-protocol `log_context!` / `log_module_context!` /
   `getpeername(2)`. It is captured once when the connection is constructed
   (`ConnectionH1::peer_address` and `ConnectionH2::peer_address`), reading the
   snapshot the socket handler itself took when it was built
-  (`SocketHandler::peer_addr`, `crates/lib/src/socket/kernel.rs`). The two agree for every
+  (`SocketHandler::peer_addr`, `crates/runtime-mio/src/socket.rs`). The two agree for every
   production handler, which is why rendering the line costs no socket access
   at all. Three consequences an operator should expect.
   First, it stays populated after the peer resets — `getpeername(2)`
@@ -317,9 +317,9 @@ Structured prefixes via per-protocol `log_context!` / `log_module_context!` /
   names the client and agrees with the `HTTP`/`HTTPS` line for the same
   request id rather than naming the load balancer. (A `MUX-H2` frontend line
   exists on a TLS frontend, where `MuxSetup::http2` is called from
-  the ALPN branch of `HttpsSession::upgrade_handshake` (`crates/lib/src/https.rs`),
+  the ALPN branch of `HttpsSession::upgrade_handshake` (`crates/proto/src/https.rs`),
   and on a cleartext listener only with `h2c_prior_knowledge`, from
-  `HttpSession::upgrade_sniff` (`crates/lib/src/http.rs`). A `MUX-H1` frontend line
+  `HttpSession::upgrade_sniff` (`crates/proto/src/http.rs`). A `MUX-H1` frontend line
   exists on both listeners.)
   Third — and with no `MUX-H2` counterpart, because only `ConnectionH1` is
   built by both `Connection::new_h1_server` and `Connection::new_h1_client` —
@@ -338,13 +338,13 @@ Structured prefixes via per-protocol `log_context!` / `log_module_context!` /
   `protocol::mux::tests::log_context_renders_the_snapshotted_peer_not_a_live_lookup`
   and
   `protocol::mux::tests::log_context_lite_renders_the_snapshotted_peer_not_a_live_lookup`
-  (`crates/lib/src/protocol/mux/mod.rs`).
+  (`crates/proto/src/protocol/mux/mod.rs`).
 - The `peer` slot of a `SOCKET` line is the same snapshot, through the
   same accessor, for every handler. Both of the layer's two renderers now
   read `configured_peer` first and fall back to `getpeername(2)` only
-  when there is none: `log_socket_module_prefix` (`crates/lib/src/socket/kernel.rs`), which
+  when there is none: `log_socket_module_prefix` (`crates/runtime-mio/src/socket.rs`), which
   every plaintext frontend and every backend socket reaches through
-  `SessionTcpStream`, always did; `log_socket_context!` (`crates/lib/src/socket/kernel.rs`),
+  `SessionTcpStream`, always did; `log_socket_context!` (`crates/runtime-mio/src/socket.rs`),
   whose only callers are the logs of a `FrontRustls` over a socket and
   therefore every TLS frontend, now does too. So the two consequences described
   above for `MUX-H2` hold for `SOCKET` as well, and on a PROXY-protocol
@@ -378,7 +378,7 @@ Structured prefixes via per-protocol `log_context!` / `log_module_context!` /
   timeouts, noisy state. `warn!`/`error!` for real protocol errors or
   invariant breaks.
 - When an `HttpContext` is in scope, prefer `$http_ctx.log_context()`
-  (`HttpContext::log_context`, `crates/lib/src/protocol/kawa_h1/editor.rs`) over
+  (`HttpContext::log_context`, `crates/proto/src/protocol/kawa_h1/editor.rs`) over
   hand-rolling a `LogContext { ... }` struct literal — the helper is the
   canonical formatter.
 
@@ -482,20 +482,20 @@ Schema lives in `crates/command/src/logging/access_logs.rs::RequestRecord` with 
 protobuf wire shape in `crates/command/src/command.proto::ProtobufAccessLog`. Adding
 a field requires:
 
-1. Field on `RequestRecord<'a>` (Rust struct, `crates/lib/src/protocol/...` populates).
+1. Field on `RequestRecord<'a>` (Rust struct, `crates/proto/src/protocol/...` populates).
 2. Field on `ProtobufAccessLog` (proto, append a new optional tag — never
    reuse or reorder existing tags).
 3. Populate at every emit site:
-   - H1 and H2 mux: `crates/lib/src/protocol/mux/stream.rs::generate_access_log`
-   - TCP: `crates/lib/src/tcp.rs::log_request`
-   - WS / WSS post-upgrade pipe: `crates/lib/src/protocol/pipe.rs::log_request`
+   - H1 and H2 mux: `crates/proto/src/protocol/mux/stream.rs::generate_access_log`
+   - TCP: `crates/proto/src/tcp.rs::log_request`
+   - WS / WSS post-upgrade pipe: `crates/proto/src/protocol/pipe.rs::log_request`
 4. Update `RequestRecord::duplicate()` in `access_logs.rs` so the protobuf
    path serialises the new field.
 5. Document the field in [`configure.md`](configure.md) §OpenTelemetry / §TLS
    handshake metadata.
 
 The TLS metadata fields (`tls_version`, `tls_cipher`, `tls_sni`, `tls_alpn`)
-are sourced from the rustls handshake context in `crates/lib/src/https.rs` and
+are sourced from the rustls handshake context in `crates/proto/src/https.rs` and
 plumbed via `mux::Context` into `HttpContext`. The pipe path picks them up
 via `Pipe::set_tls_metadata`, called from `Pipe::from_mux`.
 
@@ -594,7 +594,7 @@ A field value can also hold octets that are not UTF-8 (`obs-text`, RFC 9110
 them as they are, and a protobuf `string` cannot carry them. So the `User-Agent`,
 the `X-Request-Id` and the `X-Forwarded-For` of a request, and the reason phrase
 of a response, are recorded with `%XX` in place of each octet that is not part of
-a character (`logged_value`, `crates/lib/src/protocol/kawa_h1/editor.rs`), and
+a character (`logged_value`, `crates/proto/src/protocol/kawa_h1/editor.rs`), and
 both formats hold that: a `café` sent in Latin-1 reads `caf%E9`.
 
 Covered by the unit tests of `crates/command/src/logging/display.rs`
@@ -640,13 +640,13 @@ and `a_record_is_one_line_whatever_it_quotes`
 
 On HTTP and HTTPS listeners the access-log `tags` field is resolved **through
 the router**, not by a hostname lookup. `Router::add_http_front_with_hsts_origin`
-(`crates/lib/src/router/mod.rs`) treats a frontend's `tags` as a policy field, so a
+(`crates/proto/src/router/mod.rs`) treats a frontend's `tags` as a policy field, so a
 tagged frontend is stored as `Route::Frontend(Rc<Frontend>)` carrying
 `Rc<CachedTags>`; `Router::lookup` returns them on `RouteResult.tags`;
-`Router::route_from_request` (`crates/lib/src/protocol/mux/router.rs`) stashes them on
+`Router::route_from_request` (`crates/proto/src/protocol/mux/router.rs`) stashes them on
 `HttpContext.tags` before any of its early returns, so a redirect, a 401 and a
 backend-connect failure log them too; and
-`Stream::generate_access_log` (`crates/lib/src/protocol/mux/stream.rs`) reads them from
+`Stream::generate_access_log` (`crates/proto/src/protocol/mux/stream.rs`) reads them from
 there.
 
 This is what makes a frontend whose hostname is not an exact literal log its
@@ -661,14 +661,14 @@ listener's `BTreeMap<String, CachedTags>`:
 - a request that **never reached routing** (malformed request, unknown host, TLS
   SNI / `:authority` mismatch) falls back to an exact-authority lookup — there is
   no matched frontend to ask, and an exact-literal frontend still answers;
-- the **WS / WSS post-upgrade pipe** (`crates/lib/src/protocol/pipe.rs::log_request`)
+- the **WS / WSS post-upgrade pipe** (`crates/proto/src/protocol/pipe.rs::log_request`)
   looks up `Pipe::set_tags_key`, which only the TCP SNI-preread path sets. On an
   HTTP/HTTPS listener it falls back to the listener address, which is never a
   hostname key, so a WebSocket access-log line carries no frontend tags on any
   frontend shape. Tracked separately from the routed-request resolution.
 
 The TCP proxy resolves its own tags with a structured key built by the same
-function on both sides (`sni_tags_key` in `crates/lib/src/tcp.rs`); UDP keys by the
+function on both sides (`sni_tags_key` in `crates/proto/src/tcp.rs`); UDP keys by the
 frontend address on both sides. Neither has the L7 spelling asymmetry.
 
 ### The request line of a rejected HTTP/1.1 request
@@ -693,7 +693,7 @@ request line itself carries (absolute-form, `CONNECT`) is logged. A CL.TE
 rejection logs the authority kawa resolved, since every header parsed.
 
 The line is emitted by `Stream::generate_access_log`
-(`crates/lib/src/protocol/mux/stream.rs`) once the `400` is written, with message
+(`crates/proto/src/protocol/mux/stream.rs`) once the `400` is written, with message
 `H1::Complete` at `INFO` level: a parse rejection increments
 `http.frontend_parse_errors`, not `http.errors`. The request line is borrowed
 from the front buffer (`rejected_request_line` in the same file), so this adds
@@ -731,7 +731,7 @@ front buffer, borrowed, so this adds no allocation either:
 `rejected_request_line` reads them back.
 
 The line is emitted when the stream is reset, with message `H2::Reset` at
-`ERROR` level: `ConnectionH2::reset_stream` (`crates/lib/src/protocol/mux/h2.rs`) logs
+`ERROR` level: `ConnectionH2::reset_stream` (`crates/proto/src/protocol/mux/h2.rs`) logs
 every stream it resets whose request no line has logged yet, routed or not,
 before it recycles the stream's slot. Its timings therefore end at the reset.
 It used to be emitted when the session closed, with message `session close`,
@@ -744,7 +744,7 @@ line at all.
 `client_rtt` and `server_rtt` are the kernel's smoothed round-trip time of the
 frontend and backend socket, read with `getsockopt(TCP_INFO)`. They feed the
 access log and nothing else: no metric, histogram or load-balancing cost reads
-`TCP_INFO` (`PeakEWMA` is fed from the connect time, `crates/lib/src/backends.rs`), so
+`TCP_INFO` (`PeakEWMA` is fed from the connect time, `crates/proto/src/backends.rs`), so
 no periodic sampling cadence exists and none is needed. Each connection is read
 once, at its first access log, and the value is reused for every later line of
 that connection:
@@ -774,7 +774,7 @@ is measured".
 exporter, no SDK dependency. Behind the `opentelemetry` compile-time
 feature flag:
 
-- `traceparent` is parsed in `crates/lib/src/protocol/kawa_h1/editor.rs::on_request_headers`
+- `traceparent` is parsed in `crates/proto/src/protocol/kawa_h1/editor.rs::on_request_headers`
   (the same callback runs on H1 and on H2 frames decoded via `pkawa.rs`).
 - A new span ID is generated per Sōzu hop; the value is rewritten on the
   outgoing request and stored on `HttpContext.otel`.
@@ -1138,7 +1138,7 @@ Before merging an instrumentation change:
   metrics, access-log fields, OpenTelemetry passthrough config.
 - [`h2_mux_internals.md`](h2_mux_internals.md) — H2 mux state machine and
   flood-detector design.
-- [`crates/lib/src/protocol/mux/LIFECYCLE.md`](../crates/lib/src/protocol/mux/LIFECYCLE.md)
+- [`crates/proto/src/protocol/mux/LIFECYCLE.md`](../crates/proto/src/protocol/mux/LIFECYCLE.md)
   — stream/slot lifecycle with `file.rs:LINE` citations.
 - [`CLAUDE.md`](../CLAUDE.md) — agent conventions including log macro
   discipline, metric macros list, and security-sensitive areas.

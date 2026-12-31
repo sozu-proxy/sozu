@@ -348,7 +348,7 @@ pub const DEFAULT_MAX_BUFFERS: u64 = 1_000;
 /// The pool buffers that a frontend session holds before it can serve
 /// anything, and so the lowest `max_buffers` with which a worker serves anyone
 /// over HTTP, HTTPS or TCP. `BUFFERS_PER_SESSION`
-/// (`crates/lib/src/admission/sessions.rs`) tells which buffers they are, and
+/// (`crates/proto/src/admission/sessions.rs`) tells which buffers they are, and
 /// when a session takes them.
 pub const BUFFERS_PER_SESSION: u64 = 2;
 
@@ -514,7 +514,7 @@ pub const EQUALS_PATH_HOLDS_A_QUERY: &str = "path_type EQUALS_PATH compares the 
 /// `POWER_OF_TWO` draws at random. The configuration loader refuses the pair,
 /// and so does the main process for an order an operator sends; a worker
 /// that receives one anyway compares connections instead
-/// (`BackendMap::backend_from_cluster_id`, `crates/lib/src/backends.rs`).
+/// (`BackendMap::backend_from_cluster_id`, `crates/proto/src/backends.rs`).
 pub const TCP_CLUSTER_REQUESTS_METRIC: &str = "a TCP session counts no request: \
     load_metric = \"REQUESTS\" applies to HTTP clusters only; use \"CONNECTIONS\" \
     (or \"CONNECTION_TIME\") on a TCP cluster";
@@ -846,7 +846,7 @@ pub enum ConfigError {
     },
     /// An H2 listener knob was set below the minimum the runtime can honour.
     /// Every flood-detection threshold needs `>= 1`: `check_flood`
-    /// (`crates/lib/src/protocol/mux/h2_flood_detector.rs`) compares
+    /// (`crates/proto/src/protocol/mux/h2_flood_detector.rs`) compares
     /// `count > threshold`, so `0` does not disable the check, it makes the
     /// first event the counter sees a violation. `h2_stream_shrink_ratio`
     /// needs `>= 2` for the same reason its runtime `.max(2)` exists.
@@ -866,7 +866,7 @@ pub enum ConfigError {
     ///   spans CONTINUATION frames takes the whole connection down —
     ///   `record_continuation_frame` lifts `accumulated_header_size` above the
     ///   zero threshold and `check_flood_or_return!`
-    ///   (`crates/lib/src/protocol/mux/h2.rs`) escalates to
+    ///   (`crates/proto/src/protocol/mux/h2.rs`) escalates to
     ///   `GOAWAY(ENHANCE_YOUR_CALM)`.
     ///   `h2_max_header_table_size` is NOT in this class: `0` only zeroes the
     ///   HPACK encoder's dynamic table.
@@ -876,7 +876,7 @@ pub enum ConfigError {
     ///   false — and fatal to the first one that does.
     /// - `h2_max_concurrent_streams` and `h2_stream_shrink_ratio` are not
     ///   flood counters at all: `H2ConnectionConfig::new`
-    ///   (`crates/lib/src/protocol/mux/h2.rs`) promotes an out-of-range value to the
+    ///   (`crates/proto/src/protocol/mux/h2.rs`) promotes an out-of-range value to the
     ///   floor behind a `warn!`, which is the silent rewrite this error
     ///   exists to replace.
     ///
@@ -1883,7 +1883,7 @@ impl ListenerBuilder {
     /// existed (`validate_h2_flood_knobs_http`/`_https`, `crates/command/src/state.rs`)
     /// — the config file and `sozu listener <protocol> add` did not, so the same `0`
     /// an operator could not patch in, they could boot with. It reached
-    /// `HttpListenerConfig` untouched, and `crates/lib/src/http.rs::get_h2_flood_config`
+    /// `HttpListenerConfig` untouched, and `crates/proto/src/http.rs::get_h2_flood_config`
     /// handed it to the flood detector, whose `check_flood` compares
     /// `count > threshold`: the first event the counter saw was already a
     /// violation. For `h2_max_header_list_size`/`h2_max_header_fields`, which
@@ -2421,7 +2421,7 @@ impl ListenerBuilder {
         }
         self.reject_client_auth_fields("UDP")?;
         // A soft stop closes every UDP flow at once (`UdpProxy::notify`'s
-        // `SoftStop` arm, `crates/lib/src/udp.rs`) and `UdpListenerConfig` has no
+        // `SoftStop` arm, `crates/proto/src/udp.rs`) and `UdpListenerConfig` has no
         // field to carry a drain: refuse the key rather than drop it.
         if self
             .drain_timeout_seconds
@@ -3277,12 +3277,12 @@ impl FileClusterFrontendConfig {
 /// punycode transformation at config-load is intentionally out of scope
 /// (no `idna` dependency in this crate); operators write the A-label form
 /// directly, consistent with what the HTTP router produces via
-/// `idna::domain_to_ascii` in `crates/lib/src/router/mod.rs`. ASCII-lowercases
+/// `idna::domain_to_ascii` in `crates/proto/src/router/mod.rs`. ASCII-lowercases
 /// the accepted pattern for case-insensitive comparison.
 ///
 /// Public: this is the SINGLE SNI shape validator shared by TOML config
 /// load (this module) and the worker's request boundary
-/// (`TcpListener::validate_new_tcp_front` in `crates/lib/src/tcp.rs`), which an
+/// (`TcpListener::validate_new_tcp_front` in `crates/proto/src/tcp.rs`), which an
 /// `AddTcpFrontend` sent directly over the command socket, or a
 /// `LoadState` replay, can reach without ever going through config-load —
 /// both call sites must reject the identical set of malformed shapes.
@@ -6960,7 +6960,7 @@ impl ConfigBuilder {
         // `h2c_prior_knowledge` serves the same H2 mux over cleartext
         // (sozu-proxy/sozu#1911), so it counts too. Reject at config load so
         // the failure mode surfaces at boot, not under traffic.
-        // Long-form rationale: `crates/lib/src/protocol/mux/LIFECYCLE.md`.
+        // Long-form rationale: `crates/proto/src/protocol/mux/LIFECYCLE.md`.
         let h2_listeners = self
             .built
             .https_listeners
@@ -6983,7 +6983,7 @@ impl ConfigBuilder {
 
         // A worker accepts a connection while `max_connections` leaves room for
         // it and the pool for its buffers (`Worker::create_sessions`,
-        // `crates/lib/src/server.rs`). A limit too low for one session therefore
+        // `crates/proto/src/server.rs`). A limit too low for one session therefore
         // closes every client. UDP flows are bound by neither, so a file that
         // only serves UDP keeps such limits, and so does one without a
         // listener, which does not tell what the command socket will add. A
@@ -7065,7 +7065,7 @@ impl ConfigBuilder {
         // The eviction batch is 1% of what a worker can hold, by design:
         // the lower of `max_connections` and the sessions the buffer pool
         // backs, two buffers each (`SessionManager::eviction_batch` and
-        // `BUFFERS_PER_SESSION`, `crates/lib/src/admission/sessions.rs`), floored at 1. Below
+        // `BUFFERS_PER_SESSION`, `crates/proto/src/admission/sessions.rs`), floored at 1. Below
         // 100 sessions the floor means each cap event evicts a larger share
         // than 1% of capacity (e.g. 4% at a capacity of 25), which can
         // surprise an operator who reads the knob as "1% per round". Warn at
@@ -8625,7 +8625,7 @@ mod tests {
 
     /// Regression for sozu-proxy/sozu#1418: an H2 flood threshold of `0` set
     /// in the config file reached `HttpListenerConfig` untouched. From there
-    /// `crates/lib/src/http.rs::get_h2_flood_config` handed it to
+    /// `crates/proto/src/http.rs::get_h2_flood_config` handed it to
     /// `H2FloodDetector::new`, whose `check_flood` compares `count >
     /// threshold` — so the first counted RST_STREAM of every H2 connection
     /// tripped the detector and the listener answered `ENHANCE_YOUR_CALM` to
@@ -8676,7 +8676,7 @@ mod tests {
     }
 
     /// `h2_stream_shrink_ratio` has a runtime floor of 2, not 1
-    /// (`crates/lib/src/protocol/mux/h2.rs`'s `.max(2)`), and
+    /// (`crates/proto/src/protocol/mux/h2.rs`'s `.max(2)`), and
     /// `validate_h2_flood_knobs_http` rejects `< 2` on the update path. The
     /// config-file path must agree (sozu-proxy/sozu#1418).
     #[test]

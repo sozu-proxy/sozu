@@ -34,7 +34,7 @@ const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 /// again.
 ///
 /// TO SEE THIS RED: drop the `smooth_weighted` branch of
-/// `RoundRobin::next_available_backend` (`crates/lib/src/load_balancing.rs`); the
+/// `RoundRobin::next_available_backend` (`crates/proto/src/load_balancing.rs`); the
 /// cursor then alternates `0 1 0 1`.
 fn try_round_robin_honors_weight() -> State {
     let front_port = provide_port();

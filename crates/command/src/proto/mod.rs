@@ -334,7 +334,7 @@ impl command::Cluster {
     ///
     /// Read this rather than the generated `Cluster::fail_open` getter, which
     /// answers the field's `[default = true]` when it is unset and so ignores
-    /// the UDP fallback. `Worker::add_cluster` (`crates/lib/src/server.rs`) hands the
+    /// the UDP fallback. `Worker::add_cluster` (`crates/proto/src/server.rs`) hands the
     /// answer to the worker's backend list, and the cluster table of
     /// `sozu cluster list` prints it.
     pub fn effective_fail_open(&self) -> bool {
@@ -1109,7 +1109,7 @@ pub enum GaugeMerge {
 impl GaugeMerge {
     /// The rule of the gauge `metric_name`.
     ///
-    /// The names are those of `crates/lib/src/metrics/names.rs`, which this crate
+    /// The names are those of `crates/proto/src/metrics/names.rs`, which this crate
     /// cannot import: a test of `sozu-lib` compares the two. "Merged value of a
     /// gauge" in `doc/configure.md` gives these rules to the operator.
     pub fn of(metric_name: &str) -> Self {

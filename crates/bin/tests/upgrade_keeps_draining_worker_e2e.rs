@@ -5,7 +5,7 @@
 //! in-flight sessions, then exits. A main upgrade in that window hands the new
 //! main every worker it must keep talking to. The draining worker's command
 //! channel must be one of them: a worker whose command channel closes returns
-//! from its event loop at once (`Server::run`, `crates/lib/src/server.rs`), cutting
+//! from its event loop at once (`Server::run`, `crates/proto/src/server.rs`), cutting
 //! the requests it was still serving. When the new main skipped `Stopping`
 //! workers, the channel closed with the old main and the slow request below
 //! was cut.

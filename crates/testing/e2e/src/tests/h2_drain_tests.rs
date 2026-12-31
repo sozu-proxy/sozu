@@ -94,7 +94,7 @@ fn read_the_end(tls: &mut TlsStream) -> (Vec<RawFrame>, Option<Duration>) {
 /// which a client reports as an error of the protocol.
 ///
 /// TO SEE THIS RED: in `ConnectionH2::graceful_goaway`
-/// (`crates/lib/src/protocol/mux/h2.rs`), drop the arm that calls
+/// (`crates/proto/src/protocol/mux/h2.rs`), drop the arm that calls
 /// `queue_settings`.
 fn try_a_drain_greets_a_client_before_it_says_goodbye() -> State {
     let (mut worker, port, _) = setup_h2_listener_only("H2-DRAIN-GREETING");
@@ -140,7 +140,7 @@ fn test_a_drain_greets_a_client_before_it_says_goodbye() {
 /// it too. It used to end the connection on the head of the page.
 ///
 /// TO SEE THIS RED: in `Stream::is_quiesced`
-/// (`crates/lib/src/protocol/mux/stream.rs`), take a response whose storage is
+/// (`crates/proto/src/protocol/mux/stream.rs`), take a response whose storage is
 /// empty for one that is sent.
 fn try_a_drain_waits_for_the_window_that_a_page_of_sozu_needs() -> State {
     let (mut worker, mut backend, front) = setup("H2-DRAIN-PAGE");
@@ -200,7 +200,7 @@ fn test_a_drain_waits_for_the_window_that_a_page_of_sozu_needs() {
 /// to wait for that rest until its deadline.
 ///
 /// TO SEE THIS RED: in `ConnectionH2::refuse_the_rest_of_answered_requests`
-/// (`crates/lib/src/protocol/mux/h2.rs`), leave the `Unlinked` streams out.
+/// (`crates/proto/src/protocol/mux/h2.rs`), leave the `Unlinked` streams out.
 fn try_a_drain_refuses_the_rest_of_a_request_that_sozu_answered() -> State {
     let (mut worker, port, _) = setup_h2_listener_only("H2-DRAIN-REFUSAL");
     worker.read_to_last();
@@ -252,7 +252,7 @@ fn test_a_drain_refuses_the_rest_of_a_request_that_sozu_answered() {
 /// connection there, without that GOAWAY.
 ///
 /// TO SEE THIS RED: in `Mux::shutting_down_inner`
-/// (`crates/lib/src/protocol/mux/mod.rs`), drop
+/// (`crates/proto/src/protocol/mux/mod.rs`), drop
 /// `!self.frontend.is_discarding()`.
 fn try_a_drain_waits_for_the_rest_of_a_frame_that_is_dropped() -> State {
     let (mut worker, mut backend, front) = setup("H2-DRAIN-DROPPED-FRAME");
@@ -315,7 +315,7 @@ fn test_a_drain_waits_for_the_rest_of_a_frame_that_is_dropped() {
 /// race more often: without the fix, the download was cut in six runs of six.
 ///
 /// TO SEE THIS RED: in `Mux::ready_inner`
-/// (`crates/lib/src/protocol/mux/mod.rs`), drop the first call of
+/// (`crates/proto/src/protocol/mux/mod.rs`), drop the first call of
 /// `Mux::resume_backends`.
 fn try_a_download_goes_on_while_its_worker_stops() -> State {
     const BODY: usize = 8 * 1024 * 1024;

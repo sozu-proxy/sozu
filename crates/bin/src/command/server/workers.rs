@@ -634,7 +634,7 @@ impl Server {
     }
 
     /// Whether an `upgrade --worker` of worker `id` is in flight: the worker
-    /// owns one pending shutdown id (`crates/lib/src/server.rs`, `shutting_down`), so a
+    /// owns one pending shutdown id (`crates/proto/src/server.rs`, `shutting_down`), so a
     /// second upgrade would take its listen sockets again (it has none left to
     /// give), launch a second replacement for the same slot, and overwrite the
     /// id of the first `SoftStop`, which then never gets its answer.
@@ -671,7 +671,7 @@ impl Server {
 
     /// Whether the worker `id` hands its listening sockets over in several messages. It
     /// gives up as soon as an order changes one of its listeners
-    /// (`Server::cancel_listener_handoff`, `crates/lib/src/server.rs`). An unresolved
+    /// (`Server::cancel_listener_handoff`, `crates/proto/src/server.rs`). An unresolved
     /// recovery does not count, although the orders of clients wait for its end too
     /// ([`Self::listener_handoff_holds_listener_set`]): it can last, and the worker has no
     /// more sockets to give.

@@ -1226,16 +1226,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
-name = "socket2"
-version = "0.6.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "sozu-command-lib"
 version = "2.3.8"
 dependencies = [
@@ -1274,11 +1264,11 @@ dependencies = [
  "kawa",
  "libfuzzer-sys",
  "sozu-command-lib",
- "sozu-lib",
+ "sozu-proto",
 ]
 
 [[package]]
-name = "sozu-lib"
+name = "sozu-proto"
 version = "2.3.8"
 dependencies = [
  "anyhow",
@@ -1288,9 +1278,7 @@ dependencies = [
  "idna",
  "itoa",
  "kawa",
- "libc",
  "memchr",
- "mio",
  "nom 8.0.0",
  "poule",
  "rand",
@@ -1303,7 +1291,6 @@ dependencies = [
  "rusty_ulid",
  "sha2",
  "slab",
- "socket2",
  "sozu-command-lib",
  "subtle",
  "thiserror 2.0.21",

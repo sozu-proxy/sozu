@@ -46,7 +46,7 @@ impl ClusterTags {
     ///
     /// Used when a transition carries no cluster at all: passive detection can
     /// raise `BACKEND_DOWN`/`BACKEND_UP` for a backend whose `cluster_id` is
-    /// `None` (`crates/lib/src/backends.rs`), and such a transition is still
+    /// `None` (`crates/proto/src/backends.rs`), and such a transition is still
     /// published — with no tags rather than not at all.
     pub fn empty(cluster_id: String) -> Self {
         Self {

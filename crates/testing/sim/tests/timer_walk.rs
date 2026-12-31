@@ -33,7 +33,7 @@ use std::{
 };
 
 use moonpool_walk::{Cx, Model, Phase, Rng, Walk, sometimes};
-use sozu_lib::timer::{Builder, Timeout, Timer};
+use sozu_proto::timer::{Builder, Timeout, Timer};
 use sozu_sim::Campaign;
 
 /// `SOZU_TIMER_SIM_SEED`, `SOZU_TIMER_SIM_SEEDS` and `SOZU_TIMER_SIM_STEPS`.

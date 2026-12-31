@@ -31,7 +31,7 @@ use std::{
 };
 
 use libfuzzer_sys::fuzz_target;
-use sozu_lib::protocol::udp::{
+use sozu_proto::protocol::udp::{
     BackendSource, ClusterConfig, ConfigEvent, FlowId, FlowKey, FlowKeyExtractor, ManagerInput,
     MetricEvent, Output, SourceTupleExtractor, UdpManager,
     proxy_protocol::{dgram_header, prepend_dgram_header},

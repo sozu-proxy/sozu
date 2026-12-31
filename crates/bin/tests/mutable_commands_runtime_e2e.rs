@@ -2412,7 +2412,7 @@ fn https_listener_readdition_restores_frontend_certificate_and_routing() {
 /// worker that starts in the meantime waits with them, and serves once it is back.
 ///
 /// TO SEE THIS RED: drop the return for `ConfigState::waits_for_its_listener` from
-/// `Worker::notify_proxys_inner` (`crates/lib/src/server.rs`). No worker starts any more.
+/// `Worker::notify_proxys_inner` (`crates/proto/src/server.rs`). No worker starts any more.
 #[test]
 #[ignore = "process-level: replaces a worker while the HTTPS listener is away, and needs curl"]
 fn a_worker_starts_while_an_https_listener_is_away() {
@@ -3890,7 +3890,7 @@ fn end_of(mut connection: impl Read + Send + 'static) -> JoinHandle<(Vec<u8>, In
 /// listeners.
 ///
 /// TO SEE THIS RED: in `Worker::read_channel_messages_and_notify`
-/// (`crates/lib/src/server.rs`), remove the arm of
+/// (`crates/proto/src/server.rs`), remove the arm of
 /// `ChannelError::MessageTooLarge`. The worker then stays, and reads no order.
 #[test]
 #[ignore = "local process-level: spawns a real master and worker and hands the worker a frame that it cannot read"]

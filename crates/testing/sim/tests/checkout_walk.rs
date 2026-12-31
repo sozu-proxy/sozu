@@ -34,7 +34,7 @@ use std::{
 
 use moonpool_walk::{Cx, Model, Phase, Walk, sometimes};
 use sozu_command_lib::proto::command::filtered_metrics::Inner;
-use sozu_lib::{
+use sozu_proto::{
     metrics::{METRICS, names},
     pool::{Checkout, Pool},
 };
@@ -252,7 +252,7 @@ impl Loan {
         assert_eq!(answer, is_done.then_some(self.bytes.len()), "{editor:?}");
     }
 
-    /// What `inherited_bytes` (`crates/lib/src/protocol/pipe.rs`) does when nothing
+    /// What `inherited_bytes` (`crates/proto/src/protocol/pipe.rs`) does when nothing
     /// parsed is left to write, before a `Pipe` takes the buffer.
     fn upgrade(mut self) -> Self {
         let Held::Http(mut storage) = ManuallyDrop::into_inner(self.held) else {

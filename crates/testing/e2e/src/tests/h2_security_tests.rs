@@ -4360,7 +4360,7 @@ fn refuse_a_max_frame_size(front_address: SocketAddr, pongs: &AtomicUsize) -> Re
 /// and the next one must be served after each.
 ///
 /// TO SEE THIS RED: in `ConnectionH2::handle_settings_frame`
-/// (`crates/lib/src/protocol/mux/h2.rs`), store the value before its range is
+/// (`crates/proto/src/protocol/mux/h2.rs`), store the value before its range is
 /// checked. The worker then panics on `chunk size must be non-zero`, and the
 /// client that comes next has no answer. Verified 2026-12-24. Do not take the
 /// urgency away at the same time: the pass then starts with the body of
@@ -4488,7 +4488,7 @@ fn e2e_h2_flood_window_update_on_closed_stream() {
 /// proxied request: `88` (indexed static 8 = `:status 200`), `0f 0d 01 '8'`
 /// (`content-length: 8`), then `40 07 "sozu-id" 1a <26-byte ULID>` — the
 /// `Sozu-Id` correlation header of `HttpContext::on_response_headers`
-/// (`crates/lib/src/protocol/kawa_h1/editor.rs`). Same byte sequence as
+/// (`crates/proto/src/protocol/kawa_h1/editor.rs`). Same byte sequence as
 /// `captured_200_headers` in `h2_security_sni.rs`, which carries the
 /// capture's provenance; Kawa's HPACK encoder never sets the Huffman bit,
 /// so every literal value reaches the block as plain ASCII.

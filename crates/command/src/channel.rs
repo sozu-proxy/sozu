@@ -1203,7 +1203,7 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default, S: 
             // (sozu-proxy/sozu#1428).
             //
             // `insert`, never assignment: on the worker's own channel
-            // (`crates/lib/src/server.rs`) `interest` carries only READABLE and
+            // (`crates/proto/src/server.rs`) `interest` carries only READABLE and
             // WRITABLE, so `readiness()` masks ERROR away and nothing there
             // reads `is_error()`. An assignment's only effect on that side
             // would be clearing WRITABLE, and `Worker::send_queue` gates on
@@ -2630,7 +2630,7 @@ mod tests {
              `Err(_)` arm, and the session wedges holding its fd and buffer"
         );
         // And it must INSERT that bit rather than assign it. On the worker's
-        // own channel (`crates/lib/src/server.rs`) `interest` carries only READABLE
+        // own channel (`crates/proto/src/server.rs`) `interest` carries only READABLE
         // and WRITABLE, so `readiness()` masks ERROR away and nothing there
         // reads `is_error()`: an assignment's only effect on that side is
         // clearing WRITABLE, and `Worker::send_queue` gates on

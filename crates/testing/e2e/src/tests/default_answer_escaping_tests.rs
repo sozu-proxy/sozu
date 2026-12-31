@@ -8,7 +8,7 @@
 //! a page a browser was free to read as HTML.
 //!
 //! The templates are rendered once for both protocols
-//! (`Template::fill` in `crates/lib/src/protocol/kawa_h1/answers.rs`), so each test
+//! (`Template::fill` in `crates/proto/src/protocol/kawa_h1/answers.rs`), so each test
 //! sends the same path over HTTP/1.1 or HTTP/2 and checks the answer a real
 //! worker writes:
 //!
@@ -103,7 +103,7 @@ fn h1_page_is_inert(label: &str, answer: &str, status: &str) -> bool {
     checks.iter().all(|(_, passed)| *passed)
 }
 
-/// To SEE THIS RED: in `Template::fill` (`crates/lib/src/protocol/kawa_h1/answers.rs`),
+/// To SEE THIS RED: in `Template::fill` (`crates/proto/src/protocol/kawa_h1/answers.rs`),
 /// substitute `&variables[var_index]` without `replacement.escape.apply`: the
 /// checks `escaped path shown` and `no markup from the request` fail on both
 /// answers. Or remove the `Content-Type` line of `default_404`: the check

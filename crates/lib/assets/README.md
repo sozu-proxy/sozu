@@ -8,7 +8,7 @@ in this directory, and must not: every private key here is public.
 exception until the default certificate became a per-process one: they
 were compiled into every binary and served to any SNI no certificate
 covered. That certificate is now generated at startup
-(`DEFAULT_CERTIFICATES` in `crates/lib/src/tls.rs`); keep any new `include_str!`
+(`DEFAULT_CERTIFICATES` in `crates/proto/src/tls.rs`); keep any new `include_str!`
 or `include_bytes!` of this directory inside `#[cfg(test)]` code.
 
 Every private key in this directory is public, so none may be packaged:
@@ -45,7 +45,7 @@ checked in; rotate them together if the cert expires.
 
 Throwaway CA, client identity and CRLs for client certificate
 authentication and revocation, consumed by the `client_revocation_*` unit
-tests in `crates/lib/src/https.rs`, the `client_auth_*` tests in
+tests in `crates/proto/src/https.rs`, the `client_auth_*` tests in
 `crates/command/src/config.rs` and the `test_mtls_*` e2e tests in
 `crates/testing/e2e/src/tests/tls_tests.rs`. Every private key here is public on purpose:
 nothing outside the tests trusts this CA.

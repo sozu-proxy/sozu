@@ -1,7 +1,7 @@
 # Sōzu Supervisor — Command-Server Lifecycle
 
 Reference document for maintainers of the master / supervisor surface under
-`crates/bin/src/command/`. Companion to `crates/lib/src/protocol/mux/LIFECYCLE.md` (the H2
+`crates/bin/src/command/`. Companion to `crates/proto/src/protocol/mux/LIFECYCLE.md` (the H2
 mux that workers run inside their own event loop) and to
 `crates/bin/src/upgrade.rs` (the hot-upgrade re-exec orchestrator).
 
@@ -149,7 +149,7 @@ turn:
   another one;
 - sends the metrics of the main process to the statsd collector, when the
   configuration names one (`Aggregator::send_and_flush`,
-  `crates/lib/src/metrics/mod.rs`). A metric is sent once per second at most:
+  `crates/proto/src/metrics/mod.rs`). A metric is sent once per second at most:
   while one that changed is waiting for that, `poll` blocks for a second at most.
   `CommandHub::run` sends the last values when the loop ends;
 - forgets the sessions of workers with proven termination
@@ -227,7 +227,7 @@ systemd does for a unit without `ExecStop=`, leaves the workers to the main
 process's soft stop. A worker whose main process dies still leaves: its channel
 closes and its event loop returns. So does a worker that receives a frame longer
 than its channel can take, since it can read no order behind it
-(`Worker::read_channel_messages_and_notify`, `crates/lib/src/server.rs`): it answers
+(`Worker::read_channel_messages_and_notify`, `crates/proto/src/server.rs`): it answers
 the orders ahead of that frame as far as the channel has room, cuts its connections,
 and with `worker_automatic_restart` the main process replaces it as any worker that
 dies (§1.1).
@@ -644,7 +644,7 @@ is at least at its own. So a request refused before the reload and after it is r
 after each replacement, at equal priorities too. Each of the two groups keeps the order of
 the file: frontends of one group that get a new priority arrive there as at a start, which
 decides at equal priorities (the first in `PRE` and `POST`, often the last in `TREE`,
-`TreeSelection::offer`, `crates/lib/src/router/mod.rs`). Across the groups the arrival can
+`TreeSelection::offer`, `crates/proto/src/router/mod.rs`). Across the groups the arrival can
 differ from that of a start, and `doc/configure.md` asks for different priorities. The
 proof needs the closed rule of the end: when the reload skips the first declaration of any
 route, for its position or because `validate_request` refuses it, `take_from` holds back
@@ -661,7 +661,7 @@ request, and an add puts it last. The inverse of a removal or of a replacement
 therefore comes with the place that the frontend had (`Undo`,
 `crates/command/src/state.rs`), and `ConfigState::undo` gives it back. A worker does
 the same with its own state when it refuses the order (`Worker::finish_proxy_order`,
-`crates/lib/src/server.rs`).
+`crates/proto/src/server.rs`).
 
 An inverse is the exact undo of its order only while that order is the newest
 change to its object: it is captured against the state as it stood when the
@@ -750,8 +750,8 @@ A listener patch (`Update*Listener`) has no inverse either, so it relies on two
 properties instead (sozu#1703). First, it is all-or-nothing on both sides:
 `ConfigState::update_http_listener` and `ConfigState::update_https_listener`
 (`crates/command/src/state.rs`) run every check before their first write, and
-`HttpListener::update_config` (`crates/lib/src/http.rs`) and
-`HttpsListener::update_config` (`crates/lib/src/https.rs`) apply the patch to a copy of
+`HttpListener::update_config` (`crates/proto/src/http.rs`) and
+`HttpsListener::update_config` (`crates/proto/src/https.rs`) apply the patch to a copy of
 the listener configuration, build the fallible artifacts (answer registry,
 rustls context) from it, and commit only once all of them succeeded — a refused
 patch leaves the listener exactly as it was, where it used to keep every field
@@ -759,7 +759,7 @@ written before the failing one. Second, the main process refuses the patches the
 workers refuse: the answer templates, which `ConfigState` cannot parse, are
 checked before dispatch by `validate_listener_request` (`requests.rs`) with the
 same `HttpAnswers::validate_patch_templates`
-(`crates/lib/src/protocol/kawa_h1/answers.rs`) the worker runs, and an `hsts` block
+(`crates/proto/src/protocol/kawa_h1/answers.rs`) the worker runs, and an `hsts` block
 without `enabled` is refused by `ConfigState::update_https_listener` as by the
 worker. The one refusal the main process cannot predict is a worker failing to
 build its rustls context for a new ALPN list; the main state then records a
@@ -1212,6 +1212,6 @@ the OS sends RST/EOF to the peer.
   direct logs, retained tasks/state, and TLS runtime objects.
 - `doc/configure_admin_ops.md` — operational worked examples that drive
   this surface from the CLI side.
-- `crates/lib/src/protocol/mux/LIFECYCLE.md` — counterpart inside the workers'
+- `crates/proto/src/protocol/mux/LIFECYCLE.md` — counterpart inside the workers'
   data plane; the supervisor delivers listener / cluster / certificate
   state to the workers that drive the mux.

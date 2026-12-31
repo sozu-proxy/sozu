@@ -594,7 +594,7 @@ mod tests {
     //
     // `drive` is the loop of a caller that writes until the socket stalls, as
     // Sōzu's `ConnectionH2::poll_write_target` does
-    // (`crates/lib/src/protocol/mux/h2.rs`): it stops on a zero accept against
+    // (`crates/proto/src/protocol/mux/h2.rs`): it stops on a zero accept against
     // a non-zero offer. Stopping on `offered == 0` instead would skip a
     // leading `Delimiter` rather than consuming it.
     //
@@ -746,7 +746,7 @@ mod tests {
     }
 
     /// `frame_tail` over the frames Sōzu's `H2Output`
-    /// (`crates/lib/src/protocol/mux/h2_output.rs`) relies on to finish a cut
+    /// (`crates/proto/src/protocol/mux/h2_output.rs`) relies on to finish a cut
     /// one.
     mod frame_tail_cases {
         use std::io::IoSlice;

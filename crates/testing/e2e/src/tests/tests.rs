@@ -555,8 +555,8 @@ pub fn try_sync(nb_clients: usize, nb_requests: usize) -> State {
 ///
 /// To SEE THIS RED: insert `std::thread::sleep(Duration::from_millis(150))`
 /// immediately before the `mio::net::TcpStream::connect` in
-/// `Mux::dial_backend` (`crates/lib/src/protocol/mux/mod.rs`); it was in
-/// `Backend::try_connect` (`crates/lib/src/backends.rs`) until #1684 moved the HTTP
+/// `Mux::dial_backend` (`crates/proto/src/protocol/mux/mod.rs`); it was in
+/// `Backend::try_connect` (`crates/proto/src/backends.rs`) until #1684 moved the HTTP
 /// dial out of selection. Measured 2026-09-22, at that earlier site:
 /// `reconnecting to another backend took 165.363581ms, over the 100ms
 /// budget`, failing on the first of the 100 iterations with the re-route
@@ -865,7 +865,7 @@ pub fn try_h1_idle_connection_zombie_metric_increments() -> State {
 ///
 /// A healthy stop waits for nothing. The worker closes the session on the turn
 /// that reads the order, and a session that it has to ask again costs a turn of
-/// 100 ms (`CLOSING_TICK`, `crates/lib/src/turn.rs`). None did in the 1100 stops
+/// 100 ms (`CLOSING_TICK`, `crates/proto/src/turn.rs`). None did in the 1100 stops
 /// measured on 2026-12-29, isolated and under load: from the order read to the
 /// end of `Server::run` they took under 1 ms at the median, and were blocked for
 /// 4 ms at most.
@@ -889,7 +889,7 @@ pub fn try_h1_idle_connection_zombie_metric_increments() -> State {
 /// for three more turns.
 ///
 /// To SEE THIS RED: make `Mux::shutting_down`
-/// (`crates/lib/src/protocol/mux/mod.rs`) answer `false` for a
+/// (`crates/proto/src/protocol/mux/mod.rs`) answer `false` for a
 /// `Connection::H1`. Measured 2026-12-29 on the first of the 100 iterations:
 /// `issue 810: shutdown took 59.6s (60.3s less 0.7s of run-queue wait)`, and
 /// 57.6 s of 60.5 s with 160 busy threads on 20 CPUs.
@@ -2401,7 +2401,7 @@ fn try_http_behaviors() -> State {
     info!("server closes, expecting 502");
     // Backend closed after consuming (part of) the request without producing
     // any response: end_stream_decision normalises this to 502 Bad Gateway
-    // (see crates/lib/src/protocol/mux/shared.rs::end_stream_decision — "no response
+    // (see crates/proto/src/protocol/mux/shared.rs::end_stream_decision — "no response
     // is available and the request was already partially consumed" → 502).
     // Previously Sozu returned 503 here; the H1 and H2 paths were aligned on
     // 502 in bd4f4014 (h1) / cb80a595 (h2).
@@ -2904,8 +2904,8 @@ fn abandon_worker(mut worker: Worker, reason: String) -> State {
 ///   until the zombie checker fires half an hour later.
 ///
 /// The production code under test is `Mux::shutting_down`
-/// (`crates/lib/src/protocol/mux/mod.rs`), reached through `HttpSession::shutting_down`
-/// (`crates/lib/src/http.rs`) from `Worker::shut_down_sessions` (`crates/lib/src/server.rs`):
+/// (`crates/proto/src/protocol/mux/mod.rs`), reached through `HttpSession::shutting_down`
+/// (`crates/proto/src/http.rs`) from `Worker::shut_down_sessions` (`crates/proto/src/server.rs`):
 /// a quiesced, unlinked H1 stream must report that it can stop.
 ///
 /// KNOWN LIMITATION: [`confirm_open_and_idle`] proves the session was open at
@@ -2918,7 +2918,7 @@ fn abandon_worker(mut worker: Worker, reason: String) -> State {
 ///
 /// To SEE THIS RED, three recipes, one per check:
 ///
-/// - in `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`) invert the
+/// - in `ConnectionH1::handle_write` (`crates/proto/src/protocol/mux/h1.rs`) invert the
 ///   `if stream.context.keep_alive_frontend` arm that resets the slot to
 ///   `Idle` — sozu then closes every frontend after one response, and the
 ///   liveness check reports "there was no idle keep-alive session left for
@@ -2928,12 +2928,12 @@ fn abandon_worker(mut worker: Worker, reason: String) -> State {
 ///   Setting the backend response header to `Connection: close` does *not*
 ///   reproduce it — measured on this tree, the frontend then stays open and
 ///   idle for at least three seconds and `SoftStop` still closes it;
-/// - in `Mux::shutting_down_inner` (`crates/lib/src/protocol/mux/mod.rs`) make the
+/// - in `Mux::shutting_down_inner` (`crates/proto/src/protocol/mux/mod.rs`) make the
 ///   final `if can_stop` arm `return false` instead of `return true` — the
 ///   idle session then survives the sweep and the close check reports
 ///   "SoftStop did not close the idle keep-alive session";
 /// - invert the HEAD test in `HttpContext::on_response_headers`
-///   (`crates/lib/src/protocol/kawa_h1/editor.rs`) to
+///   (`crates/proto/src/protocol/kawa_h1/editor.rs`) to
 ///   `if self.method != Some(Method::Head)` — the body is then never forwarded
 ///   and the response check reports an incomplete keep-alive response.
 fn try_msg_close() -> State {
@@ -3441,7 +3441,7 @@ pub fn try_stick() -> State {
 /// that answered, against the turn of the round robin.
 ///
 /// TO SEE THIS RED: compare `Backend::sticky_id` alone with the cookie in
-/// `BackendList::find_sticky` (`crates/lib/src/backends.rs`). The cookie then
+/// `BackendList::find_sticky` (`crates/proto/src/backends.rs`). The cookie then
 /// names no backend, and the second client gets the other one with a new cookie.
 pub fn try_sticky_sessions_without_a_sticky_id() -> State {
     let front_address = create_local_address();
@@ -4047,7 +4047,7 @@ fn test_soft_stop() {
 // rather than 2500, and why the per-trial rate is the figure to reason about.
 //
 // sozu-proxy/sozu#1442 fixed that: `end_stream_decision`
-// (`crates/lib/src/protocol/mux/shared.rs`) now returns
+// (`crates/proto/src/protocol/mux/shared.rs`) now returns
 // `EndStreamAction::ReplayOnFreshBackend` for a request written onto a POOLED
 // keep-alive upstream that produced no response byte, and the captured bytes
 // are re-issued on a fresh backend. Measured the same day after the fix: 25
@@ -4065,7 +4065,7 @@ fn test_soft_stop() {
 // rate a 100-trial run reaches the end without ever exercising the race on
 // (1 - 0.043)^100 ≈ 1.2% of runs, so "25 runs of 25 green" is a strong
 // signal, not a certainty. The deterministic gate is the unit set in
-// `crates/lib/src/protocol/mux/mod.rs`; this test is the end-to-end corroboration.
+// `crates/proto/src/protocol/mux/mod.rs`; this test is the end-to-end corroboration.
 
 #[test]
 fn test_issue_806() {
@@ -5235,7 +5235,7 @@ const H2SPEC_ANSWERED: &[&str] = &[
 /// while it is open and drops the frame once it is closed, where RFC 9113
 /// §5.1 forbids a RST_STREAM
 /// (`ConnectionH2::handle_priority_frame_size_error`,
-/// `crates/lib/src/protocol/mux/h2.rs`). Behind a backend that answers at
+/// `crates/proto/src/protocol/mux/h2.rs`). Behind a backend that answers at
 /// once, the case failed when h2spec waited for a CPU between its writes.
 const H2SPEC_UNANSWERED: &[&str] = &["http2/6.3/2"];
 
@@ -5635,12 +5635,12 @@ fn test_h1_to_h2_basic_request() {
 /// as its SETTINGS_INITIAL_WINDOW_SIZE. Both backends read every request
 /// body to its end before answering.
 ///
-/// TO SEE THIS RED: in `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`),
+/// TO SEE THIS RED: in `ConnectionH1::handle_write` (`crates/proto/src/protocol/mux/h1.rs`),
 /// drop the clearing of `back_received_end_of_stream` from the keep-alive
 /// reset: in a debug build the fresh-backend-leg `debug_assert!` of
 /// `ConnectionH2::start_stream` panics on the second request, and in a
 /// release build that response is refused and answered 502. Or, in
-/// `ConnectionH2::start_stream` (`crates/lib/src/protocol/mux/h2.rs`), stop sizing
+/// `ConnectionH2::start_stream` (`crates/proto/src/protocol/mux/h2.rs`), stop sizing
 /// the backend leg's window: only the small-window variant fails, its fourth
 /// POST stalling.
 fn try_h1_to_h2_keep_alive_requests(small_backend_window: bool) -> State {

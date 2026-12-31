@@ -1525,7 +1525,7 @@ fn raw_connect_with_timeout(addr: SocketAddr, timeout: Duration) -> TcpStream {
 // See `hold_one_request_in_flight`.
 //
 // To SEE THIS RED: in `Stream::generate_access_log`
-// (`crates/lib/src/protocol/mux/stream.rs`), drop the `if self.request_counted`
+// (`crates/proto/src/protocol/mux/stream.rs`), drop the `if self.request_counted`
 // condition, leaving `events[0] = Some(MetricEvent::ActiveRequestFinished);`
 // and `self.request_counted = false;` unconditional. Every access log then
 // decrements, the five 408s take the gauge from 1 to 0, and this test reports
@@ -1634,7 +1634,7 @@ fn test_idle_timeout_no_underflow() {
 //
 // To SEE THIS RED: the same substitution as test 15 — drop the
 // `if self.request_counted` condition in `Stream::generate_access_log`
-// (`crates/lib/src/protocol/mux/stream.rs`). This test then reports
+// (`crates/proto/src/protocol/mux/stream.rs`). This test then reports
 // `malformed: the 400s moved the gauge - wanted 1, sample Some(0)`. The two
 // tests fall together deliberately; see test 15's note on why.
 // =========================================================================
@@ -1760,7 +1760,7 @@ fn test_malformed_request_no_underflow() {
 // alone therefore changes no gauge value any client can observe. Do not read
 // the closing assertion below as covering it.
 //
-// To SEE THIS RED: in `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`),
+// To SEE THIS RED: in `ConnectionH1::handle_write` (`crates/proto/src/protocol/mux/h1.rs`),
 // delete the `kawa::StatusLine::Response { code: 100, .. }` match arm so that
 // a 100 falls through to the generic `_ => {}` completion path. The access log
 // then fires on the interim response, the charge is released one response too
@@ -2571,7 +2571,7 @@ fn test_h1_chunked_trailer_forwarded() {
 ///
 /// TO SEE THIS RED: make `Kawa::make_room` (`crates/kawa/src/storage/repr.rs`)
 /// do nothing. `Kawa::consume` and `ConnectionH1::poll_read_target`
-/// (`crates/lib/src/protocol/mux/h1.rs`) both call it, and which one makes the
+/// (`crates/proto/src/protocol/mux/h1.rs`) both call it, and which one makes the
 /// room depends on what the first read takes.
 fn try_h1_long_trailer_behind_a_short_body_is_forwarded() -> State {
     let name = "H1-LONG-TRAILER";
@@ -3346,7 +3346,7 @@ fn test_h1_close_delimited_body_is_not_followed_by_a_pipelined_response() {
 ///
 /// TO SEE THIS RED, keep the READABLE interest of a pipelined request that is
 /// whole in the keep-alive arm of `ConnectionH1::handle_write`
-/// (`crates/lib/src/protocol/mux/h1.rs`).
+/// (`crates/proto/src/protocol/mux/h1.rs`).
 fn try_h1_large_head_behind_pipelined_requests_is_answered(in_front: usize) -> State {
     let name = "H1-PIPELINED-LARGE-HEAD";
     let front_address = create_local_address();
@@ -3522,7 +3522,7 @@ fn test_h1_framed_keep_alive_responses_keep_the_client() {
 /// behind a keep-alive backend whose framed response would otherwise keep it.
 ///
 /// `close` is one token of a comma-separated list: before the fix
-/// `HttpContext::on_request_headers` (`crates/lib/src/protocol/kawa_h1/editor.rs`)
+/// `HttpContext::on_request_headers` (`crates/proto/src/protocol/kawa_h1/editor.rs`)
 /// compared the whole field value with `close`, so `keep-alive, close` or
 /// `close, TE` kept the connection open and `raw_read_until_eof` ran into
 /// its deadline. The close is paired with the stream's access log, so the

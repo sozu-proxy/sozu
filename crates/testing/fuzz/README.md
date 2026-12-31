@@ -86,7 +86,7 @@ either reviewed for promotion or pruned with `git clean -f crates/testing/fuzz/c
 
 Source: `crates/testing/fuzz/fuzz_targets/fuzz_frame_parser.rs`.
 
-Drives the H2 frame parser (`sozu_lib::protocol::mux::parser`) against
+Drives the H2 frame parser (`sozu_proto::protocol::mux::parser`) against
 arbitrary input. Each call exercises:
 
 - the 24-byte client connection preface (`parser::preface`,
@@ -108,7 +108,7 @@ gate that keeps it honest.
 
 Source: `crates/testing/fuzz/fuzz_targets/fuzz_hpack_decoder.rs`.
 
-Drives the in-tree sans-io HPACK decoder (`sozu_lib::protocol::mux::hpack`,
+Drives the in-tree sans-io HPACK decoder (`sozu_proto::protocol::mux::hpack`,
 RFC 7541) against arbitrary header blocks under three dynamic-table
 profiles, and the same bytes through the Huffman decoder alone:
 
@@ -177,7 +177,7 @@ Source: `crates/testing/fuzz/fuzz_targets/fuzz_tcp_clienthello.rs`.
 Drives [`SniPrereadCore::handle_input`](../../lib/src/protocol/tcp_preread/mod.rs)
 — the sans-io TCP-passthrough SNI-preread core (issue #1279) — entirely
 through its public API (plus the already-public
-`sozu_lib::router::pattern_trie::TrieNode` it reuses for routing). A
+`sozu_proto::router::pattern_trie::TrieNode` it reuses for routing). A
 big-endian `Reader` over the fuzz input (mirroring `fuzz_udp_flow.rs`)
 derives, in order:
 
@@ -222,7 +222,7 @@ it drives the core into:
 These three are regressions for a `debug_assert!` that was placed before
 the enforcing `take` on a declared list length and used to panic on
 exactly this shape. The underlying bug class is unit-tested directly in
-`crates/lib/src/protocol/tcp_preread/parser.rs` as
+`crates/proto/src/protocol/tcp_preread/parser.rs` as
 `sni_list_len_overflowing_extension_body_is_malformed_not_panic` (whose doc
 comment names it as the `fuzz_tcp_clienthello` regression) plus the
 sibling-field cases `sni_name_len_overflowing_list_is_malformed_not_panic`,
@@ -516,7 +516,7 @@ Until ClusterFuzzLite is added, the existing safety nets are:
   reviewers when touching `crates/kawa/src/protocol/h1/parser/`,
   `crates/kawa/src/protocol/h2/parser.rs`,
   `crates/kawa/src/protocol/h2/headers.rs`, `crates/kawa/src/protocol/h2/serializer.rs`,
-  `crates/lib/src/protocol/udp/`, `crates/lib/src/protocol/tcp_preread/`, or
+  `crates/proto/src/protocol/udp/`, `crates/proto/src/protocol/tcp_preread/`, or
   `crates/command/src/channel.rs` (`fuzz_command_channel`, not yet CI-wired — run
   it manually until it is, see §6.1);
 - the in-tree `crates/testing/e2e/src/tests/fuzz_tests.rs` ten-second smoke check (five of
@@ -534,12 +534,12 @@ Until ClusterFuzzLite is added, the existing safety nets are:
 - `crates/kawa/src/protocol/h2/headers.rs` — in-tree HPACK consumer; the
   `fuzz_hpack_decoder` and `fuzz_hpack_roundtrip` targets verify the
   in-tree `hpack` module it relies on.
-- `crates/lib/src/protocol/mux/LIFECYCLE.md` — context for the framing rules
+- `crates/proto/src/protocol/mux/LIFECYCLE.md` — context for the framing rules
   the parser enforces.
-- `crates/lib/src/protocol/udp/manager.rs` — the sans-io UDP load-balancing core
+- `crates/proto/src/protocol/udp/manager.rs` — the sans-io UDP load-balancing core
   the `fuzz_udp_flow` target drives.
-- `crates/lib/src/protocol/tcp_preread/mod.rs` — the sans-io TCP SNI-preread core
-  the `fuzz_tcp_clienthello` target drives; `crates/lib/src/protocol/tcp_preread/parser.rs`
+- `crates/proto/src/protocol/tcp_preread/mod.rs` — the sans-io TCP SNI-preread core
+  the `fuzz_tcp_clienthello` target drives; `crates/proto/src/protocol/tcp_preread/parser.rs`
   owns the ClientHello wire parsing it exercises.
 - `crates/command/src/channel.rs` — the command channel's length-delimited IPC
   framing (`try_read_delimited_message` / `write_delimited_message`) the

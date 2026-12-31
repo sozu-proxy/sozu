@@ -8,7 +8,7 @@
 //! did, and keeps a client `X-Forwarded-Proto` or `-Port` instead of writing
 //! its own, which is right behind a load balancer that sets them. Set to
 //! `true`, for a listener that clients reach directly,
-//! `HttpContext::on_request_headers` (`crates/lib/src/protocol/kawa_h1/editor.rs`)
+//! `HttpContext::on_request_headers` (`crates/proto/src/protocol/kawa_h1/editor.rs`)
 //! removes them and Sōzu writes its own values; the `X-Forwarded-For` and
 //! `Forwarded` chains are still extended.
 //!
@@ -202,7 +202,7 @@ fn try_h1_elide_client_forwarding_headers() -> State {
 /// key set to `true`, and Sōzu's own `X-Forwarded-Proto` and `-Port` are
 /// missing because it trusts the client's. For the default alone, read the
 /// absent key as `true` in `HttpListener::get_elide_client_forwarding_headers`
-/// (`crates/lib/src/http.rs`): the first case turns red, the other two stay green.
+/// (`crates/proto/src/http.rs`): the first case turns red, the other two stay green.
 #[test]
 fn test_h1_elide_client_forwarding_headers() {
     assert_eq!(
@@ -302,7 +302,7 @@ fn try_h2_elide_client_forwarding_headers_default_and_hot_patch() -> State {
 }
 
 /// TO SEE THIS RED: drop the `patch.elide_client_forwarding_headers` arm
-/// from `HttpsListener::update_config` (`crates/lib/src/https.rs`). The patch is
+/// from `HttpsListener::update_config` (`crates/proto/src/https.rs`). The patch is
 /// accepted but changes nothing: every [`CLIENT_ONLY`] line still reaches
 /// the backend after the patch to `true`, and Sōzu's own `X-Forwarded-Proto`
 /// and `-Port` are missing. For the default, read the absent key as `true`

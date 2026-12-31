@@ -462,7 +462,7 @@ fn try_access_log_keeps_a_long_path_in_its_line() -> State {
 /// cluster.
 ///
 /// TO SEE THIS RED: in `HttpContext::reset`
-/// (`crates/lib/src/protocol/kawa_h1/editor.rs`), keep `cluster_id`,
+/// (`crates/proto/src/protocol/kawa_h1/editor.rs`), keep `cluster_id`,
 /// `backend_id` and `backend_address`.
 fn try_access_log_of_a_404_names_no_backend() -> State {
     let front_address = create_local_address();
@@ -702,7 +702,7 @@ fn test_access_log_of_a_404_names_no_backend() {
 /// `X-Request-Id`.
 ///
 /// TO SEE THIS RED: in `HttpContext::on_request_headers`
-/// (`crates/lib/src/protocol/kawa_h1/editor.rs`), record the two values with
+/// (`crates/proto/src/protocol/kawa_h1/editor.rs`), record the two values with
 /// `.and_then(|data| from_utf8(data).ok())` again. The worker panics on the
 /// `X-Request-Id`; without that header, the line has no user agent.
 #[test]
@@ -810,10 +810,10 @@ fn try_access_log_names_the_timer_that_ended_a_request() -> State {
 /// access log finds the requests a timer ended, and none but those.
 ///
 /// TO SEE THIS RED: in `Stream::generate_access_log`
-/// (`crates/lib/src/protocol/mux/stream.rs`), prefer the message of the
+/// (`crates/proto/src/protocol/mux/stream.rs`), prefer the message of the
 /// caller: the first two lines end with `H1::Complete`. Or drop
 /// `self.access_log_message = None` from `HttpContext::reset`
-/// (`crates/lib/src/protocol/kawa_h1/editor.rs`), with the assertion that
+/// (`crates/proto/src/protocol/kawa_h1/editor.rs`), with the assertion that
 /// names it: the third line ends with `backend_timeout`.
 #[test]
 fn test_access_log_names_the_timer_that_ended_a_request() {
@@ -968,8 +968,8 @@ fn try_access_log_tells_of_the_sessions_that_sozu_ends() -> State {
 /// WebSocket ones, with the reason. They left no trace there.
 ///
 /// TO SEE THIS RED: delete the call to `log_end` in `TcpSession::timeout`,
-/// `TcpSession::dial_backend` or `TcpSession::close` (`crates/lib/src/tcp.rs`), or the
-/// call to `log_request` in `Pipe::close` (`crates/lib/src/protocol/pipe.rs`).
+/// `TcpSession::dial_backend` or `TcpSession::close` (`crates/proto/src/tcp.rs`), or the
+/// call to `log_request` in `Pipe::close` (`crates/proto/src/protocol/pipe.rs`).
 #[test]
 fn test_access_log_tells_of_the_sessions_that_sozu_ends() {
     assert_eq!(

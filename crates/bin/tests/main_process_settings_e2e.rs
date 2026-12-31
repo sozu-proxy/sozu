@@ -467,7 +467,7 @@ impl Collector {
 ///
 /// TO SEE THIS RED: remove the call to `send_and_flush` from `CommandHub::turn`
 /// (`crates/bin/src/command/server.rs`) for the first two waits, and the one to
-/// `send_and_flush_last` from `Worker::shut_down_sessions` (`crates/lib/src/server.rs`)
+/// `send_and_flush_last` from `Worker::shut_down_sessions` (`crates/proto/src/server.rs`)
 /// for the wait on `server.live`.
 #[test]
 #[ignore = "spawns the sozu binary with a worker"]

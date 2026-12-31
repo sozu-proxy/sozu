@@ -4,7 +4,7 @@
 //! On a listener whose `back_timeout` is longer than its `front_timeout`, a
 //! request whose backend is slow to answer meets the frontend timeout first:
 //! the frontend-timeout branch of `Mux::timeout_inner`
-//! (`crates/lib/src/protocol/mux/mod.rs`) answers it 504 and, on an H2 frontend, the
+//! (`crates/proto/src/protocol/mux/mod.rs`) answers it 504 and, on an H2 frontend, the
 //! connection lives on. Before the fix that branch never ended the request on
 //! its backend: the H1 backend connection kept naming the stream slot, the
 //! client's next request reused the slot, and the answer the first backend
@@ -13,7 +13,7 @@
 //! On a default listener the backend timeout comes first, and the
 //! backend-token branch of the same function answers. Before the fix it
 //! installed the 504 and only then ended the request on its backend, so
-//! `ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`) read the 504 as
+//! `ConnectionH1::end_stream` (`crates/proto/src/protocol/mux/h1.rs`) read the 504 as
 //! the backend's own complete response and pooled the connection: the
 //! client's next request was written to it, behind a request the backend had
 //! not answered yet, and read that request's answer.
@@ -442,7 +442,7 @@ fn try_late_backend_answer_after_frontend_timeout() -> State {
 ///
 /// TO SEE THIS RED: in the `StreamState::Linked` arm of the
 /// frontend-timeout branch of `Mux::timeout_inner`
-/// (`crates/lib/src/protocol/mux/mod.rs`), drop the `end_stream` call that
+/// (`crates/proto/src/protocol/mux/mod.rs`), drop the `end_stream` call that
 /// precedes `set_default_answer`. Stream 3 then reads `answer:/slow`.
 #[test]
 fn test_h2_late_backend_answer_after_frontend_timeout_stays_off_the_next_request() {
@@ -482,7 +482,7 @@ fn try_late_backend_answer_after_backend_timeout() -> State {
 /// answer, never the first request's late one.
 ///
 /// TO SEE THIS RED: in the backend-token branch of `Mux::timeout_inner`
-/// (`crates/lib/src/protocol/mux/mod.rs`), move the `end_stream` call from ahead of
+/// (`crates/proto/src/protocol/mux/mod.rs`), move the `end_stream` call from ahead of
 /// the arms of the loop to below them, after `set_default_answer`. Stream 3
 /// then reads `answer:/slow`.
 #[test]

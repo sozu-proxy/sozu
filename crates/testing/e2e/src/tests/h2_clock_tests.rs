@@ -131,7 +131,7 @@ fn count_ping_acks(frames: &[(u8, u8, u32, Vec<u8>)]) -> usize {
 // Test 1: the flood detector's sliding window decays
 // ============================================================================
 
-/// `DEFAULT_MAX_PING_PER_WINDOW` in `crates/lib/src/protocol/mux/h2_flood_detector.rs`. Not a knob
+/// `DEFAULT_MAX_PING_PER_WINDOW` in `crates/proto/src/protocol/mux/h2_flood_detector.rs`. Not a knob
 /// this test patches — the listener default is what the CVE-2019-9512 test in
 /// `h2_tests.rs` trips, and this test is its negative space.
 const PING_THRESHOLD: usize = 2000;
@@ -149,7 +149,7 @@ const PING_BURSTS: usize = 3;
 /// this leaves half a second of slack before two bursts could share a window.
 const BURST_PERIOD: Duration = Duration::from_millis(1500);
 
-/// To SEE THIS RED: in `crates/lib/src/protocol/mux/h2_flood_detector.rs`, change
+/// To SEE THIS RED: in `crates/proto/src/protocol/mux/h2_flood_detector.rs`, change
 /// `FLOOD_WINDOW_DURATION` from `from_secs(1)` to `from_secs(3600)` — the
 /// sliding window then never advances, the three bursts accumulate to 2400
 /// PINGs against a threshold of 2000, and the third burst is answered with
@@ -275,7 +275,7 @@ fn test_h2_flood_window_decays_between_bursts() {
 // Test 2: the SETTINGS-ACK deadline GOAWAYs an un-ACKing frontend
 // ============================================================================
 
-/// Mirror of `SETTINGS_ACK_TIMEOUT` in `crates/lib/src/protocol/mux/h2.rs`.
+/// Mirror of `SETTINGS_ACK_TIMEOUT` in `crates/proto/src/protocol/mux/h2.rs`.
 const SETTINGS_ACK_BUDGET: Duration = Duration::from_secs(5);
 /// When the "it has NOT fired yet" probe runs, measured from the moment our
 /// SETTINGS reaches the wire. Sōzu arms its watchdog when it serialises its
@@ -291,7 +291,7 @@ const GOAWAY_DEADLINE: Duration = Duration::from_secs(25);
 /// Gap between the PING pokes that give the event loop something to wake on.
 const POKE_INTERVAL: Duration = Duration::from_millis(500);
 
-/// To SEE THIS RED, two independent mutations in `crates/lib/src/protocol/mux/h2.rs`:
+/// To SEE THIS RED, two independent mutations in `crates/proto/src/protocol/mux/h2.rs`:
 ///
 /// * the GOAWAY half — change `SETTINGS_ACK_TIMEOUT` from `from_secs(5)` to
 ///   `from_secs(3600)`. The watchdog never fires, no GOAWAY ever reaches the
@@ -485,7 +485,7 @@ const SILENT_GOAWAY_LATEST: Duration = Duration::from_secs(8);
 /// `Mux::timeout_inner` answers it with `GOAWAY(SETTINGS_TIMEOUT)`.
 ///
 /// To SEE THIS RED: make `ConnectionH2::poll_timeout`
-/// (`crates/lib/src/protocol/mux/h2.rs`) answer `self.timeout_deadline` alone. The
+/// (`crates/proto/src/protocol/mux/h2.rs`) answer `self.timeout_deadline` alone. The
 /// timer then first fires at the idle deadline, 10 s in, whose pass sends the
 /// GOAWAY late, and `in_time` is false. Without the `Mux::timeout_inner`
 /// branch as well, as on the tree before this test, no GOAWAY carries

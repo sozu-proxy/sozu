@@ -1,7 +1,7 @@
 //! End-to-end regression guard for a space (SP, 0x20) in an HTTP/2 `:path`.
 //!
 //! The HTTP/2 request decoder (`handle_header` in
-//! `crates/lib/src/protocol/mux/pkawa.rs`) refused a `#` in `:path` but let a space
+//! `crates/proto/src/protocol/mux/pkawa.rs`) refused a `#` in `:path` but let a space
 //! through. The router then matched the raw value, trailing space included,
 //! and the HTTP/1.1 converter copied it between the two SPs of the backend
 //! request line. `:path = "/private "` therefore missed an `EQUALS /private`

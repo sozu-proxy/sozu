@@ -1253,7 +1253,7 @@ fn test_tcp_proxy_multiple_requests() {
 //
 // With the splice feature, a worker hands a session's kernel pipes back to
 // a pool when the session ends empty, and the next session takes them
-// (`crates/lib/src/splice.rs`). Each session here sends a payload of its own,
+// (`crates/runtime-mio/src/splice.rs`). Each session here sends a payload of its own,
 // several pipe capacities long, that the backend checks and echoes back:
 // a byte of an earlier session reaching a later one fails the test.
 // Protocol-level, so it runs identically without the feature.
@@ -1834,7 +1834,7 @@ fn test_tcp_expect_proxy_preserves_coalesced_payload() {
     );
 }
 
-/// To SEE THIS RED: in `crates/lib/src/tcp.rs`, delete the
+/// To SEE THIS RED: in `crates/proto/src/tcp.rs`, delete the
 /// `if matches!(&self.state, TcpStateMachine::ExpectProxyProtocol(_)) { return None; }`
 /// guard from `attempt_backend_connect_if_needed`. The silent connection then
 /// drives `connect_to_backend` into `set_back_socket`'s
@@ -2124,7 +2124,7 @@ fn test_tcp_session_stays_open_while_one_side_sends() {
 // A load balancer that routes every add-on as its own TCP listener holds more
 // listener slab slots than the whole accept budget of the worker
 // (`10 + 2 * max_connections`, `SessionManager::accept_slab_threshold` in
-// `crates/lib/src/admission/sessions.rs`). Listener slots are not connections: every listener
+// `crates/proto/src/admission/sessions.rs`). Listener slots are not connections: every listener
 // must still be added, and a client must still be served.
 // =========================================================================
 

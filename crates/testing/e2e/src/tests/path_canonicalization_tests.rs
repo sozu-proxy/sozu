@@ -1,5 +1,5 @@
 //! End-to-end coverage for the path-rule divergence check
-//! (`crates/lib/src/router/canonical_path.rs`).
+//! (`crates/proto/src/router/canonical_path.rs`).
 //!
 //! Path rules match the request-target as it arrives. Up to 2.3.8 a
 //! non-canonical spelling of a protected path — `/%61dmin/…`, `//admin/…`,
@@ -102,7 +102,7 @@ const ABSOLUTE_FORM_BYPASSES: &[&str] = &[
 /// The same bypass spelled with a fragment. It never reaches the divergence
 /// check: RFC 9112 §3.2 has no fragment in a request-target, so the HTTP/1.1
 /// parser answers 400 to a target holding a `#` before routing
-/// (`HttpContext::on_request_headers`, `crates/lib/src/protocol/kawa_h1/editor.rs`)
+/// (`HttpContext::on_request_headers`, `crates/proto/src/protocol/kawa_h1/editor.rs`)
 /// and counts it in `http.frontend.request_target_fragment`, not in
 /// `http.path_divergence`. Without that refusal kawa ends the authority at
 /// `#` and the router reads `#/../admin/…`, a path that does not start with
@@ -222,17 +222,17 @@ fn read_counter(worker: &mut Worker, name: &str) -> i64 {
 // Test 1: HTTP/1.1
 // =========================================================================
 
-/// To SEE THIS RED: in `Router::lookup_with_headers` (`crates/lib/src/router/mod.rs`)
+/// To SEE THIS RED: in `Router::lookup_with_headers` (`crates/proto/src/router/mod.rs`)
 /// replace the condition guarding `refuse_divergent_path` with `false`: every
 /// bypass line but the `#` one answers 200 and reaches the backend, as it did
 /// in 2.3.8. To see only the partial readings go: in
-/// `Router::refuse_divergent_path` (`crates/lib/src/router/canonical_path.rs`)
+/// `Router::refuse_divergent_path` (`crates/proto/src/router/canonical_path.rs`)
 /// iterate over `Reading::ALL` with `.take(2)`, and the last three bypass
 /// lines and `http://localhost/%61dmin/../x` are served. Each counter is held
 /// to the check that refuses its lines: delete the request-target clause of
-/// `HttpContext::on_request_headers` (`crates/lib/src/protocol/kawa_h1/editor.rs`)
+/// `HttpContext::on_request_headers` (`crates/proto/src/protocol/kawa_h1/editor.rs`)
 /// and the `#` line is still answered 400, by the `is_routable` refusal in
-/// `Router::route_from_request` (`crates/lib/src/protocol/mux/router.rs`), but it is
+/// `Router::route_from_request` (`crates/proto/src/protocol/mux/router.rs`), but it is
 /// counted as a divergence and no longer as a fragment, so both counter
 /// comparisons fail.
 fn try_h1_non_canonical_spellings_of_a_protected_path_are_refused() -> State {
@@ -937,7 +937,7 @@ fn test_h2_encoded_and_backslash_separators_are_refused() {
 /// `path = "/"`, the router now looks the request up as `/?x`: it gets the
 /// protected frontend's 401 and never reaches the backend.
 ///
-/// To SEE THIS RED: in `Router::lookup_with_headers` (`crates/lib/src/router/mod.rs`)
+/// To SEE THIS RED: in `Router::lookup_with_headers` (`crates/proto/src/router/mod.rs`)
 /// make the `rooted` condition `false`: the request is served by the
 /// path-less frontend, 200, without credentials.
 fn try_h1_a_bare_query_is_routed_under_the_root() -> State {

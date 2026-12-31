@@ -23,9 +23,9 @@
 //!
 //! Metric-observability note (read before touching the counter-conservation
 //! test): `tcp.sni_preread.*`
-//! are process-wide gauges/counters (`crates/lib/src/metrics/names.rs`), queryable
+//! are process-wide gauges/counters (`crates/proto/src/metrics/names.rs`), queryable
 //! from an e2e test via `QueryMetrics { no_clusters: true, .. }`. The
-//! per-(cluster, source-IP) admission count (`crates/lib/src/admission/sessions.rs`'s
+//! per-(cluster, source-IP) admission count (`crates/proto/src/admission/sessions.rs`'s
 //! `connections_per_cluster_ip`) is a plain in-memory `HashMap`, never
 //! published as a named metric (deliberately -- a per-IP-keyed gauge would
 //! be a cardinality bomb), so THAT half of the counter-conservation test is
@@ -47,7 +47,7 @@
 //!   but never incremented on entry, so it underflowed (clamped to 0) on
 //!   every SNI-preread session and its "active count" was permanently 0.
 //!   Fixed: `TcpSession::new_sni_preread` now `+1`s the gauge on entry
-//!   (`crates/lib/src/tcp.rs`, the `gauge_add!(...ACTIVE, 1)` next to the
+//!   (`crates/proto/src/tcp.rs`, the `gauge_add!(...ACTIVE, 1)` next to the
 //!   `SniPreread` state construction), matched by the two `-1` exits (the
 //!   routed upgrade in `upgrade_sni_preread`, and `close()`'s
 //!   `StateMarker::SniPreread` arm).
@@ -66,12 +66,12 @@
 //!   frontend and queued for the backend were dropped when the frontend
 //!   closed before they flushed. Fixed in `lib`: the preread
 //!   read is now hard-capped at `effective_max_bytes`
-//!   (`crates/lib/src/protocol/tcp_preread/shell.rs`), and `Pipe` now drains
+//!   (`crates/proto/src/protocol/tcp_preread/shell.rs`), and `Pipe` now drains
 //!   queued front->back bytes instead of closing on every frontend-close
 //!   signal -- the EOF (`SocketResult::Closed`) arm of `readable`, the
 //!   `frontend_hup` (EPOLLRDHUP) in-flight branch, and `splice_readable`'s
 //!   EOF arm for bytes already spliced into the kernel pipe
-//!   (`crates/lib/src/protocol/pipe.rs`).
+//!   (`crates/proto/src/protocol/pipe.rs`).
 //!   `test_tcp_sni_large_payload_coalesced_with_hello_delivered_intact`
 //!   now asserts the connection routes (not rejected) AND the full
 //!   1 MiB payload reaches the backend byte-identical; it is the permanent
@@ -1129,7 +1129,7 @@ fn try_tcp_sni_reject_preread_timeout() -> State {
     let partial_len = hello.len().min(10);
     // Read before the connection starts the deadline, so that a late test thread
     // does not shorten the measure. The timer of the worker can still fire up to
-    // 99 ms early (`crates/lib/src/timer.rs`), hence the lower bound of 800 ms.
+    // 99 ms early (`crates/proto/src/timer.rs`), hence the lower bound of 800 ms.
     let start = Instant::now();
     let mut stream = raw_connect(front_address);
     stream
@@ -1170,7 +1170,7 @@ fn test_tcp_sni_reject_preread_timeout() {
 /// exercises `RejectReason::TooLarge` regardless of exact extension
 /// sizes. Because the preread `socket_read` is
 /// hard-capped at `effective_max_bytes`
-/// (`crates/lib/src/protocol/tcp_preread/shell.rs`), the hello reaches the core
+/// (`crates/proto/src/protocol/tcp_preread/shell.rs`), the hello reaches the core
 /// INCOMPLETE with `buf.len() == max_bytes` -- the exact `TooLarge`
 /// condition (`need_more_or_too_large`) -- and the reject fires FAST (no
 /// dependence on the preread timeout). Asserted specifically via the
@@ -1511,7 +1511,7 @@ fn test_tcp_sni_relay_proxy_forwards_header_verbatim() {
     );
 }
 
-/// Intended behavior, documented at `crates/lib/src/tcp.rs`'s
+/// Intended behavior, documented at `crates/proto/src/tcp.rs`'s
 /// `upgrade_sni_preread`: a `None`-proxy_protocol
 /// cluster behind an `expect_proxy = true` SNI listener must ALSO deliver
 /// a clean stream to the backend -- the inbound PPv2 header is absorbed,
@@ -1714,14 +1714,14 @@ fn test_tcp_sni_large_payload_after_route() {
 ///    the frontend closed before they flushed.
 ///
 /// Both are FIXED in `lib`: the preread read is now hard-capped at
-/// `effective_max_bytes` (`crates/lib/src/protocol/tcp_preread/shell.rs`, so an
+/// `effective_max_bytes` (`crates/proto/src/protocol/tcp_preread/shell.rs`, so an
 /// over-cap hello reaches the core INCOMPLETE and only a genuinely
 /// oversized hello -- not one padded by trailing payload -- rejects), and
 /// `Pipe` now drains queued front->back bytes before teardown on every
 /// frontend-close signal: the EOF (`SocketResult::Closed`) arm of
 /// `readable`, the `frontend_hup` (EPOLLRDHUP) in-flight branch, and
 /// `splice_readable`'s EOF arm for bytes already spliced into the kernel
-/// pipe (`crates/lib/src/protocol/pipe.rs`).
+/// pipe (`crates/proto/src/protocol/pipe.rs`).
 ///
 /// The assertion is now the permanent guard: the connection must ROUTE
 /// (`tcp.sni_preread.routed` incremented, `tcp.sni_preread.rejected.too_large`
@@ -2070,7 +2070,7 @@ fn try_tcp_sni_per_ip_limiter(limit: u64) -> State {
         // Rejection cell: the second connection must be limit-closed
         // BEFORE ever reaching the backend -- `cluster_ip_at_limit`
         // returns `Err(TooManyConnectionsPerIp)` ahead of any backend dial
-        // (`crates/lib/src/tcp.rs`'s `connect()`), so the backend's `ready_rx`
+        // (`crates/proto/src/tcp.rs`'s `connect()`), so the backend's `ready_rx`
         // must stay silent for it.
         let second_limited = expect_closed_within(&mut second, Duration::from_secs(2));
         let second_never_reached_backend = ready_rx.try_recv().is_err();

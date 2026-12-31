@@ -785,7 +785,7 @@ fn test_a_replayed_request_survives_refused_backends_h2() {
 /// connection is established, so a dial that failed before any byte was sent
 /// leaves it free to go elsewhere: every request must answer `200`, never the
 /// `502` a request bound to an HTTP/2 backend gets (`EndStreamAction::
-/// SendDefault` in `crates/lib/src/protocol/mux/shared.rs`).
+/// SendDefault` in `crates/proto/src/protocol/mux/shared.rs`).
 fn try_h2_backend_connect_failure_fails_over(frontend: Frontend) -> State {
     let front_address = create_local_address();
     let mut worker = start_worker(

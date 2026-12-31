@@ -42,7 +42,7 @@
 //! side wins.
 //!
 //! What a worker does with its probes while it stops is out of reach: that is
-//! up to `Server` (`crates/lib/src/server.rs`), which polls the checkers until
+//! up to `Server` (`crates/proto/src/server.rs`), which polls the checkers until
 //! it exits.
 
 use std::{convert::Infallible, net::SocketAddr, time::Duration};
@@ -55,7 +55,7 @@ use sozu_command_lib::proto::command::{
     ProtectedHealthCheckPhase, RemoveBackend, SetHealthCheck, SetProtectedHealthCheck,
     UdpClusterConfig, UdpHealthConfig, UdpHealthMode, request::RequestType,
 };
-use sozu_lib::metrics::names::health_check::MISSING_SECRET;
+use sozu_proto::metrics::names::health_check::MISSING_SECRET;
 use sozu_sim::Campaign;
 
 #[path = "health_check_walk/exchange.rs"]

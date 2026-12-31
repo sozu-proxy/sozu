@@ -9,9 +9,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "^0.4.13"
-sozu-lib = { path = "../../lib", default-features = false, features = ["crypto-ring"] }
+sozu-proto = { path = "../../proto", default-features = false, features = ["crypto-ring"] }
 sozu-command-lib = { path = "../../command" }
-# For `fuzz_kawa_h1`. The features that `sozu-lib` picks, with the `simd` of the
+# For `fuzz_kawa_h1`. The features that `sozu-proto` picks, with the `simd` of the
 # `sozu` binary. Its own defaults would relax the HTTP/1 parser of every target.
 kawa = { path = "../../kawa", default-features = false, features = ["rc-alloc", "simd"] }
 

@@ -8,7 +8,7 @@
 //! reach tenant B's backend simply by changing `:authority` on an H2 stream
 //! opened with SNI=A. When the router detects the mismatch it increments
 //! `http.sni_authority_mismatch` (see `Router::route_from_request` in
-//! `crates/lib/src/protocol/mux/router.rs`) and returns `421 Misdirected Request`
+//! `crates/proto/src/protocol/mux/router.rs`) and returns `421 Misdirected Request`
 //! per RFC 9110 §15.5.20.
 //!
 //! Recipes covered (see `tasks/e2e-recipe.md` §2 group 8B):
@@ -130,7 +130,7 @@ fn setup_sni_two_tenant_listener(
         .expect("build https listener");
     // The listener stores `strict_sni_binding` as `Option<bool>`; leaving it
     // `None` means "default = true", resolved by
-    // `HttpsListener::get_strict_sni_binding` (`crates/lib/src/https.rs`).
+    // `HttpsListener::get_strict_sni_binding` (`crates/proto/src/https.rs`).
     https_listener.strict_sni_binding = strict;
     worker.send_proxy_request_type(RequestType::AddHttpsListener(https_listener));
     worker.send_proxy_request_type(RequestType::ActivateListener(ActivateListener {
@@ -854,7 +854,7 @@ fn captured_421_headers(sozu_id: &str) -> Vec<u8> {
 /// somewhere in the field block.
 ///
 /// Sōzu stamps every response with the `Sozu-Id` correlation header
-/// (`HttpContext::on_response_headers`, `crates/lib/src/protocol/kawa_h1/editor.rs`)
+/// (`HttpContext::on_response_headers`, `crates/proto/src/protocol/kawa_h1/editor.rs`)
 /// whose value is the session's
 /// 26-character Crockford base-32 ULID — an alphabet that contains `4`, `2`
 /// and `1`. A ULID therefore carries the substring `421` roughly once in
@@ -869,10 +869,10 @@ fn captured_421_headers(sozu_id: &str) -> Vec<u8> {
 /// metric_stable=true bar_reqs=1` on both iterations, then green on a re-run
 /// of the same commit. No 421 was ever emitted — the only production site
 /// that can emit one on this path is the `SniAuthorityMismatch` arm of
-/// `SessionState::ready` (`crates/lib/src/protocol/mux/mod.rs`), reachable solely
+/// `SessionState::ready` (`crates/proto/src/protocol/mux/mod.rs`), reachable solely
 /// through `RetrieveClusterError::SniAuthorityMismatch`, constructed at the
 /// single site in `Router::route_from_request`
-/// (`crates/lib/src/protocol/mux/router.rs`) immediately after
+/// (`crates/proto/src/protocol/mux/router.rs`) immediately after
 /// `incr!(names::http::SNI_AUTHORITY_MISMATCH)`, and that counter did not
 /// move.
 ///

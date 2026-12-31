@@ -537,7 +537,7 @@ fn test_a_large_response_sent_with_an_interim_one_is_forwarded() {
 /// one client, the second sent before the answer to the first.
 ///
 /// TO SEE THIS RED: in `ConnectionH1::poll_read_target`
-/// (`crates/lib/src/protocol/mux/h1.rs`), shift the buffer in the `is_initial`
+/// (`crates/proto/src/protocol/mux/h1.rs`), shift the buffer in the `is_initial`
 /// phase only: the head has started, nothing makes room for its end, and the
 /// client gets the answer of a timeout.
 fn try_a_head_uses_the_room_of_the_message_before_it(response: bool) -> State {
@@ -622,7 +622,7 @@ pub(super) fn shrink_send_buffer(listener: RawFd) {
 /// steps shorter than the buffer the last bytes wait in.
 ///
 /// TO SEE THIS RED: in the `H2WritePhase::Resume` arm of
-/// `ConnectionH2::poll_write_target` (`crates/lib/src/protocol/mux/h2.rs`),
+/// `ConnectionH2::poll_write_target` (`crates/proto/src/protocol/mux/h2.rs`),
 /// retire the stream for `kawa.is_error()` whatever `rst_owed` says.
 fn try_a_response_cut_while_its_client_is_stalled_is_reset() -> State {
     const STEP: usize = 6_000;
@@ -684,7 +684,7 @@ fn test_a_response_cut_while_its_client_is_stalled_is_reset() {
 /// to say, so twenty clients ask.
 ///
 /// TO SEE THIS RED: in `ConnectionH1::handle_read`
-/// (`crates/lib/src/protocol/mux/h1.rs`), set `end_waits` to `false`.
+/// (`crates/proto/src/protocol/mux/h1.rs`), set `end_waits` to `false`.
 fn try_a_response_cut_behind_an_interim_one_reaches_its_client() -> State {
     let (worker, mut backend, front) = setup("INTERIM-THEN-CUT");
     let mut asked = true;

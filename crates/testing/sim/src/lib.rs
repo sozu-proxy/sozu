@@ -28,7 +28,7 @@
 //!
 //! Nothing that ships links this crate, only the worker on Moonpool of
 //! `crates/runtime-moonpool/` does: moonpool and tokio must never enter `sozu-lib`
-//! (no `async fn` in `crates/lib/`). `doc/testing.md` says how to add a
+//! (no `async fn` in `crates/proto/`). `doc/testing.md` says how to add a
 //! harness.
 
 mod campaign;

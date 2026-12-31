@@ -20,7 +20,7 @@ use crate::conversation::{Conversation, Does, Front, Refused};
 ///   backend waits until the client has it, unless there is room for it for sure;
 /// - a peer resets a connection that has nothing on its way;
 /// - who ends a raw stream behind its last byte leaves the other one nothing to say: a
-///   worker does not pass on a half-close (`crates/lib/src/protocol/pipe.rs`), and ends
+///   worker does not pass on a half-close (`crates/proto/src/protocol/pipe.rs`), and ends
 ///   the connection once what came is delivered;
 /// - a deadline of the worker elapses because a peer went silent, never because it was
 ///   slow: all the pauses in a message are thirty times shorter than the shortest of them,

@@ -44,7 +44,7 @@ use crate::{
 /// request, and that event closed the session.
 ///
 /// TO SEE THIS RED: in `Mux::needs_ready_pass`
-/// (`crates/lib/src/protocol/mux/mod.rs`), drop the clause on
+/// (`crates/proto/src/protocol/mux/mod.rs`), drop the clause on
 /// `frontend_exchange_in_flight`.
 fn try_a_504_ends_the_connection_of_a_half_closed_client() -> State {
     let (mut worker, port, front_address) = setup_h2_listener_only("HALF-CLOSED-504");
@@ -113,7 +113,7 @@ fn test_a_504_ends_the_connection_of_a_half_closed_client() {
 /// client has not received yet (RFC 9112 §9.6).
 ///
 /// TO SEE THIS RED: in `ConnectionH1::handle_write`
-/// (`crates/lib/src/protocol/mux/h1.rs`), drop `pipelining`.
+/// (`crates/proto/src/protocol/mux/h1.rs`), drop `pipelining`.
 fn try_a_request_behind_the_last_one_does_not_cut_its_response() -> State {
     /// More than the sockets hold: a part is in the send buffer of Sōzu when
     /// it closes.
@@ -194,7 +194,7 @@ fn test_a_request_behind_the_last_one_does_not_cut_its_response() {
 /// start of the body, then a reset.
 ///
 /// TO SEE THIS RED: in `Connection::has_buffer_pressure`
-/// (`crates/lib/src/protocol/mux/connection.rs`), answer `false` for HTTP/2.
+/// (`crates/proto/src/protocol/mux/connection.rs`), answer `false` for HTTP/2.
 fn try_a_late_client_gets_the_response_of_an_h2_backend_that_left() -> State {
     /// More than Sōzu keeps for a stream, less than the window it gives a backend.
     const BODY: usize = 56 * 1024;
@@ -306,9 +306,9 @@ fn alert_to(client: &mut TlsStream) -> Option<AlertDescription> {
 /// for two over HTTP/2. Over HTTP/1.1 the client was not told either.
 ///
 /// TO SEE THIS RED: drop the check on `SocketResult::Error` from
-/// `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`) for a client that
+/// `ConnectionH1::handle_read` (`crates/proto/src/protocol/mux/h1.rs`) for a client that
 /// speaks HTTP/1.1, and from `ConnectionH2::handle_read`
-/// (`crates/lib/src/protocol/mux/h2.rs`) for the other one.
+/// (`crates/proto/src/protocol/mux/h2.rs`) for the other one.
 fn try_a_broken_tls_connection_ends_its_session() -> State {
     /// No record begins like this.
     const NOISE: [u8; 64] = [b'G'; 64];
@@ -386,8 +386,8 @@ fn test_a_broken_tls_connection_ends_its_session() {
 /// `request_timeout` for the first, 10 s here, and `front_timeout` for the second, 60 s.
 ///
 /// TO SEE THIS RED: drop `record_close_notify` from `H1Shell::readable`
-/// (`crates/lib/src/protocol/mux/h1.rs`) for a client that speaks HTTP/1.1, and from
-/// `H2Shell::readable_inner` (`crates/lib/src/protocol/mux/h2.rs`) for the other one.
+/// (`crates/proto/src/protocol/mux/h1.rs`) for a client that speaks HTTP/1.1, and from
+/// `H2Shell::readable_inner` (`crates/proto/src/protocol/mux/h2.rs`) for the other one.
 fn try_a_client_that_says_goodbye_over_tls_is_let_go_at_once() -> State {
     let (worker, mut backend, front) = setup("TLS-GOODBYE");
     let mut checks = Vec::new();

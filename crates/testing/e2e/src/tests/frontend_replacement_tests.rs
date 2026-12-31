@@ -6,8 +6,8 @@
 //!
 //! A worker applies one order between two passes of its event loop, so nothing here can
 //! observe the middle of a replacement. What the router and the proxies do inside it is
-//! covered by the unit tests of `crates/lib/src/router/mod.rs`, `crates/lib/src/http.rs` and
-//! `crates/lib/src/https.rs`. These tests hold what a client sees after each answer of the
+//! covered by the unit tests of `crates/proto/src/router/mod.rs`, `crates/proto/src/http.rs` and
+//! `crates/proto/src/https.rs`. These tests hold what a client sees after each answer of the
 //! worker, which is also the only thing they wait for.
 //!
 //! ## Test list
@@ -226,7 +226,7 @@ fn verdict(success: bool) -> State {
 ///
 /// To SEE THIS RED: send the removal and the add in place of each replacement, the removal
 /// naming the cluster that holds the route. `/admin` is served by the open rule between the
-/// two. Or make `replace_rule` (`crates/lib/src/router/mod.rs`) put the rule last whatever
+/// two. Or make `replace_rule` (`crates/proto/src/router/mod.rs`) put the rule last whatever
 /// its priority: the first replacement puts it behind the open one.
 fn try_a_replacement_never_opens_a_protected_path(proxy: ListenerType) -> State {
     let front_address = create_local_address();
@@ -302,8 +302,8 @@ fn test_an_https_replacement_never_opens_a_protected_path() {
 /// `required_auth` applies to the next request of a connection that was served without
 /// credentials.
 ///
-/// To SEE THIS RED: in `HttpProxy::replace_http_frontend` (`crates/lib/src/http.rs`) and
-/// `HttpsProxy::replace_https_frontend` (`crates/lib/src/https.rs`), drop the call of
+/// To SEE THIS RED: in `HttpProxy::replace_http_frontend` (`crates/proto/src/http.rs`) and
+/// `HttpsProxy::replace_https_frontend` (`crates/proto/src/https.rs`), drop the call of
 /// `Router::commit_replacement`. The second request is served.
 fn try_a_replacement_applies_to_an_open_connection(proxy: ListenerType) -> State {
     let front_address = create_local_address();
@@ -427,7 +427,7 @@ fn test_a_replacement_applies_to_the_next_stream_of_an_http2_connection() {
 /// The response ends as that backend wrote it, and the next request of the connection goes
 /// to the new one.
 ///
-/// To SEE THIS RED: in `Worker::notify_proxys_inner` (`crates/lib/src/server.rs`), give the
+/// To SEE THIS RED: in `Worker::notify_proxys_inner` (`crates/proto/src/server.rs`), give the
 /// tokens of the sessions of `current_cluster_id` to
 /// `Worker::shut_down_sessions_by_frontend_tokens`. The second half of the response never
 /// comes. With `Worker::close_sessions`, which lets the response end, the next request of
@@ -593,10 +593,10 @@ fn test_an_https_replacement_is_replayed_in_its_place() {
 /// reaches the backend (sozu-proxy/sozu#2010).
 ///
 /// To SEE THIS RED: in `Router::route_from_request`
-/// (`crates/lib/src/protocol/mux/router.rs`), give the `redirect_status` `None` to the two
+/// (`crates/proto/src/protocol/mux/router.rs`), give the `redirect_status` `None` to the two
 /// policies, or the status of one to the other. Or drop the call of `Router::commit_replacement` in
-/// `HttpProxy::replace_http_frontend` (`crates/lib/src/http.rs`) and
-/// `HttpsProxy::replace_https_frontend` (`crates/lib/src/https.rs`).
+/// `HttpProxy::replace_http_frontend` (`crates/proto/src/http.rs`) and
+/// `HttpsProxy::replace_https_frontend` (`crates/proto/src/https.rs`).
 fn try_a_replacement_applies_a_303_and_a_307(proxy: ListenerType) -> State {
     let front_address = create_local_address();
     let (old_address, new_address) = (create_local_address(), create_local_address());

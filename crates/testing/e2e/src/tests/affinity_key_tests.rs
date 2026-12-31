@@ -306,7 +306,7 @@ fn stop(mut worker: Worker, backends: Vec<AsyncBackend<SimpleAggregator>>) -> bo
 /// backend on every request, and the two predictions differ.
 ///
 /// TO SEE THIS RED: pass `None` for the key in `RegistrySelector::select`
-/// (`crates/lib/src/protocol/mux/mod.rs`); `HRW` then round-robins and the first
+/// (`crates/proto/src/protocol/mux/mod.rs`); `HRW` then round-robins and the first
 /// address's four requests reach four backends.
 fn try_http_source_ip_pins_each_client() -> State {
     let (worker, backends, addresses, front_port) =
@@ -349,7 +349,7 @@ fn test_http_source_ip_pins_each_client() {
 /// back to the source-IP key.
 ///
 /// TO SEE THIS RED: derive the key from the source IP alone in
-/// `affinity_key` (`crates/lib/src/protocol/mux/router.rs`); both header values then
+/// `affinity_key` (`crates/proto/src/protocol/mux/router.rs`); both header values then
 /// land on the source address's backend.
 fn try_http_header_splits_clients_behind_one_address() -> State {
     let (worker, backends, addresses, front_port) = setup_http_worker(
@@ -556,7 +556,7 @@ fn tcp_session_from(front: SocketAddr, source: Ipv4Addr) -> Option<String> {
 /// can tell them apart.
 ///
 /// TO SEE THIS RED: pass `None` for the key to `backend_from_cluster_id` in
-/// `TcpSession::connect_to_backend` (`crates/lib/src/tcp.rs`); `HRW` then
+/// `TcpSession::connect_to_backend` (`crates/proto/src/tcp.rs`); `HRW` then
 /// round-robins and the first source's four sessions reach four backends.
 fn try_tcp_proxy_protocol_source_pins_each_client() -> State {
     let front = create_local_address();
@@ -719,7 +719,7 @@ fn read_one_response(stream: &mut TcpStream) -> Option<String> {
 /// tenants over warm connections gets: tenants follow the connection.
 ///
 /// TO SEE THIS RED: in `Router::decide_after_gate`
-/// (`crates/lib/src/protocol/mux/router.rs`) never attach to a reusable connection
+/// (`crates/proto/src/protocol/mux/router.rs`) never attach to a reusable connection
 /// (`reuse_token.filter(|_| false)`); the second request then dials, and
 /// reaches its own predicted backend. The H2 test below turns red the same
 /// way.

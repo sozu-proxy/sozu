@@ -93,7 +93,7 @@ use crate::{
 
 /// How long the event loop may wait when a metric of the main process is still to
 /// be sent to the statsd collector: a little more than the second that
-/// `Aggregator::send_and_flush` (`crates/lib/src/metrics/mod.rs`) leaves between
+/// `Aggregator::send_and_flush` (`crates/proto/src/metrics/mod.rs`) leaves between
 /// two sendings of one metric.
 const METRICS_SEND_INTERVAL: Duration = Duration::from_millis(1010);
 
@@ -6082,7 +6082,7 @@ pub(super) mod tests {
 
     /// Do what worker 7 does with `orders` while it hands `batches` over: it goes from one
     /// message to the next until an order changes a listener. It then forgets what it
-    /// prepared (`Server::cancel_listener_handoff`, `crates/lib/src/server.rs`).
+    /// prepared (`Server::cancel_listener_handoff`, `crates/proto/src/server.rs`).
     fn hand_listeners_over(
         hub: &mut CommandHub,
         orders: Vec<WorkerRequest>,

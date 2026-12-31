@@ -1,5 +1,5 @@
 #![no_main]
-//! Fuzz target for the HPACK decoder (RFC 7541, `sozu_lib::protocol::mux::hpack`).
+//! Fuzz target for the HPACK decoder (RFC 7541, `sozu_proto::protocol::mux::hpack`).
 //!
 //! Drives `decode_with_cb` against arbitrary header blocks under three
 //! dynamic-table profiles (default, 256 bytes, zero) so the resize/eviction
@@ -11,7 +11,7 @@
 //! instructions live in `crates/testing/fuzz/README.md`.
 
 use libfuzzer_sys::fuzz_target;
-use sozu_lib::protocol::mux::hpack::{Decoder, huffman};
+use sozu_proto::protocol::mux::hpack::{Decoder, huffman};
 
 fuzz_target!(|data: &[u8]| {
     let mut decoder = Decoder::new();

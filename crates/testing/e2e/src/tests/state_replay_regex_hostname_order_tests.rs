@@ -3,7 +3,7 @@
 //!
 //! The routing trie keeps the regex labels of one node in a list and tries them
 //! in the order they entered it (`TrieNode::lookup_recursive`,
-//! `crates/lib/src/router/pattern_trie.rs`), moving to the next one when the rules
+//! `crates/proto/src/router/pattern_trie.rs`), moving to the next one when the rules
 //! below a label do not match the path. A protected `PREFIX /admin` on
 //! `/app[0-9]+/.example.com` declared before an open `REGEX /.*` on
 //! `/[a-z0-9]+/.example.com` therefore protects `app1.example.com/admin` on a
@@ -19,7 +19,7 @@
 //! `ConfigState::produce_initial_state`, the replay every one of the main
 //! process paths uses. A listener added back is replayed by
 //! `Worker::notify_add_http_listener` and `Worker::notify_add_https_listener`
-//! (`crates/lib/src/server.rs`) from the worker's own state.
+//! (`crates/proto/src/server.rs`) from the worker's own state.
 //!
 //! ## Test list
 //! 1. [`test_a_worker_built_from_the_state_keeps_protecting_admin_on_a_regex_hostname`]
