@@ -339,6 +339,7 @@ mod tests {
         MetricsWriter::new(Collector(Box::new(MetricSocket {
             addr: socket.local_addr().unwrap(),
             socket: UdpSocket::from_std(socket),
+            out_of_reach: false,
         })))
     }
 
