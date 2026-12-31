@@ -16,7 +16,7 @@
 //! Two things are of the thread and not of the runtime: the clock ([`clock`](crate::clock)) and
 //! the timers ([`TIMER`](crate::server::TIMER)).
 
-use std::os::fd::RawFd;
+use std::{io, os::fd::RawFd};
 
 use sozu_command::{
     channel::ChannelStream,
@@ -36,6 +36,16 @@ pub trait Runtime {
     type Channel: ChannelStream;
     /// What the listening sockets go through, from a worker to the one that replaces it.
     type Handoff: Handoff;
+
+    /// Run `work`, which computes for longer than a worker may stop serving. A runtime of
+    /// production starts a thread for it, called `name` (15 bytes at most, or Linux cuts
+    /// it), and returns at once. One that has a single thread runs it here: a simulation
+    /// then finds it done, whatever its seed.
+    ///
+    /// `work` shares nothing with the worker, but what it leaves in a static that the worker
+    /// reads without waiting. It has neither its logger nor its metrics, which belong to the
+    /// thread of the worker. An error says that `work` did not and will not run.
+    fn run_aside(name: &'static str, work: fn()) -> io::Result<()>;
 }
 
 /// A network that every listener of a worker can use, and whose listening sockets can go

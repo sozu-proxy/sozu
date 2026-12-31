@@ -411,6 +411,9 @@ pub struct Worker<R: Runtime> {
     base_sessions_count: usize,
     channel: WorkerChannel<R::Channel>,
     config_state: ConfigState,
+    /// Whether the runtime was given the default certificates to generate
+    /// (`Worker::prepare_default_certificates`).
+    default_certificates_prepared: bool,
     health_checker: HealthChecker<R::Network>,
     http: Rc<RefCell<http::HttpProxy<R::Network>>>,
     https: Rc<RefCell<https::HttpsProxy<R::Network>>>,
@@ -673,6 +676,7 @@ impl<R: Runtime> Worker<R> {
             base_sessions_count,
             channel,
             config_state: ConfigState::new(),
+            default_certificates_prepared: false,
             health_checker: HealthChecker::new(clock::tls_time(), system_roots::shared()),
             http,
             https,
@@ -705,6 +709,10 @@ impl<R: Runtime> Worker<R> {
                 server_config.zombie_check_interval,
             )),
         };
+
+        if worker.https.borrow().has_listener() {
+            worker.prepare_default_certificates();
+        }
 
         // Take the retiring worker's listening sockets BEFORE applying the
         // initial state, because that state is what adopts them.
@@ -2827,9 +2835,32 @@ impl<R: Runtime> Worker<R> {
         match added {
             Ok(_token) => {
                 self.base_sessions_count += 1;
+                self.prepare_default_certificates();
                 WorkerResponse::ok(req_id)
             }
             Err(e) => worker_response_error(req_id, format!("Could not add HTTPS listener: {e}")),
+        }
+    }
+
+    /// Have the runtime generate the certificates of a client that asks for a name no
+    /// certificate covers, beside the event loop, once this worker has an HTTPS listener.
+    ///
+    /// They belong to the process, and generating them again does nothing: it is asked
+    /// once, or again with the next listener if the runtime could not. Without them, such a
+    /// client gets the ECDSA one, generated when the first one asks, and never the RSA one.
+    fn prepare_default_certificates(&mut self) {
+        if self.default_certificates_prepared {
+            return;
+        }
+        let generation = R::run_aside("default-certs", || {
+            crate::tls::prepare_default_certificate();
+        });
+        match generation {
+            Ok(()) => self.default_certificates_prepared = true,
+            Err(error) => error!(
+                "could not start generating the default certificates, a name no certificate covers will fail its handshake if it needs an RSA one: {}",
+                error
+            ),
         }
     }
 
@@ -14972,5 +15003,133 @@ mod silent_connection_tests {
         let _held = server.pool.borrow_mut().checkout();
         server.pool.borrow_mut().refuse_growth();
         assert_eq!(eviction_batch(&server), 1);
+    }
+}
+
+/// What a worker asks of its runtime for the default certificates.
+#[cfg(test)]
+mod default_certificates_tests {
+    use std::{
+        cell::Cell,
+        io::{self, ErrorKind},
+    };
+
+    use mio::net::UnixStream;
+    use sozu_command::{
+        config::ListenerBuilder, proto::command::SocketAddress, scm_socket::ScmSocket,
+    };
+
+    use super::*;
+    use crate::{
+        network::MioNetwork,
+        testing::{ServerParts, prebuild_server, provide_port},
+    };
+
+    thread_local! {
+        /// The name of each work that `Aside` was given.
+        static GIVEN: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        static REFUSES: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The runtime of production, except that it only notes what it is given to run aside.
+    struct Aside;
+
+    impl Runtime for Aside {
+        type Network = MioNetwork;
+        type Channel = UnixStream;
+        type Handoff = ScmSocket;
+
+        fn run_aside(name: &'static str, _work: fn()) -> io::Result<()> {
+            GIVEN.with_borrow_mut(|given| given.push(name));
+            if REFUSES.get() {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            Ok(())
+        }
+    }
+
+    fn https_listener() -> HttpsListenerConfig {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let listener = ListenerBuilder::new_https(address).to_tls(None);
+        listener.expect("an HTTPS listener")
+    }
+
+    /// A worker, which has an HTTPS listener from the start if `with_https`.
+    fn worker(with_https: bool) -> Worker<Aside> {
+        let ServerParts {
+            registry,
+            sessions,
+            pool,
+            backends,
+            server_scm_socket,
+            server_config,
+            ..
+        } = prebuild_server(16, 16384, true).expect("the parts of a worker");
+        let (_main, channel) = Channel::generate(1000, 10000).expect("a channel");
+        let https = with_https.then(|| {
+            let network = clone_network(&registry).expect("a network");
+            let mut https =
+                https::HttpsProxy::new(network, sessions.clone(), pool.clone(), backends.clone());
+            let token = sessions
+                .borrow_mut()
+                .insert_listener_slot(Protocol::HTTPSListen);
+            https.add_listener(https_listener(), token).expect("added");
+            https
+        });
+        Worker::new(
+            registry,
+            channel,
+            server_scm_socket,
+            sessions,
+            pool,
+            backends,
+            None,
+            https,
+            None,
+            server_config,
+            None,
+            false,
+        )
+        .expect("a worker")
+    }
+
+    fn given() -> usize {
+        GIVEN.with_borrow(|given| {
+            assert!(given.iter().all(|&name| name == "default-certs"));
+            given.len()
+        })
+    }
+
+    /// The worker answers the order that adds its first HTTPS listener, and leaves the
+    /// certificates to its runtime. It does so once, or again with the next listener after a
+    /// refusal, and never for a listener that serves no certificate.
+    ///
+    /// TO SEE THIS RED: in `Worker::prepare_default_certificates`, drop the early return, or
+    /// set `default_certificates_prepared` whatever the runtime answers.
+    #[test]
+    fn a_worker_has_its_default_certificates_generated_aside_once() {
+        let mut worker = worker(false);
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let http = ListenerBuilder::new_http(address).to_http(None);
+        let added = worker.notify_add_http_listener("http", http.expect("an HTTP listener"));
+        assert_eq!(added.status, ResponseStatus::Ok as i32, "{added:?}");
+        assert_eq!(given(), 0, "an HTTP listener serves no certificate");
+
+        for (refuses, expected) in [(true, 1), (false, 2), (false, 2)] {
+            REFUSES.set(refuses);
+            let added = worker.notify_add_https_listener("https", https_listener());
+            assert_eq!(added.status, ResponseStatus::Ok as i32, "{added:?}");
+            assert_eq!(given(), expected, "refuses: {refuses}");
+        }
+    }
+
+    /// A program that links the library can give a worker its HTTPS listener ready-made, as
+    /// `start_https_worker` (`crates/runtime-mio/src/workers.rs`) does.
+    ///
+    /// TO SEE THIS RED: in `Worker::new`, do not call `prepare_default_certificates`.
+    #[test]
+    fn a_worker_made_with_an_https_listener_has_them_generated_too() {
+        let _worker = worker(true);
+        assert_eq!(given(), 1);
     }
 }
