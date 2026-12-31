@@ -623,7 +623,11 @@ impl RollbackLedger {
     }
 }
 
-/// Whether `request` adds a frontend that routes to the cluster `cluster_id`.
+/// Whether `request` adds a frontend that routes to the cluster `cluster_id` alone.
+///
+/// One that several clusters share comes back whole when its removal is undone
+/// (sozu-proxy/sozu#2009): the others still serve it, and the share of the removed one
+/// answers 503 until the frontend is replaced.
 fn adds_a_frontend_to(request: &Request, cluster_id: &str) -> bool {
     let cluster = match &request.request_type {
         Some(
@@ -1474,8 +1478,8 @@ pub(super) mod order_tests {
             RedirectPolicy, RemoveListener, ReplaceHttpFrontend, RequestHttpFrontend,
             RequestTcpFrontend, RequestUdpFrontend, Response, ResponseContent, ResponseStatus,
             RulePosition, RunState, SetMetricDetail, SocketAddress, SoftStop, Status,
-            UpdateHttpListenerConfig, WorkerMetricDetailStatus, WorkerRequest, WorkerResponse,
-            request::RequestType, response_content::ContentType,
+            UpdateHttpListenerConfig, WeightedCluster, WorkerMetricDetailStatus, WorkerRequest,
+            WorkerResponse, request::RequestType, response_content::ContentType,
         },
         ready::Ready,
         response::HttpFrontend,
@@ -2887,6 +2891,82 @@ pub(super) mod order_tests {
                 main.wait(TIMEOUT + TICK);
                 assert_eq!(main.last_answer().status, ResponseStatus::Failure as i32);
                 assert_eq!(main.frontends(), left, "{add:?} and {removed_cluster}");
+                assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+            }
+        }
+    }
+
+    /// No worker answers to the removal, or to the new weights, of a frontend that two
+    /// clusters share: it comes back as it was. It does although one of the two left in
+    /// the meantime, and its share is then answered 503. As long as the frontend is
+    /// there, no cluster that shares it leaves (sozu-proxy/sozu#2009).
+    ///
+    /// TO SEE THIS RED: in `Undo::drop_replaced_frontend_of`
+    /// (`crates/command/src/state.rs`), drop a frontend that names the cluster among
+    /// others. Or have `ConfigState::remove_cluster` accept the removal.
+    #[test]
+    fn a_shared_frontend_comes_back_whole_from_an_order_without_an_answer() {
+        let shared = |first, second| RequestHttpFrontend {
+            cluster_id: None,
+            weighted_clusters: vec![
+                WeightedCluster::new("cluster_1", first),
+                WeightedCluster::new("cluster_2", second),
+            ],
+            ..frontend("a.example.com")
+        };
+        let alone = routed_to("a.example.com", "cluster_1");
+        for https in [false, true] {
+            let add = |front| {
+                if https {
+                    RequestType::add_https_frontend(front)
+                } else {
+                    RequestType::add_http_frontend(front)
+                }
+            };
+            let replace = |front| {
+                let order = ReplaceHttpFrontend {
+                    frontend: front,
+                    current_cluster_id: None,
+                };
+                if https {
+                    RequestType::replace_https_frontend(order)
+                } else {
+                    RequestType::replace_http_frontend(order)
+                }
+            };
+            let removal = if https {
+                RequestType::remove_https_frontend(shared(95, 5))
+            } else {
+                RequestType::remove_http_frontend(shared(95, 5))
+            };
+            for (order, leaves) in [
+                (removal, true),
+                (replace(shared(50, 50)), false),
+                (replace(alone.to_owned()), true),
+            ] {
+                let mut main = Supervised::with_workers(1);
+                for order in [
+                    add_cluster("cluster_1"),
+                    add_cluster("cluster_2"),
+                    add(shared(95, 5)),
+                ] {
+                    main.order(order);
+                    main.answer(0, ResponseStatus::Ok);
+                }
+                let before = held(&main);
+
+                main.order(order.to_owned());
+                assert_eq!(main.received(0).len(), 1, "it is never answered");
+                main.order(RequestType::RemoveCluster("cluster_2".to_owned()));
+                if leaves {
+                    main.answer(0, ResponseStatus::Ok);
+                } else {
+                    assert_eq!(main.last_answer().status, ResponseStatus::Failure as i32);
+                    assert_eq!(main.received(0), [], "the workers are not asked");
+                }
+                main.wait(TIMEOUT + TICK);
+                assert_eq!(held(&main), before, "{order:?}");
+                assert_eq!(main.hub.state.clusters.contains_key("cluster_2"), !leaves);
                 assert_eq!(main.hub.rollbacks.live_tickets(), 0);
             }
         }
@@ -4387,6 +4467,15 @@ pub(super) mod order_tests {
     /// frontend by element of `fronts`: what comes after its address. The frontends with
     /// a certificate are HTTPS ones.
     fn declared(cluster_id: &str, https: bool, fronts: &[&str]) -> String {
+        format!(
+            "[clusters.{cluster_id}]\nprotocol = \"http\"\n{}\
+             backends = [{{ address = \"127.0.0.1:1026\" }}]\n",
+            frontends(https, fronts)
+        )
+    }
+
+    /// The key `frontends` of a cluster, or of the top level of the file.
+    fn frontends(https: bool, fronts: &[&str]) -> String {
         let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../lib/assets");
         let certificate = if https {
             format!(
@@ -4399,11 +4488,7 @@ pub(super) mod order_tests {
             .iter()
             .map(|front| format!("{{ address = \"127.0.0.1:8080\"{certificate}, {front} }}"))
             .collect();
-        format!(
-            "[clusters.{cluster_id}]\nprotocol = \"http\"\nfrontends = [{}]\n\
-             backends = [{{ address = \"127.0.0.1:1026\" }}]\n",
-            fronts.join(", ")
-        )
+        format!("frontends = [{}]\n", fronts.join(", "))
     }
 
     /// The client reloads a file that holds `clusters`, and the workers are sent the
@@ -4503,6 +4588,80 @@ pub(super) mod order_tests {
 
                 assert_eq!(on_frontends(reloaded_well(&mut main, &new)), []);
                 assert!(!main.last_answer().message.contains("changed frontends"));
+                assert_eq!(held(&main), after);
+            }
+        }
+    }
+
+    /// The frontend of a cluster goes to the top level of the file, where two clusters
+    /// share it: a reload makes it so, moves the weights, and gives the frontend back to
+    /// one cluster, by one replacement each time. Each comes after the clusters that it
+    /// names, and the same file again changes nothing (sozu-proxy/sozu#2009).
+    ///
+    /// TO SEE THIS RED: in `FrontendReplacements::take_from`
+    /// (`crates/bin/src/command/requests.rs`), drop the arm of
+    /// `AddHttpFrontendWithWeightedClusters`: the state refuses the add. Or in
+    /// `Config::generate_config_messages` (`crates/command/src/config.rs`), send the
+    /// frontends of the top level before the clusters.
+    #[test]
+    fn a_reload_moves_the_weights_of_a_frontend() {
+        const PLAIN: &str = r#"hostname = "a.example.com""#;
+        for https in [false, true] {
+            let alone = [
+                declared("cluster_1", https, &[PLAIN]),
+                declared("cluster_2", https, &[]),
+            ];
+            let shared = |first, second| {
+                let front = format!(
+                    r#"{PLAIN}, weighted_clusters = [
+                        {{ cluster_id = "cluster_1", weight = {first} }},
+                        {{ cluster_id = "cluster_2", weight = {second} }}]"#
+                );
+                [
+                    frontends(https, &[&front]),
+                    declared("cluster_1", https, &[]),
+                    declared("cluster_2", https, &[]),
+                ]
+            };
+            let mut main = Supervised::with_workers(1);
+            reloaded_well(&mut main, &alone);
+            for (file, expected) in [
+                (&shared(95, 5)[..], "cluster_1: 95, cluster_2: 5"),
+                (&shared(50, 50), "cluster_1: 50, cluster_2: 50"),
+                (&alone, ""),
+            ] {
+                let orders = reloaded_well(&mut main, file);
+                let is_replacement = |order: &Request| {
+                    matches!(
+                        (https, &order.request_type),
+                        (
+                            false,
+                            Some(
+                                RequestType::ReplaceHttpFrontend(_)
+                                    | RequestType::ReplaceHttpFrontendWithWeightedClusters(_)
+                            )
+                        ) | (
+                            true,
+                            Some(
+                                RequestType::ReplaceHttpsFrontend(_)
+                                    | RequestType::ReplaceHttpsFrontendWithWeightedClusters(_)
+                            )
+                        )
+                    )
+                };
+                assert_eq!(on_frontends(orders.to_owned()).len(), 1);
+                // The frontend of a cluster goes with that cluster.
+                let place = orders.iter().position(is_replacement).expect("replaced");
+                let is_last = place == orders.len() - 1;
+                assert!(is_last || expected.is_empty(), "{orders:?}");
+                let after = held(&main);
+                let shares: Vec<_> = after[0]
+                    .weighted_clusters
+                    .iter()
+                    .map(|share| format!("{}: {}", share.cluster_id, share.weight))
+                    .collect();
+                assert_eq!((after.len(), shares.join(", ").as_str()), (1, expected));
+                assert_eq!(on_frontends(reloaded_well(&mut main, file)), []);
                 assert_eq!(held(&main), after);
             }
         }

@@ -3160,6 +3160,7 @@ impl<N: Network<Stream: HttpsStream> + 'static> ProxyConfiguration for HttpsProx
             | RequestType::AddHttpsFrontendWithAnswer(front)
             | RequestType::AddHttpsFrontendWithPriority(front)
             | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
+            | RequestType::AddHttpsFrontendWithWeightedClusters(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
                 debug!(
                     "{} {} add https front {:?}",
@@ -3179,7 +3180,8 @@ impl<N: Network<Stream: HttpsStream> + 'static> ProxyConfiguration for HttpsProx
                 );
                 self.remove_https_frontend(front)
             }
-            RequestType::ReplaceHttpsFrontend(replace) => {
+            RequestType::ReplaceHttpsFrontend(replace)
+            | RequestType::ReplaceHttpsFrontendWithWeightedClusters(replace) => {
                 debug!(
                     "{} {} replace https front {:?}",
                     log_module_context!(),

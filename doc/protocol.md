@@ -124,10 +124,19 @@ message Request {
     SetHealthCheck            set_health_check           = 52;
     ReplaceHttpFrontend       replace_http_frontend      = 83;
     ReplaceHttpFrontend       replace_https_frontend     = 84;
+    RequestHttpFrontend       add_http_frontend_with_weighted_clusters = 85;
     // … see crates/command/src/command.proto for the full set
   }
 }
 ```
+
+Some frontends have verbs of their own, such as `add_http_frontend_with_weighted_clusters`
+for one whose requests several clusters share. The message is the same, and a worker that
+does not know the field cannot decode the request, where it would route the frontend
+otherwise in silence. The main process moves a frontend to the verb that its fields call for,
+so `add_http_frontend` works for them all. A Rust program chooses the verb with
+`RequestType::add_http_frontend`, `add_https_frontend`, `replace_http_frontend` and
+`replace_https_frontend`.
 
 Neither message has an id. Send one request, wait for its terminal
 response, then send the next: the responses to several outstanding

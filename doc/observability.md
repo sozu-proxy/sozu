@@ -882,6 +882,10 @@ surfaces:
    - `lease_id`, `metric_detail_reason` — the `client_id` and the `reason` of a
      `SetMetricDetail`: which lease it sets or clears, and the note that came
      with it (max 256 chars, sanitized).
+   - `weighted_clusters` — the clusters that share the requests of an HTTP or
+     HTTPS frontend, on the lines of its add, its replacement and its removal:
+     `blue:95;green:5`, each with its weight. The `cluster_id` of the line and of the
+     event is then absent. Sanitized.
 
    ### Dedicated sink: `audit_logs_target`
 
@@ -1026,7 +1030,8 @@ surfaces:
    them, and each publishes `FRONTEND_REPLACED` (31). `target` is the one of an add,
    `frontend:http:<hostname>:<address>`. The bracket and the event name the cluster of
    the new frontend only: when the route moved, nothing in them says which cluster it
-   left.
+   left. For a frontend that several clusters share, `weighted_clusters` gives the new
+   weights.
 
    A reload that replaces frontends writes none of these: it has the two lines of
    `ReloadConfiguration`, and the log says at `warn` how many frontends differ from the

@@ -226,11 +226,11 @@ message Request {
     // verb with `RequestType::add_http_frontend` & co, and the main process
     // rewrites every request it fans out to workers with
     // `RequestType::into_canonical`. A frontend without predicates, without a
-    // `priority` and whose `redirect` is none of `SILENT_CLOSE`, `ANSWER`,
-    // `SEE_OTHER` and `TEMPORARY_REDIRECT` keeps the historical verbs, which
-    // every worker version understands.
+    // `priority`, without `weighted_clusters` and whose `redirect` is none of
+    // `SILENT_CLOSE`, `ANSWER`, `SEE_OTHER` and `TEMPORARY_REDIRECT` keeps the
+    // historical verbs, which every worker version understands.
     //
-    // Tags 65 (`close_sessions`) and 70 to 84 (the verbs below) are allocated
+    // Tags 65 (`close_sessions`) and 70 to 88 (the verbs below) are allocated
     // to other verbs: do not reuse them.
     RequestHttpFrontend add_http_frontend_with_header_predicates = 66;
     RequestHttpFrontend remove_http_frontend_with_header_predicates = 67;
@@ -334,7 +334,8 @@ message Request {
     // decode this verb, so the request fails.
     //
     // It is picked BEFORE every other add verb but the extended-redirect ones
-    // (79 and 80), whose workers know `priority`: a worker that knows `ANSWER`,
+    // (79 and 80) and the weighted-cluster ones (85 and 86), whose workers know
+    // `priority`: a worker that knows `ANSWER`,
     // header predicates or silent close but not `priority` would accept their
     // verbs and rank the route wrongly. A worker that decodes this verb knows
     // all of them too, so the verb carries them.
@@ -364,6 +365,37 @@ message Request {
     // replace the content of an HTTPS frontend in place. See
     // `replace_http_frontend`.
     ReplaceHttpFrontend replace_https_frontend = 84;
+    // add an HTTP frontend that shares its requests between several clusters
+    // (`RequestHttpFrontend.weighted_clusters` non-empty, sozu-proxy/sozu#2009).
+    // Same payload as `add_http_frontend`, distinct verb for the reason given
+    // on `add_http_frontend_with_header_predicates`: a worker that predates
+    // `weighted_clusters` skips the unknown field, reads a frontend without a
+    // cluster and answers 401 to all its requests. It cannot decode this verb,
+    // so the request fails.
+    //
+    // It is picked BEFORE every other add verb: a worker that decodes it knows
+    // header predicates, `priority` and every redirect policy too, so the verb
+    // carries them. `RequestType::add_http_frontend` /
+    // `RequestType::into_canonical` pick it, and the main process applies them
+    // to every request it fans out. There is no removal verb: a removal names
+    // the frontend by its route key, which an older worker reads the same way.
+    RequestHttpFrontend add_http_frontend_with_weighted_clusters = 85;
+    // add an HTTPS frontend that shares its requests between several clusters.
+    // See `add_http_frontend_with_weighted_clusters`.
+    RequestHttpFrontend add_https_frontend_with_weighted_clusters = 86;
+    // replace an HTTP frontend in place with one that shares its requests
+    // between several clusters. Same payload as `replace_http_frontend`,
+    // distinct verb because a worker that decodes `replace_http_frontend` may
+    // predate `weighted_clusters`: it would skip the field, and replace a
+    // frontend that serves by one that answers 401.
+    // `RequestType::replace_http_frontend` / `RequestType::into_canonical` pick
+    // it. A replacement by a frontend without `weighted_clusters` keeps
+    // `replace_http_frontend`, also where the frontend to replace has some.
+    ReplaceHttpFrontend replace_http_frontend_with_weighted_clusters = 87;
+    // replace an HTTPS frontend in place with one that shares its requests
+    // between several clusters. See
+    // `replace_http_frontend_with_weighted_clusters`.
+    ReplaceHttpFrontend replace_https_frontend_with_weighted_clusters = 88;
   }
 }
 
@@ -1581,9 +1613,32 @@ message RequestHttpFrontend {
     // a second add that differs only by its priority is refused as a
     // duplicate, and a removal ignores it. A value other than 0 travels on
     // `add_http_frontend_with_priority` or `add_https_frontend_with_priority`,
-    // except with a `redirect` of `SEE_OTHER` or `TEMPORARY_REDIRECT`, whose
-    // own add verbs carry it.
+    // except with a `redirect` of `SEE_OTHER` or `TEMPORARY_REDIRECT` or with
+    // `weighted_clusters`, whose own add verbs carry it.
     optional sint32 priority = 19;
+    // The clusters that share the requests of this frontend, each with its
+    // weight (sozu-proxy/sozu#2009), in place of `cluster_id`: a frontend sets
+    // one or the other, never both. Every request draws one cluster, with a
+    // probability of its weight over the sum of the weights. Then it is a
+    // request of the drawn cluster in every respect (load balancing, health
+    // checks, limits, metrics, answers), and it stays on it: a retry, or a
+    // drawn cluster without an available backend, draws no other one.
+    // Empty (the default) is a frontend of one cluster or of none, as before.
+    //
+    // At least one weight is above 0, no cluster comes twice, and `redirect` is
+    // absent or `FORWARD`: the main process and the workers refuse the frontend
+    // otherwise, before either changes its state. NOT part of the frontend's identity. It travels on
+    // `add_http_frontend_with_weighted_clusters` and the three verbs beside it.
+    repeated WeightedCluster weighted_clusters = 20;
+}
+
+// One of the clusters that share the requests of a frontend
+// (sozu-proxy/sozu#2009).
+message WeightedCluster {
+    required string cluster_id = 1;
+    // Its share is this weight over the sum of the weights of the frontend. A
+    // cluster of weight 0 gets no request, and keeps its place in the frontend.
+    required uint32 weight = 2;
 }
 
 // The content that an HTTP or HTTPS frontend takes in place of the one it has
@@ -1595,7 +1650,9 @@ message ReplaceHttpFrontend {
     // another one: the route key names no cluster, so an order given late could
     // take the route of a cluster that acquired it since. Empty names a frontend
     // without a cluster. Ignored when the frontend already routes to the cluster
-    // of `frontend`, so that the same order can be given again.
+    // of `frontend`, so that the same order can be given again. One cluster of
+    // its `weighted_clusters` is enough, on either side: an order that keeps one
+    // of the clusters needs no name, and any of them names the frontend.
     optional string current_cluster_id = 2;
 }
 

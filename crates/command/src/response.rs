@@ -5,7 +5,7 @@ use crate::{
         AddBackend, FilteredTimeSerie, Header, HeaderPredicate, HstsConfig, LoadBalancingParams,
         PathRule, PathRuleKind, RedirectPolicy, RedirectScheme, RequestHttpFrontend,
         RequestTcpFrontend, RequestUdpFrontend, Response, ResponseContent, ResponseStatus,
-        RulePosition, RunState, WorkerResponse,
+        RulePosition, RunState, WeightedCluster, WorkerResponse,
     },
     request::normalized_predicates,
     state::ClusterId,
@@ -28,7 +28,7 @@ impl Response {
 /// An HTTP or HTTPS frontend, as used *within* Sōzu
 #[derive(Clone, PartialOrd, Ord, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HttpFrontend {
-    /// Send a 401, DENY, if cluster_id is None
+    /// Send a 401, DENY, if cluster_id is None and `weighted_clusters` is empty
     pub cluster_id: Option<ClusterId>,
     pub address: SocketAddr,
     pub hostname: String,
@@ -99,6 +99,14 @@ pub struct HttpFrontend {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
+    /// The clusters that share the requests of this frontend, each with its
+    /// weight, in place of `cluster_id` (sozu-proxy/sozu#2009). Not part of the
+    /// route key, but part of the frontend's equality and hash, so a change of
+    /// weight alone is a diff. `validate_weighted_clusters`
+    /// (`crates/command/src/config.rs`) says what it may hold.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub weighted_clusters: Vec<WeightedCluster>,
 }
 
 impl fmt::Debug for HttpFrontend {
@@ -147,22 +155,76 @@ impl fmt::Debug for HttpFrontend {
             .field("header_predicates_count", &self.header_predicates.len())
             .field("answer_status", &self.answer_status)
             .field("priority", &self.priority)
+            .field("weighted_clusters", &self.weighted_clusters)
             .finish_non_exhaustive()
     }
 }
 
+impl WeightedCluster {
+    pub fn new<S: Into<String>>(cluster_id: S, weight: u32) -> Self {
+        Self {
+            cluster_id: cluster_id.into(),
+            weight,
+        }
+    }
+}
+
+/// `blue=95`.
+impl fmt::Display for WeightedCluster {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}={}", self.cluster_id, self.weight)
+    }
+}
+
+/// The clusters of a frontend: its `cluster_id`, or those of its
+/// `weighted_clusters`, one of weight 0 included, in their order.
+fn clusters_of<'a>(
+    cluster_id: Option<&'a str>,
+    weighted_clusters: &'a [WeightedCluster],
+) -> impl Iterator<Item = &'a str> {
+    let weighted = weighted_clusters.iter();
+    cluster_id
+        .into_iter()
+        .chain(weighted.map(|target| target.cluster_id.as_str()))
+}
+
+impl RequestHttpFrontend {
+    /// The clusters this frontend routes to: none, its `cluster_id`, or those
+    /// that share its requests, one of weight 0 included
+    /// (sozu-proxy/sozu#2009).
+    pub fn clusters(&self) -> impl Iterator<Item = &str> {
+        clusters_of(self.cluster_id.as_deref(), &self.weighted_clusters)
+    }
+
+    /// Whether `cluster_id` is one of [`Self::clusters`].
+    pub fn routes_to(&self, cluster_id: &str) -> bool {
+        self.clusters().any(|routed| routed == cluster_id)
+    }
+}
+
 impl HttpFrontend {
+    /// As [`RequestHttpFrontend::clusters`].
+    pub fn clusters(&self) -> impl Iterator<Item = &str> {
+        clusters_of(self.cluster_id.as_deref(), &self.weighted_clusters)
+    }
+
+    /// Whether `cluster_id` is one of [`Self::clusters`].
+    pub fn routes_to(&self, cluster_id: &str) -> bool {
+        self.clusters().any(|routed| routed == cluster_id)
+    }
+
     /// Whether `other` does exactly what this frontend does. Unlike `==`, an absent
     /// value equals the default it stands for (tags, redirect policy and scheme,
-    /// `required_auth`, priority), and the header predicates compare as they do in
-    /// the route key.
+    /// `required_auth`, priority), the header predicates compare as they do in
+    /// the route key, and the weighted clusters compare in any order.
     pub fn is_equivalent_to(&self, other: &Self) -> bool {
         self.canonical() == other.canonical()
     }
 
     /// This frontend with each value spelled one way.
     fn canonical(&self) -> Self {
-        let front = self.to_owned();
+        let mut front = self.to_owned();
+        front.weighted_clusters.sort();
         Self {
             tags: front.tags.filter(|tags| !tags.is_empty()),
             redirect: front
@@ -210,6 +272,7 @@ impl From<HttpFrontend> for RequestHttpFrontend {
             header_predicates: val.header_predicates,
             answer_status: val.answer_status,
             priority: val.priority,
+            weighted_clusters: val.weighted_clusters,
         };
 
         // POST: the proto-encoded address decodes back to the source SocketAddr

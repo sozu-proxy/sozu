@@ -58,19 +58,19 @@ use crate::{
 };
 
 /// The cluster that a replacement moves a route to, beside [`CLUSTER`].
-const NEW_CLUSTER: &str = "frontend_replacement_new_cluster";
+pub(super) const NEW_CLUSTER: &str = "frontend_replacement_new_cluster";
 
 /// The bodies of the backends of [`CLUSTER`] and [`NEW_CLUSTER`].
-const OLD_BODY: &str = "from-the-old-backend";
-const NEW_BODY: &str = "from-the-new-backend";
+pub(super) const OLD_BODY: &str = "from-the-old-backend";
+pub(super) const NEW_BODY: &str = "from-the-new-backend";
 /// The end of the answers that Sōzu writes itself.
 const DEFAULT_ANSWER_END: &str = "</html>";
 
-const DEADLINE: Duration = Duration::from_secs(5);
+pub(super) const DEADLINE: Duration = Duration::from_secs(5);
 
 /// An active listener of `proxy` with `frontends`, and the two clusters. The rules are on
 /// `localhost`, the name of the certificate.
-fn start_worker(
+pub(super) fn start_worker(
     proxy: ListenerType,
     front_address: SocketAddr,
     old_backend: SocketAddr,
@@ -96,7 +96,7 @@ fn start_worker(
     worker
 }
 
-fn start_backend(address: SocketAddr, body: &str) -> AsyncBackend<SimpleAggregator> {
+pub(super) fn start_backend(address: SocketAddr, body: &str) -> AsyncBackend<SimpleAggregator> {
     AsyncBackend::spawn_detached_backend(
         body,
         address,
@@ -106,7 +106,7 @@ fn start_backend(address: SocketAddr, body: &str) -> AsyncBackend<SimpleAggregat
 }
 
 /// A frontend of [`CLUSTER`] in `PRE`, where the first rule that matches answers.
-fn pre(front_address: SocketAddr, path: &str, protected: bool) -> RequestHttpFrontend {
+pub(super) fn pre(front_address: SocketAddr, path: &str, protected: bool) -> RequestHttpFrontend {
     front(
         front_address,
         "localhost",
@@ -129,7 +129,7 @@ fn replacement(proxy: ListenerType, frontend: RequestHttpFrontend, current: &str
 }
 
 /// Send `order` and wait for the answer of the worker. `true` when it is `Ok`.
-fn accepted(worker: &mut Worker, order: RequestType) -> bool {
+pub(super) fn accepted(worker: &mut Worker, order: RequestType) -> bool {
     worker.send_proxy_request_type(order);
     worker
         .read_proxy_response()
@@ -140,10 +140,10 @@ trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
 /// One HTTP/1.1 connection, over TLS on an HTTPS listener. It never connects again.
-struct Connection(Box<dyn Stream>);
+pub(super) struct Connection(Box<dyn Stream>);
 
 impl Connection {
-    fn open(proxy: ListenerType, front_address: SocketAddr) -> Self {
+    pub(super) fn open(proxy: ListenerType, front_address: SocketAddr) -> Self {
         if proxy == ListenerType::Https {
             return Self(Box::new(raw_h1_tls_connection(front_address)));
         }
@@ -189,7 +189,7 @@ impl Connection {
     }
 
     /// The whole answer to one request.
-    fn get(&mut self, path: &str, credentials: bool) -> String {
+    pub(super) fn get(&mut self, path: &str, credentials: bool) -> String {
         self.send(path, credentials);
         self.read_until(&[OLD_BODY, NEW_BODY, DEFAULT_ANSWER_END])
     }
@@ -204,7 +204,7 @@ fn is_served_by(answer: &str, body: &str) -> bool {
 }
 
 /// Stop everything. `true` when the worker left.
-fn stop<const N: usize>(
+pub(super) fn stop<const N: usize>(
     mut worker: Worker,
     backends: [&mut AsyncBackend<SimpleAggregator>; N],
 ) -> bool {
@@ -216,7 +216,7 @@ fn stop<const N: usize>(
     stopped
 }
 
-fn verdict(success: bool) -> State {
+pub(super) fn verdict(success: bool) -> State {
     if success { State::Success } else { State::Fail }
 }
 

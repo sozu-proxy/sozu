@@ -121,6 +121,7 @@ mod tests;
 mod tls_tests;
 mod udp_tests;
 mod unix_backend_tests;
+mod weighted_clusters_tests;
 
 use std::{io::stdin, net::SocketAddr};
 

@@ -26,8 +26,8 @@ use sozu_command_lib::{
         CertificateAndKey, CertificatesWithFingerprints, Header, HeaderMatchKind, HeaderPosition,
         HeaderPredicate, HstsConfig, HttpsListenerConfig, ListedFrontends, ListenersList, PathRule,
         RedirectPolicy, RedirectScheme, ReplaceHttpFrontend, Request, RequestHttpFrontend,
-        Response, ResponseStatus, RulePosition, SocketAddress, TlsVersion, request::RequestType,
-        response_content::ContentType,
+        Response, ResponseStatus, RulePosition, SocketAddress, TlsVersion, WeightedCluster,
+        request::RequestType, response_content::ContentType,
     },
 };
 
@@ -396,6 +396,7 @@ fn a_replacement_goes_out_whole_on_the_verb_of_its_protocol() {
         }],
         answer_status: Some(503),
         priority: Some(-5),
+        weighted_clusters: Vec::new(),
     };
     let expected = ReplaceHttpFrontend {
         frontend,
@@ -408,6 +409,77 @@ fn a_replacement_goes_out_whole_on_the_verb_of_its_protocol() {
         "HTTP"
     );
     assert_eq!(replacement("https", &options), (expected, true), "HTTPS");
+}
+
+/// `weighted` names the clusters that share the requests of a frontend, with their
+/// weights. Both protocols send them on the verb that an older worker refuses, `add` as
+/// `replace`, and `sozu frontend list` shows them as they were typed
+/// (sozu-proxy/sozu#2009).
+///
+/// TO SEE THIS RED: in `parse_weighted_cluster` (`crates/bin/src/cli.rs`), split at the
+/// first `=`. Or in `CommandManager::https_frontend_command`
+/// (`crates/bin/src/ctl/request_builder.rs`), send `RequestType::ReplaceHttpsFrontend`.
+#[test]
+fn the_clusters_that_share_a_frontend_go_out_with_their_weights() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let sent = |protocol: &str, verb: &str| {
+        let options = "--address 127.0.0.1:8080 --hostname example.com --required-auth \
+                       weighted blue=95 a=b=0 green=5";
+        let options = options.split_whitespace();
+        let arguments: Vec<_> = ["frontend", protocol, verb]
+            .into_iter()
+            .chain(options)
+            .collect();
+        sozu(directory.path(), &arguments).0
+    };
+    let front = RequestHttpFrontend {
+        address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+        hostname: "example.com".to_owned(),
+        path: PathRule::prefix(""),
+        position: RulePosition::Tree.into(),
+        required_auth: Some(true),
+        weighted_clusters: vec![
+            WeightedCluster::new("blue", 95),
+            WeightedCluster::new("a=b", 0),
+            WeightedCluster::new("green", 5),
+        ],
+        ..Default::default()
+    };
+    let replacement = ReplaceHttpFrontend {
+        frontend: front.to_owned(),
+        current_cluster_id: None,
+    };
+    assert_eq!(
+        sent("http", "add"),
+        RequestType::AddHttpFrontendWithWeightedClusters(front.to_owned())
+    );
+    assert_eq!(
+        sent("https", "add"),
+        RequestType::AddHttpsFrontendWithWeightedClusters(front.to_owned())
+    );
+    assert_eq!(
+        sent("http", "replace"),
+        RequestType::ReplaceHttpFrontendWithWeightedClusters(replacement.to_owned())
+    );
+    assert_eq!(
+        sent("https", "replace"),
+        RequestType::ReplaceHttpsFrontendWithWeightedClusters(replacement)
+    );
+
+    let listed = ListedFrontends {
+        http_frontends: vec![front],
+        ..Default::default()
+    };
+    let list = ["frontend", "list", "--http"];
+    let answer = |listed| {
+        let content = ContentType::FrontendList(listed).into();
+        Response::new(ResponseStatus::Ok, "listed".to_owned(), Some(content))
+    };
+    let (_, output) = sozu_answered(directory.path(), &list, answer(listed));
+    let said = String::from_utf8_lossy(&output.stdout);
+    for share in ["blue=95", "a=b=0", "green=5"] {
+        assert!(said.contains(share), "no {share}: {said}");
+    }
 }
 
 /// `--position` names the position that the frontend holds, `tree` if it is left

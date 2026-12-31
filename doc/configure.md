@@ -14,6 +14,8 @@ Sōzu configuration process involves 3 major sources of parameters:
 - The `global` section, which sets process-wide parameters.
 - The definition of the protocols like `https`, `http`, `tcp`.
 - The clusters sections under: `[clusters]`.
+- The frontends that several clusters share, if any: `[[frontends]]`, see [Sharing the requests of
+  a frontend between clusters](#sharing-the-requests-of-a-frontend-between-clusters).
 
 A file can be valid and still hold something to look at, such as a key that
 has no effect or a limit that is easy to misread. Sōzu logs a warning for each
@@ -45,8 +47,11 @@ TCP frontend db-2 on 0.0.0.0:5432: cluster db-1 already has this route
   header predicates are the same, whatever the case of the hostname and whatever their
   `position`. A `tcp` frontend without `hostname` and a `udp` one have only an address.
 - Sōzu keeps the first one: it reads the clusters in the order of their ids, and the
-  frontends of a cluster in the order of the file. To protect a route that is already
+  frontends of a cluster in the order of the file. The `[[frontends]]` of the top level come
+  last, in the order of the file. To protect a route that is already
   there, change that frontend, or give the new one a more precise route.
+- A frontend that [several clusters share](#sharing-the-requests-of-a-frontend-between-clusters)
+  is named with all of them, `blue,green/example.com`, and holds its route for each.
 - When the second frontend has the same cluster and the same settings, nothing is lost:
   the check names it in a `warning:` line, and the file stays valid.
 - What goes with an entry is not named: the frontends of a listener that is left out,
@@ -141,7 +146,8 @@ method and header predicates, a reload does this:
 - **Equal priorities.** Between two frontends of one priority, when nothing else decides,
   the first to arrive answers in `PRE` and `POST`, and in `TREE` it is often the last:
   two `PREFIX` rules of the same length, one with a `method` and one without, for
-  example. A start has them arrive by cluster id, then by their order in the file. In a
+  example. A start has them arrive by cluster id, then by their order in the file, and
+  those that several clusters share after all the others. In a
   reload, a frontend whose priority changed arrives after those that already have the new
   one, and the replacements that could open a path arrive after the others. So a reload
   can leave **an open frontend to answer where a start would have the protected one
@@ -4889,6 +4895,10 @@ the worker, and that is not always the order of the configuration file:
   script: built from the code before this change, between 2 and 9 of 12
   starts of one file answered a protected `/admin` without credentials, over
   five runs; no test in this change starts an earlier release).
+- **The frontends that several clusters share start last.** The `[[frontends]]` of the
+  top level arrive after those of every cluster, in the order of the file, whatever
+  clusters they name. To put one that protects a path before an open rule of a cluster,
+  give it a `priority`.
 - **A new worker gets the rules in the order they were added.** A worker that
   starts, restarts or is upgraded receives the state of the main process
   (`ConfigState::produce_initial_state`): the `PRE` rules of each address in
@@ -5227,6 +5237,125 @@ A client that follows the events receives `FRONTEND_REPLACED`. The `sozu events`
 `a_replacement_has_verbs_that_older_workers_cannot_decode` in
 `crates/command/src/request.rs`, pin this behaviour, and so do the tests of
 `crates/testing/e2e/src/tests/frontend_replacement_tests.rs` on running workers.
+
+### Sharing the requests of a frontend between clusters
+
+A frontend can send a share of its requests to each of several clusters
+([#2009](https://github.com/sozu-proxy/sozu/issues/2009)), for a progressive rollout for
+example. It is written at the top level of the file, outside of any cluster, and
+`weighted_clusters` names its clusters with a weight each:
+
+```toml
+[clusters.blue]
+protocol = "http"
+frontends = []
+backends = [{ address = "10.0.0.1:8080" }]
+
+[clusters.green]
+protocol = "http"
+frontends = []
+backends = [{ address = "10.0.0.2:8080" }]
+
+[[frontends]]
+address = "0.0.0.0:80"
+hostname = "app.example.com"
+weighted_clusters = [
+    { cluster_id = "blue", weight = 95 },
+    { cluster_id = "green", weight = 5 },
+]
+```
+
+```bash
+sozu --config /etc/sozu/config.toml frontend http add --address 0.0.0.0:80 --hostname app.example.com weighted blue=95 green=5
+```
+
+The share of a cluster is its weight over the sum of the weights: here 95 requests in 100
+go to `blue`. A weight is a whole number from 0 to 4294967295, and the sum does not have to
+be 100.
+
+**One draw per request.** A worker draws a cluster for each request, at random, once the
+frontend is chosen. Two requests of one connection, or two HTTP/2 streams, can go to
+different clusters, and so can two requests of one client: nothing ties a client to a
+cluster. Over few requests, the shares that you measure differ from the weights.
+
+**Then it is a request of that cluster.** Everything of the cluster applies as on its
+own frontends: its load balancing, health checks, `max_connections_per_ip`,
+`https_redirect`, `authorized_hashes`, `answers` and metrics. The access log names the
+cluster drawn. What belongs to the frontend applies whatever the draw: `required_auth`, the
+rewrites, the headers, the tags, HSTS. With `required_auth`, give the same
+`authorized_hashes` to each cluster, or a client passes on some requests only.
+
+- **A retry stays in the cluster drawn.** So does its share: when no backend of the
+  cluster is available, its requests are answered 503, and the other clusters do not get
+  them. To take a cluster out, change its weight.
+- **Sticky sessions are kept inside a cluster only.** The cookie chooses a backend of the
+  cluster drawn, never the cluster. When a client goes from one cluster to another, a cookie
+  that names no backend there is replaced, as for any unknown cookie: with `sticky_session`
+  on several clusters, a client can lose its backend at each change.
+- **`redirect` is `forward`,** or is left out. To redirect a part of the traffic, use another
+  frontend.
+
+**A weight of 0 gets no request,** and keeps the cluster in the list. The list is refused,
+by the configuration file, the command line, the main process and the workers, when:
+
+- every weight is 0;
+- it names a cluster twice, or gives an empty name;
+- the frontend also has a `cluster_id`, or a `redirect` other than `forward`.
+
+**In the configuration file,** a `[[frontends]]` entry takes the options of an HTTP or HTTPS
+frontend of a cluster, and `weighted_clusters`, which it must have. Every cluster that it names is an
+`http` cluster of the file. The file is refused when a cluster declares a frontend with
+`weighted_clusters`, whatever its protocol: several clusters never share a `tcp` or `udp`
+frontend. The `[[frontends]]` come after the clusters and their own frontends, which matters
+for two frontends of [one route](#entries-that-sōzu-leaves-out) and for the [order of the
+rules](#rule-order-within-pre-and-post).
+
+By a command, a cluster that does not exist is accepted, as for any frontend, and its share is
+answered 503 until it is added.
+
+**Changing the weights.** Replace the frontend, with all its options (see [Replacing a
+frontend](#replacing-a-frontend)), or change the file and run `sozu reload`. No connection
+is closed, and the next requests follow the new weights:
+
+```bash
+sozu --config /etc/sozu/config.toml frontend http replace --address 0.0.0.0:80 --hostname app.example.com weighted blue=50 green=50
+sozu --config /etc/sozu/config.toml frontend http replace --address 0.0.0.0:80 --hostname app.example.com id green
+```
+
+The frontend belongs to each of its clusters. `sozu frontend list` and `sozu cluster list`
+show it for each of them. An order that names it by its cluster, such as `--current-cluster` or `sozu
+frontend http remove … id <cluster>`, can name any of them, and a removal takes the whole
+frontend.
+
+**Removing a cluster is refused while a frontend shares its requests with it,** a weight of
+0 included, and the error says how many do. Its removal would take their route from the
+other clusters. Replace these frontends first.
+
+**When an order fails.** If no worker takes the replacement or the removal of such a frontend, it
+comes back with all its clusters, even if one of them was removed in the meantime. The share
+of that one is then answered 503.
+
+**Metrics.** `frontend_matching_time` is not recorded for these frontends: it belongs to the
+cluster of a route, and theirs is drawn after the match. Each step of a rollout leaves its
+weights in the audit trail (`weighted_clusters=blue:50;green:50`, see
+[`observability.md`](observability.md)).
+
+**Mixed versions. Upgrade the main process and every worker before the first one.** The orders
+are `AddHttpFrontendWithWeightedClusters`, `ReplaceHttpFrontendWithWeightedClusters` and
+their HTTPS twins, whatever else the frontend has. A worker that predates them cannot read them:
+the command fails once `worker_timeout` has passed, and that worker keeps what it had. Read as an
+ordinary one, the frontend would have no cluster there, and answer 401. Before a downgrade,
+give each of these frontends one cluster, then save the state again (`sozu state save
+--file <path>`): an older version stops loading a saved state at the first of them. It does
+not know the `[[frontends]]` of the file, and starts without them.
+
+`crates/command/tests/weighted_clusters.rs`, the tests of
+`crates/proto/src/router/weighted.rs`,
+`a_request_is_of_the_cluster_that_it_draws` and `a_retry_stays_on_the_drawn_cluster` in
+`crates/proto/src/protocol/mux/router.rs`, and
+`a_worker_keeps_a_cluster_that_shares_requests` in `crates/proto/src/server.rs`, pin this
+behaviour, and so do the tests of
+`crates/testing/e2e/src/tests/weighted_clusters_tests.rs` on running workers.
 
 ### Hostname case
 
@@ -7294,7 +7423,7 @@ p90, p99, p99.9, p99.99, p99.999, p100) and sent as `|ms` values over StatsD.
 | `backend_response_time`   | time | cluster, backend | Time from backend connection to last response byte (ms)        |
 | `backend_connection_time` | time | cluster, backend | TCP connection establishment time to backend (ms)              |
 | `backend_header_time`     | time | cluster, backend | Time from backend connection to response headers parsed (ms)   |
-| `frontend_matching_time`  | time | cluster          | Cluster/frontend route matching time (ms)                      |
+| `frontend_matching_time`  | time | cluster          | Cluster/frontend route matching time (ms), except for a frontend that [several clusters share](#sharing-the-requests-of-a-frontend-between-clusters) |
 | `regex_matching_time`     | time | proxy            | Regex evaluation time for path-based routing (ms)              |
 
 #### Response status classes

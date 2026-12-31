@@ -1,11 +1,14 @@
 //! Deterministic simulation of the persisted `ConfigState` mutation surface.
 //!
-//! Every run starts with a fixed scenario that accepts all 32 persisted
+//! Every run starts with a fixed scenario that accepts 36 persisted
 //! `RequestType` mutation variants, including the two mTLS compatibility
 //! verbs. It then runs a seeded sequence of accepted and refused operations.
 //! After every operation the harness checks the public business maps directly,
 //! proves a refusal changed none of them, and replays `ConfigState::diff` into
-//! an empty state as a second consistency check.
+//! an empty state as a second consistency check. It also keeps an earlier state
+//! of the run, and applies the difference between the two in both directions:
+//! a cluster that shares requests with others by weight can only leave after the
+//! frontends that name it (sozu-proxy/sozu#2009).
 //!
 //! This is deliberately a control-plane model test. It does not instantiate a
 //! worker, sockets, TLS providers, the operating system, or main-to-worker
@@ -37,7 +40,7 @@ use sozu_command_lib::{
         ReplaceHttpFrontend, Request, RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend,
         RulePosition, SetHealthCheck, SocketAddress, TcpListenerConfig, UdpListenerConfig,
         UpdateHttpListenerConfig, UpdateHttpsListenerConfig, UpdateTcpListenerConfig,
-        UpdateUdpListenerConfig, WorkerRequest, request::RequestType,
+        UpdateUdpListenerConfig, WeightedCluster, WorkerRequest, request::RequestType,
     },
     response::HttpFrontend,
     state::ConfigState,
@@ -94,10 +97,14 @@ enum MutationKind {
     RemoveUdpFrontend,
     AddHttpsListenerWithClientAuth,
     UpdateHttpsListenerWithClientAuth,
+    AddHttpFrontendWithWeightedClusters,
+    ReplaceHttpFrontendWithWeightedClusters,
+    AddHttpsFrontendWithWeightedClusters,
+    ReplaceHttpsFrontendWithWeightedClusters,
 }
 
 impl MutationKind {
-    const ALL: [Self; 32] = [
+    const ALL: [Self; 36] = [
         Self::AddCluster,
         Self::RemoveCluster,
         Self::AddHttpFrontend,
@@ -130,6 +137,10 @@ impl MutationKind {
         Self::RemoveUdpFrontend,
         Self::AddHttpsListenerWithClientAuth,
         Self::UpdateHttpsListenerWithClientAuth,
+        Self::AddHttpFrontendWithWeightedClusters,
+        Self::ReplaceHttpFrontendWithWeightedClusters,
+        Self::AddHttpsFrontendWithWeightedClusters,
+        Self::ReplaceHttpsFrontendWithWeightedClusters,
     ];
 }
 
@@ -138,6 +149,8 @@ struct RunRecord {
     trace: Vec<String>,
     accepted: BTreeMap<MutationKind, usize>,
     refused: BTreeMap<MutationKind, usize>,
+    /// How many differences removed a cluster that shared requests before them.
+    shared_removals: usize,
 }
 
 type RecordSink = Arc<Mutex<Vec<RunRecord>>>;
@@ -150,6 +163,8 @@ struct MutableCommandsWorkload {
 
 struct Harness {
     state: ConfigState,
+    /// The state of the run a few operations ago.
+    past: ConfigState,
     record: RunRecord,
     operation_index: usize,
 }
@@ -158,6 +173,7 @@ impl Harness {
     fn new() -> Self {
         Self {
             state: ConfigState::new(),
+            past: ConfigState::new(),
             record: RunRecord::default(),
             operation_index: 0,
         }
@@ -460,6 +476,7 @@ impl Harness {
 
         self.exercise_refusals(http, udp, https);
         self.exercise_cluster_cascade(tcp, udp);
+        self.exercise_weighted_clusters(http, https);
 
         let accepted: BTreeSet<_> = self.record.accepted.keys().copied().collect();
         let expected: BTreeSet<_> = MutationKind::ALL.into_iter().collect();
@@ -556,6 +573,96 @@ impl Harness {
         self.apply_ok(RequestType::RemoveHttpFrontend(moved.frontend));
     }
 
+    /// Two clusters share a frontend, and neither leaves before a replacement has taken
+    /// the frontend from it, a weight of 0 included.
+    fn exercise_weighted_clusters(&mut self, http: SocketAddress, https: SocketAddress) {
+        type Verb<T> = fn(T) -> RequestType;
+        let verbs: [(
+            SocketAddress,
+            Verb<RequestHttpFrontend>,
+            Verb<ReplaceHttpFrontend>,
+        ); 2] = [
+            (
+                http,
+                RequestType::add_http_frontend,
+                RequestType::replace_http_frontend,
+            ),
+            (
+                https,
+                RequestType::add_https_frontend,
+                RequestType::replace_https_frontend,
+            ),
+        ];
+        for (address, add, replace) in verbs {
+            for cluster_id in ["blue", "green"] {
+                self.apply_ok(RequestType::AddCluster(cluster(cluster_id, "gone", 2)));
+            }
+            let front = |blue, green| {
+                let front = http_front("", address, "shared.example", "/");
+                shared(front, [("blue", blue), ("green", green)])
+            };
+            let changed = |frontend| ReplaceHttpFrontend {
+                frontend,
+                current_cluster_id: None,
+            };
+            self.apply_err(add(front(0, 0)));
+            self.apply_ok(add(front(95, 5)));
+            self.apply_err(replace(changed(front(0, 0))));
+            self.apply_ok(replace(changed(front(0, 1))));
+            for cluster_id in ["blue", "green"] {
+                self.apply_err(RequestType::RemoveCluster(cluster_id.to_owned()));
+            }
+            let green = http_front("green", address, "shared.example", "/");
+            self.apply_ok(replace(changed(green)));
+            self.apply_ok(RequestType::RemoveCluster("blue".to_owned()));
+            self.apply_ok(RequestType::RemoveCluster("green".to_owned()));
+        }
+    }
+
+    /// The difference between the state of a few operations ago and this one takes each
+    /// of them to the other, and no order of it is refused.
+    fn check_differences(&mut self, ctx: &SimContext) {
+        for (from, to) in [(&self.past, &self.state), (&self.state, &self.past)] {
+            let is_shared = |cluster_id: &str| {
+                let fronts = from.http_fronts.values().chain(from.https_fronts.values());
+                fronts
+                    .filter(|front| !front.weighted_clusters.is_empty())
+                    .any(|front| front.routes_to(cluster_id))
+            };
+            let mut gone = from.clusters.keys();
+            if gone.any(|gone| !to.clusters.contains_key(gone) && is_shared(gone)) {
+                self.record.shared_removals += 1;
+            }
+            let mut reached = from.to_owned();
+            for request in from.diff(to) {
+                reached.dispatch(&request).unwrap_or_else(|error| {
+                    panic!(
+                        "seed={:#x} operation={}: the difference is refused at {request:?}: {error}",
+                        current_sim_seed(),
+                        self.operation_index
+                    )
+                });
+            }
+            let (reached, to) = (business_state(&reached), business_state(to));
+            let differ = [
+                ("clusters", reached.clusters != to.clusters),
+                ("HTTP frontends", reached.http_fronts != to.http_fronts),
+                ("HTTPS frontends", reached.https_fronts != to.https_fronts),
+                ("UDP frontends", reached.udp_fronts != to.udp_fronts),
+            ];
+            let differ: Vec<_> = differ.iter().filter(|(_, differ)| *differ).collect();
+            assert!(
+                differ.is_empty(),
+                "seed={:#x} operation={}: the difference does not reach {differ:?}",
+                current_sim_seed(),
+                self.operation_index
+            );
+        }
+        if ctx.random().random_range(0..8u8) == 0 {
+            self.past = self.state.to_owned();
+        }
+    }
+
     fn exercise_cluster_cascade(&mut self, tcp: SocketAddress, udp: SocketAddress) {
         self.apply_ok(RequestType::AddCluster(cluster("doomed", "gone", 2)));
         self.apply_ok(RequestType::AddBackend(AddBackend {
@@ -588,7 +695,7 @@ impl Harness {
         let cluster_id = format!("random-{slot}");
         let listener = address(24_000 + slot);
         let backend = address(25_000 + slot);
-        let request = match ctx.random().random_range(0..17u8) {
+        let request = match ctx.random().random_range(0..23u8) {
             0 => RequestType::AddCluster(cluster(
                 &cluster_id,
                 &format!("seed {} step {step}", current_sim_seed()),
@@ -661,6 +768,52 @@ impl Harness {
                 }
                 RequestType::ReplaceHttpFrontend(order)
             }
+            // Twice as many as the ordinary ones, since each cluster that leaves takes
+            // those with it.
+            16..=21 => {
+                let is_https = ctx.random().random_range(0..2u8) == 0;
+                let fronts = match is_https {
+                    true => &self.state.https_fronts,
+                    false => &self.state.http_fronts,
+                };
+                let route = SocketAddr::from(address(26_000 + slot));
+                let held = fronts.values().find(|front| front.address == route);
+                let other = format!("random-{}", (slot + ctx.random().random_range(1..4u16)) % 4);
+                let weight = || ctx.random().random_range(0..3u32);
+                let shares = [(cluster_id.as_str(), weight()), (other.as_str(), weight())];
+                let is_added = held.is_none() || weight() == 0;
+                let front = match held {
+                    Some(held) if !is_added => held.to_owned().into(),
+                    _ => http_front(
+                        &cluster_id,
+                        route.into(),
+                        &format!("random-{slot}.example"),
+                        &format!("/{step}"),
+                    ),
+                };
+                // The other way too: a cluster takes what it shared for itself.
+                let frontend = match weight() {
+                    0 => replacement(&cluster_id, &front, None).frontend,
+                    _ => shared(front, shares),
+                };
+                match (is_added, is_https) {
+                    (true, true) => RequestType::add_https_frontend(frontend),
+                    (true, false) => RequestType::add_http_frontend(frontend),
+                    (false, _) => {
+                        let order = ReplaceHttpFrontend {
+                            frontend,
+                            current_cluster_id: held
+                                .and_then(|held| held.clusters().next())
+                                .map(str::to_owned),
+                        };
+                        if is_https {
+                            RequestType::replace_https_frontend(order)
+                        } else {
+                            RequestType::replace_http_frontend(order)
+                        }
+                    }
+                }
+            }
             _ => RequestType::RemoveHttpFrontend(http_front(
                 &cluster_id,
                 address(26_000 + slot),
@@ -683,6 +836,7 @@ impl Workload for MutableCommandsWorkload {
         harness.fixed_prefix();
         for step in 0..self.steps {
             harness.random_step(ctx, step);
+            harness.check_differences(ctx);
         }
 
         if self.verbose {
@@ -734,6 +888,18 @@ fn mutation_kind(request: &RequestType) -> MutationKind {
         }
         RequestType::UpdateHttpsListenerWithClientAuth(_) => {
             MutationKind::UpdateHttpsListenerWithClientAuth
+        }
+        RequestType::AddHttpFrontendWithWeightedClusters(_) => {
+            MutationKind::AddHttpFrontendWithWeightedClusters
+        }
+        RequestType::ReplaceHttpFrontendWithWeightedClusters(_) => {
+            MutationKind::ReplaceHttpFrontendWithWeightedClusters
+        }
+        RequestType::AddHttpsFrontendWithWeightedClusters(_) => {
+            MutationKind::AddHttpsFrontendWithWeightedClusters
+        }
+        RequestType::ReplaceHttpsFrontendWithWeightedClusters(_) => {
+            MutationKind::ReplaceHttpsFrontendWithWeightedClusters
         }
         other => panic!("non-persisted request in mutable-command simulator: {other:?}"),
     }
@@ -1017,9 +1183,22 @@ fn replacement(
             required_auth: Some(true),
             tags: [("owner".to_owned(), "replacement".to_owned())].into(),
             rewrite_host: None,
+            weighted_clusters: Vec::new(),
             ..front.to_owned()
         },
         current_cluster_id: current.map(ToOwned::to_owned),
+    }
+}
+
+/// `front`, whose requests the clusters of `shares` take by weight, and no longer one
+/// cluster.
+fn shared(front: RequestHttpFrontend, shares: [(&str, u32); 2]) -> RequestHttpFrontend {
+    RequestHttpFrontend {
+        cluster_id: None,
+        weighted_clusters: shares
+            .map(|(cluster_id, weight)| WeightedCluster::new(cluster_id, weight))
+            .into(),
+        ..front
     }
 }
 
@@ -1592,5 +1771,11 @@ fn mutable_commands_simulation_seed_sweep() {
     if let Some(report) = report {
         let seeds = CAMPAIGN.seeds();
         assert_eq!(report.successful_runs, seeds);
+        let records = sink.lock().expect("record sink is not poisoned");
+        let removals: usize = records.iter().map(|record| record.shared_removals).sum();
+        assert!(
+            removals > 0,
+            "no difference removed a cluster that shared requests"
+        );
     }
 }

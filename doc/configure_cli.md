@@ -204,6 +204,21 @@ Upgrade the main process and every worker before the first replacement: an older
 keeps the old frontend, and the command fails. See "Replacing a frontend" in
 [`configure.md`](./configure.md).
 
+To share the requests of a frontend between several clusters, name them with their
+weights after `weighted`, in place of `id <my_cluster_id>`. Here 5 requests in 100 go to the
+new version. The second command moves the frontend to an even share, without closing a
+connection:
+
+```bash
+sozu --config /etc/sozu/config.toml frontend http add --address 0.0.0.0:80 --hostname <my_cluster_hostname> weighted <my_cluster_id>=95 <my_new_cluster_id>=5
+sozu --config /etc/sozu/config.toml frontend http replace --address 0.0.0.0:80 --hostname <my_cluster_hostname> weighted <my_cluster_id>=50 <my_new_cluster_id>=50
+```
+
+A weight of 0 gets no request. `sozu cluster remove` refuses a
+cluster as long as a frontend names it this way. Upgrade the main process and every worker
+before you use it. See "Sharing the requests of a frontend between clusters" in
+[`configure.md`](./configure.md).
+
 ### Add https frontend
 
 And an https listener:

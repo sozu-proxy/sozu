@@ -551,7 +551,7 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `client_sim` | `CLIENT` | `sozu-client`, pooled and unpooled, over an in-memory socket, against a Sōzu that answers late, badly or not at all | 256 × 60 |
 | `metrics_lease_sim` | `METRICS_LEASE` | the metrics cardinality lease of `Aggregator` and the tombstones of removed clusters and backends | 256 × 1200 |
 | `backend_selection_sim` | `BACKEND_SELECTION` | HTTP backend selection, `Router::backend_from_request` over a seeded `BackendMap`, [#1684](https://github.com/sozu-proxy/sozu/issues/1684) | 64 × 400 |
-| `mutable_commands_simulation` | `MUTABLE_COMMANDS` | the 32 persisted mutation verbs of `ConfigState`: refusals change nothing, and `diff` replays from an empty state | 16 × 100 |
+| `mutable_commands_simulation` | `MUTABLE_COMMANDS` | the 36 persisted mutation verbs of `ConfigState`: refusals change nothing, `diff` replays from an empty state, and it takes one state of the run to another with no order refused | 16 × 100 |
 | `timer_walk` | `TIMER` | the wheel that holds every timeout of a worker, `Timer` | 256 × 600 |
 | `command_channel_walk` | `COMMAND_CHANNEL` | the command channel, `Channel`: the sessions of the main process with a worker, a client, the command line or a reader of events, through hot upgrades | 256 × 1500 |
 | `pool_walk` | `POOL` | the buffer pool, `poule::Pool`, and its bookkeeping alone, `poule::slots::Slots` | 256 × 400 |

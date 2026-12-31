@@ -34,6 +34,12 @@
   `ReplaceHttpFrontend` and `ReplaceHttpsFrontend` replace a frontend in place, and
   raise `EventKind::FrontendReplaced`. A struct literal without `..Default::default()`
   must name the new fields, and an exhaustive `match` the new variants.
+- `sozu-command-lib` adds the frontends whose requests several clusters share:
+  `weighted_clusters` in `RequestHttpFrontend` and in `response::HttpFrontend`, whose
+  `cluster_id` is then absent. `response::HttpFrontend::clusters` gives the clusters of
+  both kinds. `RequestType` gains `AddHttpFrontendWithWeightedClusters`,
+  `ReplaceHttpFrontendWithWeightedClusters` and the same for HTTPS, which
+  `RequestType::add_http_frontend`, `replace_http_frontend` and their HTTPS twins choose.
 - In `sozu-command-lib`, a set of protected header values is bound to the health
   check it was given for: `ProtectedHeaderSet::issued_for` replaces `new` for the
   values that a probe sends, `ProtectedHealthCheck::from_parts` checks it, and the

@@ -151,12 +151,28 @@ impl std::fmt::Debug for command::request::RequestType {
                 .debug_tuple("AddHttpsFrontendWithExtendedRedirect")
                 .field(value)
                 .finish(),
+            RequestType::AddHttpFrontendWithWeightedClusters(value) => f
+                .debug_tuple("AddHttpFrontendWithWeightedClusters")
+                .field(value)
+                .finish(),
+            RequestType::AddHttpsFrontendWithWeightedClusters(value) => f
+                .debug_tuple("AddHttpsFrontendWithWeightedClusters")
+                .field(value)
+                .finish(),
             RequestType::ReplaceHttpFrontend(value) => {
                 f.debug_tuple("ReplaceHttpFrontend").field(value).finish()
             }
             RequestType::ReplaceHttpsFrontend(value) => {
                 f.debug_tuple("ReplaceHttpsFrontend").field(value).finish()
             }
+            RequestType::ReplaceHttpFrontendWithWeightedClusters(value) => f
+                .debug_tuple("ReplaceHttpFrontendWithWeightedClusters")
+                .field(value)
+                .finish(),
+            RequestType::ReplaceHttpsFrontendWithWeightedClusters(value) => f
+                .debug_tuple("ReplaceHttpsFrontendWithWeightedClusters")
+                .field(value)
+                .finish(),
             RequestType::RemoveHttpFrontend(value) => {
                 f.debug_tuple("RemoveHttpFrontend").field(value).finish()
             }
@@ -477,6 +493,16 @@ impl std::fmt::Debug for command::RequestHttpFrontend {
             .field("header_predicates_count", &self.header_predicates.len())
             .field("answer_status", &self.answer_status)
             .field("priority", &self.priority)
+            .field("weighted_clusters", &self.weighted_clusters)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for command::WeightedCluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WeightedCluster")
+            .field("cluster_id_len", &self.cluster_id.len())
+            .field("weight", &self.weight)
             .finish_non_exhaustive()
     }
 }
@@ -1688,6 +1714,7 @@ mod tests {
             }],
             answer_status: None,
             priority: None,
+            weighted_clusters: Vec::new(),
         };
         let request_type = RequestType::AddHttpsFrontend(frontend.clone());
         let request = Request::from(request_type.clone());

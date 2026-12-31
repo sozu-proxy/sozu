@@ -1073,3 +1073,17 @@ backends = [
     { address = "127.0.0.1:4000", weight = 100 },
     { address = "127.0.0.1:4001", weight = 50 }
 ]
+
+# HTTP and HTTPS frontends whose requests several clusters share, none by default. They are written
+# here, outside of any cluster. Each request draws one of the clusters, by weight, and a weight of 0
+# gets no request. They are HTTP clusters of this file. The other options are those of the frontends of
+# a cluster, above. Workers receive these frontends after those of every cluster. Upgrade the main
+# process and every worker before you write one. See "Sharing the requests of a frontend between
+# clusters" in doc/configure.md
+# [[frontends]]
+# address = "0.0.0.0:8080"
+# hostname = "app.example.com"
+# weighted_clusters = [
+#     { cluster_id = "MyCluster", weight = 95 },
+#     { cluster_id = "MyNextCluster", weight = 5 },
+# ]

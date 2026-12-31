@@ -32,10 +32,11 @@ use sozu_command_lib::{
         ClusterInformations, CustomHttpAnswers, Event, EventKind, FilteredMetrics, FrontendFilters,
         HardStop, HstsConfig, MetricDetail, MetricDetailStatus, MetricsConfiguration,
         QueryCertificatesFilters, QueryHealthChecks, QueryMetricsOptions, RedirectPolicy,
-        ReplaceHttpFrontend, Request, ResponseContent, ResponseStatus, RunState, SetMetricDetail,
-        SoftStop, Status, UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
-        UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo, WorkerInfos, WorkerMetrics,
-        WorkerResponse, WorkerResponses, request::RequestType, response_content::ContentType,
+        ReplaceHttpFrontend, Request, RequestHttpFrontend, ResponseContent, ResponseStatus,
+        RunState, SetMetricDetail, SoftStop, Status, UpdateHttpListenerConfig,
+        UpdateHttpsListenerConfig, UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo,
+        WorkerInfos, WorkerMetrics, WorkerResponse, WorkerResponses, request::RequestType,
+        response_content::ContentType,
     },
     proto::display::{format_request_type, forwarded_headers_label},
     response::HttpFrontend,
@@ -602,6 +603,15 @@ macro_rules! audit_log_context {
                 value = truncated,
             ));
         }
+        if let Some(weighted_clusters) = $entry.extras.weighted_clusters.as_deref() {
+            extras.push_str(&format!(
+                ", {gray}weighted_clusters{reset}={white}{value}{reset}",
+                gray = gray,
+                reset = reset,
+                white = white,
+                value = sanitize_for_audit_kv(weighted_clusters),
+            ));
+        }
         let now_ts = rfc3339_utc(std::time::SystemTime::now());
         let connect_ts = $client.connect_ts_display();
         format!(
@@ -679,12 +689,14 @@ pub(crate) fn is_mutating_verb(req: &RequestType) -> bool {
             | RequestType::AddHttpFrontendWithAnswer(_)
             | RequestType::AddHttpFrontendWithPriority(_)
             | RequestType::AddHttpFrontendWithExtendedRedirect(_)
+            | RequestType::AddHttpFrontendWithWeightedClusters(_)
             | RequestType::AddHttpListener(_)
             | RequestType::AddHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithSilentClose(_)
             | RequestType::AddHttpsFrontendWithAnswer(_)
             | RequestType::AddHttpsFrontendWithPriority(_)
             | RequestType::AddHttpsFrontendWithExtendedRedirect(_)
+            | RequestType::AddHttpsFrontendWithWeightedClusters(_)
             | RequestType::AddHttpsListener(_)
             | RequestType::AddHttpsListenerWithClientAuth(_)
             | RequestType::AddTcpFrontend(_)
@@ -703,7 +715,9 @@ pub(crate) fn is_mutating_verb(req: &RequestType) -> bool {
             | RequestType::RemoveUdpFrontend(_)
             | RequestType::ReplaceCertificate(_)
             | RequestType::ReplaceHttpFrontend(_)
+            | RequestType::ReplaceHttpFrontendWithWeightedClusters(_)
             | RequestType::ReplaceHttpsFrontend(_)
+            | RequestType::ReplaceHttpsFrontendWithWeightedClusters(_)
             | RequestType::UpdateHttpListener(_)
             | RequestType::UpdateHttpsListener(_)
             | RequestType::UpdateHttpsListenerWithClientAuth(_)
@@ -888,12 +902,14 @@ impl Server {
             | RequestType::AddHttpFrontendWithAnswer(_)
             | RequestType::AddHttpFrontendWithPriority(_)
             | RequestType::AddHttpFrontendWithExtendedRedirect(_)
+            | RequestType::AddHttpFrontendWithWeightedClusters(_)
             | RequestType::AddHttpListener(_)
             | RequestType::AddHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithSilentClose(_)
             | RequestType::AddHttpsFrontendWithAnswer(_)
             | RequestType::AddHttpsFrontendWithPriority(_)
             | RequestType::AddHttpsFrontendWithExtendedRedirect(_)
+            | RequestType::AddHttpsFrontendWithWeightedClusters(_)
             | RequestType::AddHttpsListener(_)
             | RequestType::AddHttpsListenerWithClientAuth(_)
             | RequestType::AddTcpFrontend(_)
@@ -912,7 +928,9 @@ impl Server {
             | RequestType::RemoveUdpFrontend(_)
             | RequestType::ReplaceCertificate(_)
             | RequestType::ReplaceHttpFrontend(_)
+            | RequestType::ReplaceHttpFrontendWithWeightedClusters(_)
             | RequestType::ReplaceHttpsFrontend(_)
+            | RequestType::ReplaceHttpsFrontendWithWeightedClusters(_)
             | RequestType::UpdateHttpListener(_)
             | RequestType::UpdateHttpsListener(_)
             | RequestType::UpdateHttpsListenerWithClientAuth(_)
@@ -1956,12 +1974,14 @@ impl FrontendReplacements {
                 | RequestType::AddHttpFrontendWithAnswer(front)
                 | RequestType::AddHttpFrontendWithPriority(front)
                 | RequestType::AddHttpFrontendWithExtendedRedirect(front)
+                | RequestType::AddHttpFrontendWithWeightedClusters(front)
                 | RequestType::AddHttpFrontendWithHeaderPredicates(front) => (false, front),
                 RequestType::AddHttpsFrontend(front)
                 | RequestType::AddHttpsFrontendWithSilentClose(front)
                 | RequestType::AddHttpsFrontendWithAnswer(front)
                 | RequestType::AddHttpsFrontendWithPriority(front)
                 | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
+                | RequestType::AddHttpsFrontendWithWeightedClusters(front)
                 | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => (true, front),
                 _ => return true,
             };
@@ -1988,9 +2008,13 @@ impl FrontendReplacements {
                 return true;
             };
             // Where the user finds this declaration in the file.
-            let place = || match &new.cluster_id {
-                Some(cluster_id) => format!("{} (cluster {cluster_id})", new.address),
-                None => format!("{} (no cluster)", new.address),
+            let place = || {
+                let clusters: Vec<&str> = new.clusters().collect();
+                match clusters.as_slice() {
+                    [] => format!("{} (no cluster)", new.address),
+                    [cluster_id] => format!("{} (cluster {cluster_id})", new.address),
+                    several => format!("{} (clusters {})", new.address, several.join(", ")),
+                }
             };
             if stored.is_equivalent_to(&new) {
                 unchanged += 1;
@@ -2003,14 +2027,15 @@ impl FrontendReplacements {
             } else {
                 let replace = ReplaceHttpFrontend {
                     frontend: front.to_owned(),
+                    // Any of the clusters that share it names it.
                     current_cluster_id: Some(
-                        stored.cluster_id.as_deref().unwrap_or_default().to_owned(),
+                        stored.clusters().next().unwrap_or_default().to_owned(),
                     ),
                 };
                 let replace = if is_https {
-                    RequestType::ReplaceHttpsFrontend(replace)
+                    RequestType::replace_https_frontend(replace)
                 } else {
-                    RequestType::ReplaceHttpFrontend(replace)
+                    RequestType::replace_http_frontend(replace)
                 };
                 let order = (*index, replace.into());
                 if may_open(stored, &new) {
@@ -2065,14 +2090,15 @@ impl FrontendReplacements {
 
 /// Whether `front` forwards no request without credentials: a worker refuses it,
 /// redirects it, answers it, or asks for credentials
-/// (`crates/proto/src/protocol/mux/router.rs`). The settings of its cluster do not count.
+/// (`crates/proto/src/protocol/mux/router.rs`). The settings of its cluster do not count,
+/// nor the weights of several: one of them is enough to forward a request.
 fn is_closed(front: &HttpFrontend) -> bool {
     let redirect = front
         .redirect
         .and_then(|redirect| RedirectPolicy::try_from(redirect).ok())
         .unwrap_or(RedirectPolicy::Forward);
     front.required_auth == Some(true)
-        || front.cluster_id.is_none()
+        || front.clusters().next().is_none()
         || redirect != RedirectPolicy::Forward
 }
 
@@ -2129,7 +2155,9 @@ impl std::fmt::Display for ReloadedFrontends {
 mod frontend_replacements_tests {
     //! What each replacement of a reload leaves of the protection of a path, asked to the
     //! router of a worker.
-    use sozu_command_lib::proto::command::{PathRule, RequestHttpFrontend, RulePosition};
+    use sozu_command_lib::proto::command::{
+        PathRule, RequestHttpFrontend, RulePosition, WeightedCluster,
+    };
     use sozu_lib::{
         protocol::http::parser::Method,
         router::{HstsOrigin, Router},
@@ -2333,6 +2361,102 @@ mod frontend_replacements_tests {
                     };
                     assert_eq!(orders, [], "{case}: the state holds it");
                     assert_eq!(taken.orders, expected, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A file that changes the weights of a frontend, or gives it one cluster instead of
+    /// several, replaces it in one order that any of its present clusters names. The same
+    /// weights send nothing. A share is enough to open a path, and a message about the
+    /// frontend names every cluster that shares it (sozu-proxy/sozu#2009).
+    ///
+    /// TO SEE THIS RED: in `FrontendReplacements::take_from`, read `cluster_id` instead of
+    /// `clusters()`, for the current cluster or for the message. Or do so in `is_closed`:
+    /// the frontend that opens goes first.
+    #[test]
+    fn a_reload_replaces_the_weights_of_a_frontend() {
+        let one = |cluster_id: Option<&str>| RequestHttpFrontend {
+            cluster_id: cluster_id.map(str::to_owned),
+            ..front(0, (0, false), RulePosition::Pre)
+        };
+        let shared = |blue, green| RequestHttpFrontend {
+            weighted_clusters: vec![
+                WeightedCluster::new("blue", blue),
+                WeightedCluster::new("green", green),
+            ],
+            ..one(None)
+        };
+        type Verb<T> = fn(T) -> RequestType;
+        let verbs: [(Verb<RequestHttpFrontend>, Verb<ReplaceHttpFrontend>); 2] = [
+            (
+                RequestType::add_http_frontend,
+                RequestType::replace_http_frontend,
+            ),
+            (
+                RequestType::add_https_frontend,
+                RequestType::replace_https_frontend,
+            ),
+        ];
+        for (add, replace) in verbs {
+            for (old, new, current) in [
+                (shared(95, 5), shared(50, 50), Some("blue")),
+                (shared(95, 5), shared(95, 5), None),
+                (one(Some("app")), shared(95, 5), Some("app")),
+                (shared(0, 1), one(Some("green")), Some("blue")),
+                (one(None), shared(95, 5), Some("")),
+            ] {
+                let mut state = ConfigState::new();
+                state.dispatch(&add(old).into()).expect("a new frontend");
+                let mut orders = vec![(7, add(new.to_owned()).into())];
+                let taken = FrontendReplacements::take_from(&state, &mut orders);
+                assert_eq!(orders, [], "the state holds it");
+                let expected = current.map(|cluster_id| {
+                    let order = replace(ReplaceHttpFrontend {
+                        frontend: new,
+                        current_cluster_id: Some(cluster_id.to_owned()),
+                    });
+                    (7, order.into())
+                });
+                assert_eq!(taken.orders, Vec::from_iter(expected));
+            }
+
+            // The first frontend of the file opens, the second changes, and the third is
+            // skipped, so that the first is held back.
+            let at = |path: &str, frontend: RequestHttpFrontend| RequestHttpFrontend {
+                path: PathRule::prefix(path),
+                ..frontend
+            };
+            let old = [
+                at("/a", one(None)),
+                at("/b", shared(1, 1)),
+                at("/c", shared(1, 1)),
+            ];
+            let new = |position: RulePosition| {
+                let moved = RequestHttpFrontend {
+                    position: position.into(),
+                    ..at("/c", shared(1, 1))
+                };
+                [at("/a", shared(1, 1)), at("/b", shared(1, 3)), moved]
+            };
+            let mut state = ConfigState::new();
+            for front in old {
+                state.dispatch(&add(front).into()).expect("a new frontend");
+            }
+            for (position, indexes, count) in [
+                (RulePosition::Pre, &[1, 0][..], 0),
+                (RulePosition::Post, &[1], 2),
+            ] {
+                let mut orders: Vec<_> = (0..)
+                    .zip(new(position).map(|front| add(front).into()))
+                    .collect();
+                let taken = FrontendReplacements::take_from(&state, &mut orders);
+                let sent: Vec<_> = taken.orders.iter().map(|(index, _)| *index).collect();
+                assert_eq!(sent, indexes, "{position:?}");
+                let said = [taken.moved, taken.held_back].concat();
+                assert_eq!(said.len(), count, "{said:?}");
+                for message in said {
+                    assert!(message.contains(" (clusters blue, green)"), "{message}");
                 }
             }
         }
@@ -3607,6 +3731,12 @@ pub(crate) struct AuditExtras {
     /// Sanitised via [`sanitize_for_audit_kv`] (control bytes + `,` + `=`
     /// stripped) and truncated to [`AUDIT_REASON_MAX_CHARS`].
     pub(crate) metric_detail_reason: Option<String>,
+    /// The clusters that share the requests of the frontend that the order
+    /// adds or replaces, each with its weight: `blue:95;green:5`
+    /// (sozu-proxy/sozu#2009). A rollout is a sequence of orders on one
+    /// frontend that differ by this alone. `None` for every other order,
+    /// whose cluster is `AuditEntry::cluster_id`.
+    pub(crate) weighted_clusters: Option<String>,
 }
 
 impl AuditExtras {
@@ -3774,6 +3904,40 @@ fn sole_listener_at<V>(
     first
 }
 
+/// The [AuditEntry] of an order on an HTTP or HTTPS frontend, `audited` being its
+/// [`audit_verb!`].
+fn audit_http_frontend(
+    kind: EventKind,
+    audited: (&'static str, &'static str),
+    protocol: &str,
+    frontend: &RequestHttpFrontend,
+) -> AuditEntry {
+    let (verb, counter) = audited;
+    let weighted_clusters = (!frontend.weighted_clusters.is_empty()).then(|| {
+        let clusters = frontend.weighted_clusters.iter();
+        let shares: Vec<String> = clusters
+            .map(|share| format!("{}:{}", share.cluster_id, share.weight))
+            .collect();
+        shares.join(";")
+    });
+    AuditEntry {
+        kind: Some(kind),
+        verb,
+        counter,
+        target: format!(
+            "frontend:{protocol}:{}:{}",
+            frontend.hostname, frontend.address
+        ),
+        cluster_id: frontend.cluster_id.clone(),
+        backend_id: None,
+        address: Some(frontend.address),
+        extras: AuditExtras {
+            weighted_clusters,
+            ..AuditExtras::default()
+        },
+    }
+}
+
 /// Build the [AuditEntry] for a control-plane request, or `None` for a request
 /// that has no line, or whose handler writes its own. Every request is named
 /// here, so a new one does not compile until someone decides.
@@ -3818,36 +3982,30 @@ fn audit_entry_for(
         | RequestType::AddHttpFrontendWithAnswer(frontend)
         | RequestType::AddHttpFrontendWithPriority(frontend)
         | RequestType::AddHttpFrontendWithExtendedRedirect(frontend)
+        | RequestType::AddHttpFrontendWithWeightedClusters(frontend)
         | RequestType::AddHttpFrontendWithHeaderPredicates(frontend) => {
-            let (verb, counter) = audit_verb!("http_frontend_added");
-            Some(AuditEntry {
-                kind: Some(EventKind::FrontendAdded),
+            let verb = audit_verb!("http_frontend_added");
+            Some(audit_http_frontend(
+                EventKind::FrontendAdded,
                 verb,
-                counter,
-                target: format!("frontend:http:{}:{}", frontend.hostname, frontend.address),
-                cluster_id: frontend.cluster_id.clone(),
-                backend_id: None,
-                address: Some(frontend.address),
-                extras: AuditExtras::default(),
-            })
+                "http",
+                frontend,
+            ))
         }
         RequestType::AddHttpsFrontend(frontend)
         | RequestType::AddHttpsFrontendWithSilentClose(frontend)
         | RequestType::AddHttpsFrontendWithAnswer(frontend)
         | RequestType::AddHttpsFrontendWithPriority(frontend)
         | RequestType::AddHttpsFrontendWithExtendedRedirect(frontend)
+        | RequestType::AddHttpsFrontendWithWeightedClusters(frontend)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(frontend) => {
-            let (verb, counter) = audit_verb!("https_frontend_added");
-            Some(AuditEntry {
-                kind: Some(EventKind::FrontendAdded),
+            let verb = audit_verb!("https_frontend_added");
+            Some(audit_http_frontend(
+                EventKind::FrontendAdded,
                 verb,
-                counter,
-                target: format!("frontend:https:{}:{}", frontend.hostname, frontend.address),
-                cluster_id: frontend.cluster_id.clone(),
-                backend_id: None,
-                address: Some(frontend.address),
-                extras: AuditExtras::default(),
-            })
+                "https",
+                frontend,
+            ))
         }
         RequestType::AddTcpFrontend(frontend) => {
             let (verb, counter) = audit_verb!("tcp_frontend_added");
@@ -3864,57 +4022,49 @@ fn audit_entry_for(
         }
         RequestType::RemoveHttpFrontend(frontend)
         | RequestType::RemoveHttpFrontendWithHeaderPredicates(frontend) => {
-            let (verb, counter) = audit_verb!("http_frontend_removed");
-            Some(AuditEntry {
-                kind: Some(EventKind::FrontendRemoved),
+            let verb = audit_verb!("http_frontend_removed");
+            Some(audit_http_frontend(
+                EventKind::FrontendRemoved,
                 verb,
-                counter,
-                target: format!("frontend:http:{}:{}", frontend.hostname, frontend.address),
-                cluster_id: frontend.cluster_id.clone(),
-                backend_id: None,
-                address: Some(frontend.address),
-                extras: AuditExtras::default(),
-            })
+                "http",
+                frontend,
+            ))
         }
         RequestType::RemoveHttpsFrontend(frontend)
         | RequestType::RemoveHttpsFrontendWithHeaderPredicates(frontend) => {
-            let (verb, counter) = audit_verb!("https_frontend_removed");
-            Some(AuditEntry {
-                kind: Some(EventKind::FrontendRemoved),
+            let verb = audit_verb!("https_frontend_removed");
+            Some(audit_http_frontend(
+                EventKind::FrontendRemoved,
                 verb,
-                counter,
-                target: format!("frontend:https:{}:{}", frontend.hostname, frontend.address),
-                cluster_id: frontend.cluster_id.clone(),
-                backend_id: None,
-                address: Some(frontend.address),
-                extras: AuditExtras::default(),
-            })
+                "https",
+                frontend,
+            ))
         }
-        RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend { frontend, .. }) => {
-            let (verb, counter) = audit_verb!("http_frontend_replaced");
-            Some(AuditEntry {
-                kind: Some(EventKind::FrontendReplaced),
+        RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend { frontend, .. })
+        | RequestType::ReplaceHttpFrontendWithWeightedClusters(ReplaceHttpFrontend {
+            frontend,
+            ..
+        }) => {
+            let verb = audit_verb!("http_frontend_replaced");
+            Some(audit_http_frontend(
+                EventKind::FrontendReplaced,
                 verb,
-                counter,
-                target: format!("frontend:http:{}:{}", frontend.hostname, frontend.address),
-                cluster_id: frontend.cluster_id.clone(),
-                backend_id: None,
-                address: Some(frontend.address),
-                extras: AuditExtras::default(),
-            })
+                "http",
+                frontend,
+            ))
         }
-        RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend { frontend, .. }) => {
-            let (verb, counter) = audit_verb!("https_frontend_replaced");
-            Some(AuditEntry {
-                kind: Some(EventKind::FrontendReplaced),
+        RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend { frontend, .. })
+        | RequestType::ReplaceHttpsFrontendWithWeightedClusters(ReplaceHttpFrontend {
+            frontend,
+            ..
+        }) => {
+            let verb = audit_verb!("https_frontend_replaced");
+            Some(audit_http_frontend(
+                EventKind::FrontendReplaced,
                 verb,
-                counter,
-                target: format!("frontend:https:{}:{}", frontend.hostname, frontend.address),
-                cluster_id: frontend.cluster_id.clone(),
-                backend_id: None,
-                address: Some(frontend.address),
-                extras: AuditExtras::default(),
-            })
+                "https",
+                frontend,
+            ))
         }
         RequestType::RemoveTcpFrontend(frontend) => {
             let (verb, counter) = audit_verb!("tcp_frontend_removed");
@@ -4607,6 +4757,12 @@ fn audit_record_to_json(
             let truncated: String = sanitized.chars().take(AUDIT_REASON_MAX_CHARS).collect();
             map.insert("metric_detail_reason".to_owned(), Value::String(truncated));
         }
+        if let Some(weighted_clusters) = entry.extras.weighted_clusters.as_deref() {
+            map.insert(
+                "weighted_clusters".to_owned(),
+                Value::String(sanitize_for_audit_kv(weighted_clusters)),
+            );
+        }
         Value::Object(map)
     };
     // INFO-1: free-form attacker-influenced fields go through
@@ -4915,19 +5071,25 @@ fn validate_frontend_request(request: &RequestType) -> Result<(), String> {
         | RequestType::AddHttpFrontendWithAnswer(front)
         | RequestType::AddHttpFrontendWithPriority(front)
         | RequestType::AddHttpFrontendWithExtendedRedirect(front)
+        | RequestType::AddHttpFrontendWithWeightedClusters(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front)
         | RequestType::AddHttpsFrontend(front)
         | RequestType::AddHttpsFrontendWithSilentClose(front)
         | RequestType::AddHttpsFrontendWithAnswer(front)
         | RequestType::AddHttpsFrontendWithPriority(front)
         | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
+        | RequestType::AddHttpsFrontendWithWeightedClusters(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => front,
-        RequestType::ReplaceHttpFrontend(replace) if replace.frontend.hsts.is_some() => {
+        RequestType::ReplaceHttpFrontend(replace)
+        | RequestType::ReplaceHttpFrontendWithWeightedClusters(replace)
+            if replace.frontend.hsts.is_some() =>
+        {
             return Err("HSTS is only valid on HTTPS frontends (RFC 6797 §7.2)".to_owned());
         }
-        RequestType::ReplaceHttpFrontend(replace) | RequestType::ReplaceHttpsFrontend(replace) => {
-            &replace.frontend
-        }
+        RequestType::ReplaceHttpFrontend(replace)
+        | RequestType::ReplaceHttpFrontendWithWeightedClusters(replace)
+        | RequestType::ReplaceHttpsFrontend(replace)
+        | RequestType::ReplaceHttpsFrontendWithWeightedClusters(replace) => &replace.frontend,
         _ => return Ok(()),
     };
     let front = front
@@ -9939,6 +10101,7 @@ mod frontend_validation_tests {
             header_predicates: Vec::new(),
             answer_status: None,
             priority: None,
+            weighted_clusters: Vec::new(),
         }
     }
 
@@ -10440,6 +10603,7 @@ mod load_state_rollback_tests {
             header_predicates: Vec::new(),
             answer_status: None,
             priority: None,
+            weighted_clusters: Vec::new(),
         }
     }
 

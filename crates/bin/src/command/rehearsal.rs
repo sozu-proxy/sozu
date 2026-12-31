@@ -28,7 +28,7 @@ use super::requests::gate_file_entry;
 pub(crate) enum LeftOut {
     /// A frontend that comes before it has its route.
     Taken {
-        /// The cluster of that frontend.
+        /// The cluster of that frontend, or the first of those that share it.
         by: ClusterId,
         /// That frontend does all that this one says: nothing is lost.
         same: bool,
@@ -163,7 +163,7 @@ fn taken_by(held: &HttpFrontend, front: &HttpFrontend) -> LeftOut {
     };
     LeftOut::Taken {
         // A frontend of a file always has a cluster.
-        by: held.cluster_id.to_owned().unwrap_or_default(),
+        by: held.clusters().next().unwrap_or_default().into(),
         same: held.is_equivalent_to(&front),
     }
 }
@@ -194,7 +194,8 @@ pub(crate) fn http_frontend(entry: &RequestType) -> Option<(ListenerType, &Reque
         | RequestType::AddHttpFrontendWithAnswer(front)
         | RequestType::AddHttpFrontendWithPriority(front)
         | RequestType::AddHttpFrontendWithExtendedRedirect(front)
-        | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
+        | RequestType::AddHttpFrontendWithHeaderPredicates(front)
+        | RequestType::AddHttpFrontendWithWeightedClusters(front) => {
             Some((ListenerType::Http, front))
         }
         RequestType::AddHttpsFrontend(front)
@@ -202,7 +203,8 @@ pub(crate) fn http_frontend(entry: &RequestType) -> Option<(ListenerType, &Reque
         | RequestType::AddHttpsFrontendWithAnswer(front)
         | RequestType::AddHttpsFrontendWithPriority(front)
         | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
-        | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
+        | RequestType::AddHttpsFrontendWithHeaderPredicates(front)
+        | RequestType::AddHttpsFrontendWithWeightedClusters(front) => {
             Some((ListenerType::Https, front))
         }
         _ => None,

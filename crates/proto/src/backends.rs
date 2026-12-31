@@ -2,12 +2,13 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
     net::SocketAddr,
+    num::NonZeroU64,
     ops::Deref,
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use sozu_command::{
     proto::command::{
         Event, EventKind, HealthCheckConfig, LoadBalancingAlgorithms, LoadBalancingParams,
@@ -1303,6 +1304,13 @@ impl BackendMap {
     /// outside [`Self::backend_from_cluster_id`] and needs its jitter.
     pub fn rng(&mut self) -> &mut StdRng {
         &mut self.rng
+    }
+
+    /// A number under `total`, each as likely as the others, for a request that
+    /// several clusters share (`WeightedClusters::draw` in
+    /// `crates/proto/src/router/weighted.rs`).
+    pub fn draw_below(&mut self, total: NonZeroU64) -> u64 {
+        self.rng.random_range(0..total.get())
     }
 
     /// Re-evaluate the availability of `cluster_id`, publish the

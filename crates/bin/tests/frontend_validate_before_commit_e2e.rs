@@ -89,6 +89,7 @@ fn replaying_a_poisoned_state_file_does_not_re_persist_the_frontend() {
             header_predicates: Vec::new(),
             answer_status: None,
             priority: None,
+            weighted_clusters: Vec::new(),
         };
         state
             .dispatch(&RequestType::AddHttpFrontend(front).into())

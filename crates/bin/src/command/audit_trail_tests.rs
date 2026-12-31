@@ -26,8 +26,9 @@ use sozu_command_lib::{
         MetricDetail, MetricDetailTransition, QueryClustersHashes, QueryHealthChecks,
         QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, RedirectPolicy, RemoveBackend,
         ReplaceHttpFrontend, RequestHttpFrontend, ResponseStatus, RunState, SetHealthCheck,
-        SetMetricDetail, SocketAddress, SoftStop, Status, UpdateHttpListenerConfig, WorkerRequest,
-        WorkerResponse, filtered_metrics, request::RequestType, response_content::ContentType,
+        SetMetricDetail, SocketAddress, SoftStop, Status, UpdateHttpListenerConfig,
+        WeightedCluster, WorkerRequest, WorkerResponse, filtered_metrics, request::RequestType,
+        response_content::ContentType,
     },
     ready::Ready,
     scm_socket::ScmSocket,
@@ -679,6 +680,87 @@ fn a_replaced_frontend_is_on_the_trail_with_its_new_cluster() {
     }
 }
 
+/// The line of a frontend that several clusters share gives the weight of each: the
+/// steps of a rollout differ by nothing else. No single cluster is named, in the line
+/// nor in the event (sozu-proxy/sozu#2009).
+///
+/// TO SEE THIS RED: in `crates/bin/src/command/requests.rs`, take one of the four verbs
+/// out of `is_mutating_verb`, or leave `weighted_clusters` out of `audit_http_frontend`.
+#[test]
+fn a_shared_frontend_is_on_the_trail_with_the_weight_of_each_cluster() {
+    let front = |blue, green| RequestHttpFrontend {
+        address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+        hostname: "example.com".to_owned(),
+        weighted_clusters: vec![
+            WeightedCluster::new("blue", blue),
+            WeightedCluster::new("green", green),
+        ],
+        ..RequestHttpFrontend::default()
+    };
+    let replacement = ReplaceHttpFrontend {
+        frontend: front(50, 50),
+        current_cluster_id: None,
+    };
+    for (protocol, add, replace, remove) in [
+        (
+            "http",
+            RequestType::add_http_frontend(front(95, 5)),
+            RequestType::replace_http_frontend(replacement.to_owned()),
+            RequestType::remove_http_frontend(front(50, 50)),
+        ),
+        (
+            "https",
+            RequestType::add_https_frontend(front(95, 5)),
+            RequestType::replace_https_frontend(replacement.to_owned()),
+            RequestType::remove_https_frontend(front(50, 50)),
+        ),
+    ] {
+        let mut held = None;
+        for (order, action, kind, weights) in [
+            (add, "added", EventKind::FrontendAdded, "blue:95;green:5"),
+            (
+                replace,
+                "replaced",
+                EventKind::FrontendReplaced,
+                "blue:50;green:50",
+            ),
+            (
+                remove,
+                "removed",
+                EventKind::FrontendRemoved,
+                "blue:50;green:50",
+            ),
+        ] {
+            assert!(is_mutating_verb(&order), "{order:?}");
+            let mut rig = Rig::new();
+            if let Some(held) = held {
+                let state = &mut rig.hub.server.state;
+                state.dispatch(&held).expect("a frontend");
+            }
+            let (lines, events) = trail_in(rig, &order, Some(ResponseStatus::Ok), true);
+            let verb = format!("{protocol}_frontend_{action}");
+            assert_eq!(
+                outcomes(&lines),
+                [format!("{verb} ok"), format!("{verb} ok")]
+            );
+            for line in &lines {
+                assert_eq!(line["cluster_id"], Value::Null, "{line}");
+                let written = &line["extras"]["weighted_clusters"];
+                assert_eq!(*written, weights, "{line}");
+            }
+            assert_eq!(events.len(), 2, "one event for one line");
+            for event in &events {
+                assert_eq!((event.kind(), &event.cluster_id), (kind, &None));
+            }
+            held = Some(if protocol == "http" {
+                RequestType::add_http_frontend(front(95, 5)).into()
+            } else {
+                RequestType::add_https_frontend(front(95, 5)).into()
+            });
+        }
+    }
+}
+
 /// An order that raises no event has its two lines all the same, and both
 /// carry the fingerprint of the request, so they can be put together.
 ///
@@ -1186,7 +1268,7 @@ fn columns(line: &str) -> Vec<(&str, &str)> {
 
 /// Orders that hold `name` where a client chooses what a line says: the target of
 /// each, and the reason why some are refused.
-fn orders_with_a_name(name: &str, dir: &Path) -> [RequestType; 7] {
+fn orders_with_a_name(name: &str, dir: &Path) -> [RequestType; 8] {
     let path = |file: String| dir.join(file).display().to_string();
     let address = SocketAddress::new_v4(127, 0, 0, 1, 8080);
     [
@@ -1205,6 +1287,14 @@ fn orders_with_a_name(name: &str, dir: &Path) -> [RequestType; 7] {
             detail: Some(MetricDetail::DetailBackend.into()),
             reason: Some(name.to_owned()),
             ..SetMetricDetail::default()
+        }),
+        // The removal of a frontend that is not there. Its target does not have the name:
+        // the clusters are in a column of their own.
+        RequestType::remove_http_frontend(RequestHttpFrontend {
+            address,
+            hostname: "shared.example.com".to_owned(),
+            weighted_clusters: vec![WeightedCluster::new(name, 1)],
+            ..RequestHttpFrontend::default()
         }),
     ]
 }
