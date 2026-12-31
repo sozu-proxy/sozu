@@ -3,6 +3,7 @@
 use std::{
     future,
     hash::{DefaultHasher, Hash, Hasher},
+    io,
     marker::PhantomData,
     sync::Arc,
     task::{Poll, Wake, Waker},
@@ -47,6 +48,12 @@ impl<P: LocalProviders> Runtime for Moonpool<P> {
     type Network = MoonpoolNetwork<P>;
     type Channel = Socket;
     type Handoff = Nothing;
+
+    /// The simulator has one thread. No time passes on its clock meanwhile.
+    fn run_aside(_name: &'static str, work: fn()) -> io::Result<()> {
+        work();
+        Ok(())
+    }
 }
 
 /// The handoff of a worker that replaces nobody, and that nobody replaces.

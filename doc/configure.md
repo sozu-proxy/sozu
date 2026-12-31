@@ -1695,8 +1695,8 @@ for; a client that does not (`curl -k`) goes on to send its request. Each such
 handshake counts `tls.default_cert_used`. A client that sends no SNI at all
 gets no certificate and its handshake fails.
 
-Every Sōzu process generates these certificates and their private keys
-itself, when it creates its first HTTPS listener, with the crypto provider the
+Every worker generates these certificates and their private keys
+itself, when it gets its first HTTPS listener, with the crypto provider the
 binary was built with (aws-lc-rs, in FIPS mode for a `fips` build, *ring*, or
 OpenSSL). The keys never leave the memory of that process: two workers, or two
 starts, serve two different certificates. Its validity, from 1970-01-01 to
@@ -1721,16 +1721,15 @@ completes the handshake. A binary built with `crypto-ring` has no RSA
 certificate, since *ring* cannot generate an RSA key: such a handshake fails
 there.
 
-###### The pause while a worker generates its RSA key
+###### While a worker generates these certificates
 
-A worker serves nothing while it generates the RSA key of the default
-certificate: no connection of any protocol moves, and it answers no command. It
-does so once in its life, when it creates its first HTTPS listener, even if that
-listener has a certificate of its own. The other HTTPS listeners cost nothing
-more, nor does one that is removed and added again. The removal of this pause is
-tracked in [#2228](https://github.com/sozu-proxy/sozu/issues/2228).
+A worker generates them when it gets its first HTTPS listener, even if that
+listener has a certificate of its own: after a start, after an upgrade of Sōzu or
+of this worker, when it takes the place of a dead one, or when a command adds the
+listener. It does so on a thread of its own, called `default-certs`, which ends
+once they are ready. The event loop goes on serving meanwhile.
 
-Time to generate one key:
+The ECDSA certificate comes first, and is ready at once. The RSA one takes longer:
 
 | Crypto provider       | Median | 99th percentile | Longest |
 |-----------------------|--------|-----------------|---------|
@@ -1743,34 +1742,26 @@ Measured on 2026-12-30, 1000 keys for each provider in an optimised build, on an
 Intel Core i7-12700H shared with other work (load average 19 to 48 for 20
 threads). These are no bounds: the generation tries random numbers until it finds
 two primes, so its duration varies widely from one key to the next, and it grows
-on a slower or busier processor. The silence that a client sees also includes the
-rest of the work: on the same machine, some lasted more than one second.
+on a slower or busier processor.
 
-The pause happens:
+**Until the RSA certificate is ready, a handshake that cannot use the ECDSA one
+fails**, if it asks for a name no certificate covers. The client succeeds when it
+tries again later. A name that a certificate covers is served from the start.
 
-- **When a command adds the first HTTPS listener.** Every worker gets the order at
-  the same time, so all of them can stop serving together. To avoid it, declare an
-  HTTPS listener in the configuration file: the workers then generate their key at
-  the start, before they serve.
-- **When a worker is replaced, as soon as the configuration has an HTTPS
-  listener.** The new worker generates its own key before it accepts a connection.
-  With `sozu upgrade` or `sozu upgrade --worker <id>`, the connections that reach
-  the listeners of that worker meanwhile, of any protocol, wait in the queue of
-  the kernel. Declaring the listener in the configuration file does not avoid
-  that. A worker that takes the place of a dead one starts later by as much.
+One wait is left, tracked in [#2280](https://github.com/sozu-proxy/sozu/issues/2280).
+The crypto library first seeds its random generator, once in the life of a process,
+and every TLS handshake needs it: 30 to 57 ms with aws-lc-rs, 19 to 26 ms with
+`fips`, 3 to 10 ms with OpenSSL, nothing with *ring*. A worker that gets TLS
+connections from its very start, during an upgrade for instance, serves nothing until
+then. An HTTP client waited 52 ms in the median and 67 ms at most, and 82 ms and
+136 ms on a loaded machine (aws-lc-rs, 10 upgrades of a worker each, on 4 cores,
+2026-12-31).
 
-Two timeouts can expire during the pause:
-
-- `ctl_command_timeout`, 30 seconds by default. With a value of 1 or 2 seconds, or
-  a `--timeout` as short, `sozu listener https add` can fail with
-  `Timeout is reached`, although the order goes on. Look at `sozu listener list`
-  before you run it again.
-- `worker_timeout`, 10 seconds by default. With a value of 1 or 2 seconds, the
-  order can fail with `did not answer in time`. If no worker answered in time, the
-  main process forgets the listener, and the workers, which add it late, then remove
-  it: run the command again. If at least one did, it keeps the listener, and a second
-  command fails with `already exists`: look at `sozu listener list` first. The upgrade
-  of a worker can fail too. Keep the default if you use HTTPS.
+If the system refuses the thread, the worker logs `could not start generating the
+default certificates` and goes on with the ECDSA certificate alone. It tries again
+when it gets another HTTPS listener. If the generation itself fails, it logs `could
+not generate the RSA 2048 default certificate` when a client first asks for a name
+that no certificate covers.
 
 ##### ALPN matching
 
@@ -3148,6 +3139,9 @@ checks, bound to the endpoint:
 | `udp_probe_payload`      | —           | Literal payload sent for a `UDP_PROBE` (e.g. a DNS query). Unset, a `UDP_PROBE` has nothing to send and opens a TCP connection, as `TCP_PROBE` does. A `TCP_PROBE` does not send it. |
 | `probe_interval_seconds` | `5`         | Delay between probes, in seconds, at least `1`.                                                                           |
 | `probe_timeout_seconds`  | `2`         | Per-probe response timeout, in seconds, at least `1`.                                                                     |
+
+Sōzu looks for a reply once more before it fails a probe that is out of time, so one
+that came while the worker itself was held up counts.
 
 A value out of these bounds does not keep the configuration from loading. A
 `tcp_port` that is no port is ignored, and the other keys take a `0` for a `1`.

@@ -80,10 +80,10 @@ const COMMAND_BUFFER_SIZE: u64 = 16_384;
 const MAX_COMMAND_BUFFER_SIZE: u64 = 163_840;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 /// The `worker_timeout`, in seconds, of the tests that stop a worker and wait until the
-/// main process gives it up. No other test may wait for so little: a worker generates an
-/// RSA key for its first HTTPS listener and answers nothing meanwhile, which can take more
-/// than a second on a loaded machine. They keep the default of Sōzu, which is still shorter
-/// than [`COMMAND_TIMEOUT`], so that the client reads the answer to an order that expires.
+/// main process gives it up. No other test may wait for so little: a worker can take more
+/// than a second to answer on a loaded machine. They keep the default of Sōzu, which is still
+/// shorter than [`COMMAND_TIMEOUT`], so that the client reads the answer to an order that
+/// expires.
 const STOPPED_WORKER_TIMEOUT: u32 = 1;
 const _: () = assert!((DEFAULT_WORKER_TIMEOUT as u64) < COMMAND_TIMEOUT.as_secs());
 const CONDITION_POLL: Duration = Duration::from_millis(25);

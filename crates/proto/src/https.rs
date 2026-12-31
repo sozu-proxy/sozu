@@ -1562,11 +1562,6 @@ impl HttpsListener {
         if let Some(v) = config.forwarded_headers {
             validate_forwarded_headers(v)?;
         }
-        // Generate the certificate a name no certificate covers gets now,
-        // not during the first such handshake. A failure is logged by the
-        // generator and only fails those handshakes, so the listener is
-        // still built.
-        crate::tls::prepare_default_certificate();
         let resolver = Arc::new(MutexCertificateResolver::default());
 
         let server_config = Arc::new(Self::create_rustls_context(&config, resolver.to_owned())?);
@@ -2363,6 +2358,11 @@ impl<N: Network> HttpsProxy<N> {
             registry,
             sessions,
         }
+    }
+
+    /// Whether this proxy has a listener, active or not.
+    pub(crate) fn has_listener(&self) -> bool {
+        !self.listeners.is_empty()
     }
 
     pub fn add_listener(

@@ -8,6 +8,11 @@
 
 - `sozu config check` names each entry of the file that Sōzu leaves out when it starts, and fails (#2271). It answered `Configuration file is valid` for a frontend whose route another cluster already has, for two `tcp` or `udp` clusters on one address, for a hostname such as `.example.com`, and for a private key that does not go with its certificate. Sōzu starts without such an entry, with one line in its log: when the entry protects a path, the path is open. The check also finds two frontends whose hostnames differ by their case only, which the workers refuse. A frontend written twice with the same settings is named in a `warning:` line, and the file stays valid. A start and a reload do not change.
   - **A file that this command found valid may now fail.** The packaged systemd units ignore the result (`ExecStartPre=-`). A unit of your own that runs `sozu config check` without that `-` no longer starts Sōzu with such a file: run the command before you upgrade.
+<!-- changelog-slot:health-probe-reads-first -->
+
+### Fixed
+
+- A worker that was held up past the timeout of a health check no longer counts it as failed when the answer of the backend already waits in the socket. Healthy backends could be marked DOWN after a pause of the worker, with a low `unhealthy_threshold`. This also holds for the TCP and UDP probes of UDP clusters. A worker now wakes at the timeout of a probe, where it could look up to a second later.
 
 <!-- changelog-slot:upgrade-honours-timeout -->
 
@@ -326,7 +331,7 @@
 
 ### Changed
 
-- `ctl_command_timeout` defaults to 30 seconds (`30000`), and no longer to 1 second (`1000`). The main process waits up to `worker_timeout`, 10 seconds by default, for a worker to answer an order, so a command could print `Timeout is reached` for an order that succeeded: `sozu listener https add`, for instance, when the workers generate their RSA key. The new default leaves room for two such waits in a row, which the main process needs for a few orders when a worker does not answer, so the command gets the answer that says what failed.
+- `ctl_command_timeout` defaults to 30 seconds (`30000`), and no longer to 1 second (`1000`). The main process waits up to `worker_timeout`, 10 seconds by default, for a worker to answer an order, so a command could print `Timeout is reached` for an order that succeeded. The new default leaves room for two such waits in a row, which the main process needs for a few orders when a worker does not answer, so the command gets the answer that says what failed.
 
   **Upgrade note.** A command to a main process that does not answer, because it is frozen for instance, now takes 30 seconds to fail instead of 1: check the scripts and the probes that call `sozu`. To get the old value back, set `ctl_command_timeout = 1000` at the top level of the configuration file that the command reads, or give `--timeout 1000` to one command. A file that already sets the key does not change, and `0` still disables the timeout. If you raise `worker_timeout`, keep `ctl_command_timeout` longer than twice that.
 
@@ -1909,7 +1914,7 @@
 
 - The certificate served to a name no certificate covers is now different at every start and in every worker. A client or a probe that recognised it by its fingerprint, or pinned it, sees an unknown certificate; recognise `default.invalid` instead, or load a certificate for the names your clients ask for.
 - A client that can use ECDSA now gets an ECDSA certificate for such a name where it got an RSA one. A binary built with `crypto-ring` generates no RSA certificate (*ring* cannot generate an RSA key), so there a TLS 1.2 listener whose `cipher_list` keeps only `ECDHE_RSA` suites, or a client that verifies RSA signatures only, now fails that handshake.
-- A worker serves nothing while it generates the RSA key, once, when it creates its first HTTPS listener. One key takes 120 ms in the median and 693 ms at the 99th percentile with aws-lc-rs, on a loaded machine, and has no bound. `fips` and OpenSSL builds pause too, *ring* ones do not. It happens when a command adds the first HTTPS listener, in every worker at once: declare one in the configuration file to pay at the start instead. It also happens each time that a worker is replaced, `sozu upgrade` included, if the configuration has an HTTPS listener: new connections to that worker wait. A command that adds the first listener can outlast a `ctl_command_timeout`, a `--timeout` or a `worker_timeout` of a second or two. See "The pause while a worker generates its RSA key" in `doc/configure.md`. Its removal is tracked in [#2228](https://github.com/sozu-proxy/sozu/issues/2228).
+- A worker generates these certificates when it gets its first HTTPS listener: at its start, when it replaces another worker, `sozu upgrade` included, or when a command adds the listener. It does so on a thread of its own, which ends once they are ready, and goes on serving meanwhile. The RSA key takes 120 ms in the median and 693 ms at the 99th percentile with aws-lc-rs, on a loaded machine, and has no bound. Until it is ready, a client that needs the RSA certificate, for a name no certificate covers, fails its handshake; it succeeds when it tries again later. See "While a worker generates these certificates" in `doc/configure.md`.
 <!-- changelog-slot:buffer-slice-editors -->
 
 ### Security

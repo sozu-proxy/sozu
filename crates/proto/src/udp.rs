@@ -753,6 +753,11 @@ impl<N: UdpNetwork> UdpProxy<N> {
         }
     }
 
+    /// When the first UDP health probe in flight has to be judged.
+    pub fn next_health_deadline(&self) -> Option<Instant> {
+        self.health.next_deadline()
+    }
+
     /// Record the readiness of a UDP health-probe socket.
     pub fn health_ready(&mut self, token: Token) {
         self.health.ready(token);

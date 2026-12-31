@@ -443,8 +443,20 @@ impl Probe {
         self.started + self.policy.timeout
     }
 
+    /// What must have become of the probe at `now`. Past its deadline, it is judged on
+    /// what had come by the turn that found it so.
     fn verdict(&self, connection: &Connection, now: Duration) -> Verdict {
-        if now > self.deadline() || connection.accepted == Some(false) {
+        match self.judge(connection) {
+            Verdict::Running | Verdict::Passing | Verdict::Doomed if now > self.deadline() => {
+                Verdict::Failed
+            }
+            verdict => verdict,
+        }
+    }
+
+    /// What must have become of a probe that has all its time.
+    fn judge(&self, connection: &Connection) -> Verdict {
+        if connection.accepted == Some(false) {
             return Verdict::Failed;
         }
         if connection.accepted.is_none() {

@@ -169,6 +169,12 @@ A check fails when:
   response as well, and answers `502`. Built with the `tolerant-http1-parser`
   feature, Sōzu accepts it in both cases
 
+In every mode, Sōzu reads the connection once more before it judges a check that is
+out of time: when the worker itself was held up, on a machine short of CPU for
+instance, an answer that already waits there counts, even if it came after `timeout`:
+Sōzu cannot tell when it arrived. It asks for nothing then: a check whose request had
+not left fails.
+
 ### Effect on load balancing
 
 Unhealthy backends are skipped during backend selection. They remain registered
