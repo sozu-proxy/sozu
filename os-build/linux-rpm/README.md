@@ -1,5 +1,8 @@
 # RPM Build Script
 
+It needs `rpm-build`, `util-linux`, `sudo` and the `builddep` command of dnf. It installs
+the other build dependencies itself.
+
 The `rpm_build.sh` script provides two ways to build sozu:
 
 ### Option 1 (build from sources)

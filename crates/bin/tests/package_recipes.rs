@@ -2,7 +2,8 @@
 //! the repository, none builds more than the `sozu` package, each builds the
 //! vector scan of the HTTP/1 parser, and those with aws-lc-rs build the connector
 //! and exporter commands. Each builds the locked dependencies, and the Arch recipe
-//! installs files that exist. The last one is on the CI: it runs the tests that
+//! installs files that exist and turns off the `lto` option of `makepkg`. The RPM
+//! leaves the saved state alone. The last one is on the CI: it runs the tests that
 //! `cargo test` ignores.
 //!
 //! # Private keys
@@ -418,6 +419,55 @@ fn the_arch_recipe_installs_files_that_exist() {
             "{recipe} installs {source}, which the repository does not have"
         );
     }
+}
+
+/// The Arch recipe turns the `lto` option of `makepkg` off. With it, gcc leaves nothing but
+/// its own bitcode in the C libraries that Cargo builds, and the link of `sozu` fails at the
+/// end of the build: `undefined symbol: _rjem_realloc`. `/etc/makepkg.conf` turns it on.
+///
+/// TO SEE THIS RED: remove the `options=` line, as the recipe was up to 2.3.8.
+#[test]
+fn the_arch_recipe_turns_off_the_link_time_optimisation_of_gcc() {
+    let recipe = "os-build/archlinux/PKGBUILD";
+    let text = fs::read_to_string(repository().join(recipe))
+        .unwrap_or_else(|error| panic!("read {recipe}: {error}"));
+    let options: Vec<String> = recipe_lines(&text)
+        .iter()
+        .filter_map(|line| line.strip_prefix("options=(")?.strip_suffix(')'))
+        .flat_map(|options| options.split_whitespace())
+        .map(|option| option.trim_matches(['\'', '"']).to_owned())
+        .collect();
+    assert!(
+        options.iter().any(|option| option == "!lto"),
+        "{recipe} must have `options=('!lto')`, and has {options:?}"
+    );
+}
+
+/// The saved state belongs to Sōzu, not to the RPM. With a file in its payload, each
+/// upgrade or reinstallation of the package puts the empty `state.json` of the build over
+/// it, and the next start serves nothing. `%ghost %config(noreplace)` keeps the file on an
+/// upgrade from a package that installed it, on a reinstallation and on a removal.
+///
+/// TO SEE THIS RED: let `%files` have `%{_sharedstatedir}/%{name}` alone, as up to 2.3.8.
+#[test]
+fn the_rpm_does_not_install_over_the_saved_state() {
+    let spec = "os-build/linux-rpm/sozu.spec";
+    let text = fs::read_to_string(repository().join(spec))
+        .unwrap_or_else(|error| panic!("read {spec}: {error}"));
+    let (_, files) = text.split_once("\n%files\n").expect("a %files section");
+    let state: Vec<String> = recipe_lines(files)
+        .into_iter()
+        .filter(|line| line.contains("%{_sharedstatedir}"))
+        .collect();
+    assert_eq!(
+        state,
+        [
+            "%dir %{_sharedstatedir}/%{name}",
+            "%ghost %config(noreplace) %attr(0600,root,root) \
+             %{_sharedstatedir}/%{name}/state.json",
+        ],
+        "{spec} must own the saved state without a content for it"
+    );
 }
 
 /// A step of `ci.yml` runs ignored tests of each file of `crates/bin/tests/` that

@@ -7,9 +7,14 @@ pkgdesc="HTTP reverse proxy, configurable at runtime, fast and safe, built in Ru
 arch=('i686' 'x86_64')
 url="https://github.com/sozu-proxy/sozu"
 license=('AGPL-3.0-only')
-depends=()
+depends=('glibc' 'libgcc')
 makedepends=('git' 'cargo' 'protobuf' 'cmake' 'python')
 backup=('etc/sozu/config.toml')
+# The `lto` option, on in /etc/makepkg.conf, has gcc write only its own bitcode in the
+# C libraries that Cargo builds (AWS-LC, jemalloc, zlib). The linker of rustc, lld,
+# cannot read it: every symbol of these libraries is undefined. The Rust code keeps
+# the link-time optimisation of the release profile.
+options=('!lto')
 source=(
   'git+https://github.com/sozu-proxy/sozu.git'
 )
