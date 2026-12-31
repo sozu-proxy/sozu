@@ -101,6 +101,7 @@ struct FakeNet {
 
 impl Network for FakeNet {
     type Stream = FakeStream;
+    type Listener = std::convert::Infallible;
 
     fn dial(&self, address: SocketAddr, _unix_path: Option<&str>) -> io::Result<FakeStream> {
         self.state.borrow_mut().active.push(address);

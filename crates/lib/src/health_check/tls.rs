@@ -1531,6 +1531,7 @@ mod tests {
 
     impl Network for Lab {
         type Stream = Wire;
+        type Listener = std::convert::Infallible;
 
         fn dial(&self, _: SocketAddr, _: Option<&str>) -> io::Result<Wire> {
             Ok(Wire::default())

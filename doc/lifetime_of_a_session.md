@@ -215,18 +215,17 @@ bound, queueing datagrams, until then or until `remove-listener`.
 
 `remove-listener` ends the socket's life at the same moment it releases the
 slot, whatever sessions are still open on the listener. Every session accepted
-on an HTTP, HTTPS or TCP listener holds an `Rc` to the listener object, and the
-listening socket is a field of that object, so dropping the proxy's map entry
-would not close it: the socket would stay listening, registered in epoll under
+on an HTTP, HTTPS or TCP listener holds an `Rc` to the listener object, so a
+listening socket that were a field of that object would outlive the proxy's map
+entry: it would stay listening, registered in epoll under
 the token just freed, and keep completing handshakes into a backlog nobody
 accepts until the last such session closed, which an H2, WebSocket or TCP pipe
 session can delay indefinitely. After a re-add on the same address the orphan
 would also stay in the `SO_REUSEPORT` group of the new socket and could take a
-share of its connections. Each proxy's `remove_listener` therefore takes the
-socket out of the listener and deregisters it first (`HttpListener::close_sockets`
-in `crates/lib/src/http.rs`, and its twins `HttpsListener::close_sockets` and
-`TcpListener::close_sockets`), the same way `deactivate-listener` and the soft
-stop do. The sessions in flight keep running on their own sockets; only the
+share of its connections. The sockets are therefore in a table of the proxy,
+`ListenSockets` (`crates/lib/src/listen_socket.rs`), and each proxy's
+`remove_listener` deregisters and closes the one of its listener
+(`ListenSockets::close`), as the soft stop does for all of them. The sessions in flight keep running on their own sockets; only the
 listening socket goes. The UDP proxy already closes its flows on removal.
 
 `remove-listener` also closes the connections the listener accepted that have
@@ -270,16 +269,15 @@ Listen sockets are created with `SO_REUSEPORT` (`server_bind`,
 kernel spreads accepts across them. Hot reconfiguration adds and removes
 listeners at runtime through the command channel (`Server::notify_proxys`).
 
-`TCP_NODELAY` is set once per listener, in each listener's `activate`
-(`HttpListener::activate`, `HttpsListener::activate`, `TcpListener::activate`),
-on whichever socket it activates: freshly bound, inherited over SCM_RIGHTS at
+`TCP_NODELAY` is set once per listener, when it is activated
+(`ListenSockets::open`, `crates/lib/src/listen_socket.rs`), on whichever socket it activates: freshly bound, inherited over SCM_RIGHTS at
 an upgrade, or parked by a failed registration. Linux and the BSDs copy the
 flag to every socket whose handshake completes afterwards, so an accepted
 socket needs no `setsockopt(2)` of its own. A connection that completed its
 handshake before the listener had the flag — the backlog of a socket inherited
-from a worker that never set it — does not inherit it, so each listener's
-`accept` sets it per connection until its first `WouldBlock` after an
-activation (`nodelay_backlog`), which is exactly that backlog
+from a worker that never set it — does not inherit it, so
+`ListenSockets::accept` sets it per connection until the listener's first
+`WouldBlock` after an activation (`nodelay_backlog`), which is exactly that backlog
 ([#1586](https://github.com/sozu-proxy/sozu/issues/1586)).
 
 ### 3.2 The accept queue

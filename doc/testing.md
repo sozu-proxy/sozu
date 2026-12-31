@@ -865,12 +865,15 @@ bytes between descriptors, so only real sockets test them.
 
 **`TcpSession` and `TcpProxy`** (`crates/lib/src/tcp.rs`) dial their backends, so they
 take the `Network` that does it as a parameter, and both connections of a session are
-streams of that network. `TcpProxy::open_session` starts a session on a connection that
-the harness made. What listens and accepts stays with the kernel's sockets.
+streams of that network. `TcpProxy::create_session` starts a session on a connection that
+the harness made. What the listeners accept on comes from the same network
+(`Network::listen`), and stays with the proxy (`crates/lib/src/listen_socket.rs`): a
+network that has none leaves these calls out, and its harness makes the connections of
+the clients itself.
 
 **`HttpSession` and `HttpsSession`** (`crates/lib/src/http.rs`,
 `crates/lib/src/https.rs`), with their proxies, do the same from
-`HttpProxy::open_session` and `HttpsProxy::open_session` on: the PROXY protocol header,
+`HttpProxy::create_session` and `HttpsProxy::create_session` on: the PROXY protocol header,
 the preface of HTTP/2 or the TLS handshake, the multiplexer, then the tunnel of an
 upgrade. The network's streams answer two more questions, `HttpStream` and
 `HttpsStream` (`crates/lib/src/transport.rs`): what the multiplexer makes of a

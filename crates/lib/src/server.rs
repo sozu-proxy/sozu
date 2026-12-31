@@ -749,7 +749,7 @@ impl Server {
         // the `server_bind` / `udp_bind` branch (which succeeds only because
         // of `SO_REUSEPORT`), the listener came up `active`, and the inherited
         // descriptor was then dropped unused by the next, short-circuiting
-        // `activate()` — discarding the accept backlog (TCP/HTTP/HTTPS) and
+        // activation — discarding the accept backlog (TCP/HTTP/HTTPS) and
         // the receive buffer (UDP) the hand-off exists to preserve (sozu#1342).
         //
         // This read blocks the starting worker only. A cold worker receives
@@ -3011,7 +3011,7 @@ impl Server {
     /// the token is the *identity* of a listener in all four proxies — their
     /// `listeners` maps (plus UDP's `managers`, `cluster_for_listener` and
     /// `listener_sessions`) are keyed by it, `give_back_listener` hands the
-    /// same token back and `activate()` returns it again — so a fresh key
+    /// same token back and `activate_listener` returns it again — so a fresh key
     /// would mean rekeying five maps across four proxies on every activate,
     /// far more machinery than the defect warrants.
     ///
@@ -4353,7 +4353,7 @@ impl Server {
 /// say so.
 ///
 /// Reached only for [`crate::InheritedSocketFate::Refused`]: a listener is
-/// already up at `address` on a socket of its own, so `activate()`
+/// already up at `address` on a socket of its own, so its activation
 /// short-circuits and nothing consumes this descriptor. That is a statement
 /// about now, not about the lifetime — `DeactivateListener` then
 /// `ActivateListener` would bring the address back to `Adopted`, and because
@@ -6767,8 +6767,8 @@ mod listener_lifecycle_tests {
     /// that is activated again must be reachable from the event loop.
     ///
     /// The proxies retain the listener's token across a deactivate
-    /// (`give_back_listener` and `activate()` both hand back the same one), and
-    /// `Server::ready` ignores any token the slab does not contain. Freeing the
+    /// (`give_back_listener` and `activate_listener` both hand back the same one),
+    /// and `Server::ready` ignores any token the slab does not contain. Freeing the
     /// slot on deactivate therefore left `ActivateListener` re-registering the
     /// socket under a dead token: the request answered `ok` and the listener
     /// never saw another readiness event.
@@ -11193,10 +11193,10 @@ mod scm_listener_handoff_tests {
     /// connections and datagram stay on the abandoned descriptors.
     ///
     /// The `TCP_NODELAY` assertions guard the backlog drain of
-    /// sozu-proxy/sozu#1586. To SEE THEM RED: delete the
-    /// `self.nodelay_backlog = true;` line from `HttpListener::activate`. The
-    /// listener still gets the flag, but the connection queued before it did
-    /// is accepted without it.
+    /// sozu-proxy/sozu#1586. To SEE THEM RED: have
+    /// `ListenSockets::open` (`crates/lib/src/listen_socket.rs`) start a socket with
+    /// `nodelay_backlog: false`. The listener still gets the flag, but the connection
+    /// queued before it did is accepted without it.
     #[test]
     fn inherited_listener_sockets_are_adopted_by_the_initial_activation() {
         let ServerParts {
@@ -11359,7 +11359,7 @@ mod scm_listener_handoff_tests {
     /// An `ActivateListener` for a listener that is ALREADY active must dispose
     /// of the inherited descriptor deliberately, not leave it in the table.
     ///
-    /// `activate()` short-circuits on `if self.active`, so nothing adopts that
+    /// The activation of an active listener changes nothing, so nothing adopts that
     /// descriptor while the listener holds the address — a deactivate plus
     /// reactivate would, which is why `InheritedSocketFate::Refused` documents
     /// the close as a trade rather than an impossibility. Leaving it in the SCM
@@ -11657,27 +11657,28 @@ mod scm_listener_handoff_tests {
     /// A socket parked by a failed registration must not be mistaken for a
     /// live, registered one.
     ///
-    /// Every consumer of the listener's socket field reads its `Some` as
-    /// "registered and live": `give_back_listener` hands it back as an
-    /// activated socket and answers `Ok`, `soft_stop` / `hard_stop` deregister
-    /// it and fold a failure into `ProxyError::SoftStop` / `HardStop`, `accept`
-    /// accepts on it. Parking there made a listener that had simply never come
-    /// up look activated — and, for a registration failure that leaves the
-    /// socket unregistered, made `deregister` answer `ENOENT` and report a
-    /// failed shutdown. The park therefore lives in its own `parked_listener` /
-    /// `parked_socket` field, which nothing but `activate()` reads.
+    /// Every consumer of a socket in service takes it for "registered and live":
+    /// `give_back_listener` hands it back as an activated socket and answers `Ok`,
+    /// `soft_stop` / `hard_stop` deregister it and fold a failure into
+    /// `ProxyError::SoftStop` / `HardStop`, `accept` accepts on it. Parking there
+    /// made a listener that had simply never come up look activated — and, for a
+    /// registration failure that leaves the socket unregistered, made `deregister`
+    /// answer `ENOENT` and report a failed shutdown. A parked socket therefore has a
+    /// state of its own, `State::Parked` (`crates/lib/src/listen_socket.rs`), or a
+    /// field of its own for UDP, `UdpListener::parked_socket`, which nothing but the
+    /// next activation takes.
     ///
     /// `give_back_listener` is the assertion that falsifies the mutation:
-    /// `ProxyError::UnactivatedListener` keys on the live field being `None`,
-    /// so parking into it turns the answer into `Ok`. The stop assertions ride
+    /// `ProxyError::UnactivatedListener` keys on no socket being in service,
+    /// so parking one as such turns the answer into `Ok`. The stop assertions ride
     /// along to pin the shutdown behaviour, but they cannot redden on this
     /// repro — the EEXIST it uses means the descriptor IS registered (under
     /// another token), so `deregister` succeeds either way.
     ///
-    /// To SEE THIS RED: in any `activate()`, replace
-    /// `self.parked_listener = Some(listener)` (or `self.parked_socket = Some(socket)`)
-    /// with `self.listener = Some(listener)` / `self.socket = Some(socket)` —
-    /// that protocol's `give_back_listener` assertion fails.
+    /// To SEE THIS RED: in `ListenSockets::open`, keep the socket of a failed
+    /// registration as `State::Serving`, or in `UdpListener::activate` replace
+    /// `self.parked_socket = Some(socket)` with `self.socket = Some(socket)` — the
+    /// `give_back_listener` assertion of the three TCP protocols, or of UDP, fails.
     #[test]
     fn a_socket_parked_by_a_failed_registration_is_not_mistaken_for_a_live_one() {
         let ServerParts {
@@ -11696,7 +11697,7 @@ mod scm_listener_handoff_tests {
             token
         };
         // A socket whose descriptor is already registered on the same epoll
-        // instance, so `activate()`'s own `register` answers EEXIST and parks.
+        // instance, so the activation's own `register` answers EEXIST and parks.
         let pre_registered = |address: SocketAddress| {
             let mut socket = server_bind(address.into(), None)
                 .expect("could not bind the test listening socket");
@@ -11848,7 +11849,7 @@ mod scm_listener_handoff_tests {
 
     /// A failed mio registration must not close the socket it was handed.
     ///
-    /// `activate()` moves the socket into a local to register it. Propagating a
+    /// The activation moves the socket into a local to register it. Propagating a
     /// registration error straight from that local drops it — and closes a
     /// descriptor `Listeners::get_*` has already removed from the SCM table,
     /// which is the sozu#1342 close in a second place. `Registry::register`
@@ -11856,9 +11857,10 @@ mod scm_listener_handoff_tests {
     /// instance, which is what the test arranges and what a `deactivate` whose
     /// `deregister` only logged leaves behind.
     ///
-    /// To SEE THIS RED: in any `activate()`, go back to
-    /// `registry.register(..).map_err(..)?` followed by `self.listener = Some(listener)`
-    /// — the `?` drops the local and that protocol's assertion fails.
+    /// To SEE THIS RED: in `ListenSockets::open` (`crates/lib/src/listen_socket.rs`)
+    /// or in `UdpListener::activate`, return the error of the registration with `?`
+    /// before the socket is kept — the `?` drops the local and the assertions of the
+    /// three TCP protocols, or of UDP, fail.
     #[test]
     fn a_failed_registration_does_not_close_the_socket_it_was_handed() {
         let ServerParts {
@@ -11878,7 +11880,7 @@ mod scm_listener_handoff_tests {
         };
 
         // Hand each proxy a socket whose descriptor is ALREADY registered on the
-        // same epoll instance, so `activate()`'s own `register` answers EEXIST.
+        // same epoll instance, so the activation's own `register` answers EEXIST.
         let handed_out = |address: SocketAddress| {
             let mut socket = server_bind(address.into(), None)
                 .expect("could not bind the test listening socket");

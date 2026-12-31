@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:listening-sockets-in-the-proxy -->
+
+### Changed
+
+- **BREAKING (library API).** The listening sockets of the HTTP, HTTPS and TCP listeners belong to their proxy, and no longer to the listener that every session keeps. `HttpListener::activate`, `HttpsListener::activate` and `TcpListener::activate` are gone: call `activate_listener` on the proxy. On `HttpProxy` and `TcpProxy` it takes `&mut self`, as it did on `HttpsProxy`. `ProxyConfiguration` has an associated type `Stream`, which `accept` returns and `create_session` takes: it is `mio::net::TcpStream` for the proxies of a worker. A socket that could not be registered when its listener was activated is closed when the worker stops, even if a session of that listener lives on. Before, it stayed open until the last of them ended.
+
 <!-- changelog-slot:own-token-and-interest -->
 
 ### Changed

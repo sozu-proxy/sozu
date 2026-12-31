@@ -314,8 +314,8 @@ fn served_as_claimed(attempt: &(Verdict, Option<String>, TcpStream)) -> bool {
 // Test 1: an HTTP listener that lists its sources serves only them
 // =========================================================================
 
-/// To SEE THIS RED: drop the `self.proxy_sources.admits(&peer)` branch of
-/// `HttpListener::accept` (`crates/lib/src/http.rs`). The unlisted peer is then
+/// To SEE THIS RED: drop the `proxy_sources.admits(&peer)` branch of
+/// `ListenSockets::accept` (`crates/lib/src/listen_socket.rs`). The unlisted peer is then
 /// served, the backend reads `X-Real-IP: 10.0.0.42` from a connection that
 /// `127.0.0.1` opened, and `unlisted_refused` is false.
 fn try_expect_proxy_http_listener_serves_only_its_trusted_sources() -> State {
