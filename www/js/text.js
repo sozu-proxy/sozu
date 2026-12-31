@@ -8,7 +8,6 @@ const fr = {
     'Sōzu est un reverse proxy : il reçoit les requêtes et les mène au bon endroit. Écris la tienne, et suis-la dans le jardin.',
   enterWithSound: 'Entrer avec le son',
   enter: 'Entrer sans le son',
-  noWebgl: 'Ce navigateur n’affiche pas le jardin en trois dimensions. Voici ses lieux, et ce que Sōzu y fait.',
 
   home: 'Revenir au portail',
   map: 'Carte',
@@ -339,7 +338,7 @@ const fr = {
   'moon.model':
     'C’est un petit modèle écrit pour le jardin. La lecture des messages et la répartition sont celles de Sōzu, et Moonpool tire les événements.',
   'moon.sozu':
-    'Sōzu est essayé de la même façon : 23 simulateurs tournent à chaque changement du code, puis chaque nuit avec d’autres graines. À venir : un worker entier sur un réseau simulé.',
+    'Sōzu est essayé de la même façon : 23 simulateurs tournent à chaque changement du code, puis chaque nuit avec d’autres graines. Un worker entier y sert aussi des connexions, sur un réseau simulé. À venir : comparer ce qu’il fait à ce que fait un vrai.',
   'moon.request': 'requête {n} sur {of}',
   'moon.missing': 'il manque le début',
   'moon.arrived': 'requête {r} : {n} de plus',
@@ -598,6 +597,26 @@ const fr = {
   'hill.found': 'Fonctionnalités trouvées : {n}.',
   'hill.some': 'Fonctionnalités trouvées : {n}. Voici les {most} premières, ajoute un mot pour en avoir moins.',
   'hill.go': 'Aller voir : {place}',
+
+  'flat.asked': 'Voici le jardin en texte : ses lieux, et ce que Sōzu fait dans chacun.',
+  'flat.cannot': 'Ce navigateur n’affiche pas le jardin en trois dimensions. Voici ses lieux, et ce que Sōzu fait dans chacun.',
+  'flat.garden': 'Voir le jardin',
+  'flat.link': 'Version texte',
+  'flat.gate':
+    'Toute connexion entre par ici. Sōzu en accepte jusqu’à un plafond, et choisit un certificat d’après le nom demandé. Un certificat change sans couper les sessions ouvertes.',
+  'flat.rules':
+    'Sōzu cherche où va une requête dans trois ensembles de règles : PRE, puis TREE, puis POST. Ces règles changent pendant qu’il tourne.',
+  'flat.lanterns':
+    'Sōzu répartit les requêtes entre les backends qui répondent, de six façons au choix. Quand un backend ne répond pas, il en essaie un autre.',
+  'flat.pavilion':
+    'On voit tout ce que Sōzu fait : une ligne par requête, des métriques, et un tableau de bord dans le terminal.',
+  'flat.workshop':
+    'La configuration se prépare et se vérifie avant de servir. Entre deux versions compatibles, Sōzu se remplace lui-même en marche.',
+  'flat.moon':
+    'Sōzu est essayé dans un monde simulé, avec Moonpool : une graine décide de chaque panne, et la même graine les redonne toutes.',
+  'flat.tomorrow': 'Ce qui suit n’est pas encore livré : HTTP/3, un seul processus avec des threads, des modules par couche OSI.',
+
+  'feature.one': '1 fonctionnalité',
 };
 
 const en = {
@@ -606,7 +625,6 @@ const en = {
     'Sōzu is a reverse proxy: it takes requests and leads them to the right place. Write yours, and follow it through the garden.',
   enterWithSound: 'Enter with sound',
   enter: 'Enter without sound',
-  noWebgl: 'This browser cannot show the garden in three dimensions. Here are its places, and what Sōzu does in each.',
 
   home: 'Back to the gate',
   map: 'Map',
@@ -935,7 +953,7 @@ const en = {
   'moon.model':
     'This is a small model written for the garden. The reading of messages and the balancing are those of Sōzu, and Moonpool draws the events.',
   'moon.sozu':
-    'Sōzu is tested the same way: 23 simulators run at each change of the code, then each night with other seeds. Coming: a whole worker on a simulated network.',
+    'Sōzu is tested the same way: 23 simulators run at each change of the code, then each night with other seeds. A whole worker serves connections there too, on a simulated network. Coming: comparing what it does with what a real one does.',
   'moon.request': 'request {n} of {of}',
   'moon.missing': 'the beginning is missing',
   'moon.arrived': 'request {r}: {n} more',
@@ -1191,6 +1209,25 @@ const en = {
   'hill.found': 'Features found: {n}.',
   'hill.some': 'Features found: {n}. Here are the first {most}, add a word to have fewer.',
   'hill.go': 'Go and see: {place}',
+
+  'flat.asked': 'Here is the garden in words: its places, and what Sōzu does in each.',
+  'flat.cannot': 'This browser cannot show the garden in three dimensions. Here are its places, and what Sōzu does in each.',
+  'flat.garden': 'See the garden',
+  'flat.link': 'Text version',
+  'flat.gate':
+    'Every connection comes in here. Sōzu accepts them up to a limit, and chooses a certificate from the name that was asked for. A certificate changes without cutting the open sessions.',
+  'flat.rules':
+    'Sōzu looks for where a request goes in three sets of rules: PRE, then TREE, then POST. These rules change while it runs.',
+  'flat.lanterns':
+    'Sōzu shares the requests between the backends that answer, in one of six ways. When a backend does not answer, it tries another.',
+  'flat.pavilion': 'One sees all that Sōzu does: one line per request, metrics, and a dashboard in the terminal.',
+  'flat.workshop':
+    'The configuration is prepared and checked before it serves. Between two compatible versions, Sōzu replaces itself while it runs.',
+  'flat.moon':
+    'Sōzu is tried in a simulated world, with Moonpool: a seed decides every failure, and the same seed gives them all again.',
+  'flat.tomorrow': 'What follows has not shipped yet: HTTP/3, a single process with threads, modules per OSI layer.',
+
+  'feature.one': '1 feature',
 };
 
 export const TEXTS = { fr, en };

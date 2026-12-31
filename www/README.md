@@ -20,7 +20,7 @@ python3 -m http.server 8123 --directory www   # then open http://localhost:8123
 |---|---|
 | `#gate`, `#rules`, … | start in that place (`id` in `js/places/land.js`) |
 | `?lang=en`, `?lang=fr` | force the language |
-| `?flat` | the page of a browser that cannot show the garden |
+| `?flat` | the page of text, also that of a browser that cannot show the garden |
 | `?q=0` to `?q=3` | keep one quality of picture, from the lightest to the finest |
 | `?mesure` | frames per second, draw calls, triangles and quality |
 
@@ -35,6 +35,7 @@ shows them all, takes 215.
 | `js/kit.js` | the garden: materials, lines, stones, water, lanterns, and the drop |
 | `js/view.js`, `js/walk.js` | the camera and its quality, the visitor on the paths |
 | `js/ui.js`, `js/text.js` | the panel, the dialogs, and every sentence in both languages |
+| `js/flat.js` | the garden as a page of text, for a screen reader or a browser without WebGL |
 | `js/places/` | the land and its thirteen places, then one file for each place; `guests.js` holds the connections that two of them show |
 | `js/sozu.js`, `wasm/` | the Sōzu of the page: what calls it, and what it is made of |
 | `js/router.js`, `js/crowd.js`, `js/route.js`, `js/backends.js`, `js/journal.js` | what the visitor plays with, in JavaScript: the router, the admission, what a route does, what happens to a backend that fails, the line of the access log |
