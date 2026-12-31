@@ -2,7 +2,8 @@
 //! of production (`real.rs`), which does the orders. The rule here says what it makes of each
 //! ([`Worker::apply`]), and it is held to that.
 //!
-//! No client connects. The sessions that keep a worker from leaving are those of the rule.
+//! Its visitors (`traffic.rs`) keep a worker from leaving, and so does one more client, for
+//! as long as the simulation says.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -32,9 +33,11 @@ use sozu_command_lib::{
     state::{ConfigState, StateError},
 };
 use sozu_proto::metrics::LEASE_TTL_DEFAULT;
+use sozu_runtime_moonpool::net::ConnectionId;
 
 use crate::{
-    TAKEN_BACK,
+    FINISHED, TAKEN_BACK,
+    network::Doors,
     objects::{
         Listener, active_listeners, assert_same, hashes, label, listened_at, listener_of,
         listeners, rules,
@@ -158,6 +161,20 @@ pub struct Draining {
     pub says_so: bool,
     /// One of its sessions never ends.
     pub is_endless: bool,
+    /// It had visitors when it was told to stop.
+    pub has_visitors: bool,
+}
+
+/// What a worker is to tell of a backend that was removed.
+struct Owed {
+    event: Event,
+    /// The connections to it. It says nothing before they are over.
+    connections: BTreeSet<ConnectionId>,
+    /// The visitors that the worker had. A session remembers the backends that it used, even
+    /// once it has no connection to them, so this can wait until they left.
+    visitors: BTreeSet<ConnectionId>,
+    /// When the last one left.
+    since: Option<Instant>,
 }
 
 /// The order of a client that a worker collect more metrics.
@@ -170,6 +187,9 @@ struct Lease {
 /// How late a worker can notice that a lease is over (`tick_metric_detail_leases`,
 /// `crates/proto/src/server.rs`).
 const LEASE_DELAY: Duration = Duration::from_secs(6);
+/// How long a worker can sleep on something to tell. The sessions queue it, and it goes to the
+/// main process when the next turn begins (`Worker::turn`, `crates/proto/src/server.rs`).
+const EVENT_DELAY: Duration = Duration::from_secs(1);
 
 pub struct Worker {
     pub id: WorkerId,
@@ -181,6 +201,7 @@ pub struct Worker {
     real: Option<Real>,
     /// What that one is launched with.
     config: ServerConfig,
+    network: Doors,
     /// The sockets that it was given and that nobody uses before it starts.
     inherited: Sockets,
     pub state: ConfigState,
@@ -238,6 +259,9 @@ pub struct Worker {
     pub events_read: usize,
     /// The main process closed its link with it while it ran, and reads nothing more of it.
     pub is_cut_off: bool,
+    owed: Vec<Owed>,
+    /// Its visitors were not served to the end.
+    pub is_cut_short: bool,
     /// The listeners that its proxies have, whatever its configuration says.
     listeners: BTreeSet<Listener>,
     /// The metrics that it collects (`MetricDetail`), as it told last.
@@ -272,6 +296,7 @@ impl Worker {
         channel: Channel<WorkerResponse, WorkerRequest>,
         scm: UnixStream,
         inherited: Option<Sockets>,
+        network: Doors,
     ) -> Worker {
         let handoff = launch.paused_transfer.map(str::to_owned);
         let mut worker = Worker {
@@ -284,6 +309,7 @@ impl Worker {
                 paused_listener_transfer: handoff.to_owned(),
                 ..launch.config.into()
             },
+            network,
             inherited: Sockets::new(),
             state: launch.state.clone(),
             channel: Some(channel),
@@ -313,6 +339,8 @@ impl Worker {
             events: Vec::new(),
             events_read: 0,
             is_cut_off: false,
+            owed: Vec::new(),
+            is_cut_short: false,
             listeners: BTreeSet::new(),
             level: MetricDetail::DetailCluster.into(),
             lease: None,
@@ -351,7 +379,9 @@ impl Worker {
             vec![given]
         };
         let config = self.config.to_owned();
-        self.real = Some(Real::start(config, &self.state, &messages, order, now));
+        let network = self.network.clone();
+        let real = Real::start(config, &self.state, &messages, network, order, now);
+        self.real = Some(real);
         self.has_started = true;
         for (listener, is_active) in listeners(&self.state) {
             if is_active {
@@ -441,7 +471,7 @@ impl Worker {
     }
 
     pub fn leave(&mut self, now: Duration) {
-        self.real = None;
+        self.is_cut_short |= self.real.take().is_some();
         self.channel = None;
         self.scm = None;
         self.inherited.clear();
@@ -480,27 +510,27 @@ impl Worker {
     /// The one of production stops at the time `now`, as `order` says. It answers at once
     /// only if it leaves without its client.
     pub fn stop(&mut self, order: &WorkerRequest, now: Instant) {
-        self.live(now);
         let is_hard = matches!(order.content.request_type, Some(RequestType::HardStop(_)));
-        let said = self.ask(order, now);
+        self.is_cut_short |= is_hard;
         let answer = is_hard.then_some(Ok(None));
-        assert_eq!(said, (answer, Vec::new()), "worker {} stops", self.id);
+        assert_eq!(self.ask(order, now), answer, "worker {} stops", self.id);
         assert_eq!(self.real.is_none(), is_hard, "worker {} stops", self.id);
     }
 
     /// The last client leaves at the time `now`. The one of production is done with the
-    /// last `order` to stop.
-    pub fn lose_client(&mut self, order: &str, now: Instant) {
-        self.live(now);
+    /// last order to stop, as `draining` says.
+    pub fn lose_client(&mut self, draining: &Draining, now: Instant) {
+        self.live(now, Some(0));
         self.real.as_mut().expect("a worker at work").lose_client();
-        let said = self.hear(order, now);
-        assert_eq!(
-            said,
-            (Some(Ok(None)), Vec::new()),
-            "worker {} stops",
-            self.id
-        );
+        let answer = self.hear(&draining.order);
+        assert_eq!(answer, Some(Ok(None)), "worker {} stops", self.id);
         assert!(self.real.is_none(), "worker {} stays", self.id);
+        sometimes!(draining.has_visitors, FINISHED);
+    }
+
+    /// How many visitors it has.
+    pub fn visitors(&self) -> usize {
+        (self.real.as_ref()).map_or(0, |real| real.visitors().len())
     }
 
     /// The listeners among the `wanted` ones on which it should listen once it has started,
@@ -691,21 +721,15 @@ impl Worker {
         Ok(())
     }
 
-    /// Live until the time `now` of the machine. By itself, the one of production only tells
-    /// that a lease is over.
-    pub fn live(&mut self, now: Instant) {
+    /// Live until the time `now` of the machine ([`Real::live`]). By itself, the one of
+    /// production only tells that a lease is over, and that a backend is out of use.
+    pub fn live(&mut self, now: Instant, few: Option<usize>) {
         if !self.is_running() || self.is_frozen {
             return;
         }
         if let Some(real) = &mut self.real {
-            real.live(now);
-            let said = self.hear("", now);
-            assert_eq!(
-                said,
-                (None, Vec::new()),
-                "worker {} says something",
-                self.id
-            );
+            real.live(now, few);
+            assert_eq!(self.hear(""), None, "worker {} answers nobody", self.id);
             let is_late = |lease: &Lease| lease.until + LEASE_DELAY <= now;
             let keeps = self.lease.as_ref().is_some_and(is_late);
             assert!(!keeps, "worker {} keeps a lease that is over", self.id);
@@ -713,30 +737,27 @@ impl Worker {
     }
 
     /// The one of production does `order` at the time `now`, or starts with it. Returns its
-    /// answer and what it told of.
-    fn ask(&mut self, order: &WorkerRequest, now: Instant) -> (Option<Outcome>, Vec<Event>) {
+    /// answer, if it has one yet.
+    fn ask(&mut self, order: &WorkerRequest, now: Instant) -> Option<Outcome> {
+        self.live(now, Some(0));
         match &mut self.real {
             Some(real) => real.obey(order),
             None => self.start(order, now),
         }
-        self.hear(&order.id, now)
+        self.hear(&order.id)
     }
 
-    /// Read what the one of production said until `now`. All goes to the main process, but
-    /// for its answer to `order`, which is returned. So is what it told of its backends.
-    fn hear(&mut self, order: &str, now: Instant) -> (Option<Outcome>, Vec<Event>) {
+    /// Read what the one of production said. All goes to the main process, but for its answer
+    /// to `order`, which is returned.
+    fn hear(&mut self, order: &str) -> Option<Outcome> {
         let real = self.real.as_mut().expect("a worker at work");
-        let said = real.hear();
-        if real.is_over {
-            self.real = None;
-        }
-        let (mut answer, mut told) = (None, Vec::new());
-        for response in said {
+        let mut answer = None;
+        for response in real.hear() {
             let content = response.content.and_then(|content| content.content_type);
             if let Some(ContentType::Event(event)) = content {
                 match &event.metric_detail {
-                    Some(change) => self.change_level(change, now),
-                    None => told.push(event.to_owned()),
+                    Some(change) => self.change_level(change),
+                    None => self.is_out_of_use(&event),
                 }
                 self.tell(event);
                 continue;
@@ -760,12 +781,40 @@ impl Worker {
                 self.id
             );
         }
-        (answer, told)
+        let real = self.real.as_mut().expect("a worker at work");
+        if real.is_over {
+            self.real = None;
+            self.owed.clear();
+            return answer;
+        }
+        let now = real.now();
+        for owed in &mut self.owed {
+            if !owed.visitors.iter().any(|id| real.holds(*id)) {
+                let since = *owed.since.get_or_insert(now);
+                assert!(
+                    now <= since + EVENT_DELAY,
+                    "worker {} does not say {:?}",
+                    self.id,
+                    owed.event
+                );
+            }
+        }
+        answer
+    }
+
+    /// The one of production tells that nobody uses a backend that was removed.
+    fn is_out_of_use(&mut self, event: &Event) {
+        let real = self.real.as_ref().expect("a worker at work");
+        let place = self.owed.iter().position(|owed| {
+            owed.event == *event && !owed.connections.iter().any(|id| real.holds(*id))
+        });
+        let place = place.unwrap_or_else(|| panic!("worker {} says {event:?}", self.id));
+        self.owed.swap_remove(place);
     }
 
     /// The one of production collects other metrics than before: more of them for a lease,
     /// or less once that one is over.
-    fn change_level(&mut self, change: &MetricDetailTransition, now: Instant) {
+    fn change_level(&mut self, change: &MetricDetailTransition) {
         let levels = (change.previous_effective, change.effective);
         let (less, more) = (
             MetricDetail::DetailCluster.into(),
@@ -779,6 +828,7 @@ impl Worker {
         assert_eq!(levels, expected, "worker {} changes its metrics", self.id);
         self.level = change.effective;
         if self.level == less {
+            let now = self.now();
             let lease = self.lease.take_if(|lease| lease.until <= now);
             assert!(lease.is_some(), "worker {} ends a lease too early", self.id);
         }
@@ -788,12 +838,11 @@ impl Worker {
     /// rule. If it gives listening sockets, they may come twice.
     pub fn obey(&mut self, order: &WorkerRequest, is_repeated: bool, now: Instant) -> Outcome {
         let request = order.content.request_type.as_ref().expect("an order");
-        self.live(now);
-        let (answer, told) = self.ask(order, now);
-        let answer = answer.expect("an answer at once");
+        self.live(now, Some(0));
+        self.owe(request);
+        let answer = self.ask(order, now).expect("an answer at once");
         let who = format!("worker {} behind {}", self.id, label(request));
-        assert_eq!(told, self.events_of(request), "what {who} tells of");
-        let expected = self.rule(request, is_repeated, now);
+        let expected = self.rule(request, is_repeated);
         match (&answer, &expected) {
             (Ok(answer), Ok(expected)) => assert_eq!(answer, expected, "the answer of {who}"),
             (Err(_), Err(_)) => {}
@@ -820,9 +869,14 @@ impl Worker {
         }
     }
 
-    /// The rule: what a worker tells of when it does `order`. A backend is out of use as soon
-    /// as it is removed, because nobody talks to it.
-    fn events_of(&self, order: &RequestType) -> Vec<Event> {
+    /// What the clock of the one of production says.
+    fn now(&mut self) -> Instant {
+        self.real.as_mut().expect("a worker at work").now()
+    }
+
+    /// The rule: what a worker is to tell of once it has done `order`, which it is about to
+    /// do. A backend is out of use when the last connection to it that was there is over.
+    fn owe(&mut self, order: &RequestType) {
         let backends = |cluster: &str| self.state.backends.get(cluster).into_iter().flatten();
         let removed: Vec<&Backend> = match order {
             RequestType::RemoveCluster(cluster) => backends(cluster).collect(),
@@ -834,13 +888,26 @@ impl Worker {
                 .collect(),
             _ => Vec::new(),
         };
-        let events = removed.into_iter().map(|backend| Event {
-            kind: EventKind::RemovedBackendHasNoConnections.into(),
-            backend_id: Some(backend.backend_id.to_owned()),
-            address: Some(backend.address.into()),
-            ..Event::default()
-        });
-        events.collect()
+        for backend in removed {
+            let real = self.real.as_ref().expect("a worker at work");
+            let mut connections = real.connections();
+            connections.retain(|_, address| *address == backend.address);
+            // Those that an older removal waits for were not made through this one.
+            for older in self.owed.iter().flat_map(|owed| &owed.connections) {
+                connections.remove(older);
+            }
+            self.owed.push(Owed {
+                event: Event {
+                    kind: EventKind::RemovedBackendHasNoConnections.into(),
+                    backend_id: Some(backend.backend_id.to_owned()),
+                    address: Some(backend.address.into()),
+                    ..Event::default()
+                },
+                connections: connections.into_keys().collect(),
+                visitors: real.visitors(),
+                since: None,
+            });
+        }
     }
 
     /// Have an answer say which order it is about: no other one is the same.
@@ -883,8 +950,8 @@ impl Worker {
         assert_eq!(open, expected, "the sockets of {who}");
     }
 
-    /// The rule: what a worker answers to an order at the time `now`, and what it makes of it.
-    fn rule(&mut self, order: &RequestType, is_repeated: bool, now: Instant) -> Outcome {
+    /// The rule: what a worker answers to an order that it just did, and what it makes of it.
+    fn rule(&mut self, order: &RequestType, is_repeated: bool) -> Outcome {
         match order {
             RequestType::Status(_) => Ok(None),
             RequestType::QueryClustersHashes(_) => {
@@ -903,7 +970,7 @@ impl Worker {
                     Some(_) => MetricDetail::DetailBackend,
                     None => MetricDetail::DetailCluster,
                 };
-                let until = now + LEASE_TTL_DEFAULT;
+                let until = self.now() + LEASE_TTL_DEFAULT;
                 self.lease = Some(Lease { holder, until });
                 let status = WorkerMetricDetailStatus {
                     configured: MetricDetail::DetailCluster.into(),

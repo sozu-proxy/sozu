@@ -1,0 +1,283 @@
+//! The network of the workers.
+//!
+//! A listening socket is one of the kernel: it goes from a process to another one as in
+//! production (`ScmSocket`), and Linux says how long it lives. Nobody connects to it. It has
+//! a double in a network held in memory ([`SimNetwork`]), where the visitors come. That one
+//! is open as long as a process has the socket: a worker, the main process, or a message
+//! between them that nobody has read ([`Street`]).
+
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    fmt,
+    io::{self, ErrorKind},
+    net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    rc::Rc,
+};
+
+use sozu_command_lib::{
+    listener_key::ListenerKey, proto::command::request::RequestType, ready::Ready,
+    state::ConfigState,
+};
+use sozu_proto::{
+    Interest, Token, clock,
+    runtime::WorkerNetwork,
+    socket::ServerBindError,
+    transport::Network,
+    turn::AfterTurn,
+    udp::{UdpNetwork, UdpProbeNetwork},
+};
+use sozu_runtime_moonpool::net::{SimListener, SimNetwork, SimStream};
+
+use crate::{traffic::Street, worker::identity};
+
+/// The sockets that a worker listens on, by what the kernel calls them, each with its
+/// listener when the worker opened it.
+pub type Open = Rc<RefCell<BTreeMap<u64, Option<ListenerKey>>>>;
+
+/// The network of one worker.
+#[derive(Clone)]
+pub struct Doors {
+    pub sim: SimNetwork,
+    pub open: Open,
+    pub street: Rc<RefCell<Street>>,
+    /// The number of its process.
+    worker: u32,
+}
+
+/// A listening socket of a worker.
+pub struct Socket {
+    socket: OwnedFd,
+    open: Open,
+    street: Rc<RefCell<Street>>,
+}
+
+impl fmt::Debug for Socket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.socket)
+    }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        let socket = identity(&self.socket);
+        self.open.borrow_mut().remove(&socket);
+        self.street.borrow_mut().is_let_go(socket);
+    }
+}
+
+/// One where clients connect, with its double.
+#[derive(Debug)]
+pub struct Door {
+    socket: Socket,
+    double: SimListener,
+}
+
+/// Where a listener is on this machine, which does not have the interface of a crowd.
+fn place(address: SocketAddr, interface: Option<&str>) -> SocketAddr {
+    match interface {
+        Some(_) => (Ipv4Addr::LOCALHOST, 0).into(),
+        None => address,
+    }
+}
+
+fn key(address: SocketAddr, interface: Option<&str>) -> Option<ListenerKey> {
+    Some(ListenerKey {
+        address,
+        interface: interface.map(str::to_owned),
+    })
+}
+
+impl Doors {
+    pub fn new(street: &Rc<RefCell<Street>>, worker: u32) -> Self {
+        Doors {
+            sim: street.borrow().another_process(),
+            open: Open::default(),
+            street: Rc::clone(street),
+            worker,
+        }
+    }
+
+    /// The worker begins a turn. Returns what happened to its sockets since the last one.
+    pub fn begins_a_turn(&self) -> Vec<(Token, Ready)> {
+        self.street.borrow_mut().begins_a_turn(self.worker);
+        self.sim.epoll_wait()
+    }
+
+    /// The worker ended a turn with the configuration `state`, and does what `after` says. The
+    /// world around goes on, in `haste` or not ([`Street::moves`]).
+    pub fn ends_a_turn(&self, state: &ConfigState, after: AfterTurn, haste: bool) {
+        let mut street = self.street.borrow_mut();
+        street.is_read(self.worker, state);
+        if after == AfterTurn::Wait {
+            street.keeps_nobody(self.worker, &self.sim);
+        }
+        street.moves(clock::now(), haste);
+    }
+
+    /// The worker, whose configuration is `state`, is about to do `order`.
+    pub fn is_told(&self, order: &RequestType, state: &ConfigState) {
+        let mut street = self.street.borrow_mut();
+        match order {
+            RequestType::SoftStop(_) => street.is_told_to_leave(self.worker),
+            RequestType::RemoveListener(listener) => {
+                street.is_told_to_remove(self.worker, listener.address.into(), state);
+            }
+            _ => {}
+        }
+    }
+
+    fn have(&self, socket: OwnedFd, key: Option<ListenerKey>) -> Socket {
+        let its = identity(&socket);
+        let known = self.open.borrow_mut().insert(its, key);
+        assert!(known.is_none(), "the worker has a socket twice");
+        self.street.borrow_mut().is_held(its);
+        Socket {
+            socket,
+            open: Rc::clone(&self.open),
+            street: Rc::clone(&self.street),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// As for [`WorkerNetwork::listener_from_fd`].
+    unsafe fn given(&self, fd: RawFd) -> Socket {
+        // SAFETY: the caller says that nothing else owns it.
+        self.have(unsafe { OwnedFd::from_raw_fd(fd) }, None)
+    }
+}
+
+impl Network for Doors {
+    type Stream = SimStream;
+    type Listener = Door;
+
+    fn dial(&self, address: SocketAddr, unix_path: Option<&str>) -> io::Result<SimStream> {
+        let stream = self.sim.dial(address, unix_path)?;
+        self.street.borrow_mut().is_dialed(stream.id(), address);
+        Ok(stream)
+    }
+
+    fn register(&self, stream: &mut SimStream, token: Token, interest: Interest) -> io::Result<()> {
+        self.sim.register(stream, token, interest)
+    }
+
+    fn deregister(&self, stream: &mut SimStream) -> io::Result<()> {
+        self.sim.deregister(stream)
+    }
+
+    fn listen(
+        &self,
+        address: SocketAddr,
+        interface: Option<&str>,
+    ) -> Result<Door, ServerBindError> {
+        let socket = TcpListener::bind(place(address, interface));
+        let socket = OwnedFd::from(socket.map_err(ServerBindError::BindError)?);
+        let double = self.sim.listen(address, None)?;
+        self.street.borrow_mut().watch(identity(&socket), &double);
+        Ok(Door {
+            socket: self.have(socket, key(address, interface)),
+            double,
+        })
+    }
+
+    fn set_listener_nodelay(&self, door: &Door) -> io::Result<()> {
+        self.sim.set_listener_nodelay(&door.double)
+    }
+
+    fn register_listener(&self, door: &mut Door, token: Token) -> io::Result<()> {
+        self.sim.register_listener(&mut door.double, token)
+    }
+
+    fn deregister_listener(&self, door: &mut Door) -> io::Result<()> {
+        self.sim.deregister_listener(&mut door.double)
+    }
+
+    fn accept(&self, door: &Door) -> io::Result<(SimStream, SocketAddr)> {
+        let (stream, peer) = Network::accept(&self.sim, &door.double)?;
+        self.street
+            .borrow_mut()
+            .is_accepted(stream.id(), self.worker);
+        Ok((stream, peer))
+    }
+}
+
+impl UdpProbeNetwork for Doors {
+    type Datagram = Socket;
+
+    fn connect_datagram(&self, address: SocketAddr) -> io::Result<Socket> {
+        unreachable!("no client asked for {address}")
+    }
+
+    fn register_datagram(&self, _: &mut Socket, _: Token) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn deregister_datagram(&self, _: &mut Socket) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn send(&self, _: &Socket, _: &[u8]) -> io::Result<usize> {
+        unreachable!("no datagram came")
+    }
+
+    fn recv(&self, _: &Socket, _: &mut [u8]) -> io::Result<usize> {
+        Err(ErrorKind::WouldBlock.into())
+    }
+}
+
+impl UdpNetwork for Doors {
+    fn bind_datagram(
+        &self,
+        address: SocketAddr,
+        interface: Option<&str>,
+    ) -> Result<Socket, ServerBindError> {
+        let socket = UdpSocket::bind(place(address, interface));
+        let socket = socket.map_err(ServerBindError::BindError)?;
+        Ok(self.have(socket.into(), key(address, interface)))
+    }
+
+    fn datagram_address(&self, socket: &Socket) -> io::Result<SocketAddr> {
+        UdpSocket::from(socket.socket.try_clone()?).local_addr()
+    }
+
+    fn reregister_datagram(&self, _: &mut Socket, _: Token, _: Interest) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn send_to(&self, _: &Socket, _: &[u8], _: SocketAddr) -> io::Result<usize> {
+        unreachable!("no datagram came")
+    }
+
+    fn recv_from(&self, _: &Socket, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        Err(ErrorKind::WouldBlock.into())
+    }
+
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(self.clone())
+    }
+}
+
+impl WorkerNetwork for Doors {
+    fn listener_fd(&self, door: &Door) -> RawFd {
+        door.socket.socket.as_raw_fd()
+    }
+
+    fn datagram_fd(&self, socket: &Socket) -> RawFd {
+        socket.socket.as_raw_fd()
+    }
+
+    unsafe fn listener_from_fd(&self, fd: RawFd) -> Door {
+        // SAFETY: as the caller says.
+        let socket = unsafe { self.given(fd) };
+        let street = self.street.borrow();
+        let double = street.double(identity(&socket.socket), &self.sim);
+        Door { socket, double }
+    }
+
+    unsafe fn datagram_from_fd(&self, fd: RawFd) -> Socket {
+        // SAFETY: as the caller says.
+        unsafe { self.given(fd) }
+    }
+}

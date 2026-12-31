@@ -20,7 +20,7 @@ use crate::{
     machine::{Event, Fault, shuffle},
     objects::{label, listener_of, touched},
     worker::{Draining, Outcome, Worker, write},
-    world::{Client, Task, Waiting, World, parts_of},
+    world::{Client, Task, Waiting, World, changes_listeners, parts_of},
 };
 
 /// More times than the main process has to wake up while a worker takes long to end.
@@ -103,7 +103,10 @@ impl World {
         let mut numbers: Vec<u32> = self.machine.workers.borrow().keys().copied().collect();
         shuffle(&mut numbers, &mut self.machine.rng.borrow_mut());
         for number in numbers {
-            self.worker_lives(number);
+            let few = *(self.machine.rng.borrow_mut())
+                .pick(&[0, 1, 2, 4, 8])
+                .expect("not empty");
+            self.worker_lives(number, (!at_once).then_some(few));
             for _ in 0..WORK {
                 if !self.is_at_work(number, at_once) {
                     break;
@@ -116,13 +119,42 @@ impl World {
         }
     }
 
-    /// Time has passed for the worker `number` too.
-    fn worker_lives(&mut self, number: u32) {
+    /// Time has passed for the worker `number` too. It serves its visitors, for a `few`
+    /// turns or as long as they ask for something. Returns whether it said something.
+    fn worker_lives(&mut self, number: u32, few: Option<usize>) -> bool {
         let mut workers = self.machine.workers.borrow_mut();
         let worker = workers.get_mut(&number).expect("a worker");
         let told = worker.events.len();
-        worker.live(self.machine.now());
-        self.is_stirred |= worker.events.len() > told;
+        worker.live(self.machine.now(), few);
+        let has_spoken = worker.events.len() > told;
+        self.is_stirred |= has_spoken;
+        has_spoken
+    }
+
+    /// Every worker serves all its visitors, and the main process does nothing in the
+    /// meantime. Returns whether one of them said something.
+    pub fn workers_serve(&mut self) -> bool {
+        let numbers: Vec<u32> = self.machine.workers.borrow().keys().copied().collect();
+        let mut has_spoken = false;
+        for number in numbers {
+            has_spoken |= self.worker_lives(number, None);
+        }
+        let now = self.machine.now();
+        self.machine.street.borrow_mut().settles(now);
+        has_spoken
+    }
+
+    /// Somebody comes to the service, or somebody who is there asks for something else.
+    pub fn visitor_comes(&mut self) {
+        let machine = &self.machine;
+        let mut rng = machine.rng.borrow_mut().fork();
+        let refused = (machine.street.borrow_mut()).arrive(&mut rng, machine.launches.get());
+        if let Some(address) = refused {
+            assert!(
+                !machine.sure.borrow().contains(&address),
+                "nobody listens at {address} any more"
+            );
+        }
     }
 
     /// Now and then, a backend of the worker `number` goes away.
@@ -164,7 +196,8 @@ impl World {
             .inbox
             .front()
             .is_some_and(|order| may_leave || !is_hard_stop(order));
-        let is_leaving = |draining: &Draining| may_leave && !draining.is_endless;
+        let is_leaving =
+            |draining: &Draining| may_leave && !draining.is_endless && worker.visitors() == 0;
         worker.is_running()
             && !worker.is_frozen
             && !worker.awaits_sockets()
@@ -197,10 +230,11 @@ impl World {
         let is_over = worker.inbox.is_empty() || machine.rng.borrow_mut().chance(1, 3);
         if may_leave
             && is_over
+            && worker.visitors() == 0
             && let Some(draining) = worker.draining.take_if(|draining| !draining.is_endless)
         {
             // Its last session is over. It does not read the orders that follow.
-            worker.lose_client(&draining.order, now);
+            worker.lose_client(&draining, now);
             if draining.says_so {
                 self.worker_answers(number, worker, &draining.order, &Ok(None));
                 worker.finished = Some(draining.order);
@@ -269,6 +303,15 @@ impl World {
             refusal: outcome.as_ref().err().cloned(),
             fault,
         });
+        let has_given_up_its_place = match request {
+            RequestType::ReturnListenSockets(_) => worker.returned.is_some(),
+            RequestType::ListenerHandoff(_) => worker.paused.is_some(),
+            _ => false,
+        };
+        if has_given_up_its_place {
+            // The next worker is not there yet. Whoever comes now waits for it.
+            self.visitor_comes();
+        }
         if let Some(reception) = self.reception(number, &order.id) {
             reception.is_applied = Some(outcome.is_ok() && !is_in_vain);
             reception.touched = touched;
@@ -377,10 +420,13 @@ impl World {
         if !is_hard_stop(&order) && fault != Some(Fault::Dies) {
             // It answers the last of these orders only.
             let is_endless = is_stuck || worker.draining.as_ref().is_some_and(|d| d.is_endless);
+            let is_first = worker.draining.is_none();
+            let had_visitors = worker.draining.as_ref().is_some_and(|d| d.has_visitors);
             worker.drain(Draining {
                 order: order.id,
                 says_so,
                 is_endless,
+                has_visitors: had_visitors || (is_first && worker.visitors() > 0),
             });
             return;
         }
@@ -595,6 +641,9 @@ impl World {
             client: id,
             order: label(&request),
         });
+        if is_stop(&request) || changes_listeners(&request) {
+            self.machine.sure.borrow_mut().clear();
+        }
         let request: Request = request.into();
         let client = self.clients.get_mut(&id).expect("a client");
         write(&mut client.channel, &request);

@@ -232,7 +232,7 @@ pub struct World {
 }
 
 /// Whether `request` may change the listeners of the workers.
-fn changes_listeners(request: &RequestType) -> bool {
+pub fn changes_listeners(request: &RequestType) -> bool {
     let is_file = matches!(
         request,
         RequestType::LoadState(_) | RequestType::ReloadConfiguration(_)
@@ -1540,7 +1540,14 @@ impl World {
                             worker.farewell = Some(order.id);
                             replaced.push(id);
                         }
-                        RequestType::ActivateListener(_) => worker.told_to_listen = Some(task),
+                        RequestType::ActivateListener(_) => {
+                            worker.told_to_listen = Some(task);
+                            // It has to open its sockets again, after an upgrade that was
+                            // given up. The others are closed, and nobody listened meanwhile.
+                            if worker.returned.is_some() {
+                                self.machine.sure.borrow_mut().clear();
+                            }
+                        }
                         RequestType::ListenerHandoff(step) if step.resume() => {
                             worker.told_to_listen = Some(task);
                             if worker.heir_of.as_ref() != Some(&step.transfer_id) {
@@ -1854,10 +1861,54 @@ impl World {
         workers.values().all(|worker| !worker.is_busy())
     }
 
+    /// The visitors who left without an answer had to: their worker was cut short, or their
+    /// listener closed. HTTP/1.1 also lets a server close a connection on which it waits for
+    /// a request, and one may be on its way.
+    pub fn check_losses(&self) {
+        let workers = self.machine.workers.borrow();
+        let mut street = self.machine.street.borrow_mut();
+        street.settles(self.machine.now());
+        for loss in street.take_losses() {
+            let has_to = match loss.worker {
+                None => !self.machine.sure.borrow().contains(&loss.address),
+                Some(number) => {
+                    // Those of a main process that ended went with it.
+                    let is_cut_short = |worker: &Worker| worker.is_cut_short;
+                    workers.get(&number).is_none_or(is_cut_short)
+                        || loss.is_turned_away
+                        || (loss.is_regular && !loss.is_read)
+                }
+            };
+            assert!(has_to, "nobody answers: {loss:?}");
+        }
+    }
+
+    /// The visitors who wait although every worker did what it had to. A worker that does
+    /// nothing more may have them, or their listener.
+    fn left_waiting(&self) -> Vec<String> {
+        let workers = self.machine.workers.borrow();
+        let is_stuck = |worker: &Worker| worker.is_running() && worker.is_frozen;
+        let mut waiting = self.machine.street.borrow().waiting();
+        waiting.retain(|(worker, _)| match worker {
+            Some(number) => !is_stuck(&workers[number]),
+            None => !workers.values().any(is_stuck),
+        });
+        waiting.into_iter().map(|(_, visitor)| visitor).collect()
+    }
+
+    /// Every worker has served its visitors.
+    fn check_visitors(&self) {
+        let waiting = self.left_waiting();
+        assert!(waiting.is_empty(), "nobody answers {}", waiting.join("\n"));
+    }
+
     /// The main process sleeps for ever, and so does everyone else. Either all that
     /// was asked is done and everyone agrees, or it waits for something that only a
     /// client or the end of a worker can bring.
     fn check_rest(&mut self) {
+        if self.workers_serve() {
+            return;
+        }
         let unsettled = &self.unsettled;
         let workers = self.machine.workers.borrow();
         if self.stop.is_none() {
@@ -1960,13 +2011,27 @@ impl World {
             );
         }
         assert_eq!(running, self.config.worker_count, "workers at rest");
+        self.check_visitors();
+        self.check_losses();
+        // The main process gives the replacement of a worker up when it does not get all the
+        // sockets that it asks for. That worker opens others, and nobody listens meanwhile.
+        let listens = |worker: &Worker| worker.sockets.keys().eq(&wanted);
+        let mut running = workers.values().filter(|worker| worker.is_running());
+        if self.unread_requests() == 0 && running.all(listens) {
+            let sure = self.machine.street.borrow_mut().open_doors();
+            self.machine.sure.replace(sure);
+        }
     }
 
     pub fn converged(&self) -> Result<(), String> {
         let sleeps = self.machine.asleep.get();
         let is_asleep = sleeps.is_some_and(|sleep| sleep.deadline.is_none());
         let unsettled = &self.unsettled;
-        if is_asleep && self.is_quiet() && self.stop.is_none() && *unsettled == Unsettled::default()
+        if is_asleep
+            && self.is_quiet()
+            && self.stop.is_none()
+            && *unsettled == Unsettled::default()
+            && self.left_waiting().is_empty()
         {
             Ok(())
         } else {
@@ -2205,6 +2270,7 @@ mod tests {
                 order: "a farewell".to_owned(),
                 says_so: true,
                 is_endless: false,
+                has_visitors: false,
             });
         });
         assert_eq!(refusal(), runs, "it drains");

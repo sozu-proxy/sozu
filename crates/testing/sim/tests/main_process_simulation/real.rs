@@ -3,19 +3,15 @@
 //!
 //! It has the thread to itself (`sozu_proto::thread`), and the clock of the machine. The
 //! sockets that it listens on are those of the kernel, and they come and go by the ones of
-//! production (`ScmSocket`). Nobody connects to them: it has a single client, which stays
-//! until the simulation says that it leaves.
+//! production (`ScmSocket`). Its visitors come through their doubles (`network.rs`). One
+//! more client says nothing, and stays until the simulation says that it leaves.
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
-    env,
-    io::{self, ErrorKind},
-    net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::net::UnixStream,
-    },
+    collections::{BTreeMap, BTreeSet},
+    env, io,
+    net::SocketAddr,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     rc::Rc,
     time::{Instant, SystemTime},
 };
@@ -31,27 +27,29 @@ use sozu_command_lib::{
     state::ConfigState,
 };
 use sozu_proto::{
-    Interest, Protocol, ProxySession, Token,
+    Protocol, ProxySession, Token,
     clock::{self, GivenClock},
-    runtime::{Runtime, WorkerNetwork},
+    runtime::Runtime,
     server::{self, TIMER},
-    socket::ServerBindError,
     thread::GivenThread,
     timer,
-    transport::Network,
     turn::{AfterTurn, SharedSession},
-    udp::{UdpNetwork, UdpProbeNetwork},
 };
-use sozu_runtime_moonpool::{Kernel, Socket, net::SimStream};
+use sozu_runtime_moonpool::{Kernel, Socket, net::ConnectionId};
 use sozu_sim::worker::Running;
 
-use crate::worker::{identity, read_all, write};
+use crate::{
+    machine::TICK,
+    network::Doors,
+    traffic::SLOWNESS,
+    worker::{read_all, write},
+};
 
 /// What this worker runs on.
 struct Machine;
 
 impl Runtime for Machine {
-    type Network = Listening;
+    type Network = Doors;
     type Channel = Socket;
     type Handoff = ScmSocket;
 
@@ -59,182 +57,6 @@ impl Runtime for Machine {
     fn run_aside(_name: &'static str, work: fn()) -> io::Result<()> {
         work();
         Ok(())
-    }
-}
-
-/// The sockets that the worker listens on, by what the kernel calls them, each with its
-/// listener when the worker opened it.
-type Open = Rc<RefCell<BTreeMap<u64, Option<ListenerKey>>>>;
-
-/// A network of these sockets only: nobody connects, and the worker dials nobody.
-#[derive(Clone, Default)]
-struct Listening {
-    open: Open,
-}
-
-/// One of them.
-#[derive(Debug)]
-struct Listener {
-    socket: OwnedFd,
-    open: Open,
-}
-
-impl Drop for Listener {
-    fn drop(&mut self) {
-        self.open.borrow_mut().remove(&identity(&self.socket));
-    }
-}
-
-impl Listening {
-    fn have(&self, socket: OwnedFd, key: Option<ListenerKey>) -> Listener {
-        let known = self.open.borrow_mut().insert(identity(&socket), key);
-        assert!(known.is_none(), "the worker has a socket twice");
-        Listener {
-            socket,
-            open: Rc::clone(&self.open),
-        }
-    }
-
-    /// # Safety
-    ///
-    /// As for [`WorkerNetwork::listener_from_fd`].
-    unsafe fn given(&self, fd: RawFd) -> Listener {
-        // SAFETY: the caller says that nothing else owns it.
-        self.have(unsafe { OwnedFd::from_raw_fd(fd) }, None)
-    }
-}
-
-/// Where a listener is on this machine, which does not have the interface of a crowd.
-fn place(address: SocketAddr, interface: Option<&str>) -> SocketAddr {
-    match interface {
-        Some(_) => (Ipv4Addr::LOCALHOST, 0).into(),
-        None => address,
-    }
-}
-
-fn key(address: SocketAddr, interface: Option<&str>) -> Option<ListenerKey> {
-    Some(ListenerKey {
-        address,
-        interface: interface.map(str::to_owned),
-    })
-}
-
-impl Network for Listening {
-    type Stream = SimStream;
-    type Listener = Listener;
-
-    fn dial(&self, address: SocketAddr, _unix_path: Option<&str>) -> io::Result<SimStream> {
-        unreachable!("no client asked for {address}")
-    }
-
-    fn register(&self, _: &mut SimStream, _: Token, _: Interest) -> io::Result<()> {
-        unreachable!("nobody is connected")
-    }
-
-    fn deregister(&self, _: &mut SimStream) -> io::Result<()> {
-        unreachable!("nobody is connected")
-    }
-
-    fn listen(
-        &self,
-        address: SocketAddr,
-        interface: Option<&str>,
-    ) -> Result<Listener, ServerBindError> {
-        let socket = TcpListener::bind(place(address, interface));
-        let socket = socket.map_err(ServerBindError::BindError)?;
-        Ok(self.have(socket.into(), key(address, interface)))
-    }
-
-    fn set_listener_nodelay(&self, _: &Listener) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn register_listener(&self, _: &mut Listener, _: Token) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn deregister_listener(&self, _: &mut Listener) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn accept(&self, _: &Listener) -> io::Result<(SimStream, SocketAddr)> {
-        Err(ErrorKind::WouldBlock.into())
-    }
-}
-
-impl UdpProbeNetwork for Listening {
-    type Datagram = Listener;
-
-    fn connect_datagram(&self, address: SocketAddr) -> io::Result<Listener> {
-        unreachable!("no client asked for {address}")
-    }
-
-    fn register_datagram(&self, _: &mut Listener, _: Token) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn deregister_datagram(&self, _: &mut Listener) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn send(&self, _: &Listener, _: &[u8]) -> io::Result<usize> {
-        unreachable!("no datagram came")
-    }
-
-    fn recv(&self, _: &Listener, _: &mut [u8]) -> io::Result<usize> {
-        Err(ErrorKind::WouldBlock.into())
-    }
-}
-
-impl UdpNetwork for Listening {
-    fn bind_datagram(
-        &self,
-        address: SocketAddr,
-        interface: Option<&str>,
-    ) -> Result<Listener, ServerBindError> {
-        let socket = UdpSocket::bind(place(address, interface));
-        let socket = socket.map_err(ServerBindError::BindError)?;
-        Ok(self.have(socket.into(), key(address, interface)))
-    }
-
-    fn datagram_address(&self, listener: &Listener) -> io::Result<SocketAddr> {
-        UdpSocket::from(listener.socket.try_clone()?).local_addr()
-    }
-
-    fn reregister_datagram(&self, _: &mut Listener, _: Token, _: Interest) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn send_to(&self, _: &Listener, _: &[u8], _: SocketAddr) -> io::Result<usize> {
-        unreachable!("no datagram came")
-    }
-
-    fn recv_from(&self, _: &Listener, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        Err(ErrorKind::WouldBlock.into())
-    }
-
-    fn try_clone(&self) -> io::Result<Self> {
-        Ok(self.clone())
-    }
-}
-
-impl WorkerNetwork for Listening {
-    fn listener_fd(&self, listener: &Listener) -> RawFd {
-        listener.socket.as_raw_fd()
-    }
-
-    fn datagram_fd(&self, listener: &Listener) -> RawFd {
-        listener.socket.as_raw_fd()
-    }
-
-    unsafe fn listener_from_fd(&self, fd: RawFd) -> Listener {
-        // SAFETY: as the caller says.
-        unsafe { self.given(fd) }
-    }
-
-    unsafe fn datagram_from_fd(&self, fd: RawFd) -> Listener {
-        // SAFETY: as the caller says.
-        unsafe { self.given(fd) }
     }
 }
 
@@ -278,11 +100,13 @@ impl ProxySession for Client {
 
 /// The size of the channel. An order is always small.
 const CHANNEL: usize = 1 << 20;
+/// More turns than a worker needs to do all that its visitors ask for.
+const TURNS: usize = 1_000;
 
 /// The process of a worker, and what its main process has of it.
 pub struct Real {
     its: GivenThread<Running<Machine>>,
-    open: Open,
+    network: Doors,
     client: Token,
     has_client_left: Rc<Cell<bool>>,
     /// The other end of its channel.
@@ -296,12 +120,13 @@ pub struct Real {
 
 impl Real {
     /// The process that was launched with `config`, `state` and the listening `sockets` of
-    /// the worker that it replaces, message by message. It is there once it has done its
-    /// first `order`, at the time `now` of the machine.
+    /// the worker that it replaces, message by message. Its visitors come through `network`.
+    /// It is there once it has done its first `order`, at the time `now` of the machine.
     pub fn start(
         config: ServerConfig,
         state: &ConfigState,
         sockets: &[Listeners],
+        network: Doors,
         order: &WorkerRequest,
         now: Instant,
     ) -> Real {
@@ -322,8 +147,7 @@ impl Real {
             sent.expect("room for the sockets of a message");
         }
 
-        let network = Listening::default();
-        let open = Rc::clone(&network.open);
+        let its_network = network.clone();
         let has_client_left = Rc::new(Cell::new(false));
         let mut its = GivenThread::new(|| {
             set_up_logger();
@@ -331,7 +155,7 @@ impl Real {
             TIMER.set(timer::Builder::default().build_at(now));
             let watched = there.duplicate();
             let worker = server::Worker::try_new_from_config(
-                network,
+                its_network,
                 Channel::with_stream(there, sizes[0], sizes[1]),
                 scm_socket(&its_scm),
                 config,
@@ -352,7 +176,7 @@ impl Real {
         });
         Real {
             its,
-            open,
+            network,
             client,
             has_client_left,
             main,
@@ -361,35 +185,87 @@ impl Real {
         }
     }
 
-    /// Live until the time `now` of the machine.
-    pub fn live(&mut self, now: Instant) {
-        self.its.enter(|its| {
-            loop {
+    /// Live until the time `now` of the machine, and serve the visitors: all of them, or
+    /// for a `few` turns only. The others have to wait. They never do for long, so that no
+    /// request takes more time than it has.
+    pub fn live(&mut self, now: Instant, few: Option<usize>) {
+        let is_far = now.saturating_duration_since(self.now()) >= SLOWNESS;
+        let few = few.filter(|_| !is_far);
+        let haste = few.is_none();
+        self.network.street.borrow_mut().moves(now, haste);
+        for turn in 0..TURNS {
+            let has_time = few.is_none_or(|few| turn < few);
+            let network = &self.network;
+            let after = self.its.enter(|its| {
                 let left = now.saturating_duration_since(clock::now());
-                its.advance(its.wait(left));
-                match its.turn(Vec::new()) {
-                    None => return,
-                    Some(after) => assert_eq!(after, AfterTurn::Wait, "nobody told it to stop"),
+                // It never misses a deadline that has come.
+                if !has_time && its.wait(left + TICK) > left {
+                    its.advance(left);
+                    return None;
                 }
+                let events = network.begins_a_turn();
+                if !has_time || events.is_empty() {
+                    its.advance(its.wait(left));
+                }
+                let after = its.turn(events)?;
+                network.ends_a_turn(its.worker().config_state(), after, haste);
+                Some(after)
+            });
+            match after {
+                None => return,
+                Some(after) => assert_eq!(after, AfterTurn::Wait, "nobody told it to stop"),
             }
-        });
+        }
+        panic!("it always has something to do");
     }
 
     /// Do `order`, in one turn.
     pub fn obey(&mut self, order: &WorkerRequest) {
+        let request = order.content.request_type.as_ref().expect("an order");
+        let network = &self.network;
+        (self.its).enter(|its| network.is_told(request, its.worker().config_state()));
         write(&mut self.main, order);
-        self.turn(Vec::new());
+        self.turn(None);
     }
 
     /// Its client leaves.
     pub fn lose_client(&mut self) {
         self.has_client_left.set(true);
-        self.turn(vec![(self.client, Ready::READABLE | Ready::HUP)]);
+        self.turn(Some((self.client, Ready::READABLE | Ready::HUP)));
     }
 
-    fn turn(&mut self, events: Vec<(Token, Ready)>) {
-        let after = self.its.enter(|its| its.turn(events));
-        self.is_over = after.expect("something ends its wait") == AfterTurn::Stop;
+    /// One turn, with what its visitors did and this other `event`.
+    fn turn(&mut self, event: Option<(Token, Ready)>) {
+        let network = &self.network;
+        let events = event.into_iter().chain(network.begins_a_turn()).collect();
+        let after = self.its.enter(|its| {
+            let after = its.turn(events).expect("something ends its wait");
+            network.ends_a_turn(its.worker().config_state(), after, false);
+            after
+        });
+        self.is_over = after == AfterTurn::Stop;
+    }
+
+    /// What its clock says.
+    pub fn now(&mut self) -> Instant {
+        self.its.enter(|_| clock::now())
+    }
+
+    /// Its visitors.
+    pub fn visitors(&self) -> BTreeSet<ConnectionId> {
+        let street = self.network.street.borrow();
+        street.visitors_of(&self.network.sim)
+    }
+
+    /// Its connections to the servers, each with the address of the server.
+    pub fn connections(&self) -> BTreeMap<ConnectionId, SocketAddr> {
+        let street = self.network.street.borrow();
+        street.used_by(&self.network.sim)
+    }
+
+    /// Whether it holds this connection.
+    pub fn holds(&self, connection: ConnectionId) -> bool {
+        self.network.sim.holds(connection)
     }
 
     /// What it said since the last time.
@@ -408,7 +284,7 @@ impl Real {
 
     /// The sockets that it listens on.
     pub fn open(&self) -> BTreeMap<u64, Option<ListenerKey>> {
-        self.open.borrow().clone()
+        self.network.open.borrow().clone()
     }
 
     /// Look at the configuration that it applied.
