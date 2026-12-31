@@ -177,7 +177,9 @@ fn is_frontend_removal(request: &Request) -> bool {
 /// finds either one; a second rule for one route, or a listener that routes to
 /// another cluster, that the removal the state knows of leaves behind. A TCP or
 /// UDP frontend that is there already goes through: the proxies are left as
-/// they are, and ok is the right answer.
+/// they are, and ok is the right answer. For one of another cluster, TCP has
+/// its own refusal (`TcpListener::validate_new_tcp_front`,
+/// `crates/proto/src/tcp.rs`).
 fn is_refused_addition(request: &Request, error: &StateError) -> bool {
     match request.request_type {
         Some(

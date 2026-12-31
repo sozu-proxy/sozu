@@ -2165,7 +2165,7 @@
 
 - `sozu connection-limit set 0` and `sozu subnet-connection-limit set 0` no longer make a cluster with a limit of its own forget its open connections. A client that was at that limit could open as many again, and more each time the order was sent.
 - A UDP flow keeps working both ways when its frontend is removed, until it ends. The datagrams of the client were dropped as `udp.datagrams.dropped.no_backend` while those of the backend still reached it, each one keeping the flow open. New flows are refused, as before.
-- A worker refuses a listener, an HTTP or HTTPS frontend, or a UDP frontend on a taken address, that its own configuration refuses. It answered ok and held a second listener on the same address, or routed to another cluster than its configuration said. The main process refuses such an order before it reaches a worker, so this took a worker that no longer agreed with it.
+- A worker refuses a listener, an HTTP or HTTPS frontend, or a TCP or UDP frontend on an address that another cluster holds, when its own configuration refuses it. It answered ok and held a second listener on the same address, or routed to another cluster than its configuration said. The main process refuses such an order before it reaches a worker, so this took a worker that no longer agreed with it.
 - A TCP or UDP listener removed before its frontends no longer leaves an entry for each of them in the memory of the worker.
 
 <!-- changelog-slot:response-cut-behind-interim -->
