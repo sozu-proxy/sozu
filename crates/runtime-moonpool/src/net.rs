@@ -40,7 +40,7 @@
 //! of Sōzu do, and [`SimNetwork::connect`] says which one a client meets. One listener can
 //! also be in several processes at once ([`SimNetwork::share`]): each of their epolls
 //! tells of a client, the first process that accepts has it, and the socket is closed when
-//! none of them holds it any more.
+//! none of them holds it any more. So can a UDP socket ([`SimNetwork::share_udp`]).
 //!
 //! # Example
 //!
@@ -491,7 +491,7 @@ impl SimNetwork {
             .filter_map(|source| match source {
                 Source::Connection(id) => kernel.sockets[id.0].event(),
                 Source::Listener(id) => kernel.listener(id).event(self.process),
-                Source::Udp(id) => kernel.udp_event(id),
+                Source::Udp(id) => kernel.udp_event(id, self.process),
             })
             .collect();
         kernel.check_invariants();
@@ -553,13 +553,10 @@ impl SimNetwork {
                 kernel.close(id);
             }
         }
-        let udp = kernel.udp.sockets.iter();
-        let udp: Vec<_> = udp
-            .filter(|(_, socket)| socket.process == self.process)
-            .map(|(id, _)| *id)
-            .collect();
+        let udp: Vec<_> = kernel.udp.sockets.keys().copied().collect();
         for id in udp {
-            kernel.close_udp(id);
+            kernel.unwatch_udp(id, self.process);
+            kernel.close_udp(id, self.process);
         }
         kernel.check_invariants();
     }
@@ -1242,7 +1239,7 @@ impl Kernel {
                     }
                     Source::Udp(id) => {
                         let its = self.udp.sockets.get(id);
-                        its.is_some_and(|its| its.process == process && its.watch.is_some())
+                        its.is_some_and(|its| its.watches.contains_key(&process))
                     }
                 };
                 debug_assert!(watched, "epoll reports {source:?}, which nobody watches");
@@ -1572,6 +1569,8 @@ impl Socket {
 /// What a real socket cannot show: `crates/testing/sim/src/linux.rs` compares the rest.
 #[cfg(test)]
 mod tests {
+    use sozu_proto::udp::{UdpNetwork, UdpProbeNetwork};
+
     use super::*;
 
     const BOTH: Interest = Interest::READABLE.add(Interest::WRITABLE);
@@ -1828,6 +1827,37 @@ mod tests {
         assert!(second.holds(stream.id()));
         second.exit();
         assert!(first.listeners().is_empty());
+    }
+
+    /// As for a listener: what waits in the queue goes to the process that still has the
+    /// socket.
+    #[test]
+    fn a_shared_udp_socket_outlives_the_process_that_opened_it() {
+        let first = SimNetwork::new(0, 0);
+        let second = first.another_process();
+        let (front, client) = (address(1), address(2));
+        let mut socket = first.bind_datagram(front, None).expect("a socket");
+        first
+            .register_datagram(&mut socket, Token(1))
+            .expect("a registration");
+        let heir = second.share_udp(&socket);
+        first.exit();
+        let bring = |payload: &[u8]| {
+            first.bring(Datagram {
+                from: client,
+                to: front,
+                payload: payload.to_owned(),
+            })
+        };
+        assert_eq!(bring(b"hello"), Arrival::Queued);
+        assert!(first.is_quiet(), "its epoll is closed");
+
+        drop(socket);
+        let mut buffer = [0; 8];
+        let read = second.recv_from(&heir, &mut buffer);
+        assert_eq!(read.expect("a datagram waits"), (5, client));
+        second.exit();
+        assert_eq!(bring(b"too late"), Arrival::Refused);
     }
 
     #[test]
