@@ -33,7 +33,7 @@ pub const SAVED_STATE: &str = "state.json";
 pub const OTHER_STATE: &str = "other.json";
 
 const CLUSTERS: [&str; 3] = ["blue", "green", "red"];
-const HOSTNAMES: [&str; 2] = ["a.io", "b.io"];
+pub const HOSTNAMES: [&str; 2] = ["a.io", "b.io"];
 const BACKENDS: [&str; 2] = ["b0", "b1"];
 /// The listeners, each on a loopback address of its own, and on a port that the kernel
 /// draws: two simulations never want the same one.
@@ -44,12 +44,25 @@ const LISTENERS: [(ListenerType, u8); 4] = [
     (ListenerType::Udp, 4),
 ];
 
+/// Those where visitors come.
+pub const DOORS: [SocketAddr; 2] = [address(1), address(2)];
+
 /// The network interface of the listeners of a crowd ([`Machine::crowd`]). No name is
 /// longer, nor is any address: each of them takes 65 bytes of a message that holds 4,096.
 const INTERFACE: &str = "sozu-simulation";
 
-fn address(number: u8) -> SocketAddr {
-    SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, number), 0).into()
+const fn address(number: u8) -> SocketAddr {
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, number), 0))
+}
+
+/// The server that is the `backend` of `cluster`, and of no other one.
+fn server(cluster: &str, backend: &str) -> SocketAddr {
+    let place = |name: &str, among: &[&str]| {
+        let place = among.iter().position(|other| *other == name);
+        u8::try_from(place.expect("one of them")).expect("a few")
+    };
+    let host = Ipv4Addr::new(10, 0, place(cluster, &CLUSTERS), place(backend, &BACKENDS));
+    SocketAddrV4::new(host, 80).into()
 }
 
 fn address_in_crowd(number: u64) -> SocketAddr {
@@ -133,13 +146,14 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
             _ => ("tcp", String::new()),
         };
         let backend = rng.pick(&BACKENDS).expect("not empty");
+        let server = server(cluster, backend);
         let address = address(number);
         writeln!(
             text,
             "[clusters.{cluster}]\n\
              protocol = {protocol:?}\n\
              frontends = [{{ address = \"{address}\"{route} }}]\n\
-             backends = [{{ address = \"10.0.0.1:80\", backend_id = {backend:?} }}]"
+             backends = [{{ address = \"{server}\", backend_id = {backend:?} }}]"
         )
         .expect("a string takes all");
     }
@@ -288,7 +302,7 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
         ..Default::default()
     };
     let backend_id = (*rng.pick(&BACKENDS).expect("not empty")).to_owned();
-    let backend_address = SocketAddress::new_v4(10, 0, 0, 1, 80);
+    let backend_address = SocketAddress::from(server(&cluster, &backend_id));
     // A patch does not say on which interface its listener is.
     let patches = if interface.is_some() { 0 } else { 3 };
     match rng.weighted(&[4, 2, 4, 2, 6, 6, 3, 3, 3, 3, 6, 3, 6, 3, 6, patches]) {

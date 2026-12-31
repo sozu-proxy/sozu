@@ -47,7 +47,7 @@ gap = "The initial state kept it, and undid the older orders on the same fronten
 [[behaviour]]
 name = "Whatever its workers and its clients do, the workers end up with the configuration of the main process"
 tests = []
-gap = "Each test of the initial state plays a few orders. The simulation `main_process_simulation` plays random series of them since, with refusals, deaths, upgrades, stops and restarts."
+gap = "Each test of the initial state plays a few orders. The simulation `main_process_simulation` plays random series of them since, with refusals, deaths, upgrades, stops and restarts, on workers of production."
 
 [[behaviour]]
 name = "A gathered answer is a success only when every worker answered it"

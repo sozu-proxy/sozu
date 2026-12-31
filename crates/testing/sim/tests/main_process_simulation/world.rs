@@ -35,11 +35,11 @@ use crate::{
         is_inheritable,
     },
     objects::{
-        Listener, active_listeners, assert_same, clusters, hashes, is_about_listener, label,
-        object, opens_or_closes, rules, whole,
+        Listener, active_listeners, assert_same, clusters, hashes, label, listener_of, object,
+        opens_or_closes, rules, whole,
     },
-    trail::Trail,
-    worker::{Exit, Worker, bound_sockets, identities, open_sockets, read_all},
+    trail::{Trail, tells},
+    worker::{Exit, Worker, bound_sockets, open_sockets, read_all},
 };
 
 /// The signal handler of the main process, among the sockets that it watches.
@@ -232,12 +232,12 @@ pub struct World {
 }
 
 /// Whether `request` may change the listeners of the workers.
-fn changes_listeners(request: &RequestType) -> bool {
+pub fn changes_listeners(request: &RequestType) -> bool {
     let is_file = matches!(
         request,
         RequestType::LoadState(_) | RequestType::ReloadConfiguration(_)
     );
-    is_file || is_about_listener(request)
+    is_file || listener_of(request).is_some()
 }
 
 /// The system starts a main process.
@@ -605,16 +605,16 @@ impl World {
         }
         self.unproven.clear();
         sometimes!(requests > self.unread_requests() + 1, TWO_AT_ONCE);
-        // Once it has cut its link with a worker that runs, it reads nothing of it.
+        // Once it has cut its link with a worker that runs, it reads nothing more of it.
         let sessions = self.hub.workers.values();
         let cut_off = sessions.filter(|session| session.channel.readiness.is_hup());
         let cut_off: BTreeSet<u32> = cut_off
             .map(|session| self.machine.number(session.id))
             .collect();
         for (number, worker) in self.machine.workers.borrow_mut().iter_mut() {
-            let is_lost = worker.is_running() && cut_off.contains(number);
-            if !unread.contains(number) && !is_lost {
-                worker.events_read = worker.events;
+            worker.is_cut_off |= worker.is_running() && cut_off.contains(number);
+            if !unread.contains(number) && !worker.is_cut_off {
+                worker.events_read = worker.events.len();
             }
         }
         unread
@@ -1196,10 +1196,7 @@ impl World {
         };
         let workers = self.machine.workers.borrow();
         let mut held = BTreeMap::new();
-        for socket in workers
-            .values()
-            .flat_map(|w| identities(&w.sockets).into_values())
-        {
+        for socket in workers.values().flat_map(|w| w.sockets.values().copied()) {
             *held.entry(socket).or_insert(0) += 1;
         }
         // It cannot know that a worker sent some, unless this one says so.
@@ -1453,40 +1450,51 @@ impl World {
     }
 
     /// The pace at which the main process launches workers by itself. At the top of its
-    /// turn, which began at `began`, it learns that a worker will never be ready. It
-    /// launches the missing ones, then reads what the others say.
+    /// turn, which began at `began`, it ends the tasks that are over, in their order: it
+    /// learns there that a worker will never be ready, or that one uses the sockets that it
+    /// was given in several messages. It launches the missing ones, then reads what the
+    /// others say.
     fn check_pace(&mut self, began: Duration) {
         let (before, after) = (&self.doubts, &self.unsettled);
         let workers = self.machine.workers.borrow();
-        let has_done = |id, order| workers[&self.machine.number(id)].done.contains(order);
-        // One that is given its sockets in several messages waits to be told to use them.
-        // It is not ready if the main process learns with its answer that it has ended.
-        let kept: BTreeSet<_> = self.kept().collect();
-        let is_ready = |id| {
-            let worker = &workers[&self.machine.number(id)];
-            worker.heir_of.is_none() || (worker.has_taken_over() && kept.contains(&id))
-        };
-        let (mut is_one_lost, mut is_one_ready) = (false, false);
+        let worker = |id| &workers[&self.machine.number(id)];
+        // Whether each start that is over by now gave a worker, and whether one was read.
+        let (mut starts, mut is_one_ready) = (BTreeMap::new(), false);
         for order in &self.upkeep {
-            let (worker, task, index) = parts_of(order);
+            let (id, task, index) = parts_of(order);
             let is_awaited = before.unanswered.contains(order);
+            let has_done = || worker(id).done.contains(order);
+            let is_unready = index == 0 && before.unready_workers.contains(&id);
             if after.tasks.contains_key(&task) {
-                is_one_ready |= index == 0
-                    && before.unready_workers.contains(&worker)
+                is_one_ready |= is_unready
                     && is_awaited
                     && !after.unanswered.contains(order)
-                    && has_done(worker, order)
-                    && is_ready(worker);
+                    && has_done()
+                    // It has yet to be told to use its sockets.
+                    && worker(id).heir_of.is_none();
             } else if before.tasks.get(&task) == Some(&START_TASK) {
-                is_one_lost |= is_awaited || !has_done(worker, order);
+                if is_awaited || !has_done() {
+                    starts.insert(task, false);
+                }
+            } else if before.tasks.contains_key(&task)
+                && is_unready
+                && !is_awaited
+                && has_done()
+                && worker(id).has_taken_over()
+            {
+                starts.insert(task, true);
             }
         }
         drop(workers);
-        if is_one_lost && self.pause.is_none_or(|end| end <= began) {
-            let pause = LAUNCH_PACE * 2u32.pow(self.false_starts.min(5));
-            self.pause = Some(began + pause.min(LONGEST_PAUSE));
-            self.false_starts += 1;
-            sometimes!(pause > LONGEST_PAUSE, NONE_STARTS);
+        for is_ready in starts.into_values() {
+            if is_ready {
+                self.has_a_start();
+            } else if self.pause.is_none_or(|end| end <= began) {
+                let pause = LAUNCH_PACE * 2u32.pow(self.false_starts.min(5));
+                self.pause = Some(began + pause.min(LONGEST_PAUSE));
+                self.false_starts += 1;
+                sometimes!(pause > LONGEST_PAUSE, NONE_STARTS);
+            }
         }
         if let Some((at, has_failed)) = self.machine.replacement.take() {
             assert!(
@@ -1532,7 +1540,14 @@ impl World {
                             worker.farewell = Some(order.id);
                             replaced.push(id);
                         }
-                        RequestType::ActivateListener(_) => worker.told_to_listen = Some(task),
+                        RequestType::ActivateListener(_) => {
+                            worker.told_to_listen = Some(task);
+                            // It has to open its sockets again, after an upgrade that was
+                            // given up. The others are closed, and nobody listened meanwhile.
+                            if worker.returned.is_some() {
+                                self.machine.sure.borrow_mut().clear();
+                            }
+                        }
                         RequestType::ListenerHandoff(step) if step.resume() => {
                             worker.told_to_listen = Some(task);
                             if worker.heir_of.as_ref() != Some(&step.transfer_id) {
@@ -1615,7 +1630,8 @@ impl World {
     /// The main process wrote the trail, and told the clients that listen of it, and of the
     /// workers.
     fn tell_events(&mut self) {
-        let lines = self.trail.check();
+        let (lines, of_workers) = self.trail.check();
+        self.check_levels(&of_workers);
         let is_start = |line: &Value| line["verb"] == SUBSCRIBED;
         for (id, client) in &mut self.clients {
             if let Some(Waiting::Events(subscriber)) = &mut client.waiting {
@@ -1624,12 +1640,41 @@ impl World {
                 }
             }
         }
+        let workers = self.machine.workers.borrow();
+        let told = |worker| {
+            let number = self.machine.number(worker);
+            (number, &*workers[&number].events)
+        };
         for (id, response) in self.heard.drain(..) {
             let client = self.clients.get_mut(&id).expect("a client");
             let Some(Waiting::Events(subscriber)) = &mut client.waiting else {
                 panic!("client {id} is told of an event before it listens");
             };
-            subscriber.hears(response, |worker| self.machine.number(worker), &self.fates);
+            subscriber.hears(response, told, &self.fates);
+        }
+    }
+
+    /// The main process put these `lines` on the trail, one for each change of the metrics
+    /// that a worker collects, once it has read of it.
+    fn check_levels(&self, lines: &[Value]) {
+        let mut workers = self.machine.workers.borrow_mut();
+        for line in lines {
+            let id = line["worker_id"].as_str().and_then(|id| id.parse().ok());
+            let number = self.machine.number(id.expect("the id of a worker"));
+            let levels = &mut workers.get_mut(&number).expect("a worker").levels;
+            let change = levels.pop_front();
+            assert!(
+                change.is_some_and(|(_, change)| tells(line, &change)),
+                "the trail says {line}, which the worker did not"
+            );
+        }
+        for worker in workers.values() {
+            let next = worker.levels.front();
+            assert!(
+                next.is_none_or(|(number, _)| *number >= worker.events_read),
+                "the trail does not say {next:?} of worker {}",
+                worker.id
+            );
         }
     }
 
@@ -1816,10 +1861,54 @@ impl World {
         workers.values().all(|worker| !worker.is_busy())
     }
 
+    /// The visitors who left without an answer had to: their worker was cut short, or their
+    /// listener closed. HTTP/1.1 also lets a server close a connection on which it waits for
+    /// a request, and one may be on its way.
+    pub fn check_losses(&self) {
+        let workers = self.machine.workers.borrow();
+        let mut street = self.machine.street.borrow_mut();
+        street.settles(self.machine.now());
+        for loss in street.take_losses() {
+            let has_to = match loss.worker {
+                None => !self.machine.sure.borrow().contains(&loss.address),
+                Some(number) => {
+                    // Those of a main process that ended went with it.
+                    let is_cut_short = |worker: &Worker| worker.is_cut_short;
+                    workers.get(&number).is_none_or(is_cut_short)
+                        || loss.is_turned_away
+                        || (loss.is_regular && !loss.is_read)
+                }
+            };
+            assert!(has_to, "nobody answers: {loss:?}");
+        }
+    }
+
+    /// The visitors who wait although every worker did what it had to. A worker that does
+    /// nothing more may have them, or their listener.
+    fn left_waiting(&self) -> Vec<String> {
+        let workers = self.machine.workers.borrow();
+        let is_stuck = |worker: &Worker| worker.is_running() && worker.is_frozen;
+        let mut waiting = self.machine.street.borrow().waiting();
+        waiting.retain(|(worker, _)| match worker {
+            Some(number) => !is_stuck(&workers[number]),
+            None => !workers.values().any(is_stuck),
+        });
+        waiting.into_iter().map(|(_, visitor)| visitor).collect()
+    }
+
+    /// Every worker has served its visitors.
+    fn check_visitors(&self) {
+        let waiting = self.left_waiting();
+        assert!(waiting.is_empty(), "nobody answers {}", waiting.join("\n"));
+    }
+
     /// The main process sleeps for ever, and so does everyone else. Either all that
     /// was asked is done and everyone agrees, or it waits for something that only a
     /// client or the end of a worker can bring.
     fn check_rest(&mut self) {
+        if self.workers_serve() {
+            return;
+        }
         let unsettled = &self.unsettled;
         let workers = self.machine.workers.borrow();
         if self.stop.is_none() {
@@ -1922,13 +2011,27 @@ impl World {
             );
         }
         assert_eq!(running, self.config.worker_count, "workers at rest");
+        self.check_visitors();
+        self.check_losses();
+        // The main process gives the replacement of a worker up when it does not get all the
+        // sockets that it asks for. That worker opens others, and nobody listens meanwhile.
+        let listens = |worker: &Worker| worker.sockets.keys().eq(&wanted);
+        let mut running = workers.values().filter(|worker| worker.is_running());
+        if self.unread_requests() == 0 && running.all(listens) {
+            let sure = self.machine.street.borrow_mut().open_doors();
+            self.machine.sure.replace(sure);
+        }
     }
 
     pub fn converged(&self) -> Result<(), String> {
         let sleeps = self.machine.asleep.get();
         let is_asleep = sleeps.is_some_and(|sleep| sleep.deadline.is_none());
         let unsettled = &self.unsettled;
-        if is_asleep && self.is_quiet() && self.stop.is_none() && *unsettled == Unsettled::default()
+        if is_asleep
+            && self.is_quiet()
+            && self.stop.is_none()
+            && *unsettled == Unsettled::default()
+            && self.left_waiting().is_empty()
         {
             Ok(())
         } else {
@@ -1975,7 +2078,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::worker::Draining;
+    use crate::worker::{Draining, identity};
 
     fn address() -> SocketAddress {
         SocketAddress::new_v4(127, 0, 0, 1, 80)
@@ -2016,6 +2119,7 @@ mod tests {
             workers.pop_first().expect("a worker").1
         };
         worker.state = state.clone();
+        worker.has_started = true;
         worker.sockets.clear();
         worker.inbox.clear();
         worker.due.clear();
@@ -2166,6 +2270,7 @@ mod tests {
                 order: "a farewell".to_owned(),
                 says_so: true,
                 is_endless: false,
+                has_visitors: false,
             });
         });
         assert_eq!(refusal(), runs, "it drains");
@@ -2179,7 +2284,7 @@ mod tests {
             let socket = UdpSocket::bind("127.0.0.1:0").expect("a free port");
             let address = socket.local_addr().expect("its address");
             let listener = (ListenerType::Udp.into(), address.into());
-            worker.sockets.insert(listener, socket.into());
+            worker.sockets.insert(listener, identity(&socket.into()));
         });
         assert_eq!(refusal(), runs, "it still listens");
         change(&|worker| worker.sockets.clear());

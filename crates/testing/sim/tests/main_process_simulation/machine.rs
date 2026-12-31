@@ -5,6 +5,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     io::{Error as IoError, ErrorKind, Write as _},
+    net::SocketAddr,
     os::{
         fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
@@ -42,7 +43,9 @@ use tempfile::TempDir;
 
 use crate::{
     MAIN_KEPT, PATIENCE,
+    network::Doors,
     objects::{Listener, active_listeners},
+    traffic::Street,
     worker::{Exit, Worker, identities, own},
 };
 
@@ -118,6 +121,28 @@ pub enum Event {
         is_acknowledged: bool,
     },
     Undone(String),
+    /// Somebody asks for a page of `host`.
+    Asked {
+        question: usize,
+        address: SocketAddr,
+        host: &'static str,
+        /// It had an answer on this connection already.
+        is_regular: bool,
+    },
+    Heard {
+        question: usize,
+        status: Option<u16>,
+    },
+    /// It leaves without the answer.
+    GivenUp {
+        question: usize,
+    },
+    /// The connection ends without the answer.
+    Lost {
+        question: usize,
+        /// The number of the process that had accepted it.
+        worker: Option<u32>,
+    },
     Slept {
         at: Duration,
         until: Option<Duration>,
@@ -227,8 +252,14 @@ pub struct Machine {
     pub faults: RefCell<Vec<Fault>>,
     /// How many times something went wrong: an order can fail for that reason only.
     pub troubles: Cell<usize>,
-    /// How many times the main process undid the activation of a listener. It no longer
-    /// wants its socket, which a worker may be about to hand over.
+    /// Who comes to the workers, and the servers behind them.
+    pub street: Rc<RefCell<Street>>,
+    /// The addresses where nobody can be turned away: the service listened there at the last
+    /// rest, and since then nothing went wrong and nobody changed a listener.
+    pub sure: RefCell<BTreeSet<SocketAddr>>,
+    /// How many times the main process lost a listener that accepts traffic, because it undid
+    /// its activation or its addition. It no longer wants its socket, which a worker may be
+    /// about to hand over.
     pub deactivations: Cell<usize>,
     /// Which main process runs: each one replaces the one before.
     pub generation: Cell<u32>,
@@ -257,7 +288,7 @@ pub struct Machine {
     idle_turns: Cell<usize>,
     /// The sockets that the last wait reported, in order.
     pub reported: RefCell<Vec<Token>>,
-    pub log: RefCell<Vec<Event>>,
+    pub log: Rc<RefCell<Vec<Event>>>,
 }
 
 /// The process that is to replace the main process.
@@ -314,6 +345,7 @@ impl Machine {
             0
         };
         let year = Duration::from_secs(365 * 24 * 3_600);
+        let log = Rc::default();
         Rc::new(Machine {
             epoch: Instant::now() + year,
             clock: Cell::default(),
@@ -330,6 +362,8 @@ impl Machine {
             replacement: Cell::default(),
             faults: RefCell::new(faults),
             troubles: Cell::default(),
+            street: Street::new(&log),
+            sure: RefCell::default(),
             deactivations: Cell::default(),
             generation: Cell::default(),
             mishap: Cell::default(),
@@ -345,7 +379,7 @@ impl Machine {
             is_interrupted: Cell::default(),
             idle_turns: Cell::default(),
             reported: RefCell::default(),
-            log: RefCell::default(),
+            log,
         })
     }
 
@@ -372,6 +406,7 @@ impl Machine {
 
     pub fn go_wrong(&self) {
         self.troubles.set(self.troubles.get() + 1);
+        self.sure.borrow_mut().clear();
     }
 
     fn with_worker<R>(&self, pid: pid_t, read: impl FnOnce(&mut Worker) -> R) -> R {
@@ -415,6 +450,11 @@ impl Machine {
 
     pub fn pass(&self, duration: Duration) {
         self.clock.set(self.clock.get() + duration);
+    }
+
+    /// What its clock says, to the processes that read one.
+    pub fn now(&self) -> Instant {
+        self.epoch + self.clock.get()
     }
 
     /// The process ends: nobody holds its sockets any more.
@@ -589,7 +629,7 @@ fn receive(fd: RawFd) -> OwnedFd {
 
 impl System for Host {
     fn now(&self) -> Instant {
-        self.machine.epoch + self.machine.clock.get()
+        self.machine.now()
     }
 
     fn monotonic_nanos(&self) -> Result<u64, UpgradeDataError> {
@@ -652,7 +692,7 @@ impl System for Host {
         Ok(ready)
     }
 
-    fn launch_worker(&self, launch: WorkerLaunch<'_>) -> Result<LaunchedWorker, WorkerError> {
+    fn launch_worker(&self, mut launch: WorkerLaunch<'_>) -> Result<LaunchedWorker, WorkerError> {
         let machine = &self.machine;
         assert!(!machine.is_stopping.get(), "a worker starts while all stop");
         assert_eq!(
@@ -661,7 +701,7 @@ impl System for Host {
             "worker {} gets its sockets now, or later",
             launch.id
         );
-        let inherited = launch.listeners.map(own);
+        let inherited = launch.listeners.take().map(own);
         if let Some(inherited) = inherited.as_ref().filter(|sockets| !sockets.is_empty()) {
             machine.check_inherited(launch.id, &identities(inherited), launch.state);
         }
@@ -692,14 +732,13 @@ impl System for Host {
         )
         .expect("a pair of channels");
         let (scm, peer_scm) = UnixStream::pair().expect("a pair of sockets");
-        let mut worker = Worker::start(
-            launch.id,
+        let mut worker = Worker::launch(
+            &launch,
             self.generation,
-            launch.state.clone(),
             peer,
             peer_scm,
             inherited,
-            launch.paused_transfer,
+            Doors::new(&machine.street, number),
         );
         let mut rng = machine.rng.borrow_mut();
         // A slow one would never see the end of so many orders.

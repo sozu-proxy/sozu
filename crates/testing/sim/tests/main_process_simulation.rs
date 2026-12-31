@@ -1,6 +1,6 @@
 //! A random walk ([`moonpool_walk`]) over the main process of Sōzu, whole
 //! ([`CommandHub`](sozu::command::server::CommandHub)), between its workers, its
-//! clients and the system that runs it.
+//! clients and the system that runs it, while visitors come to the workers.
 //!
 //! # What must hold
 //!
@@ -44,14 +44,37 @@
 //! 12. A client that listens to the events is told once, and in order, of each line of
 //!     the trail that has one, of each worker that dies or starts without an order, and
 //!     of what each worker says of its backends. A new main process goes on.
+//! 13. A visitor who comes while a worker is replaced finds a door: a listening socket is
+//!     always open, and a worker accepts on it. Whoever has a session gets an answer to what
+//!     it asked, also when the worker is told to leave meanwhile: the page of a server that
+//!     the configuration of this worker gives, or the page of Sōzu that says why there is
+//!     none. A worker that is told to leave gives no session any more, not even to who it
+//!     has just accepted. One that is told to remove a listener gives none to who has just
+//!     come there.
+//! 14. A worker that is told to leave does so once its visitors are served, and no later, and
+//!     tells each of them that it is the last answer. It keeps nothing for a visitor who left
+//!     without waiting. It tells that a server is out of use once nobody uses it, and not
+//!     before.
 //!
 //! # How it is driven
 //!
 //! `CommandHub::turn` runs as it does in production, over the real sockets of a
 //! simulated machine (`machine.rs`). There is no other process and no thread: a worker
-//! (`worker.rs`) and a new main process are objects, and the clock only moves when the
-//! walk says so, or when the main process waits. The kernel says which sockets are
-//! ready, and the seed draws in which order.
+//! and a new main process are objects, and the clock only moves when the walk says so, or
+//! when the main process waits. The kernel says which sockets are ready, and the seed
+//! draws in which order.
+//!
+//! A worker is the one of production (`real.rs`), behind what may go wrong between the main
+//! process and it (`worker.rs`). There is also the rule of what a worker makes of an order,
+//! and the one of production is held to it: what it answers, the configuration that it has
+//! then, the sockets that it listens on, the events that it tells of and the metrics that it
+//! collects.
+//!
+//! The workers of the machine share a network held in memory (`network.rs`), with an epoll
+//! for each. A listening socket goes from one worker to the next as its descriptor does, with
+//! the visitors that wait on it. A visitor (`traffic.rs`) speaks HTTP/1.1: it comes to a
+//! listener that a client was told of, asks for a page, waits for it or not, and asks again
+//! on the same connection or leaves. A server answers at once, or late.
 //!
 //! The walk decides what the clients ask, when a worker works, and what goes wrong
 //! (`actors.rs`): a worker refuses an order, does it and does not say so, answers
@@ -63,7 +86,8 @@
 //!
 //! A message arrives whole or not at all: `command_channel_walk.rs` cuts them. What only
 //! the kernel can say (`fork`, `exec`, the signals) is up to `crates/bin/tests/`. Left
-//! out: the health checks with protected values, and the readers of `events_socket`.
+//! out: the traffic but for HTTP/1.1, the health checks with protected values, and the
+//! readers of `events_socket`.
 
 use std::{
     convert::Infallible,
@@ -84,8 +108,14 @@ mod files;
 mod history;
 #[path = "main_process_simulation/machine.rs"]
 mod machine;
+#[path = "main_process_simulation/network.rs"]
+mod network;
 #[path = "main_process_simulation/objects.rs"]
 mod objects;
+#[path = "main_process_simulation/real.rs"]
+mod real;
+#[path = "main_process_simulation/traffic.rs"]
+mod traffic;
 #[path = "main_process_simulation/trail.rs"]
 mod trail;
 #[path = "main_process_simulation/worker.rs"]
@@ -140,6 +170,8 @@ const SPARED: &str = "a worker that finished its stop is asked nothing more";
 const LEFT_OUT: &str = "a worker that drains is not asked to open or to close a socket";
 const STOPPED_ALREADY: &str = "a worker leaves without an answer to a second order to stop";
 const HEARD_FROM_BOTH: &str = "a client listens to a main process, then to the next one";
+const SERVED_BY_HEIR: &str = "a visitor waits for the worker that replaces the one it came to";
+const FINISHED: &str = "a worker serves its visitors before it leaves";
 
 /// More turns than the main process ever needs before it sleeps.
 const PATIENCE: usize = 200;
@@ -172,6 +204,8 @@ pub enum Action {
     WorkerDies,
     /// The next workers are not launched, or cannot start.
     LaunchesFail,
+    /// Somebody asks for a page.
+    VisitorComes,
     TimePasses,
 }
 
@@ -199,6 +233,7 @@ impl Model for World {
             Action::SystemStops,
             Action::WorkerDies,
             Action::LaunchesFail,
+            Action::VisitorComes,
             Action::TimePasses,
         ]
     }
@@ -214,6 +249,7 @@ impl Model for World {
             ) => 1,
             (_, Phase::Settle | Phase::Quiet) => 0,
             (Action::ClientChanges, _) => 40,
+            (Action::VisitorComes, _) => 30,
             (Action::TimePasses, _) => 20,
             (
                 Action::ClientAsks
@@ -254,6 +290,7 @@ impl Model for World {
                     };
                     which.set(1 + rng.below(8) as u32);
                 }
+                Action::VisitorComes => self.visitor_comes(),
                 Action::TimePasses => self.time_passes(is_settling),
             }
             self.machine.exits_complete(is_settling);
@@ -266,6 +303,7 @@ impl Model for World {
             if runs {
                 self.run_main(is_settling);
             }
+            self.check_losses();
         }));
         for event in self.machine.log.take() {
             cx.record(event);
@@ -323,6 +361,8 @@ impl Model for World {
             SPARED,
             LEFT_OUT,
             STOPPED_ALREADY,
+            SERVED_BY_HEIR,
+            FINISHED,
         ]
     }
 }

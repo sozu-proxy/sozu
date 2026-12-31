@@ -1,0 +1,601 @@
+//! The visitors of the service, and the servers behind it.
+//!
+//! A visitor connects to a listener, asks for a page over HTTP/1.1, and waits for the answer.
+//! It does not know which worker it meets: that is up to the kernel. A page names the
+//! question and the server, so nobody takes the answer of somebody else for its own. What a
+//! worker is to answer is what its configuration says when it reads the question
+//! ([`answer_of`]).
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use moonpool_walk::{Rng, sometimes};
+use sozu_command_lib::{response::HttpFrontend, state::ConfigState};
+use sozu_runtime_moonpool::net::{ConnectionId, Phase, SimListener, SimNetwork};
+use sozu_sim::{
+    http1::Kind,
+    peer::{
+        Part,
+        http1::{Reader, head},
+    },
+};
+
+use crate::{
+    SERVED_BY_HEIR,
+    files::{DOORS, HOSTNAMES},
+    machine::Event,
+    worker::bound_sockets,
+};
+
+/// Room for all that somebody says at once.
+const BUFFER: usize = 1 << 14;
+/// How many visitors there are at most.
+const VISITORS: usize = 12;
+/// How long a server takes that takes its time. No deadline of a request is that short.
+pub const SLOWNESS: Duration = Duration::from_secs(1);
+/// How long any listener lets a visitor keep quiet (`front_timeout`).
+const QUIET: Duration = Duration::from_secs(20);
+
+/// What a worker is to answer.
+#[derive(Clone, Debug, PartialEq)]
+enum Answer {
+    /// It asks no server, and says why.
+    Refusal(u16),
+    /// The page of one of these servers.
+    Page(BTreeSet<SocketAddr>),
+}
+
+/// The rule: what a worker whose configuration is `state` answers to a request that `front` is
+/// for, if one is. It comes from a visitor who had pages of the `known` servers.
+fn answer_of(
+    state: &ConfigState,
+    front: Option<&HttpFrontend>,
+    known: &BTreeSet<SocketAddr>,
+) -> Answer {
+    let Some(front) = front else {
+        return Answer::Refusal(404);
+    };
+    if front.required_auth == Some(true) {
+        // No cluster knows anybody.
+        return Answer::Refusal(401);
+    }
+    let cluster = front.cluster_id.as_ref().expect("a frontend of a cluster");
+    let servers = || state.backends.get(cluster).into_iter().flatten();
+    // A backup is for when all the others are down, and no server ever is. The worker may
+    // also have kept a connection to one, and asks it again.
+    let are_backups = servers().all(|server| server.backup == Some(true));
+    let asked = servers().filter(|server| {
+        are_backups || server.backup != Some(true) || known.contains(&server.address)
+    });
+    let asked: BTreeSet<SocketAddr> = asked.map(|server| server.address).collect();
+    if asked.is_empty() {
+        return Answer::Refusal(503);
+    }
+    Answer::Page(asked)
+}
+
+/// What a visitor waits for.
+#[derive(Debug)]
+struct Question {
+    number: usize,
+    host: &'static str,
+    /// What the worker that read it is to answer.
+    due: Option<Answer>,
+    /// A server has sent its page.
+    is_served: bool,
+    /// Its worker was told to leave before that. It says that the connection ends with this
+    /// answer.
+    is_last: bool,
+    /// The status and the page so far.
+    status: Option<u16>,
+    page: Vec<u8>,
+}
+
+struct Visitor {
+    address: SocketAddr,
+    /// The last process that had been launched when it came.
+    last_launch: u32,
+    /// The worker that accepted it.
+    worker: Option<u32>,
+    /// That one was told to leave, or to remove the listener, before it gave it a session.
+    is_turned_away: bool,
+    /// What its listener had when it was removed. That stays the rule for who is there.
+    fronts: Option<Rc<[HttpFrontend]>>,
+    reader: Reader,
+    /// How many bytes it sent.
+    sent: usize,
+    question: Option<Question>,
+    /// When it had its last answer.
+    answered: Option<Instant>,
+    /// The servers that it had a page of.
+    known: BTreeSet<SocketAddr>,
+    /// It keeps its connection, to ask something else.
+    stays: bool,
+    /// It left without its answer.
+    has_given_up: bool,
+    /// Its worker began a turn with a session for it, and had nothing left to do for it.
+    is_done: bool,
+}
+
+struct Server {
+    address: SocketAddr,
+    reader: Reader,
+    /// The path that it was asked for and did not answer, and since when.
+    asked: Option<(String, Instant)>,
+}
+
+/// A visitor whose connection ended before it had its answer.
+#[derive(Debug)]
+#[expect(dead_code, reason = "some of it is read through `Debug`")]
+pub struct Loss {
+    question: usize,
+    pub address: SocketAddr,
+    /// The worker that accepted it.
+    pub worker: Option<u32>,
+    /// See [`Visitor::is_turned_away`].
+    pub is_turned_away: bool,
+    /// Whether that worker had read the question.
+    pub is_read: bool,
+    pub is_regular: bool,
+}
+
+/// What is around the workers of a machine: who comes to them, and where they go.
+pub struct Street {
+    outside: SimNetwork,
+    /// The double of each listening socket, by what the kernel calls it. It is one more
+    /// holder of it, for the processes that are no workers.
+    doubles: BTreeMap<u64, SimListener>,
+    /// How many workers have each socket.
+    held: BTreeMap<u64, usize>,
+    /// Whether the kernel tells which sockets there are. Nobody comes if it does not.
+    is_told: bool,
+    visitors: BTreeMap<ConnectionId, Visitor>,
+    servers: BTreeMap<ConnectionId, Server>,
+    questions: usize,
+    losses: Vec<Loss>,
+    /// The workers that were told to leave.
+    leaving: BTreeSet<u32>,
+    log: Rc<RefCell<Vec<Event>>>,
+}
+
+impl Street {
+    pub fn new(log: &Rc<RefCell<Vec<Event>>>) -> Rc<RefCell<Street>> {
+        Rc::new(RefCell::new(Street {
+            outside: SimNetwork::new(BUFFER, BUFFER),
+            doubles: BTreeMap::new(),
+            held: BTreeMap::new(),
+            is_told: bound_sockets().is_some(),
+            visitors: BTreeMap::new(),
+            servers: BTreeMap::new(),
+            questions: 0,
+            losses: Vec::new(),
+            leaving: BTreeSet::new(),
+            log: Rc::clone(log),
+        }))
+    }
+
+    /// The network of a new worker.
+    pub fn another_process(&self) -> SimNetwork {
+        self.outside.another_process()
+    }
+
+    /// Keep a double of a listening `socket` that a worker opened, as long as a process has it.
+    pub fn watch(&mut self, socket: u64, double: &SimListener) {
+        self.doubles.insert(socket, self.outside.share(double));
+    }
+
+    /// Give the network of a worker the double of a listening `socket` that it was given.
+    pub fn double(&self, socket: u64, network: &SimNetwork) -> SimListener {
+        network.share(&self.doubles[&socket])
+    }
+
+    /// A worker has this `socket`.
+    pub fn is_held(&mut self, socket: u64) {
+        *self.held.entry(socket).or_default() += 1;
+    }
+
+    /// A worker closed this `socket`.
+    pub fn is_let_go(&mut self, socket: u64) {
+        let holders = self.held.get_mut(&socket).expect("a socket of a worker");
+        *holders -= 1;
+        if *holders == 0 {
+            self.held.remove(&socket);
+        }
+    }
+
+    /// Close the doubles of the sockets that no process has any more, with their queues. The
+    /// kernel takes its time to tell, so it is only asked about those that no worker has.
+    fn close_doors(&mut self) {
+        let held = &self.held;
+        if !self.doubles.keys().all(|socket| held.contains_key(socket))
+            && let Some(bound) = bound_sockets()
+        {
+            let is_open = |socket: &u64| held.contains_key(socket) || bound.contains(socket);
+            self.doubles.retain(|socket, _| is_open(socket));
+        }
+    }
+
+    /// The addresses where a visitor finds a socket, whether or not a process accepts there.
+    pub fn open_doors(&mut self) -> BTreeSet<SocketAddr> {
+        self.close_doors();
+        let open = self.outside.listeners();
+        open.into_iter().map(|listener| listener.address).collect()
+    }
+
+    /// Somebody comes to a listener and asks for a page, or somebody who is there does.
+    /// Returns the address when there is no socket. `last_launch` is the number of the last
+    /// process that was launched.
+    pub fn arrive(&mut self, rng: &mut Rng, last_launch: u32) -> Option<SocketAddr> {
+        if !self.is_told {
+            return None;
+        }
+        self.close_doors();
+        if rng.chance(1, 8) {
+            self.gives_up(rng);
+            return None;
+        }
+        let idle = self.visitors.iter().filter(|(id, visitor)| {
+            let view = self.outside.connection(**id);
+            visitor.question.is_none() && view.held && !view.send_ended && !view.peer_ended
+        });
+        let idle: Vec<ConnectionId> = idle.map(|(id, _)| *id).collect();
+        let is_full = self.visitors.len() >= VISITORS;
+        let id = match rng.pick(&idle) {
+            Some(id) if is_full || rng.chance(1, 2) => {
+                if rng.chance(1, 4) {
+                    self.outside.end(*id);
+                    return None;
+                }
+                *id
+            }
+            _ if is_full => return None,
+            _ => {
+                let address = *rng.pick(&DOORS).expect("not empty");
+                let port = 1_024 + rng.below(60_000) as u16;
+                let peer = SocketAddr::from(([198, 51, 100, 1], port));
+                let Ok(id) = self.outside.connect(peer, address) else {
+                    return Some(address);
+                };
+                let visitor = Visitor {
+                    address,
+                    last_launch,
+                    worker: None,
+                    is_turned_away: false,
+                    fronts: None,
+                    reader: Reader::new(Kind::Response),
+                    sent: 0,
+                    question: None,
+                    answered: None,
+                    known: BTreeSet::new(),
+                    stays: false,
+                    has_given_up: false,
+                    is_done: false,
+                };
+                self.visitors.insert(id, visitor);
+                id
+            }
+        };
+        let visitor = self.visitors.get_mut(&id).expect("a visitor");
+        let number = self.questions;
+        self.questions += 1;
+        let host = *rng.pick(&HOSTNAMES).expect("not empty");
+        let pace = if rng.chance(1, 4) { "slow" } else { "fast" };
+        let start = format!("GET /{number}/{pace} HTTP/1.1");
+        let request = head(&start, &[("host", host.to_owned())]);
+        assert_eq!(self.outside.send(id, &request), request.len());
+        visitor.sent += request.len();
+        visitor.stays = rng.chance(1, 3);
+        visitor.question = Some(Question::new(number, host, None));
+        let asked = Event::Asked {
+            question: number,
+            address: visitor.address,
+            host,
+            is_regular: visitor.answered.is_some(),
+        };
+        self.note(asked);
+        None
+    }
+
+    /// Somebody who waits for an answer leaves without it.
+    fn gives_up(&mut self, rng: &mut Rng) {
+        let waiting = self.visitors.iter_mut();
+        let mut waiting: Vec<_> = waiting
+            .filter(|(_, visitor)| visitor.question.is_some())
+            .collect();
+        if waiting.is_empty() {
+            return;
+        }
+        let (id, visitor) = waiting.swap_remove(rng.below(waiting.len() as u64) as usize);
+        let question = visitor.question.take().expect("a question").number;
+        visitor.has_given_up = true;
+        self.outside.reset(*id);
+        self.note(Event::GivenUp { question });
+    }
+
+    fn note(&self, event: Event) {
+        self.log.borrow_mut().push(event);
+    }
+
+    /// The process `worker` accepted the visitor `id`.
+    pub fn is_accepted(&mut self, id: ConnectionId, worker: u32) {
+        let visitor = self.visitors.get_mut(&id).expect("a visitor");
+        assert_eq!(visitor.worker.replace(worker), None, "it has one already");
+    }
+
+    /// The process `worker` is told to leave. It gives no session any more, not even to those
+    /// that it has accepted already.
+    pub fn is_told_to_leave(&mut self, worker: u32) {
+        self.leaving.insert(worker);
+        self.turns_away(worker, |_| true);
+    }
+
+    /// The process `worker`, whose configuration is `state`, is told to remove its listener at
+    /// `address`. Those that it accepted there and that have no session yet go with it. The
+    /// others keep the frontends of then.
+    pub fn is_told_to_remove(&mut self, worker: u32, address: SocketAddr, state: &ConfigState) {
+        self.turns_away(worker, |visitor| visitor.address == address);
+        let fronts = state.http_fronts.values();
+        let fronts: Rc<[_]> = fronts
+            .filter(|front| front.address == address)
+            .cloned()
+            .collect();
+        let theirs = self.visitors.values_mut();
+        for visitor in theirs.filter(|visitor| visitor.worker == Some(worker)) {
+            if visitor.address == address {
+                visitor.fronts.get_or_insert_with(|| Rc::clone(&fronts));
+            }
+        }
+    }
+
+    fn turns_away(&mut self, worker: u32, which: impl Fn(&Visitor) -> bool) {
+        for (id, visitor) in &mut self.visitors {
+            let is_new = || self.outside.connection(*id).is_outside();
+            visitor.is_turned_away |= visitor.worker == Some(worker) && which(visitor) && is_new();
+        }
+    }
+
+    /// A worker connects to the server at `address`.
+    pub fn is_dialed(&mut self, id: ConnectionId, address: SocketAddr) {
+        let server = Server {
+            address,
+            reader: Reader::new(Kind::Request),
+            asked: None,
+        };
+        self.servers.insert(id, server);
+    }
+
+    /// The process `worker` ended a turn with the configuration `state`: what it read then, it
+    /// answers with it.
+    pub fn is_read(&mut self, worker: u32, state: &ConfigState) {
+        let theirs = self.visitors.iter_mut();
+        for (id, visitor) in theirs.filter(|(_, visitor)| visitor.worker == Some(worker)) {
+            let has_read = self.outside.connection(*id).read == visitor.sent;
+            let Some(question) = &mut visitor.question else {
+                continue;
+            };
+            if question.due.is_none() && has_read {
+                // They all have the same path, so there is one at most.
+                let is_for = |front: &&HttpFrontend| {
+                    front.address == visitor.address && front.hostname == question.host
+                };
+                let front = match &visitor.fronts {
+                    Some(fronts) => fronts.iter().find(is_for),
+                    None => state.http_fronts.values().find(is_for),
+                };
+                question.due = Some(answer_of(state, front, &visitor.known));
+            }
+            question.is_last |= self.leaving.contains(&worker) && !question.is_served;
+        }
+    }
+
+    /// The process `worker` begins a turn. It learns in this one who left. If it has to leave
+    /// itself, those who have their answer are to go as well.
+    pub fn begins_a_turn(&mut self, worker: u32) {
+        let is_leaving = self.leaving.contains(&worker);
+        let theirs = self.visitors.iter_mut();
+        for (id, visitor) in theirs.filter(|(_, visitor)| visitor.worker == Some(worker)) {
+            let connection = self.outside.connection(*id);
+            let is_over = visitor.has_given_up
+                || connection.peer_ended
+                || (is_leaving && visitor.question.is_none());
+            visitor.is_done = is_over && connection.held && !connection.is_outside();
+        }
+    }
+
+    /// The process `worker` ended a turn on its `network`. The sessions that had nothing left
+    /// to do when it began are over, and no connection to a server outlives the sessions.
+    pub fn keeps_nobody(&self, worker: u32, network: &SimNetwork) {
+        for id in self.visitors_of(network) {
+            assert!(
+                !self.visitors[&id].is_done,
+                "process {worker} keeps a session for nobody: {:?}",
+                self.outside.connection(id)
+            );
+        }
+        let used = self.used_by(network);
+        assert!(
+            used.is_empty() || !self.visitors_of(network).is_empty(),
+            "process {worker} keeps connections for nobody: {used:?}"
+        );
+    }
+
+    /// The visitors of a worker, by its `network`.
+    pub fn visitors_of(&self, network: &SimNetwork) -> BTreeSet<ConnectionId> {
+        let visitors = self.visitors.keys();
+        visitors.filter(|id| network.holds(**id)).copied().collect()
+    }
+
+    /// The connections of a worker to the servers, by its `network`, each with the address of
+    /// the server.
+    pub fn used_by(&self, network: &SimNetwork) -> BTreeMap<ConnectionId, SocketAddr> {
+        let servers = self.servers.iter();
+        let used = servers.filter(|(id, _)| network.holds(**id));
+        used.map(|(id, server)| (*id, server.address)).collect()
+    }
+
+    /// The visitors who wait for an answer: the worker that has each, and what to say of it.
+    pub fn waiting(&self) -> Vec<(Option<u32>, String)> {
+        let visitors = self.visitors.iter();
+        let waiting = visitors.filter_map(|(id, visitor)| {
+            let question = visitor.question.as_ref()?;
+            let connection = self.outside.connection(*id);
+            Some((visitor.worker, format!("{question:?} on {connection:?}")))
+        });
+        waiting.collect()
+    }
+
+    /// Those who left without their answer since the last time.
+    pub fn take_losses(&mut self) -> Vec<Loss> {
+        std::mem::take(&mut self.losses)
+    }
+
+    /// The machine closes the sockets that nobody has, and those who waited there leave.
+    pub fn settles(&mut self, now: Instant) {
+        self.close_doors();
+        self.visitors_move(now);
+    }
+
+    /// Everybody around the workers does what it has to at the time `now`. In `haste`, the
+    /// servers that take their time answer as well.
+    pub fn moves(&mut self, now: Instant, haste: bool) {
+        self.servers_move(now, haste);
+        self.visitors_move(now);
+    }
+
+    fn servers_move(&mut self, now: Instant, haste: bool) {
+        let mut served: BTreeSet<usize> = BTreeSet::new();
+        self.servers.retain(|id, server| {
+            if self.outside.connection(*id).phase == Phase::Connecting {
+                self.outside.establish(*id);
+            }
+            server.reader.push(&self.outside.receive(*id, usize::MAX));
+            while let Some(part) = server.reader.next(|_| false).expect("HTTP/1.1") {
+                if let Part::Head(head) = part {
+                    let asked = server.asked.replace((head.start[1].to_owned(), now));
+                    assert_eq!(asked, None, "a server is asked twice at once");
+                }
+            }
+            if self.outside.connection(*id).ending.is_some() {
+                self.outside.end(*id);
+                return false;
+            }
+            let is_ready = |(path, since): &mut (String, Instant)| {
+                haste || !path.ends_with("slow") || *since + SLOWNESS <= now
+            };
+            if let Some((path, _)) = server.asked.take_if(is_ready) {
+                let number = path.split('/').nth(1).expect("the number of the question");
+                served.insert(number.parse().expect("a number"));
+                let page = format!("{number} {}", server.address);
+                let length = [("content-length", page.len().to_string())];
+                let mut answer = head("HTTP/1.1 200 OK", &length);
+                answer.extend(page.into_bytes());
+                assert_eq!(self.outside.send(*id, &answer), answer.len());
+            }
+            true
+        });
+        let visitors = self.visitors.values_mut();
+        for question in visitors.filter_map(|visitor| visitor.question.as_mut()) {
+            question.is_served |= served.contains(&question.number);
+        }
+    }
+
+    fn visitors_move(&mut self, now: Instant) {
+        self.visitors.retain(|id, visitor| {
+            if visitor.has_given_up {
+                return self.outside.connection(*id).held;
+            }
+            visitor.reader.push(&self.outside.receive(*id, usize::MAX));
+            let mut is_whole = false;
+            while let Some(part) = visitor.reader.next(|_| false).expect("HTTP/1.1") {
+                let question = visitor.question.get_or_insert_with(|| {
+                    // It kept quiet for too long, and the worker tells it to leave.
+                    let quiet = visitor.answered.map(|since| now - since);
+                    assert!(quiet >= Some(QUIET), "nobody asked for this");
+                    self.questions += 1;
+                    Question::new(self.questions - 1, "", Some(Answer::Refusal(408)))
+                });
+                match part {
+                    Part::Head(head) => {
+                        let is_last = head.field("connection") == Some("close");
+                        assert!(
+                            is_last || !question.is_last,
+                            "it can ask again: {question:?}"
+                        );
+                        visitor.stays &= !is_last;
+                        question.status = Some(head.status());
+                    }
+                    Part::Body(bytes) => question.page.extend(bytes),
+                    Part::End(_) => is_whole = true,
+                }
+            }
+            let is_over = self.outside.connection(*id).ending.is_some();
+            let has_status = |question: &Question| question.status.is_some();
+            if is_over && visitor.question.as_ref().is_some_and(has_status) {
+                is_whole |= visitor.reader.close();
+            }
+            if is_whole {
+                let question = visitor.question.take().expect("a question");
+                visitor.known.extend(question.is_answered());
+                sometimes!(visitor.worker > Some(visitor.last_launch), SERVED_BY_HEIR);
+                self.log.borrow_mut().push(Event::Heard {
+                    question: question.number,
+                    status: question.status,
+                });
+                visitor.answered = Some(now);
+                if !visitor.stays {
+                    self.outside.end(*id);
+                }
+            }
+            if is_over && let Some(question) = visitor.question.take() {
+                self.log.borrow_mut().push(Event::Lost {
+                    question: question.number,
+                    worker: visitor.worker,
+                });
+                self.losses.push(Loss {
+                    question: question.number,
+                    address: visitor.address,
+                    worker: visitor.worker,
+                    is_turned_away: visitor.is_turned_away,
+                    is_read: question.due.is_some(),
+                    is_regular: visitor.answered.is_some(),
+                });
+            }
+            !is_over
+        });
+    }
+}
+
+impl Question {
+    fn new(number: usize, host: &'static str, due: Option<Answer>) -> Question {
+        Question {
+            number,
+            host,
+            due,
+            is_served: false,
+            is_last: false,
+            status: None,
+            page: Vec::new(),
+        }
+    }
+
+    /// A visitor has the whole answer. Returns the server whose page it is.
+    fn is_answered(&self) -> Option<SocketAddr> {
+        let page = String::from_utf8_lossy(&self.page);
+        let server = page.strip_prefix(&format!("{} ", self.number));
+        let server = server.and_then(|server| server.parse().ok());
+        let is_right = match (&self.due, self.status) {
+            (Some(Answer::Refusal(refusal)), Some(status)) => status == *refusal,
+            (Some(Answer::Page(servers)), Some(200)) => {
+                server.is_some_and(|server| servers.contains(&server))
+            }
+            _ => false,
+        };
+        assert!(is_right, "the answer to {self:?} is {page:?}");
+        server
+    }
+}

@@ -19,7 +19,7 @@ use crate::{
     SUPERSEDED, UNDONE_BEHIND, UNDONE_LATE,
     files::reloaded,
     machine::{Event, Machine},
-    objects::{Undo, are_alike, label, object, rules, subject, touched, whole},
+    objects::{Undo, active_listeners, are_alike, label, object, rules, subject, touched, whole},
 };
 
 /// The task that waits for the workers to stop, then for the end of their processes.
@@ -494,10 +494,6 @@ impl History {
             }
             sometimes!(true, REFUSED_BY_ALL);
             machine.note(Event::Undone(entry.label.to_owned()));
-            let request = entry.request.request_type.as_ref();
-            if let Some(RequestType::ActivateListener(_)) = request {
-                machine.deactivations.set(machine.deactivations.get() + 1);
-            }
             // The object is as it was before, whatever the newer changes, which nobody
             // acknowledged either, made of it.
             let undone = entry.object();
@@ -507,6 +503,9 @@ impl History {
                 .for_each(|entry| entry.is_undone = true);
             let was = std::mem::take(&mut self.state);
             self.replay();
+            if !active_listeners(&was).is_subset(&active_listeners(&self.state)) {
+                machine.deactivations.set(machine.deactivations.get() + 1);
+            }
             let (before, after) = (rules(&was), rules(&self.state));
             let mut from_the_first_back = after.iter().skip_while(|rule| before.contains(rule));
             sometimes!(
