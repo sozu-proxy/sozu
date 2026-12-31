@@ -40,7 +40,7 @@ core = true
 [[behaviour]]
 name = "The collector receives whole lines, after an outage too"
 tests = ["sozu_lib::metrics::writer::tests::*"]
-one_runtime = "The lines leave in UDP datagrams, which the second runtime does not carry yet."
+one_runtime = "The lines leave through a `StatsdSocket`, and only mio has one: no simulation holds a collector."
 
 [[behaviour]]
 name = "A query for metrics answers with the metrics, the clusters and the backends that it names, and says which ones have none"
