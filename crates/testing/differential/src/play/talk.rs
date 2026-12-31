@@ -23,10 +23,10 @@ pub struct Progress {
 
 /// The first bytes of a PROXY header, version 2.
 const SIGNATURE: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
-const PROXY_HEADER: usize = 28;
+pub(super) const PROXY_HEADER: usize = 28;
 
 /// A PROXY header for a TCP connection over IPv4, as its specification has it.
-fn proxy_header() -> Vec<u8> {
+pub fn proxy_header() -> Vec<u8> {
     let mut header = SIGNATURE.to_vec();
     header.extend([0x21, 0x11, 0, 12]);
     header.extend([198, 51, 100, 7]);
@@ -37,7 +37,7 @@ fn proxy_header() -> Vec<u8> {
 }
 
 /// The two addresses that `header` gives.
-fn read_proxy_header(header: &[u8]) -> String {
+pub(super) fn read_proxy_header(header: &[u8]) -> String {
     let (signature, rest) = header.split_at(SIGNATURE.len());
     if signature != SIGNATURE || rest[..4] != [0x21, 0x11, 0, 12] {
         return format!("no PROXY header: {header:?}");

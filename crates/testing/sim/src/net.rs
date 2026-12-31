@@ -145,6 +145,14 @@ pub struct ConnectionView {
     pub ending: Option<Ending>,
 }
 
+impl ConnectionView {
+    /// Whether it is a client without a session: it waits in the queue of a listener, or
+    /// the worker accepted it and keeps it in its own queue until there is room.
+    pub fn is_outside(&self) -> bool {
+        self.queued || (!self.dialed && self.held && self.token.is_none())
+    }
+}
+
 /// What a harness can see of a listener that is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenerView {
@@ -462,6 +470,22 @@ impl SimNetwork {
         }
     }
 
+    /// Close whatever the proxy left open, as the end of its process does. A hard stop leaves
+    /// the sessions as they are.
+    pub fn exit(&self) {
+        let mut kernel = self.kernel.borrow_mut();
+        let listeners: Vec<_> = kernel.listeners.keys().copied().collect();
+        for id in listeners {
+            kernel.close_listener(id);
+        }
+        for id in (0..kernel.sockets.len()).map(ConnectionId) {
+            if kernel.sockets[id.0].held {
+                kernel.close(id);
+            }
+        }
+        kernel.check_invariants();
+    }
+
     /// A call of the proxy: the rest of the network moves first.
     fn call(&self) -> RefMut<'_, Kernel> {
         let step = self.meanwhile.borrow_mut().take();
@@ -607,11 +631,7 @@ impl Drop for SimListener {
         let Ok(mut kernel) = self.network.kernel.try_borrow_mut() else {
             return;
         };
-        kernel.unwatch_listener(self.id);
-        let closed = kernel.listeners.remove(&self.id);
-        for id in closed.into_iter().flat_map(|listening| listening.queue) {
-            kernel.sockets[id.0].leave_the_queue();
-        }
+        kernel.close_listener(self.id);
         kernel.check_invariants();
     }
 }
@@ -663,8 +683,7 @@ impl Drop for SimStream {
         let Ok(mut kernel) = self.network.kernel.try_borrow_mut() else {
             return;
         };
-        kernel.unwatch(self.id);
-        kernel.sockets[self.id.0].close();
+        kernel.close(self.id);
         kernel.check_invariants();
     }
 }
@@ -985,6 +1004,21 @@ impl Kernel {
     fn unwatch_listener(&mut self, id: ListenerId) -> Option<Token> {
         self.woken.retain(|woken| *woken != Source::Listener(id));
         self.listener(id).token.take()
+    }
+
+    /// The proxy closes a listener. After [`SimNetwork::exit`] there is none.
+    fn close_listener(&mut self, id: ListenerId) {
+        self.woken.retain(|woken| *woken != Source::Listener(id));
+        let closed = self.listeners.remove(&id);
+        for id in closed.into_iter().flat_map(|listening| listening.queue) {
+            self.sockets[id.0].leave_the_queue();
+        }
+    }
+
+    /// The proxy closes a connection.
+    fn close(&mut self, id: ConnectionId) {
+        self.unwatch(id);
+        self.sockets[id.0].close();
     }
 
     /// Epoll hears that the socket changed (`ep_poll_callback`).

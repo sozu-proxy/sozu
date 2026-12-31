@@ -249,9 +249,10 @@ impl<P: LocalProviders> MoonpoolNetwork<P> {
         }
     }
 
-    /// Wait until everything that the worker wrote has left, once its sockets are closed.
-    /// A kernel goes on by itself: its sockets outlive the process.
+    /// Close the sockets that the worker leaves, as the end of its process does, and wait
+    /// until everything that it wrote has left: a kernel goes on by itself.
     pub(crate) async fn drain(&self) {
+        self.kernel.exit();
         future::poll_fn(|cx| {
             self.wire.alarm.set_sleeper(cx.waker());
             self.carry();

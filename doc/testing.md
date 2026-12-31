@@ -558,7 +558,7 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `websocket_pipe_walk` | `WEBSOCKET_PIPE` | WebSocket sessions, in the clear and behind TLS: `Mux`, which lets an upgrade pass, `Pipe`, which takes its connections over, and `FrontRustls` | 1000 × 400 |
 | `session_start_walk` | `SESSION_START` | the beginning of HTTP and HTTPS sessions, from the accept to the first answer, and the proxies that hold them, `HttpProxy` and `HttpsProxy`: the PROXY header, the handshake of TLS, a TLS connection that breaks, the bytes that tell HTTP/2 from HTTP/1.1, and `request_timeout` | 1000 × 300 |
 | `main_process_simulation` | `MAIN_PROCESS` | the whole main process, `CommandHub`, between its clients and simulated workers: orders, saved states, upgrades, stops and restarts, and what the audit trail says of them | 256 × 400 |
-| `http_session_sim` | `HTTP_SESSION` | whole HTTP sessions, `Mux`: clients and backends that speak HTTP/1.1 or HTTP/2, whose requests, answers, windows, resets, silences and departures may cross at any byte, and whose heads may be longer than a buffer | 256 × 400 |
+| `http_session_sim` | `HTTP_SESSION` | whole HTTP sessions, `Mux`: clients and backends that speak HTTP/1.1 or HTTP/2, whose requests, answers, windows, resets, silences and departures may cross at any byte, and whose heads may be longer than a buffer, on a whole worker that may be full | 256 × 400 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
 variables of §3, the swarm draw, the registry of known seeds, the verdict, a pair
@@ -664,6 +664,17 @@ an alert, anywhere up to the answer: that has to close the session at once.
 All three also tell the worker to stop (`EventLoop::stop`) in the middle of a header, a
 handshake, a connect, an upgrade or a tunnel.
 
+These three harnesses look at a session after every call, so they need a loop of their
+own. `http_session_sim.rs` looks at what the clients and the backends see, and runs the
+worker of production: `Worker` (`crates/testing/sim/src/worker.rs`) holds a
+`sozu_lib::server::Worker` whose runtime is in memory
+(`crates/testing/sim/src/runtime.rs`). The harness plays its main process, which sends
+the clusters and the backends as orders on the command channel and checks each answer.
+The worker accepts its clients itself, so some wait at the door of a full worker, some are
+let go, and others lose their session to make room. The harness reads in the counters how
+many were, and accepts no more than that. Take this worker for a new harness, unless it
+has to see a session between two calls.
+
 ### A worker on Moonpool
 
 `crates/runtime-moonpool/` (`sozu-runtime-moonpool`) is the second runtime of a worker,
@@ -728,6 +739,34 @@ seeds on Moonpool, and each worker gets the same events at the same times.
 cargo test -p sozu-differential
 SOZU_HTTP1_ON_BOTH_SIM_SEED=0x40 cargo test -p sozu-differential \
   --test http1_on_both seed_sweep -- --nocapture  # both records; RUST_LOG=debug for the logs
+```
+
+**A conversation is a scenario that is written.** A seed may never draw the one case that
+matters, such as a backend that closes a kept connection as a request leaves for it.
+`crates/testing/differential/tests/conversations/` writes these cases down, step by step:
+
+```rust
+http(
+    "kept_connection_that_ends_behind_a_byte",
+    [
+        exchange(client(0), backend(0)),
+        asks(client(0), backend(0)),
+        vec![backend(0).sends("H"), wait(A_MOMENT), backend(0).ends()],
+        is_told(client(0), "HTTP/1.1 502 Bad Gateway\r\n"),
+    ]
+    .concat(),
+)
+```
+
+A step starts once the one before is over, and a peer that hears something else than its
+step says fails the run, on either runtime. `backend(1)` is the second connection that the
+worker opens, so a conversation also says which connection carries a request. Each is played
+once on mio, and over five networks on Moonpool. The [parity matrix](parity-matrix.md) names
+them: [the column of the second runtime](#parity-with-the-initial-state) says how.
+
+```bash
+SOZU_CONVERSATION=tunnel cargo test -p sozu-differential \
+  --test conversations seed_sweep -- --nocapture  # that one alone, and what everybody heard
 ```
 
 ### Worked example: the UDP simulation
@@ -1504,6 +1543,20 @@ A new behaviour, or a better description of one, goes to `ci/parity/behaviours/*
 python3 .github/scripts/check_parity.py matrix --write         # regenerate doc/parity-matrix.md
 python3 .github/scripts/check_parity.py source --base main     # what `Parity (source)` runs, 5 seconds
 ```
+
+**The column of the second runtime.** In tests a worker also runs on Moonpool, and must do there what it
+does on mio. A family says of each of its behaviours, or of none, whether it holds on both:
+
+```toml
+runtimes = ["tunnel"]              # conversations of `sozu-differential` that show it on both
+core = true                        # the runtime has no part in it: the same code decides once the bytes are there
+one_runtime = "why"                # Moonpool cannot play it, or not yet
+```
+
+When in doubt between the first two, write the conversation: what the runtime says matters as soon as the
+behaviour depends on how bytes are cut, on an end or a reset, on room in a socket, on a deadline, or on the
+order of two events. The check fails when a behaviour has no answer in a family that gives some, when a name
+is not one of a conversation, and when no behaviour names a conversation.
 
 What it cannot see is listed in the header of the script. The main one: a test weakened outside its
 verdicts, by fewer iterations, a shorter payload or a longer timeout. Reviewing the diff of a test stays

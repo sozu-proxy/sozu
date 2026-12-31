@@ -13,8 +13,12 @@
 //!
 //! What a scenario can hold is what makes this comparison worth something, so [`Scenario`]
 //! says in which cases two right workers could answer differently, and draws none of them.
+//!
+//! A [`Conversation`] is a scenario that is written instead of drawn, for a case that
+//! matters by itself: `tests/conversations/` holds those that the parity matrix names.
 
 mod campaign;
+pub mod conversation;
 pub mod mio;
 pub mod moonpool;
 mod orders;
@@ -22,7 +26,8 @@ mod play;
 mod record;
 mod scenario;
 
-pub use campaign::Campaign;
+pub use campaign::{Campaign, play_conversations};
+pub use conversation::Conversation;
 use play::{Places, World};
 pub use record::{Counters, Record};
 pub use scenario::{

@@ -7,6 +7,7 @@ tests = [
   "sozu_lib::tcp::tests::*",
   "sozu_e2e::tests::tcp_tests::*",
 ]
+runtimes = ["bytes_go_both_ways", "several_sessions_at_once"]
 
 [[behaviour]]
 name = "A half close, a reset or a hang-up delivers what was sent before it, then closes"
@@ -17,6 +18,12 @@ tests = [
   "sozu_lib::protocol::pipe::tests::*",
   "sozu_e2e::tests::tests::test_issue_81*",
 ]
+runtimes = [
+  "tcp_client_ends_behind_its_last_bytes",
+  "tcp_backend_ends_behind_its_last_bytes",
+  "tcp_client_resets",
+  "tcp_backend_resets",
+]
 
 [[behaviour]]
 name = "`splice(2)` moves the same bytes, and a pipe that still holds some is never reused"
@@ -25,6 +32,7 @@ tests = [
   "sozu_lib::protocol::pipe::tests::splice_*",
   "sozu_e2e::tests::tcp_tests::*left_in_the_pipe*",
 ]
+one_runtime = "`splice(2)` moves bytes between two sockets of the kernel without showing them, and a simulated socket is not one."
 
 [[behaviour]]
 name = "A ClientHello is read without being consumed, and a malformed one is refused with its reason"
@@ -33,6 +41,7 @@ tests = [
   "sozu_e2e::tests::tcp_sni_tests::test_tcp_sni_reject_*",
 ]
 fuzz = ["fuzz_tcp_clienthello"]
+runtimes = ["client_hello_cut", "client_hello_malformed"]
 
 [[behaviour]]
 name = "A connection is routed by server name and ALPN, and its frontends never overlap"
@@ -40,10 +49,12 @@ tests = [
   "sozu_lib::tcp::sni_routing_tests::*",
   "sozu_e2e::tests::tcp_sni_tests::*",
 ]
+runtimes = ["client_hello_whole", "client_hello_of_another_host"]
 
 [[behaviour]]
 name = "The preread keeps its invariants under any cut, order and clock (simulation)"
 tests = ["tcp_preread_sim::*"]
+core = true
 
 [[behaviour]]
 name = "The backend is dialled, charged and reported as itself, never as a neighbour"
@@ -51,6 +62,7 @@ tests = [
   "sozu_lib::tcp::sni_routing_tests::*backend*",
   "sozu_lib::tcp::relay_upgrade_tests::*",
 ]
+runtimes = ["tcp_backend_refuses", "several_sessions_at_once"]
 
 [[behaviour]]
 name = "A plain socket retries an interrupted call, counts a reset once, and binds its interface"
@@ -59,3 +71,4 @@ tests = [
   "sozu_lib::socket::stats::*",
   "sozu_lib::socket::rustls_read_tests::*plain*",
 ]
+one_runtime = "An interrupted call and the interface of a socket belong to the kernel: a simulated socket has neither. `tcp_client_resets` compares how often a reset is counted."

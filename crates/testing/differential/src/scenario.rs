@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use moonpool_walk::Rng;
 
+use crate::conversation::{Conversation, Does, Front, Refused};
+
 /// What clients and backends do, and the patience of the worker.
 ///
 /// Two right workers have to give the same [`Record`](crate::Record), whatever the network
@@ -45,6 +47,19 @@ pub struct Timeouts {
 pub enum Traffic {
     Http(Vec<Client>),
     Tcp(Proxied, Vec<(Talk, Paces)>),
+    /// No seed drew it. It only draws the network.
+    Written(Conversation),
+}
+
+impl Traffic {
+    /// Whether the worker listens for HTTP.
+    pub(crate) fn is_http(&self) -> bool {
+        match self {
+            Traffic::Http(_) => true,
+            Traffic::Tcp(..) => false,
+            Traffic::Written(conversation) => matches!(conversation.front, Front::Http),
+        }
+    }
 }
 
 /// Where a TCP connection has a PROXY header, version 2.
@@ -73,6 +88,15 @@ pub struct Pace {
     /// The same, for what it reads.
     pub reads: usize,
     pub pause: Duration,
+}
+
+impl Pace {
+    /// Never a pause.
+    pub(crate) const QUICK: Pace = Pace {
+        writes: usize::MAX,
+        reads: usize::MAX,
+        pause: Duration::ZERO,
+    };
 }
 
 /// One client, on one connection.
@@ -230,10 +254,19 @@ impl Scenario {
         }
     }
 
+    /// `conversation`, over the network that `seed` draws.
+    pub fn written(conversation: Conversation, seed: u64) -> Self {
+        Scenario {
+            seed,
+            timeouts: conversation.timeouts,
+            traffic: Traffic::Written(conversation),
+        }
+    }
+
     fn clients(&self) -> &[Client] {
         match &self.traffic {
             Traffic::Http(clients) => clients,
-            Traffic::Tcp(..) => &[],
+            Traffic::Tcp(..) | Traffic::Written(_) => &[],
         }
     }
 
@@ -251,6 +284,20 @@ impl Scenario {
             let fault = exchange.answer.fault;
             matches!(fault, Some(Fault::Cut { .. } | Fault::Silence(1..)))
         })
+    }
+
+    /// Whether a backend never answers a connection.
+    pub(crate) fn has_a_backend_that_never_accepts(&self) -> bool {
+        matches!(&self.traffic, Traffic::Written(its) if its.refused == Refused::Never)
+    }
+
+    /// Whether the worker closes a connection with bytes on their way.
+    pub(crate) fn closes_on_bytes(&self) -> bool {
+        let Traffic::Written(conversation) = &self.traffic else {
+            return false;
+        };
+        let does = |does: &Does| matches!(does, Does::HearsAClose | Does::HearsAnything);
+        conversation.steps.iter().any(|step| step.has(does))
     }
 
     /// TCP, as `seed` says.

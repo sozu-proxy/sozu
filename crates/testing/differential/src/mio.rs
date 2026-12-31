@@ -1,7 +1,7 @@
 //! A worker as in production, `Server` on mio, with its peers on tokio.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdListener},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdListener, TcpStream as StdStream},
     os::{
         fd::{AsRawFd, IntoRawFd},
         unix::net::UnixStream,
@@ -16,6 +16,7 @@ use socket2::{Domain, SockRef, Socket, Type};
 use sozu_command_lib::{
     channel::Channel,
     proto::command::{ResponseStatus, WorkerRequest, WorkerResponse, request::RequestType},
+    ready::Ready,
     scm_socket::{Listeners, ScmSocket},
 };
 use sozu_lib::server::Server;
@@ -34,6 +35,9 @@ const CLIENTS: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// How long a peer waits before it says that the worker is stuck.
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// How long the main process waits before it looks for an answer again.
+const A_WHILE: Duration = Duration::from_millis(1);
+
 /// Play `scenario`, in real time.
 pub fn run(scenario: &Scenario) -> Record {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -51,16 +55,22 @@ pub fn run(scenario: &Scenario) -> Record {
         // The worker inherits its socket, so nobody can take its port meanwhile.
         let front = StdListener::bind((WORKER, 0)).expect("a free port");
         front.set_nonblocking(true).expect("a socket of its own");
-        // A port that is taken and that nobody listens on refuses connections.
+        // A port that is taken and that nobody listens on refuses connections. One whose queue
+        // is full ignores them.
         let nobody = Socket::new(Domain::IPV4, Type::STREAM, None).expect("a socket");
         let any_port = SocketAddr::new(BACKENDS, 0);
         nobody.bind(&any_port.into()).expect("a free port");
-        let nobody_at = nobody.local_addr().expect("an address");
+        let nobody_at = nobody.local_addr().expect("an address").as_socket();
+        let nobody_at = nobody_at.expect("an address");
+        let _who_fills_its_queue = scenario.has_a_backend_that_never_accepts().then(|| {
+            nobody.listen(0).expect("a bound socket");
+            StdStream::connect(nobody_at).expect("room for one")
+        });
 
         let places = Places {
             front: front.local_addr().expect("an address"),
             backend: at.parse().expect("an address"),
-            nobody: nobody_at.as_socket().expect("an address"),
+            nobody: nobody_at,
             clients: CLIENTS,
         };
         let worker = Worker::start(scenario, &places, front);
@@ -86,18 +96,19 @@ struct Worker {
 
 impl Worker {
     fn start(scenario: &Scenario, places: &Places, front: StdListener) -> Self {
-        let config = server_config();
+        let config = server_config(scenario);
         let state = initial_state(scenario, places, true);
         let sizes = (config.command_buffer_size, config.max_command_buffer_size);
-        let (channel, its_channel) = Channel::generate(sizes.0, sizes.1).expect("a channel");
+        let (mut channel, its_channel) = Channel::generate(sizes.0, sizes.1).expect("a channel");
+        channel.nonblocking().expect("a socket of its own");
         let (scm, its_scm) = UnixStream::pair().expect("a pair of sockets");
         let scm = ScmSocket::new(scm.into_raw_fd()).expect("a socket");
         let its_scm = ScmSocket::new(its_scm.into_raw_fd()).expect("a socket");
         let mut listeners = Listeners::default();
         let inherited = vec![(places.front.into(), front.as_raw_fd())];
-        match &scenario.traffic {
-            crate::Traffic::Http(_) => listeners.http = inherited,
-            crate::Traffic::Tcp(..) => listeners.tcp = inherited,
+        match scenario.traffic.is_http() {
+            true => listeners.http = inherited,
+            false => listeners.tcp = inherited,
         }
         scm.send_listeners(&listeners).expect("a socket to send on");
         let thread = thread::spawn(move || {
@@ -120,15 +131,25 @@ impl play::Worker for Worker {
         let id = format!("{}", self.asked);
         let request = WorkerRequest::new(id.clone(), order.into());
         self.channel.write_message(&request).expect("a worker");
+        // The peers go on meanwhile: a worker that stops waits for them.
         loop {
-            let answer = self.channel.read_message().expect("an answer");
-            if answer.id == id && answer.status() != ResponseStatus::Processing {
-                return answer;
+            self.channel
+                .handle_events(Ready::READABLE | Ready::WRITABLE);
+            let moved = self.channel.run();
+            while let Ok(answer) = self.channel.read_message() {
+                if answer.id == id && answer.status() != ResponseStatus::Processing {
+                    return answer;
+                }
             }
+            moved.expect("a worker that answers");
+            tokio::time::sleep(A_WHILE).await;
         }
     }
 
     async fn gone(self) {
+        while !self.thread.is_finished() {
+            tokio::time::sleep(A_WHILE).await;
+        }
         self.thread.join().expect("a worker does not panic");
     }
 }

@@ -14,6 +14,7 @@ use sozu_command_lib::{
 };
 
 use crate::{
+    conversation::{Front, Refused},
     play::{Places, SERVED, refused},
     scenario::{Proxied, Scenario, Traffic},
 };
@@ -21,9 +22,16 @@ use crate::{
 /// The one of TCP.
 const TCP: &str = "tcp";
 
-/// The configuration that a worker has without a file.
-pub fn server_config() -> ServerConfig {
-    let config = ConfigBuilder::new(FileConfig::default(), "").into_config();
+/// The configuration of a worker: the one that it has without a file, or almost.
+pub fn server_config(scenario: &Scenario) -> ServerConfig {
+    let file = FileConfig {
+        zombie_check_interval: match &scenario.traffic {
+            Traffic::Written(its) => its.looks_for_zombies,
+            Traffic::Http(_) | Traffic::Tcp(..) => None,
+        },
+        ..FileConfig::default()
+    };
+    let config = ConfigBuilder::new(file, "").into_config();
     ServerConfig::from(&config.expect("the defaults are valid"))
 }
 
@@ -55,58 +63,72 @@ fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestTy
             ..Default::default()
         })
     };
-    match &scenario.traffic {
-        Traffic::Http(clients) => {
-            let its = listener(ListenerBuilder::new_http(front.into())).to_http(None);
-            let mut orders = vec![
-                RequestType::AddHttpListener(its.expect("a valid listener")),
-                activate(ListenerType::Http),
-            ];
-            // Each cluster has the name of its host.
-            let mut clusters = vec![(SERVED.to_owned(), places.backend)];
-            clusters.extend((0..clients.len()).map(|client| (refused(client), places.nobody)));
-            for (cluster, address) in clusters {
-                orders.push(RequestType::AddCluster(Cluster {
-                    cluster_id: cluster.clone(),
-                    ..Default::default()
-                }));
-                orders.push(RequestType::AddHttpFrontend(RequestHttpFrontend {
-                    cluster_id: Some(cluster.clone()),
-                    address: front.into(),
-                    hostname: cluster.clone(),
-                    path: PathRule::prefix("/".to_owned()),
-                    position: RulePosition::Tree.into(),
-                    ..Default::default()
-                }));
-                orders.push(backend(&cluster, address));
-            }
-            orders
+    let of_the_refused = match &scenario.traffic {
+        Traffic::Written(its) if its.refused == Refused::NotAtAll => places.backend,
+        _ => places.nobody,
+    };
+    let http = |refused_hosts: usize| {
+        let its = listener(ListenerBuilder::new_http(front.into())).to_http(None);
+        let mut orders = vec![
+            RequestType::AddHttpListener(its.expect("a valid listener")),
+            activate(ListenerType::Http),
+        ];
+        // Each cluster has the name of its host.
+        let mut clusters = vec![(SERVED.to_owned(), places.backend)];
+        clusters.extend((0..refused_hosts).map(|client| (refused(client), of_the_refused)));
+        for (cluster, address) in clusters {
+            orders.push(RequestType::AddCluster(Cluster {
+                cluster_id: cluster.clone(),
+                ..Default::default()
+            }));
+            orders.push(RequestType::AddHttpFrontend(RequestHttpFrontend {
+                cluster_id: Some(cluster.clone()),
+                address: front.into(),
+                hostname: cluster.clone(),
+                path: PathRule::prefix("/".to_owned()),
+                position: RulePosition::Tree.into(),
+                ..Default::default()
+            }));
+            orders.push(backend(&cluster, address));
         }
-        Traffic::Tcp(proxied, _) => {
-            let mut its = listener(ListenerBuilder::new_tcp(front.into()));
-            let from_client = matches!(proxied, Proxied::FromClient | Proxied::Through);
-            let its = its.with_expect_proxy(from_client).to_tcp(None);
-            let proxy_protocol = match proxied {
-                Proxied::Nowhere => None,
-                Proxied::FromClient => Some(ProxyProtocolConfig::ExpectHeader),
-                Proxied::ToBackend => Some(ProxyProtocolConfig::SendHeader),
-                Proxied::Through => Some(ProxyProtocolConfig::RelayHeader),
+        orders
+    };
+    let tcp = |proxied: Proxied| {
+        let mut its = listener(ListenerBuilder::new_tcp(front.into()));
+        let from_client = matches!(proxied, Proxied::FromClient | Proxied::Through);
+        let its = its.with_expect_proxy(from_client).to_tcp(None);
+        let proxy_protocol = match proxied {
+            Proxied::Nowhere => None,
+            Proxied::FromClient => Some(ProxyProtocolConfig::ExpectHeader),
+            Proxied::ToBackend => Some(ProxyProtocolConfig::SendHeader),
+            Proxied::Through => Some(ProxyProtocolConfig::RelayHeader),
+        };
+        vec![
+            RequestType::AddTcpListener(its.expect("a valid listener")),
+            activate(ListenerType::Tcp),
+            RequestType::AddCluster(Cluster {
+                cluster_id: TCP.to_owned(),
+                proxy_protocol: proxy_protocol.map(Into::into),
+                ..Default::default()
+            }),
+            RequestType::AddTcpFrontend(RequestTcpFrontend {
+                cluster_id: TCP.to_owned(),
+                address: front.into(),
+                ..Default::default()
+            }),
+            backend(TCP, places.backend),
+        ]
+    };
+    match &scenario.traffic {
+        Traffic::Http(clients) => http(clients.len()),
+        Traffic::Tcp(proxied, _) => tcp(*proxied),
+        Traffic::Written(conversation) => {
+            let mut orders = match conversation.front {
+                Front::Http => http(1),
+                Front::Tcp(proxied) => tcp(proxied),
             };
-            vec![
-                RequestType::AddTcpListener(its.expect("a valid listener")),
-                activate(ListenerType::Tcp),
-                RequestType::AddCluster(Cluster {
-                    cluster_id: TCP.to_owned(),
-                    proxy_protocol: proxy_protocol.map(Into::into),
-                    ..Default::default()
-                }),
-                RequestType::AddTcpFrontend(RequestTcpFrontend {
-                    cluster_id: TCP.to_owned(),
-                    address: front.into(),
-                    ..Default::default()
-                }),
-                backend(TCP, places.backend),
-            ]
+            orders.iter_mut().for_each(conversation.change);
+            orders
         }
     }
 }
