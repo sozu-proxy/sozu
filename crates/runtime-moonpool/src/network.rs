@@ -28,8 +28,8 @@
 //!
 //! # What is left out
 //!
-//! - **A Unix socket, or a UDP one**: `moonpool-core` 0.9 has none. A dial to the first
-//!   and a bind of the second are refused.
+//! - **A Unix socket**: `moonpool-core` 0.9 has none, and a dial to one is refused. It has
+//!   no UDP socket either: see [`DatagramNetwork`].
 //! - **A reset by the worker**: a stream of `moonpool-core` can be dropped, not reset, and
 //!   a peer may see an end of stream where Linux gives it a reset. See
 //!   [`MoonpoolNetwork::reset_with`].
@@ -45,7 +45,7 @@ use std::{
     fmt, future,
     future::Future,
     io::{self, ErrorKind},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     os::fd::RawFd,
     pin::{Pin, pin},
     rc::{Rc, Weak},
@@ -70,7 +70,8 @@ use sozu_proto::{
 use crate::{
     Socket,
     alarm::Alarm,
-    net::{ConnectionId, Ending, Phase, SimListener, SimNetwork, SimStream},
+    datagrams::DatagramNetwork,
+    net::{ConnectionId, Ending, Phase, SimListener, SimNetwork, SimStream, SimUdp},
 };
 
 /// How many bytes one poll of a stream carries at most.
@@ -115,6 +116,10 @@ struct Wire<P: LocalProviders> {
     split: Cell<f64>,
     /// The calls that the worker still makes before the second parts show.
     calls_before_the_rest: Cell<usize>,
+    /// What carries the datagrams of the worker, and the address of its machine there.
+    datagrams: RefCell<Option<(DatagramNetwork<P>, IpAddr)>>,
+    /// Whether some that came are held.
+    are_datagrams_held: Cell<bool>,
 }
 
 /// The other half of one connection of the worker.
@@ -173,6 +178,8 @@ impl<P: LocalProviders> MoonpoolNetwork<P> {
             reset: RefCell::new(Box::new(drop)),
             split: Cell::new(0.0),
             calls_before_the_rest: Cell::new(0),
+            datagrams: RefCell::default(),
+            are_datagrams_held: Cell::new(false),
         });
         let kernel = SimNetwork::new(send_buffer, receive_buffer);
         let there: Weak<Wire<P>> = Rc::downgrade(&wire);
@@ -201,6 +208,22 @@ impl<P: LocalProviders> MoonpoolNetwork<P> {
     pub fn arrive_in_two_parts(&self, probability: f64) {
         debug_assert!((0.0..=1.0).contains(&probability), "a probability");
         self.wire.split.set(probability);
+    }
+
+    /// Have `network` carry the datagrams of the worker, whose machine is at `address`
+    /// there. Without it, the worker has no UDP socket.
+    pub fn exchange_datagrams(&self, network: &DatagramNetwork<P>, address: IpAddr) {
+        network.add_worker(address, &self.kernel);
+        *self.wire.datagrams.borrow_mut() = Some((network.clone(), address));
+    }
+
+    /// An error when nobody carries datagrams: a socket that nobody could reach would only
+    /// make the worker wait.
+    fn check_datagrams(&self) -> io::Result<()> {
+        match *self.wire.datagrams.borrow() {
+            Some(_) => Ok(()),
+            None => Err(ErrorKind::Unsupported.into()),
+        }
     }
 
     /// The sockets of the worker, and what a harness can see and change of them.
@@ -264,6 +287,9 @@ impl<P: LocalProviders> MoonpoolNetwork<P> {
             }
         })
         .await;
+        if let Some((network, address)) = self.wire.datagrams.take() {
+            network.remove_worker(address);
+        }
     }
 
     /// Have [`Self::epoll_wait`] report the events of `channel`, to the main process. Who
@@ -362,63 +388,61 @@ impl<P: LocalProviders> Network for MoonpoolNetwork<P> {
     }
 }
 
-/// A UDP socket. There is none: `moonpool-core` 0.9 has no datagram.
-#[derive(Debug)]
-pub enum NoDatagram {}
-
 impl<P: LocalProviders> UdpProbeNetwork for MoonpoolNetwork<P> {
-    type Datagram = NoDatagram;
+    type Datagram = SimUdp;
 
-    fn connect_datagram(&self, _address: SocketAddr) -> io::Result<NoDatagram> {
-        Err(ErrorKind::Unsupported.into())
+    fn connect_datagram(&self, address: SocketAddr) -> io::Result<SimUdp> {
+        self.check_datagrams()?;
+        self.kernel.connect_datagram(address)
     }
 
-    fn register_datagram(&self, socket: &mut NoDatagram, _token: Token) -> io::Result<()> {
-        match *socket {}
+    fn register_datagram(&self, socket: &mut SimUdp, token: Token) -> io::Result<()> {
+        self.kernel.register_datagram(socket, token)
     }
 
-    fn deregister_datagram(&self, socket: &mut NoDatagram) -> io::Result<()> {
-        match *socket {}
+    fn deregister_datagram(&self, socket: &mut SimUdp) -> io::Result<()> {
+        self.kernel.deregister_datagram(socket)
     }
 
-    fn send(&self, socket: &NoDatagram, _payload: &[u8]) -> io::Result<usize> {
-        match *socket {}
+    fn send(&self, socket: &SimUdp, payload: &[u8]) -> io::Result<usize> {
+        UdpProbeNetwork::send(&self.kernel, socket, payload)
     }
 
-    fn recv(&self, socket: &NoDatagram, _buffer: &mut [u8]) -> io::Result<usize> {
-        match *socket {}
+    fn recv(&self, socket: &SimUdp, buffer: &mut [u8]) -> io::Result<usize> {
+        self.kernel.recv(socket, buffer)
     }
 }
 
 impl<P: LocalProviders> UdpNetwork for MoonpoolNetwork<P> {
     fn bind_datagram(
         &self,
-        _address: SocketAddr,
-        _interface: Option<&str>,
-    ) -> Result<NoDatagram, ServerBindError> {
-        let error = ErrorKind::Unsupported.into();
-        Err(ServerBindError::SocketCreationError(error))
+        address: SocketAddr,
+        interface: Option<&str>,
+    ) -> Result<SimUdp, ServerBindError> {
+        self.check_datagrams()
+            .map_err(ServerBindError::SocketCreationError)?;
+        self.kernel.bind_datagram(address, interface)
     }
 
-    fn datagram_address(&self, socket: &NoDatagram) -> io::Result<SocketAddr> {
-        match *socket {}
+    fn datagram_address(&self, socket: &SimUdp) -> io::Result<SocketAddr> {
+        self.kernel.datagram_address(socket)
     }
 
     fn reregister_datagram(
         &self,
-        socket: &mut NoDatagram,
-        _token: Token,
-        _interest: Interest,
+        socket: &mut SimUdp,
+        token: Token,
+        interest: Interest,
     ) -> io::Result<()> {
-        match *socket {}
+        self.kernel.reregister_datagram(socket, token, interest)
     }
 
-    fn send_to(&self, socket: &NoDatagram, _: &[u8], _: SocketAddr) -> io::Result<usize> {
-        match *socket {}
+    fn send_to(&self, socket: &SimUdp, payload: &[u8], address: SocketAddr) -> io::Result<usize> {
+        self.kernel.send_to(socket, payload, address)
     }
 
-    fn recv_from(&self, socket: &NoDatagram, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        match *socket {}
+    fn recv_from(&self, socket: &SimUdp, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.kernel.recv_from(socket, buffer)
     }
 
     fn try_clone(&self) -> io::Result<Self> {
@@ -431,15 +455,15 @@ impl<P: LocalProviders> WorkerNetwork for MoonpoolNetwork<P> {
         NO_DESCRIPTOR
     }
 
-    fn datagram_fd(&self, datagram: &NoDatagram) -> RawFd {
-        match *datagram {}
+    fn datagram_fd(&self, _datagram: &SimUdp) -> RawFd {
+        NO_DESCRIPTOR
     }
 
     unsafe fn listener_from_fd(&self, _fd: RawFd) -> SimListener {
         unreachable!("a worker on Moonpool is handed no socket")
     }
 
-    unsafe fn datagram_from_fd(&self, _fd: RawFd) -> NoDatagram {
+    unsafe fn datagram_from_fd(&self, _fd: RawFd) -> SimUdp {
         unreachable!("a worker on Moonpool is handed no socket")
     }
 }
@@ -451,8 +475,8 @@ impl<P: LocalProviders> Wire<P> {
         let mut cx = Context::from_waker(&waker);
         self.open_doors(kernel, &mut cx);
 
+        let mut holds = self.carry_datagrams(&waker);
         let mut links = self.links.borrow_mut();
-        let mut holds = false;
         let mut gone = Vec::new();
         for (id, link) in links.iter_mut() {
             // What was held arrives before anything else does.
@@ -471,6 +495,23 @@ impl<P: LocalProviders> Wire<P> {
             }
         }
         holds
+    }
+
+    /// What the worker sent leaves, and what came for it arrives, all or only the first part.
+    /// Whether the rest is held.
+    fn carry_datagrams(&self, waker: &Waker) -> bool {
+        let datagrams = self.datagrams.borrow();
+        let Some((network, address)) = &*datagrams else {
+            return false;
+        };
+        let count = network.exchange(*address, waker);
+        let first = match self.are_datagrams_held.take() {
+            true => None,
+            false => self.cut(count),
+        };
+        network.show(*address, first.unwrap_or(count));
+        self.are_datagrams_held.set(first.is_some());
+        first.is_some()
     }
 
     /// Bind what the worker listens on, and take the clients that come, as long as the
@@ -521,6 +562,11 @@ impl<P: LocalProviders> Wire<P> {
         if calls == 1 {
             for (id, link) in self.links.borrow_mut().iter_mut() {
                 link.show(kernel, *id);
+            }
+            if self.are_datagrams_held.take()
+                && let Some((network, address)) = &*self.datagrams.borrow()
+            {
+                network.show(*address, usize::MAX);
             }
         }
     }

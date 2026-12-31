@@ -1,8 +1,11 @@
 //! A worker as in production, `Server` on mio, with its peers on tokio.
 
 use std::{
+    io::ErrorKind,
     mem,
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdListener, TcpStream as StdStream},
+    net::{
+        IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdListener, TcpStream as StdStream, UdpSocket,
+    },
     os::{
         fd::{AsRawFd, IntoRawFd},
         unix::net::UnixStream,
@@ -25,6 +28,7 @@ use sozu_command_lib::{
     scm_socket::{Listeners, ScmSocket},
 };
 use sozu_lib::server::Server;
+use tokio::io::unix::AsyncFd;
 
 use crate::{
     Places, Record, Scenario, Traffic, World,
@@ -53,14 +57,18 @@ pub fn run(scenario: &Scenario) -> Record {
     runtime.block_on(async {
         let providers = TokioProviders::new();
         let network = Providers::network(&providers).clone();
-        let listener = async |machine: u8| {
-            let any_port = SocketAddr::new(backend_ip(machine), 0).to_string();
-            let listener = LocalNetworkProvider::bind(&network, &any_port).await;
+        let listen = async |at: SocketAddr| {
+            let listener = LocalNetworkProvider::bind(&network, &at.to_string()).await;
             listener.expect("a free port")
         };
-        let backends = listener(0).await;
+        let any_port = |machine| SocketAddr::new(backend_ip(machine), 0);
+        let backends = listen(any_port(0)).await;
         let backend = LocalTcpListener::local_addr(&backends).expect("an address");
-        let sites: [_; BACKENDS] = [listener(0).await, listener(1).await, listener(2).await];
+        let mut sites: [_; BACKENDS] = [
+            listen(any_port(0)).await,
+            listen(any_port(1)).await,
+            listen(any_port(2)).await,
+        ];
         let beside = beside();
 
         // The worker inherits its socket, so nobody can take its port meanwhile.
@@ -84,11 +92,12 @@ pub fn run(scenario: &Scenario) -> Record {
             StdStream::connect(nobody_at).expect("room for one")
         });
 
-        let places = Places {
+        let mut places = Places {
             front: front.local_addr().expect("an address"),
             backend: backend.parse().expect("an address"),
             nobody: nobody_at,
             clients: CLIENTS,
+            senders: None,
             sites: Sites {
                 fronts: ports.each_ref().map(at),
                 backends: sites.each_ref().map(|its| {
@@ -99,12 +108,79 @@ pub fn run(scenario: &Scenario) -> Record {
             },
         };
         let (wrote, logs) = mpsc::channel();
+        let mut _its_network = None;
+        if let Some(network) = scenario.network() {
+            _its_network = Some(keep(network).await);
+            let [first, second, third] = network;
+            let worker = Ipv4Addr::new(first, second, third, 1);
+            places.are_on(network, worker.into());
+            // Where a backend hears datagrams, a probe may still open a connection.
+            for (listens, at) in sites.iter_mut().zip(places.sites.backends) {
+                *listens = listen(at).await;
+            }
+        }
         let world = World::new(providers, places, Rc::new(reset), PATIENCE, false);
         let start = || Worker::start(scenario, &places, front, wrote);
-        let record = play(&world, scenario, backends, sites, start).await;
+        let record = play(&world, &OnLinux, scenario, backends, sites, start).await;
         let logs = logs.recv().expect("a worker that is over");
         world.judge(record, &logs, scenario)
     })
+}
+
+/// Have a network of the loopback, with all its ports, as long as what this gives lives. A
+/// port of UDP cannot be kept for a worker that opens it later: whoever keeps it gets some
+/// of its datagrams.
+async fn keep([first, second, third]: [u8; 3]) -> StdListener {
+    /// Any number, the same for every process.
+    const PORT: u16 = 4_321;
+    let keeper = Ipv4Addr::new(first, second, third, 1);
+    loop {
+        match StdListener::bind((keeper, PORT)) {
+            Ok(keeper) => return keeper,
+            // Another run has it.
+            Err(_) => tokio::time::sleep(A_WHILE).await,
+        }
+    }
+}
+
+/// The datagrams of Linux.
+struct OnLinux;
+
+impl play::Udp for OnLinux {
+    type Socket = AsyncFd<UdpSocket>;
+
+    fn open(&self, address: SocketAddr) -> Self::Socket {
+        let socket = UdpSocket::bind(address).expect("a free address");
+        socket.set_nonblocking(true).expect("a socket of its own");
+        // SAFETY: the socket owns its descriptor, and nothing replaces nor closes it while
+        // the `AsyncFd` has it.
+        let socket = unsafe { AsyncFd::register(socket) };
+        socket.expect("a runtime")
+    }
+}
+
+impl play::Datagrams for AsyncFd<UdpSocket> {
+    fn send(&self, payload: &[u8], to: SocketAddr) {
+        let sent = self.get_ref().send_to(payload, to);
+        assert_eq!(sent.expect("room"), payload.len());
+    }
+
+    fn take(&self, buffer: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        let received = self.get_ref().recv_from(buffer);
+        match received {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => None,
+            received => Some(received.expect("a bound socket")),
+        }
+    }
+
+    async fn wait(&self, buffer: &mut [u8]) -> (usize, SocketAddr) {
+        loop {
+            let mut ready = self.readable().await.expect("a runtime");
+            if let Ok(received) = ready.try_io(|its| its.get_ref().recv_from(buffer)) {
+                return received.expect("a bound socket");
+            }
+        }
+    }
 }
 
 /// The address of a machine that serves.
@@ -172,13 +248,14 @@ impl Worker {
         let inherited = match &scenario.traffic {
             // It opens its sockets when it is told to.
             Traffic::Changed(_) => Vec::new(),
+            traffic if traffic.listener() == ListenerType::Udp => Vec::new(),
             _ => vec![(places.front.into(), front.as_raw_fd())],
         };
         match scenario.traffic.listener() {
             ListenerType::Http => listeners.http = inherited,
             ListenerType::Https => listeners.tls = inherited,
             ListenerType::Tcp => listeners.tcp = inherited,
-            ListenerType::Udp => unreachable!("no scenario has it"),
+            ListenerType::Udp => listeners.udp = inherited,
         }
         scm.send_listeners(&listeners).expect("a socket to send on");
         let thread = thread::spawn(move || {

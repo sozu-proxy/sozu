@@ -746,12 +746,13 @@ the traits of `moonpool-core`, and run on tokio in the first case. Then it compa
 - every counter and every gauge of the worker, but those of the process, of the buffers and
   of the seconds that go by.
 
-But for `orders_on_both` and `health_on_both`, no model says what a worker has to answer, so a
-bug that both runs show alike passes, unless a peer waits for nothing, receives a wrong byte,
-the answer to another request, or no HTTP at all: each of these fails a run by itself. So does
-a request that has no line in the access log, or two, or another id (`Sozu-Id`) there than its
-backend and its client heard, and a gauge of requests or of draining sessions that is not 0
-once nobody is left. The harnesses of `sozu-sim` are for the rest.
+But for `orders_on_both`, `health_on_both` and the two harnesses of datagrams, no model says
+what a worker has to answer, so a bug that both runs show alike passes, unless a peer waits
+for nothing, receives a wrong byte, the answer to another request, or no HTTP at all: each of
+these fails a run by itself. So does a request that has no line in the access log, or two, or
+another id (`Sozu-Id`) there than its backend and its client heard, and a gauge of requests or
+of draining sessions that is not 0 once nobody is left. The harnesses of `sozu-sim` are for the
+rest.
 
 **A scenario leaves nothing to chance.** Two right workers can differ when who is faster
 decides, and such a difference would teach us to look away. `Scenario` lists the cases, and
@@ -797,7 +798,22 @@ nothing else. A client is never served by a backend that is out, unless they all
 cluster still serves then. On Moonpool the time of each probe is checked as well: none leaves
 before its interval is over, or ends after its deadline, and none comes once its check is gone.
 
-Each of the six also checks that a seed tells one story: another process plays the same
+`udp_on_both` sends datagrams. Clients that share an address or a network open flows, their
+backends answer, stop and come back, and orders of every kind come meanwhile. A crowd of 80
+comes at once now and then, which is more than the worker reads from a socket before it looks
+at the others, and somebody is served over HTTP beside it. A model
+(`crates/testing/differential/src/flows/model.rs`) says where each datagram goes, with or
+without a PROXY header, which flows end, and what the worker counts, one datagram at a time.
+
+`moonpool-core` 0.9 has no datagram, so `DatagramNetwork` (`crates/runtime-moonpool/src/datagrams.rs`)
+carries them between the sockets of the worker and those of its peers, in the virtual time of
+Moonpool. It can lose some, double others, let them cross or bring many at once, which nobody
+could observe on real sockets. So `udp_with_losses` plays on Moonpool alone, and compares the
+worker with what the network says that it carried: the worker makes no datagram and keeps none,
+mixes no two flows, ends none without a reason, and counts each datagram that it does not send.
+Once the network is well again, every client is served.
+
+Each of the eight also checks that a seed tells one story: another process plays the same
 seeds on Moonpool, from the last to the first, and each worker gets the same events at the same
 times. The keys of TLS are drawn from the system, and nothing that the worker sees depends on
 them. A harness that waits for two things at once does so with `select_biased!`:

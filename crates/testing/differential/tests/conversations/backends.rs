@@ -97,10 +97,12 @@ fn is_not_served(client: Who) -> Vec<Step> {
     .concat()
 }
 
-const OUT: EventKind = EventKind::HealthCheckUnhealthy;
-const BACK: EventKind = EventKind::HealthCheckHealthy;
-const NOBODY_LEFT: EventKind = EventKind::NoAvailableBackends;
-const RECOVERED: EventKind = EventKind::ClusterRecovered;
+/// What the worker tells of a backend that its probes take out or bring back, then of a cluster
+/// that has no other.
+pub const OUT: EventKind = EventKind::HealthCheckUnhealthy;
+pub const BACK: EventKind = EventKind::HealthCheckHealthy;
+pub const NOBODY_LEFT: EventKind = EventKind::NoAvailableBackends;
+pub const RECOVERED: EventKind = EventKind::ClusterRecovered;
 
 pub fn all() -> Vec<Conversation> {
     let probes = probes().into_iter();

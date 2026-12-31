@@ -1,5 +1,7 @@
 //! The peers of a [`Conversation`].
 
+mod datagrams;
+
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -16,9 +18,10 @@ use sozu_command_lib::proto::command::{
     Event, EventKind, HardStop, ResponseStatus, SoftStop, request::RequestType,
 };
 
+use self::datagrams::Sockets;
 use super::talk::read_proxy_header;
 use super::{
-    Ear, Ending, LAST_ACCEPT, Listener, Mouth, Side, Stream, Worker, World,
+    BACKENDS, Ear, Ending, LAST_ACCEPT, Listener, Mouth, Side, Stream, Udp, Worker, World,
     frames::Frames,
     metrics,
     wire::{self, Refusal},
@@ -38,11 +41,13 @@ const UNTIL_A_CLOSE: Duration = Duration::from_millis(20);
 const BETWEEN_NEWS: Duration = Duration::from_millis(5);
 
 /// Everybody in a conversation.
-struct Stage<'a, P: LocalProviders, W> {
+struct Stage<'a, P: LocalProviders, U: Udp, W> {
     world: &'a World<P>,
     listener: &'a Listener<P>,
     /// The one of the backend that [`Other::Serves`](crate::conversation::Other).
     other: &'a Listener<P>,
+    /// `None` where everybody speaks over connections.
+    sockets: Option<Sockets<'a, P, U>>,
     /// How a client greets that no step says it of, over TLS.
     greets: Option<Tls>,
     /// `None` once it stopped.
@@ -69,17 +74,35 @@ pub(super) struct Listens<'a, P: LocalProviders> {
 pub(super) type Failure = String;
 
 /// Play `conversation`, and give the worker back if it still runs.
-pub async fn play<P: LocalProviders, W: Worker>(
+pub async fn play<P: LocalProviders, U: Udp, W: Worker>(
     world: &World<P>,
+    udp: &U,
     conversation: &Conversation,
     listener: &Listener<P>,
-    other: &Listener<P>,
-    worker: W,
+    sites: &[Listener<P>; BACKENDS],
+    start: impl FnOnce() -> W,
 ) -> Option<W> {
+    // A probe leaves as the worker starts, and has to find who hears it.
+    let sockets = matches!(conversation.front, Front::Udp).then(|| {
+        let steps = &conversation.steps;
+        Sockets::open(world, udp, steps)
+    });
+    let mut worker = start();
+    let [first, second, _] = sites;
+    // A probe of a backend that exchanges datagrams may open a connection.
+    let (listener, other) = match sockets {
+        Some(_) => (first, second),
+        None => (listener, first),
+    };
+    if sockets.is_some() {
+        // The worker opened its own once it answers.
+        metrics(&mut worker).await;
+    }
     let stage = Stage {
         world,
         listener,
         other,
+        sockets,
         greets: matches!(conversation.front, Front::Https).then(|| {
             let mut tls = Tls::default();
             if conversation.speaks_http2 {
@@ -115,11 +138,12 @@ impl Who {
         match self {
             Who::Client(number) => format!("client {number}"),
             Who::Backend(number) => format!("backend {number}"),
+            Who::Probe(number) => format!("probe {number}"),
         }
     }
 }
 
-impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
+impl<'a, P: LocalProviders, U: Udp, W: Worker> Stage<'a, P, U, W> {
     /// Take `steps` one after the other.
     fn follow<'b>(&'b self, steps: &'b [Step]) -> LocalBoxFuture<'b, Result<(), Failure>> {
         async move {
@@ -134,9 +158,12 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                     Step::Counts(expected) => self.counts(expected).await?,
                     Step::Order(place, order, reply) => {
                         let mut worker = self.worker.take().ok_or("the worker stopped")?;
-                        let place = match place {
-                            Place::Front => self.world.places.front,
-                            Place::Backend => self.world.places.backend,
+                        let places = &self.world.places;
+                        let place = match (place, &self.sockets) {
+                            (Place::Front, None) => places.front,
+                            (Place::Front, Some(_)) => places.sites.fronts[0],
+                            (Place::Backend, None) => places.backend,
+                            (Place::Backend, Some(_)) => places.sites.backends[0],
                         };
                         let answer = worker.ask(order(place.into())).await;
                         self.worker.replace(Some(worker));
@@ -154,7 +181,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                     Step::Tells(expected) => self.tells(expected).await?,
                     Step::NobodyComesFor(time) => {
                         let clock = self.world.providers.time();
-                        if clock.timeout(*time, self.listener.accept()).await.is_ok() {
+                        if clock.timeout(*time, self.accept()).await.is_ok() {
                             return Err("the worker opens a connection too soon".to_owned());
                         }
                     }
@@ -253,7 +280,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                     stream.map_err(|error| format!("cannot connect: {:?}", error.kind()))?;
                 (stream, Side::Client)
             }
-            Who::Backend(_) => {
+            Who::Backend(_) | Who::Probe(_) => {
                 let (stream, is_first) = self.accept().await;
                 if !is_first {
                     world.say(&who.name(), "is the other one");
@@ -311,6 +338,11 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
     }
 
     async fn step(&self, who: Who, does: &Does) -> Result<(), Failure> {
+        if let (Some(sockets), Who::Client(_) | Who::Backend(_)) = (&self.sockets, who) {
+            let line = sockets.step(who, does).await?;
+            self.world.say(&who.name(), line);
+            return Ok(());
+        }
         if matches!(does, Does::ConnectsInVain) {
             return match self.meet(who, does).await {
                 Ok(()) => Err("finds somebody".to_owned()),
@@ -375,7 +407,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                     };
                     let (side, is_secure) = match who {
                         Who::Client(_) => (Side::Client, self.greets.is_some()),
-                        Who::Backend(_) => (Side::Backend, false),
+                        Who::Backend(_) | Who::Probe(_) => (Side::Backend, false),
                     };
                     listens.frames = Some(Frames::new(side, is_secure, settings, style));
                 }
@@ -427,6 +459,9 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
         let last = time.timeout(LAST_ACCEPT, self.accept()).await;
         if last.is_ok() {
             return Err("the worker opened a connection that no step speaks of".to_owned());
+        }
+        if let Some(sockets) = &self.sockets {
+            sockets.finish()?;
         }
         if let (true, Some(worker)) = (self.is_heard.get(), &mut *self.worker.borrow_mut())
             && let Some(event) = worker.news().first()

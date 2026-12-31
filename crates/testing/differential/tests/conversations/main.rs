@@ -19,6 +19,7 @@ mod room;
 mod stops;
 mod tcp;
 mod tls;
+mod udp;
 mod upgrades;
 
 use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
@@ -58,6 +59,7 @@ fn seed_sweep() {
         forwarded::all(),
         pages::all(),
         counts::all(),
+        udp::all(),
     ]
     .concat();
     let names: BTreeSet<_> = conversations.iter().map(|its| its.name).collect();

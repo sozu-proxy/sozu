@@ -22,7 +22,9 @@ mod campaign;
 mod certificates;
 mod changes;
 pub mod conversation;
+mod flows;
 mod logs;
+mod losses;
 pub mod mio;
 pub mod moonpool;
 mod orders;
@@ -35,6 +37,8 @@ pub use campaign::{Campaign, play_conversations};
 pub use certificates::{Certificate, OTHER, SERVED};
 pub use changes::Changes;
 pub use conversation::Conversation;
+pub use flows::Flows;
+pub use losses::Losses;
 use play::{Places, World};
 pub use record::{Counters, Record};
 pub use scenario::{

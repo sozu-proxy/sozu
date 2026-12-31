@@ -15,10 +15,7 @@ use futures::{
 };
 use moonpool_core::{LocalNetworkProvider, LocalProviders, LocalTcpListener, LocalTimeProvider};
 use sozu_command_lib::{
-    proto::command::{
-        EventKind, HardStop, QueryClustersHashes, ResponseStatus, SoftStop, Status, WorkerResponse,
-        request::RequestType, response_content::ContentType,
-    },
+    proto::command::{EventKind, HardStop, SoftStop, Status, WorkerResponse, request::RequestType},
     state::ConfigState,
 };
 use sozu_lib::metrics::names;
@@ -35,6 +32,7 @@ use super::{
     Counters, Ear, Listener, Mouth, Shared, Side, Stream, Tally, Worker, World,
     http::words,
     metrics,
+    orders::{give, is_as_told},
     probes::{Probes, number},
     speech, wire,
 };
@@ -489,44 +487,15 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
         self.worker.as_mut().expect("it runs").ask(order).await
     }
 
-    /// Do as the main process of Sōzu: the state takes the order first, and takes it back
-    /// when the worker does not.
     async fn order(&mut self, order: Order, says: Says) -> Result<(), Failure> {
         let request = self.request(order);
-        let undo = self.state.undo_for(&request);
-        let heard = match self.state.dispatch(&request.clone().into()) {
-            Err(_) => Says::MainRefuses,
-            Ok(()) => {
-                self.backends.probes.expects(order);
-                let answer = self.ask(request).await;
-                let content = answer.content.and_then(|its| its.content_type);
-                match (ResponseStatus::try_from(answer.status), content) {
-                    (Ok(ResponseStatus::Ok), None) => Says::Yes,
-                    (Ok(ResponseStatus::Ok), Some(ContentType::ClosedSessions(its))) => {
-                        Says::Closed {
-                            closed: its.closed,
-                            draining: its.draining,
-                        }
-                    }
-                    (Ok(ResponseStatus::Ok), Some(ContentType::MaxConnectionsPerIpLimit(its))) => {
-                        Says::Limit(its.limit)
-                    }
-                    (
-                        Ok(ResponseStatus::Ok),
-                        Some(ContentType::MaxConnectionsPerSubnetLimit(its)),
-                    ) => Says::Limit(its.limit),
-                    (Ok(ResponseStatus::Failure), None) => {
-                        if let Some(undo) = undo {
-                            let undone = self.state.undo(&undo);
-                            undone.map_err(|why| format!("cannot take it back: {why}"))?;
-                        }
-                        self.world.say("the worker", answer.message);
-                        Says::WorkerRefuses
-                    }
-                    _ => return Err("an answer that no order has".to_owned()),
-                }
-            }
-        };
+        let worker = self.worker.as_mut().expect("it runs");
+        let leaves = || self.backends.probes.expects(order);
+        let given = give(&mut self.state, worker, request, leaves);
+        let (heard, message) = given.await?;
+        if heard == Says::WorkerRefuses {
+            self.world.say("the worker", message);
+        }
         if heard != says {
             return Err(format!("{heard:?} comes of it"));
         }
@@ -587,16 +556,8 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
         }
     }
 
-    /// The worker has to hold what the main process holds.
     async fn is_as_told(&mut self) -> Result<(), Failure> {
-        let query = RequestType::QueryClustersHashes(QueryClustersHashes {});
-        let answer = self.ask(query).await.content;
-        let mine = self.state.hash_state().into_iter();
-        let mine = mine.map(|(cluster, hash)| (cluster.to_string(), hash));
-        match answer.and_then(|content| content.content_type) {
-            Some(ContentType::ClusterHashes(its)) if its.map == mine.collect() => Ok(()),
-            _ => Err("the worker holds another state than its main process".to_owned()),
-        }
+        is_as_told(&self.state, self.worker.as_mut().expect("it runs")).await
     }
 
     async fn counts(&mut self, name: &str) -> i64 {

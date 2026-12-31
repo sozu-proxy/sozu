@@ -36,11 +36,11 @@ this column waits for its step of the second runtime.
 | [Buffer pool](#buffer-pool) | 13 | 52 |  |  | 6 |  |  |  |  |
 | [Request routing](#request-routing) | 19 | 214 | 51 |  | 6 |  |  |  |  |
 | [Backend selection](#backend-selection) | 13 | 216 | 42 | 2 |  | 6 |  | 6 | 1 |
-| [Health of the backends](#health-of-the-backends) | 13 | 72 | 24 |  | 8 | 9 |  | 1 | 3 |
+| [Health of the backends](#health-of-the-backends) | 13 | 72 | 24 |  | 8 | 12 |  | 1 |  |
 | [TLS](#tls) | 12 | 161 | 56 |  | 2 | 9 |  | 3 |  |
 | [TCP](#tcp) | 8 | 179 | 37 | 6 |  | 5 |  | 1 | 2 |
 | [PROXY protocol](#proxy-protocol) | 6 | 43 | 8 |  | 1 | 5 |  | 1 |  |
-| [UDP](#udp) | 9 | 78 | 18 | 7 | 1 |  |  |  |  |
+| [UDP](#udp) | 9 | 78 | 18 | 7 | 1 | 8 |  | 1 |  |
 | [Admission, limits and timers](#admission-limits-and-timers) | 8 | 55 | 16 |  | 2 | 7 |  | 1 |  |
 | [Listeners and shutdown](#listeners-and-shutdown) | 8 | 128 | 38 |  | 1 | 6 |  | 2 |  |
 | [Metrics](#metrics) | 9 | 69 | 15 | 5 | 2 | 1 |  | 7 | 1 |
@@ -83,7 +83,7 @@ this column waits for its step of the second runtime.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 | 28 |  | 25 | 2 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |  |  |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |  |  |  |  |
-| **Distinct tests** | 1381 | 3458 | 955 | 45 | | 428 | 38 | 754 | 15 |
+| **Distinct tests** | 1381 | 3458 | 955 | 45 | | 439 | 38 | 755 | 12 |
 
 ## Configuration file
 
@@ -389,13 +389,13 @@ Active probes and passive detection, for HTTP/1.1, prior-knowledge HTTP/2, TCP a
 | Thresholds decide when a backend goes down and comes back<br><sub>`sozu_lib::health_check::tests::test_health_state_transitions`</sub><br><sub>`sozu_e2e::tests::tests::test_health_check_*`</sub><br><sub>On both runtimes: probes_that_say_it_twice</sub> | 1 | 6 |  |  | played |
 | Setting, changing or removing a check never leaves a stale verdict<br><sub>`sozu_lib::server::remove_health_check_tests::*`</sub><br><sub>`sozu_lib::backends::backends_test::*health_check*`</sub><br><sub>`sozu_lib::backends::passive_detection_tests::removing_the_health_check_*`</sub><br><sub>`sozu_e2e::tests::health_check_mode_tests::test_remove_health_check_*`</sub><br><sub>On both runtimes: check_that_is_removed_while_its_backend_is_out, check_that_changes_under_a_probe</sub> | 13 | 1 |  |  | played |
 | Real traffic takes a failing backend out, at layer 4 or 7, and a check brings it back<br><sub>`sozu_lib::backends::passive_detection_tests::*`</sub><br><sub>`sozu_e2e::tests::passive_detection_tests::*`</sub><br><sub>On both runtimes: errors_that_take_a_backend_out</sub> | 11 | 3 |  |  | played |
-| UDP backends are probed out of band, even when no descriptor is free<br><sub>`sozu_lib::udp::health::tests::*`</sub><br><sub>`udp_health_descriptor_exhaustion::*`</sub><br><sub>`sozu_e2e::tests::health_check_mode_tests::*udp*`</sub><br><sub>**On mio only:** The second runtime has no UDP yet.</sub> | 9 | 1 |  |  | no |
+| UDP backends are probed out of band, even when no descriptor is free<br><sub>`sozu_lib::udp::health::tests::*`</sub><br><sub>`udp_health_descriptor_exhaustion::*`</sub><br><sub>`sozu_e2e::tests::health_check_mode_tests::*udp*`</sub><br><sub>On both runtimes: probe_over_tcp_beside_datagrams</sub> | 9 | 1 |  |  | played |
 | However a backend accepts, answers or leaves, a probe ends by its deadline and gives its connection back<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub><br><sub>On both runtimes: probe_that_nobody_answers, probe_whose_answer_comes_in_pieces</sub> |  |  |  |  | played |
 | Two cycles are an interval apart, and a prober never has two probes in flight to one backend<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub><br><sub>On both runtimes: probe_that_is_longer_than_an_interval</sub> |  |  |  |  | played |
 | A new check applies from the next cycle on, and the probes in flight end under the thresholds they left with<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub><br><sub>On both runtimes: check_that_changes_under_a_probe</sub> |  |  |  |  | played |
 | The events, the counters and the gauges of health checks agree with the health of the backends<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub><br><sub>On both runtimes: probes_that_say_it_twice, cluster_that_serves_with_all_its_backends_out</sub> |  |  |  |  | played |
-| `UDP_PROBE` judges a UDP backend by its replies to the configured datagram, and by nothing else<br><sub>**Gap:** No test of the initial state. `health_check_mode_tests::test_udp_probe_*` proves it since.</sub><br><sub>**On mio only:** The second runtime has no UDP yet.</sub> |  |  |  |  | no |
-| A value of `udp.health` that no probe can work with is replaced, and the backends are still judged<br><sub>**Gap:** No test of the initial state. `sozu_lib::udp::health::tests::an_unusable_value_*` proves it since.</sub><br><sub>**On mio only:** The second runtime has no UDP yet.</sub> |  |  |  |  | no |
+| `UDP_PROBE` judges a UDP backend by its replies to the configured datagram, and by nothing else<br><sub>**Gap:** No test of the initial state. `health_check_mode_tests::test_udp_probe_*` proves it since.</sub><br><sub>On both runtimes: probe_by_a_datagram</sub> |  |  |  |  | played |
+| A value of `udp.health` that no probe can work with is replaced, and the backends are still judged<br><sub>**Gap:** No test of the initial state. `sozu_lib::udp::health::tests::an_unusable_value_*` proves it since.</sub><br><sub>On both runtimes: probe_of_datagrams_whose_values_are_unusable</sub> |  |  |  |  | played |
 | `backend.available` reads 1 only once neither the health check nor failed connections keep the backend out<br><sub>**Gap:** No test of the initial state. `passive_detection_tests::test_backend_available_*` proves it since.</sub> |  |  |  |  | core |
 | A worker that stops probes until its last session ends, and does not wait for a probe in flight<br><sub>**Gap:** No test of the initial state. `health_check_mode_tests::a_stopping_worker_*` proves it since.</sub><br><sub>On both runtimes: worker_that_stops_and_still_probes</sub> |  |  |  |  | played |
 
@@ -450,17 +450,17 @@ Version 2 headers received, relayed or sent, on TCP, HTTP and HTTPS listeners. U
 
 Flows between clients and backends: admission, affinity, expiry, limits, and the handoff at an upgrade.
 
-| Behaviour | Unit | E2E | Simulation | Fuzz |
-|---|--:|--:|--:|--:|
-| A datagram opens or finds its flow, and a reply returns to its client only<br><sub>`sozu_lib::protocol::udp::*`</sub><br><sub>`sozu_e2e::tests::udp_tests::*`</sub><br><sub>fuzz `fuzz_udp_flow`</sub> | 45 | 18 |  | 1 |
-| A flow ends when idle, or at its count of requests or replies, and at no other moment<br><sub>`sozu_lib::protocol::udp::manager::tests::*idle*`</sub><br><sub>`sozu_lib::protocol::udp::manager::tests::*expir*`</sub><br><sub>`sozu_lib::protocol::udp::manager::tests::*cap_closes_flow`</sub><br><sub>`sozu_lib::protocol::udp::manager::tests::responses_*`</sub><br><sub>`sozu_lib::udp::tests::an_early_wheel_fire_*`</sub> | 10 |  |  |  |
-| A full table keeps the conversations and still admits new clients<br><sub>`sozu_lib::protocol::udp::flow::tests::*`</sub><br><sub>`sozu_lib::protocol::udp::manager::tests::*displac*`</sub><br><sub>`sozu_lib::protocol::udp::manager::tests::*full_table*`</sub><br><sub>`sozu_lib::udp::tests::*full_table*`</sub><br><sub>`sozu_lib::udp::tests::a_new_client_*`</sub><br><sub>`sozu_lib::udp::tests::effective_max_flows_*`</sub><br><sub>`sozu_e2e::tests::udp_tests::test_udp_full_flow_table_*`</sub> | 15 | 1 |  |  |
-| A source or a subnet cannot take more flows than its limit<br><sub>`sozu_lib::protocol::udp::manager::tests::per_*`</sub><br><sub>`sozu_e2e::tests::udp_tests::test_udp_per_ip_flow_limit`</sub> | 2 | 1 |  |  |
-| The PROXY header comes with the first datagram only, with the right addresses<br><sub>`sozu_lib::protocol::udp::proxy_protocol::tests::*`</sub><br><sub>`sozu_lib::protocol::udp::manager::tests::proxy_protocol_*`</sub> | 6 |  |  |  |
-| Every datagram dropped on the way is counted once, and an error hides no other datagram<br><sub>`sozu_lib::udp::tests::*`</sub> | 21 |  |  |  |
-| A backend that comes back gets the first datagram that a client sends it<br><sub>**Gap:** The initial state left the refusal of the previous datagram on the socket of the flow, and lost the next one. `test_udp_backend_restart_loses_one_datagram` came with the fix.</sub> |  |  |  |  |
-| A listener is activated, handed over or given up without losing a queued datagram<br><sub>`sozu_lib::udp::activation_abandon_tests::*`</sub><br><sub>`sozu_lib::udp::listener_sibling_tests::*`</sub><br><sub>`sozu_lib::server::listener_lifecycle_tests::*udp*`</sub><br><sub>`sozu_e2e::tests::udp_tests::test_udp_upgrade_fd_handoff`</sub><br><sub>`sozu_e2e::tests::udp_tests::test_udp_hot_add_remove_listener`</sub> | 12 | 2 |  |  |
-| The flow table keeps its invariants under random traffic and clocks (simulation)<br><sub>`udp_simulation::*`</sub> |  |  | 7 |  |
+| Behaviour | Unit | E2E | Simulation | Fuzz | Moonpool |
+|---|--:|--:|--:|--:|--:|
+| A datagram opens or finds its flow, and a reply returns to its client only<br><sub>`sozu_lib::protocol::udp::*`</sub><br><sub>`sozu_e2e::tests::udp_tests::*`</sub><br><sub>fuzz `fuzz_udp_flow`</sub><br><sub>On both runtimes: datagrams_of_two_clients</sub> | 45 | 18 |  | 1 | played |
+| A flow ends when idle, or at its count of requests or replies, and at no other moment<br><sub>`sozu_lib::protocol::udp::manager::tests::*idle*`</sub><br><sub>`sozu_lib::protocol::udp::manager::tests::*expir*`</sub><br><sub>`sozu_lib::protocol::udp::manager::tests::*cap_closes_flow`</sub><br><sub>`sozu_lib::protocol::udp::manager::tests::responses_*`</sub><br><sub>`sozu_lib::udp::tests::an_early_wheel_fire_*`</sub><br><sub>On both runtimes: flow_that_ends_when_nothing_happens, flow_that_ends_at_its_answer, flow_that_ends_at_its_second_request</sub> | 10 |  |  |  | played |
+| A full table keeps the conversations and still admits new clients<br><sub>`sozu_lib::protocol::udp::flow::tests::*`</sub><br><sub>`sozu_lib::protocol::udp::manager::tests::*displac*`</sub><br><sub>`sozu_lib::protocol::udp::manager::tests::*full_table*`</sub><br><sub>`sozu_lib::udp::tests::*full_table*`</sub><br><sub>`sozu_lib::udp::tests::a_new_client_*`</sub><br><sub>`sozu_lib::udp::tests::effective_max_flows_*`</sub><br><sub>`sozu_e2e::tests::udp_tests::test_udp_full_flow_table_*`</sub><br><sub>On both runtimes: full_table_of_datagrams_that_makes_room, full_table_of_datagrams_that_keeps_a_conversation</sub> | 15 | 1 |  |  | played |
+| A source or a subnet cannot take more flows than its limit<br><sub>`sozu_lib::protocol::udp::manager::tests::per_*`</sub><br><sub>`sozu_e2e::tests::udp_tests::test_udp_per_ip_flow_limit`</sub><br><sub>On both runtimes: source_that_has_all_its_flows, network_that_has_all_its_flows</sub> | 2 | 1 |  |  | played |
+| The PROXY header comes with the first datagram only, with the right addresses<br><sub>`sozu_lib::protocol::udp::proxy_protocol::tests::*`</sub><br><sub>`sozu_lib::protocol::udp::manager::tests::proxy_protocol_*`</sub><br><sub>On both runtimes: header_before_the_first_datagram, header_before_every_datagram</sub> | 6 |  |  |  | played |
+| Every datagram dropped on the way is counted once, and an error hides no other datagram<br><sub>`sozu_lib::udp::tests::*`</sub><br><sub>On both runtimes: datagrams_that_the_worker_drops</sub> | 21 |  |  |  | played |
+| A backend that comes back gets the first datagram that a client sends it<br><sub>**Gap:** The initial state left the refusal of the previous datagram on the socket of the flow, and lost the next one. `test_udp_backend_restart_loses_one_datagram` came with the fix.</sub><br><sub>On both runtimes: backend_of_datagrams_that_comes_back</sub> |  |  |  |  | played |
+| A listener is activated, handed over or given up without losing a queued datagram<br><sub>`sozu_lib::udp::activation_abandon_tests::*`</sub><br><sub>`sozu_lib::udp::listener_sibling_tests::*`</sub><br><sub>`sozu_lib::server::listener_lifecycle_tests::*udp*`</sub><br><sub>`sozu_e2e::tests::udp_tests::test_udp_upgrade_fd_handoff`</sub><br><sub>`sozu_e2e::tests::udp_tests::test_udp_hot_add_remove_listener`</sub><br><sub>On both runtimes: listener_of_datagrams_that_stops_and_listens_again</sub> | 12 | 2 |  |  | played |
+| The flow table keeps its invariants under random traffic and clocks (simulation)<br><sub>`udp_simulation::*`</sub> |  |  | 7 |  | core |
 
 ## Admission, limits and timers
 
@@ -503,7 +503,7 @@ What is counted, under which labels, for how long, and how it leaves the process
 | A session of a removed cluster never counts for the cluster that took its name<br><sub>`sozu_lib::metrics::tests::*incarnation*`</sub><br><sub>`sozu_lib::metrics::tests::*implicit*`</sub><br><sub>`sozu_lib::metrics::tests::*capture*`</sub><br><sub>`sozu_e2e::tests::metrics_lifecycle_tests::*old_*`</sub><br><sub>`external_session_metrics_literal::*`</sub> | 11 | 5 |  |  | core |
 | The level of detail follows the configuration, raised for a while by a lease<br><sub>`sozu_lib::metrics::tests::*`</sub><br><sub>On both runtimes: lease_on_the_metrics_that_ends</sub> | 34 |  |  |  | played |
 | Leases keep their invariants under random clients and clocks (simulation)<br><sub>`crates/testing/sim/tests/metrics_lease_sim.rs::*`</sub> |  |  | 5 |  | core |
-| The collector receives whole lines, after an outage too<br><sub>`sozu_lib::metrics::writer::tests::*`</sub><br><sub>**On mio only:** The lines leave in UDP datagrams, which the second runtime does not carry yet.</sub> | 6 |  |  |  | no |
+| The collector receives whole lines, after an outage too<br><sub>`sozu_lib::metrics::writer::tests::*`</sub><br><sub>**On mio only:** The lines leave through a `StatsdSocket`, and only mio has one: no simulation holds a collector.</sub> | 6 |  |  |  | no |
 | A query for metrics answers with the metrics, the clusters and the backends that it names, and says which ones have none<br><sub>**Gap:** The initial state showed other backends, and nothing at all for a list with one cluster without a metric. `a_query_answers_with_what_it_names_and_no_more` and `an_id_without_a_metric_is_named_in_the_answer` came with the fix.</sub> |  |  |  |  | core |
 | A line for statsd stays whole, whatever the ids of its cluster and of its backend<br><sub>**Gap:** The initial state wrote the ids as they are, and the `:` of an address cut the line. `an_id_does_not_cut_the_line_that_holds_it` came with the fix.</sub> |  |  |  |  | core |
 | Every key the code emits is one of the declared names<br><sub>`metric_names::*`</sub> | 1 |  |  |  | core |

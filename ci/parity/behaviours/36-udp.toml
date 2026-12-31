@@ -8,6 +8,7 @@ tests = [
   "sozu_e2e::tests::udp_tests::*",
 ]
 fuzz = ["fuzz_udp_flow"]
+runtimes = ["datagrams_of_two_clients"]
 
 [[behaviour]]
 name = "A flow ends when idle, or at its count of requests or replies, and at no other moment"
@@ -17,6 +18,11 @@ tests = [
   "sozu_lib::protocol::udp::manager::tests::*cap_closes_flow",
   "sozu_lib::protocol::udp::manager::tests::responses_*",
   "sozu_lib::udp::tests::an_early_wheel_fire_*",
+]
+runtimes = [
+  "flow_that_ends_when_nothing_happens",
+  "flow_that_ends_at_its_answer",
+  "flow_that_ends_at_its_second_request",
 ]
 
 [[behaviour]]
@@ -30,6 +36,10 @@ tests = [
   "sozu_lib::udp::tests::effective_max_flows_*",
   "sozu_e2e::tests::udp_tests::test_udp_full_flow_table_*",
 ]
+runtimes = [
+  "full_table_of_datagrams_that_makes_room",
+  "full_table_of_datagrams_that_keeps_a_conversation",
+]
 
 [[behaviour]]
 name = "A source or a subnet cannot take more flows than its limit"
@@ -37,6 +47,7 @@ tests = [
   "sozu_lib::protocol::udp::manager::tests::per_*",
   "sozu_e2e::tests::udp_tests::test_udp_per_ip_flow_limit",
 ]
+runtimes = ["source_that_has_all_its_flows", "network_that_has_all_its_flows"]
 
 [[behaviour]]
 name = "The PROXY header comes with the first datagram only, with the right addresses"
@@ -44,15 +55,18 @@ tests = [
   "sozu_lib::protocol::udp::proxy_protocol::tests::*",
   "sozu_lib::protocol::udp::manager::tests::proxy_protocol_*",
 ]
+runtimes = ["header_before_the_first_datagram", "header_before_every_datagram"]
 
 [[behaviour]]
 name = "Every datagram dropped on the way is counted once, and an error hides no other datagram"
 tests = ["sozu_lib::udp::tests::*"]
+runtimes = ["datagrams_that_the_worker_drops"]
 
 [[behaviour]]
 name = "A backend that comes back gets the first datagram that a client sends it"
 tests = []
 gap = "The initial state left the refusal of the previous datagram on the socket of the flow, and lost the next one. `test_udp_backend_restart_loses_one_datagram` came with the fix."
+runtimes = ["backend_of_datagrams_that_comes_back"]
 
 [[behaviour]]
 name = "A listener is activated, handed over or given up without losing a queued datagram"
@@ -63,7 +77,9 @@ tests = [
   "sozu_e2e::tests::udp_tests::test_udp_upgrade_fd_handoff",
   "sozu_e2e::tests::udp_tests::test_udp_hot_add_remove_listener",
 ]
+runtimes = ["listener_of_datagrams_that_stops_and_listens_again"]
 
 [[behaviour]]
 name = "The flow table keeps its invariants under random traffic and clocks (simulation)"
 tests = ["udp_simulation::*"]
+core = true

@@ -85,6 +85,8 @@ pub(crate) enum Front {
     /// The same, over TLS.
     Https,
     Tcp(Proxied),
+    /// Datagrams.
+    Udp,
 }
 
 /// A conversation on an HTTP listener.
@@ -141,6 +143,23 @@ pub fn https2(name: &'static str, steps: Vec<Step>) -> Conversation {
 pub fn tcp(name: &'static str, proxied: Proxied, steps: Vec<Step>) -> Conversation {
     Conversation {
         front: Front::Tcp(proxied),
+        ..http(name, steps)
+    }
+}
+
+/// A conversation on a UDP listener, whose cluster has the first backend. Here a peer has a
+/// socket instead of a connection: a backend from the start, a client from its first step.
+///
+/// - The backend `n` is the `n`th machine, not the `n`th connection. It sends to whoever sent
+///   it the last datagram that it heard.
+/// - What a peer [`sends`](Who::sends) is one datagram, and it [`hears`](Who::hears) one, or
+///   what is behind the header of one.
+/// - One that [`ends`](Who::ends) closes its socket, and has another at its next step.
+/// - The clients 0 and 1 share an address, 2 and 3 another one of the same /28, and the next
+///   ones are in another /28.
+pub fn udp(name: &'static str, steps: Vec<Step>) -> Conversation {
+    Conversation {
+        front: Front::Udp,
         ..http(name, steps)
     }
 }
@@ -237,9 +256,23 @@ impl Step {
             Step::Stop(_, meanwhile) => any(meanwhile),
             Step::Wait(_)
             | Step::Order(..)
-            | Step::Counts(_)
             | Step::Tells(_)
+            | Step::Counts(_)
             | Step::NobodyComesFor(_) => false,
+        }
+    }
+
+    /// Add whoever takes this step, or one inside it.
+    pub(crate) fn names(&self, all: &mut Vec<Who>) {
+        match self {
+            Step::Peer(who, _) => all.push(*who),
+            Step::Both(some, others) => some.iter().chain(others).for_each(|its| its.names(all)),
+            Step::Stop(_, meanwhile) => meanwhile.iter().for_each(|its| its.names(all)),
+            Step::Wait(_)
+            | Step::Order(..)
+            | Step::Tells(_)
+            | Step::Counts(_)
+            | Step::NobodyComesFor(_) => {}
         }
     }
 }
@@ -249,6 +282,8 @@ impl Step {
 pub enum Who {
     Client(usize),
     Backend(usize),
+    /// A connection of the worker to the first backend, where the others exchange datagrams.
+    Probe(usize),
 }
 
 pub fn client(number: usize) -> Who {
@@ -257,6 +292,11 @@ pub fn client(number: usize) -> Who {
 
 pub fn backend(number: usize) -> Who {
     Who::Backend(number)
+}
+
+/// The `number`th connection that the worker opens in a conversation over datagrams.
+pub fn probe(number: usize) -> Who {
+    Who::Probe(number)
 }
 
 #[derive(Clone, Debug)]

@@ -14,6 +14,8 @@ use crate::{
     calls::{self, Calls},
     changes::Changes,
     conversation::{Conversation, Does, Front, Refused},
+    flows::{BRIEF, Flows},
+    losses::{LASTS, Losses},
 };
 
 /// What clients and backends do, and the patience of the worker.
@@ -66,6 +68,10 @@ pub enum Traffic {
     Written(Conversation),
     /// Orders come while clients are there.
     Changed(Changes),
+    /// Clients send datagrams, and one of them asks something over HTTP now and then.
+    Flows(Flows),
+    /// The same, on a network that loses some of them.
+    Losses(Losses),
 }
 
 impl Traffic {
@@ -74,7 +80,7 @@ impl Traffic {
         match self {
             Traffic::Http2(_) => true,
             Traffic::Written(its) => its.speaks_http2 || its.is_served_in_http2,
-            Traffic::Http(_) | Traffic::Tcp(..) | Traffic::Changed(_) => false,
+            _ => false,
         }
     }
 
@@ -83,7 +89,7 @@ impl Traffic {
         match self {
             Traffic::Http(clients) => clients.iter().any(|its| its.header.is_some()),
             Traffic::Http2(calls) => calls.callers.iter().any(|its| its.header.is_some()),
-            Traffic::Tcp(..) | Traffic::Written(_) | Traffic::Changed(_) => false,
+            _ => false,
         }
     }
 
@@ -96,13 +102,18 @@ impl Traffic {
             Traffic::Http2(calls) if calls.callers.iter().any(|its| its.tls.is_some()) => {
                 ListenerType::Https
             }
-            // Its first listeners speak HTTP.
-            Traffic::Http(_) | Traffic::Http2(_) | Traffic::Changed(_) => ListenerType::Http,
+            // Its first listeners speak HTTP, or the one beside those of datagrams.
+            Traffic::Http(_)
+            | Traffic::Http2(_)
+            | Traffic::Changed(_)
+            | Traffic::Flows(_)
+            | Traffic::Losses(_) => ListenerType::Http,
             Traffic::Tcp(..) => ListenerType::Tcp,
             Traffic::Written(conversation) => match conversation.front {
                 Front::Http => ListenerType::Http,
                 Front::Https => ListenerType::Https,
                 Front::Tcp(_) => ListenerType::Tcp,
+                Front::Udp => ListenerType::Udp,
             },
         }
     }
@@ -467,19 +478,69 @@ impl Scenario {
         }
     }
 
+    /// Clients that send datagrams, and orders of every kind meanwhile.
+    pub fn with_datagrams(seed: u64) -> Self {
+        let flows = Flows::draw(&mut Rng::new(seed));
+        // Nobody waits so long: a flow that ends otherwise ends for a reason.
+        let (front, back) = if flows.are_brief { BRIEF } else { (60, 60) };
+        Scenario {
+            seed,
+            timeouts: Timeouts {
+                front,
+                back,
+                request: 60,
+            },
+            traffic: Traffic::Flows(flows),
+        }
+    }
+
+    /// One whose clients send datagrams that the network may lose.
+    pub fn with_losses(seed: u64) -> Self {
+        let (front, back) = LASTS;
+        Scenario {
+            seed,
+            timeouts: Timeouts {
+                front,
+                back,
+                request: 60,
+            },
+            traffic: Traffic::Losses(Losses::draw(&mut Rng::new(seed))),
+        }
+    }
+
     /// How many scenarios of this kind play at the same time on real sockets. Most of them
     /// wait for a peer that pauses, or for a probe.
     pub(crate) fn at_once(&self) -> usize {
         match &self.traffic {
             Traffic::Changed(changes) if changes.checks => 100,
+            Traffic::Flows(_) => 24,
             _ => 6,
+        }
+    }
+
+    /// Where its peers exchange datagrams with the worker, if they do: the first bytes of
+    /// their addresses. They are the same on both runtimes, because a cluster may choose a
+    /// backend by where the client comes from. So two processes that play one scenario at once
+    /// on real sockets hear each other.
+    pub(crate) fn network(&self) -> Option<[u8; 3]> {
+        let among_all = |number: u64| {
+            let [.., high, low] = number.to_be_bytes();
+            Some([127, 128 | high, low])
+        };
+        match &self.traffic {
+            Traffic::Flows(_) | Traffic::Losses(_) => among_all(self.seed),
+            Traffic::Written(its) if matches!(its.front, Front::Udp) => {
+                let name = its.name.bytes();
+                among_all(name.fold(0, |hash, byte| hash * 31 % 32_749 + u64::from(byte)))
+            }
+            _ => None,
         }
     }
 
     fn clients(&self) -> &[Client] {
         match &self.traffic {
             Traffic::Http(clients) => clients,
-            Traffic::Http2(_) | Traffic::Tcp(..) | Traffic::Written(_) | Traffic::Changed(_) => &[],
+            _ => &[],
         }
     }
 

@@ -79,9 +79,13 @@ use sozu_proto::{
     transport::{self, HttpStream, Network, Transport},
 };
 
+pub use datagram::{Arrival, Datagram, SimUdp, UdpView};
 pub use secured::Secured;
 
+mod datagram;
 mod secured;
+
+use datagram::{Udp, UdpId};
 
 /// One connection of a [`SimNetwork`]. They are numbered in the order they open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -216,6 +220,7 @@ impl SimNetwork {
                 failing_dials: BTreeMap::new(),
                 failed_dials: Vec::new(),
                 failing_registration: None,
+                udp: Udp::default(),
             })),
             meanwhile: Rc::default(),
             process: ProcessId(0),
@@ -486,6 +491,7 @@ impl SimNetwork {
             .filter_map(|source| match source {
                 Source::Connection(id) => kernel.sockets[id.0].event(),
                 Source::Listener(id) => kernel.listener(id).event(self.process),
+                Source::Udp(id) => kernel.udp_event(id),
             })
             .collect();
         kernel.check_invariants();
@@ -546,6 +552,14 @@ impl SimNetwork {
             if kernel.sockets[id.0].is_held_by(self.process) {
                 kernel.close(id);
             }
+        }
+        let udp = kernel.udp.sockets.iter();
+        let udp: Vec<_> = udp
+            .filter(|(_, socket)| socket.process == self.process)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in udp {
+            kernel.close_udp(id);
         }
         kernel.check_invariants();
     }
@@ -892,6 +906,7 @@ struct Kernel {
     failing_dials: BTreeMap<SocketAddr, ErrorKind>,
     failed_dials: Vec<SocketAddr>,
     failing_registration: Option<ErrorKind>,
+    udp: Udp,
 }
 
 /// What epoll watches.
@@ -899,6 +914,7 @@ struct Kernel {
 enum Source {
     Connection(ConnectionId),
     Listener(ListenerId),
+    Udp(UdpId),
 }
 
 /// A socket that takes connections (`LISTEN`).
@@ -988,6 +1004,17 @@ enum Wake {
     Writable,
     /// An error or a change of state, which epoll always reports.
     State,
+}
+
+impl Wake {
+    /// Whether it matters to somebody who asked for `interest`.
+    fn is_asked(self, interest: Interest) -> bool {
+        match self {
+            Wake::Readable => interest.is_readable(),
+            Wake::Writable => interest.is_writable(),
+            Wake::State => true,
+        }
+    }
 }
 
 /// The mask that `poll` gives for a socket (`tcp_poll`), less what names the same
@@ -1130,12 +1157,7 @@ impl Kernel {
         let (Some(process), Some(Watch { interest, .. })) = (socket.process, socket.watch) else {
             return;
         };
-        let asked = match wake {
-            Wake::Readable => interest.is_readable(),
-            Wake::Writable => interest.is_writable(),
-            Wake::State => true,
-        };
-        if asked {
+        if wake.is_asked(interest) {
             self.tell(process, Source::Connection(id));
         }
     }
@@ -1198,6 +1220,11 @@ impl Kernel {
                 panic!("{token:?} names the listener at {address} and the socket of {other}");
             }
         }
+        for (address, token) in self.udp.watched_by(process) {
+            if let Some(other) = names.insert(token, address) {
+                panic!("{token:?} names the UDP socket at {address} and the socket of {other}");
+            }
+        }
     }
 
     fn check_invariants(&self) {
@@ -1212,6 +1239,10 @@ impl Kernel {
                     Source::Listener(id) => {
                         let its = self.listeners.get(id);
                         its.is_some_and(|its| its.watches.contains_key(&process))
+                    }
+                    Source::Udp(id) => {
+                        let its = self.udp.sockets.get(id);
+                        its.is_some_and(|its| its.process == process && its.watch.is_some())
                     }
                 };
                 debug_assert!(watched, "epoll reports {source:?}, which nobody watches");
@@ -1228,6 +1259,7 @@ impl Kernel {
             "a connection that waits is in the queue of one listener"
         );
         self.sockets.iter().for_each(Socket::check_invariants);
+        self.udp.check_invariants();
     }
 }
 

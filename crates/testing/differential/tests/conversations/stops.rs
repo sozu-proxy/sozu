@@ -197,6 +197,10 @@ fn requests() -> Vec<Conversation> {
             vec![
                 client(0).sends(&GET[..20]),
                 wait(A_MOMENT),
+                // The worker reads it on the turn behind the one that accepts it. Bytes that
+                // it did not read would make a reset of the end.
+                counts(&[("listener.accepted.total", 1)]),
+                counts(&[]),
                 soft_stop(vec![client(0).hears_the_end()]),
             ],
         ),
