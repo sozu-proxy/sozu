@@ -650,6 +650,13 @@ accepts its clients itself. `SimNetwork::connect` puts a client in its queue, an
 `crates/testing/sim/src/linux/listener.rs` compares it with a listening socket of
 Linux in the same way.
 
+Several workers can run on that network, each a process of the same machine.
+`SimNetwork::another_process` gives the next one an epoll of its own, and
+`SimNetwork::share` gives it a listening socket that another one has, as when the main
+process replaces a worker. The clients in the queue stay there until one of the two
+accepts them, and they are reset if both close the socket first. The comparison with
+Linux plays that too, with two epolls.
+
 The world also moves in the middle of a pass: `SimNetwork::meanwhile` runs a step of
 the harness before each call of the proxy.
 
