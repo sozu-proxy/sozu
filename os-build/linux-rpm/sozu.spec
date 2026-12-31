@@ -142,6 +142,12 @@ chcon -t %{name}_unit_file_t %{_unitdir}/%{name}@.service
 chcon -t %{name}_exec_t %{_bindir}/%{name}*
 chcon -R -t %{name}_var_run_t %{_sharedstatedir}/%{name}/
 chcon -R -t %{name}_var_run_t %{_rundir}/%{name}/
+# The RPMs up to 2.3.8 left the saved state readable by every account, and it can hold
+# private keys. rpm does not change the mode of a `%%ghost` that is already there.
+state=%{_sharedstatedir}/%{name}/state.json
+if [ -f "$state" ] && [ ! -L "$state" ] && [ -O "$state" ]; then
+  chmod 0600 "$state"
+fi
 %systemd_post %{name}.service
 
 %preun
