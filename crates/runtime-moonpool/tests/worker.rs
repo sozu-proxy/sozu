@@ -125,6 +125,36 @@ fn a_worker_serves_and_obeys() {
     assert!(story.turns > 4, "{story:?}");
 }
 
+/// A hard stop leaves the sessions where they are. In production the end of the process closes
+/// their sockets.
+///
+/// TO SEE THIS RED: do not call `SimNetwork::exit` in `MoonpoolNetwork::drain`. The worker
+/// never ends.
+#[test]
+fn a_hard_stop_closes_an_open_session() {
+    let (.., (to_client, to_backend)) = beside(async |machines, mut main| {
+        let network = machines.peers();
+        let address = PEER.to_string();
+        let backends = network.bind(&address).await.expect("a free address");
+        let mut client = network
+            .connect(&WORKER.to_string())
+            .await
+            .expect("a client");
+        client.write_all(b"ping").await.expect("some room");
+        let (mut backend, _) = backends.accept().await.expect("the worker dials");
+        let mut heard = [0; 4];
+        backend.read_exact(&mut heard).await.expect("four bytes");
+
+        let stopped = main.ask(RequestType::HardStop(HardStop {})).await;
+        assert_eq!(stopped.expect("an answer").status(), ResponseStatus::Ok);
+        let (mut to_client, mut to_backend) = (Vec::new(), Vec::new());
+        client.read_to_end(&mut to_client).await.expect("an end");
+        backend.read_to_end(&mut to_backend).await.expect("an end");
+        (to_client, to_backend)
+    });
+    assert_eq!((to_client, to_backend), (Vec::new(), Vec::new()));
+}
+
 /// No socket of the worker outlives it, but the kernel goes on for the bytes that it wrote.
 ///
 /// To SEE THIS RED: do not call `MoonpoolNetwork::drain` in `MoonpoolWorker::run`.
