@@ -142,6 +142,14 @@ fn names(request: &RequestType) -> Vec<String> {
     }
 }
 
+/// Whether `request` has the workers open a listening socket, or close it.
+pub fn opens_or_closes(request: &RequestType) -> bool {
+    matches!(
+        request,
+        RequestType::ActivateListener(_) | RequestType::DeactivateListener(_)
+    )
+}
+
 /// Whether `request` changes a listener.
 pub fn is_about_listener(request: &RequestType) -> bool {
     matches!(

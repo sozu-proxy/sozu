@@ -123,10 +123,13 @@ turn:
   `WorkerSession::takes_orders` (`crates/bin/src/command/sessions.rs`) is false:
   neither a broadcast, nor an order for this worker, nor a phase of a protected
   health check change is sent to it, and nobody counts on its answer. A worker that
-  drains still takes them all. The stop of the whole service is the exception:
-  it also goes to a marked worker, unless its session is already `Stopped`, because
-  nothing proves yet that its process is gone. A stop for one worker, the last step of an
-  `upgrade --worker`, is not sent to a marked one.
+  drains still takes them all, but for an `ActivateListener` or a `DeactivateListener`
+  sent to all: it has closed its listening sockets and refuses both, which would fail an
+  order that the others apply. `Server::scatter_on` leaves it out when another worker
+  that does not drain gets the order, and asks everyone when all of them drain. The stop
+  of the whole service also goes to a marked worker, unless its session is already
+  `Stopped`, because nothing proves yet that its process is gone. A stop for one worker,
+  the last step of an `upgrade --worker`, is not sent to a marked one.
   When the marked worker closes its channel, the orders to stop that it left
   unanswered end with `Ok`, and any other with a failure. An order that was already
   written to the worker, or waited in its queue, when the main read the `Ok` thus still
