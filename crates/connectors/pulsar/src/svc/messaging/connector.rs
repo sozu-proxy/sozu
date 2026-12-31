@@ -31,7 +31,7 @@ use sozu_command_lib::{
 };
 use tempfile::TempDir;
 use tokio::{
-    fs::File,
+    fs::{File, remove_file},
     io::{AsyncWriteExt, BufWriter},
     task::{JoinError, JoinSet, spawn_blocking as blocking},
     time::{Instant, sleep_until},
@@ -475,12 +475,22 @@ impl PulsarConnector {
         Ok(())
     }
 
+    /// Start another batch file, in place of the one that Sōzu loaded: it may
+    /// hold private keys, and the connector runs for months.
     #[tracing::instrument(skip_all)]
     pub async fn recreate_batch_file(&mut self) -> Result<(), ConnectorError> {
-        self.path = self
+        let next = self
             .temp_dir
             .path()
             .join(format!("requests-{}.json", self.requests_sent));
+        let loaded = std::mem::replace(&mut self.path, next);
+        if let Err(err) = remove_file(&loaded).await {
+            warn!(
+                error = err.to_string(),
+                path = loaded.display().to_string(),
+                "Could not remove a batch file"
+            );
+        }
 
         debug!(
             path = self.path.display().to_string(),

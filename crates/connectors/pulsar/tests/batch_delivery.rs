@@ -407,6 +407,8 @@ struct FakeSozu {
     directory: TempDir,
     /// The requests of each batch received, as [`read_batch`] writes them
     batches: Arc<Mutex<Vec<Vec<String>>>>,
+    /// The file of each batch received
+    files: Arc<Mutex<Vec<PathBuf>>>,
     connections: Arc<Mutex<Vec<UnixStream>>>,
 }
 
@@ -428,12 +430,15 @@ impl FakeSozu {
         let listener = UnixListener::bind(&socket).expect("to bind the command socket");
         let outcomes = Arc::new(Mutex::new(VecDeque::from(outcomes.to_owned())));
         let batches = Arc::new(Mutex::new(vec![]));
+        let files = Arc::new(Mutex::new(vec![]));
         let connections = Arc::new(Mutex::new(vec![]));
 
-        let (received, accepted) = (batches.to_owned(), connections.to_owned());
+        let (received, read, accepted) =
+            (batches.to_owned(), files.to_owned(), connections.to_owned());
         thread::spawn(move || {
             while let Ok((stream, _)) = listener.accept() {
                 let (outcomes, received) = (outcomes.to_owned(), received.to_owned());
+                let read = read.to_owned();
                 let connection = stream.try_clone().expect("to clone a connection");
                 accepted.lock().expect("the connections").push(connection);
                 thread::spawn(move || {
@@ -456,6 +461,7 @@ impl FakeSozu {
                             .lock()
                             .expect("the batches")
                             .push(read_batch(Path::new(&path)));
+                        read.lock().expect("the files").push(PathBuf::from(path));
                         let answer = Response {
                             status: status as i32,
                             message: message.to_owned(),
@@ -470,6 +476,7 @@ impl FakeSozu {
         Self {
             directory,
             batches,
+            files,
             connections,
         }
     }
@@ -480,6 +487,12 @@ impl FakeSozu {
         for connection in self.connections.lock().expect("the connections").drain(..) {
             let _ = connection.shutdown(Shutdown::Both);
         }
+    }
+
+    /// The batch files received that are still there.
+    fn files_left(&self) -> usize {
+        let files = self.files.lock().expect("the files");
+        files.iter().filter(|file| file.exists()).count()
     }
 
     fn configuration(&self) -> PathBuf {
@@ -799,6 +812,23 @@ async fn each_batch_is_acknowledged_once_loaded() {
         [vec!["a", "b"], vec!["c", "d"], vec!["e"]],
         "only what was not acknowledged must come again, in order"
     );
+}
+
+/// A batch file may hold private keys, and the connector left each one in its directory
+/// until it stopped.
+///
+/// TO SEE THIS RED: remove no file in `PulsarConnector::recreate_batch_file`
+/// (`crates/connectors/pulsar/src/svc/messaging/connector.rs`).
+#[tokio::test]
+async fn a_batch_file_goes_once_it_is_loaded() {
+    let broker = Broker::start(["a", "b", "c"].map(add_cluster).to_vec()).await;
+    let sozu = FakeSozu::start(&[]);
+
+    run_until(&broker, &sozu, 1, 1, || {
+        broker.acknowledged().len() == 3 && sozu.files_left() == 0
+    })
+    .await;
+    assert_eq!(sozu.batches(), [["a"], ["b"], ["c"]]);
 }
 
 fn add_front(cluster_id: &str) -> Vec<u8> {
