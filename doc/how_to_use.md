@@ -176,8 +176,15 @@ handoff is refused while a worker still needs a pidfd and has none, or an
 outstanding stop remains unconfirmed. Sending a signal alone leaves exit
 unconfirmed. Workers can continue serving after a pre-commit refusal.
 
-A fleet that runs 2.3.8 upgrades without a restart. Install the new binary at the
-executable path of the running main process, then:
+A fleet that runs 2.3.8 upgrades without a restart. Check first that the new binary
+reads the configuration file: this version refuses a few settings that 2.3.8 took, and
+`sozu upgrade` then stops before it asks anything of the running Sōzu.
+
+```bash
+/path/to/new/sozu -c config.toml config check
+```
+
+Install the new binary at the executable path of the running main process, then:
 
 ```bash
 sozu -c config.toml status
@@ -191,11 +198,40 @@ running worker must have another id and another pid than before. Upgrade one tha
 left behind with `sozu -c config.toml -t 30000 upgrade --worker <id>`. Do not use an
 option that is new since 2.3.8 before the main process and every worker are replaced.
 
-This was tested on 2026-12-30 with the published 2.3.8 archive for
-`x86_64-unknown-linux-gnu` with aws-lc-rs, and a debug build of the commit `dbdfbf48a`:
-the main process and both workers were replaced, the 200 HTTP requests sent meanwhile
-were served, and a frontend with a `priority` was accepted afterwards. The other
-archives, and HTTPS, TCP and UDP traffic, were not part of that test.
+**What the clients see.** The new workers take the listening sockets over, so a new
+connection is served throughout. The connections that a replaced worker holds end as in any
+[soft stop](configure.md#draining-tcp-and-websocket-sessions-on-soft-stop):
+
+| Connection | What happens |
+|------------|--------------|
+| HTTP/1.1, response under way | The response is sent to its end. `sozu upgrade` waits for it, for 60 seconds at least: after that, or after a longer `-t`, it exits with an error while the old worker finishes alone. |
+| HTTP/1.1, idle or just accepted | It is closed at once. A client that sends a request at that moment gets no answer, and has to send it again. |
+| HTTP/2 | It gets a `GOAWAY`. The requests under way have `h2_graceful_shutdown_deadline_seconds` to end, 5 by default, then they are cut. |
+| TCP, WebSocket | It is closed at once. `drain_timeout_seconds` changes that, but 2.3.8 does not know it. Once upgraded, set it with `sozu listener <protocol> update --drain-timeout-seconds`: it counts for the next upgrade. |
+| UDP | The socket of the listener is kept and the flows start again: a datagram on its way can be lost. |
+
+**Under systemd**, the unit can stay in the state `reloading` after an upgrade from 2.3.8,
+until the start timeout of systemd (`TimeoutStartSec=`, 90 seconds by default, 45 on
+Fedora), then it goes back to `active` by itself. Traffic is served meanwhile, and there
+is nothing to do.
+
+**The state stays as it is.** The listeners, clusters, frontends, backends and certificates
+are those of before, and so are the values that 2.3.8 gave to what the configuration file
+leaves out. The main one is `position`: 2.3.8 made each frontend without it a `PRE` rule,
+where this version makes it a `TREE` one. After the upgrade such a frontend is still `PRE`,
+and `sozu reload` skips it and says so (see
+[Frontends on a reload](configure.md#frontends-on-a-reload)). To have it as a `TREE` rule,
+stop and start Sōzu, or remove the frontend from the running one with
+`sozu frontend <protocol> remove`, then run `sozu reload`: its requests are not served in
+between.
+
+This was tested on 2026-12-31 with the published 2.3.8 archive for
+`x86_64-unknown-linux-gnu` with aws-lc-rs, and a release build of the commit `0aaf4041e`
+with the same provider, two workers, and HTTP, HTTPS, TCP and UDP listeners under traffic,
+with `saved_state` and without. The main process and both workers were replaced, every
+request on a new connection was served, the saved state and the certificates served were
+the same before and after, and the connections of the table went as it says. A new binary that could not
+start was refused, and 2.3.8 went on serving. The other archives were not part of that test.
 
 `sozu upgrade` does not go back to 2.3.8. That version cannot read what the running main
 process hands over, not even with one listener and one cluster: the upgrade is refused

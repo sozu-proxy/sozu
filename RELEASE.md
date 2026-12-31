@@ -43,10 +43,11 @@ No CI test upgrades from 2.3.8, the first published release whose hot upgrade
 is supported: CI only holds the refusals of 2.3.6, 2.3.1 and 2.2.1 and the upgrade
 between two builds of the same commit. Run it by hand for each release. Verify
 the 2.3.8 archive against its `SHA256SUMS`, start its binary from a path of its
-own with two workers, and keep requests going through it. Then install the
-release candidate at that path and upgrade:
+own with two workers and one listener of each protocol, and keep requests going
+through each. Then install the release candidate at that path and upgrade:
 
 ```sh
+target/release/sozu -c config.toml config check
 cat /path/to/sozu.pid # `pid_file_path` of config.toml
 /path/to/sozu -c config.toml status
 install -m 755 target/release/sozu /path/to/sozu
@@ -56,7 +57,13 @@ cat /path/to/sozu.pid
 ```
 
 The upgrade must succeed, the main process must have another pid, both workers
-another id and another pid, and no request may fail.
+another id and another pid, and `sozu state save` must write the same records as
+before. No request on a new connection may fail. The connections that the old
+workers hold end as the table of
+[Hot upgrade protocols and compatibility](doc/how_to_use.md#hot-upgrade-protocols-and-compatibility)
+says. An instance left
+over from another trial shares the ports (`SO_REUSEPORT`) and its part of the traffic
+sees no upgrade: check with `ss -ltun` that nothing listens there before you start.
 
 Record the tested source SHA, binary checksums, platform and supervisor.
 Document controlled restart or rolling replacement steps for unsupported
