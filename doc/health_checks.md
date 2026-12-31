@@ -1053,6 +1053,8 @@ Health state transitions emit events that can be consumed by subscribers (via
   (proto tag 29). Pairs with `NoAvailableBackends` so subscribers track all-down
   and recovery without polling
 
+The probes of `[clusters.<id>.udp.health]` emit the first two as well.
+
 The first two events include the `cluster_id`, `backend_id`, and backend
 `address`. The cluster-availability events carry only `cluster_id` (backend
 identity is moot — the event is about the cluster as a whole).

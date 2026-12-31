@@ -21,6 +21,7 @@
 
 ### Fixed
 
+- A backend of a UDP cluster that its health check (`[clusters.<id>.udp.health]`) marks UP or DOWN is said on the events, as `HEALTH_CHECK_HEALTHY` or `HEALTH_CHECK_UNHEALTHY`, like the backends of the other clusters. `sozu events`, the events socket and `sozu exporter pulsar` heard nothing of it, unless the whole cluster went down.
 - An event about a backend leaves the worker at once. On a worker without traffic it waited for up to one second.
 
 <!-- changelog-slot:health-probe-reads-first -->

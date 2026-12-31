@@ -34,9 +34,9 @@ use rustls::{RootCertStore, time_provider::TimeProvider};
 use sozu_command::{
     config::HEALTH_CHECK_MAX_HPACK_BLOCK,
     proto::command::{
-        BackendTlsConfig, BackendTlsVerification, Event, EventKind, HealthCheckAlpn,
-        HealthCheckConfig, HealthCheckMethod, HealthCheckMode, ProtectedHealthCheckPhase,
-        WorkerResponse, request::RequestType,
+        BackendTlsConfig, BackendTlsVerification, HealthCheckAlpn, HealthCheckConfig,
+        HealthCheckMethod, HealthCheckMode, ProtectedHealthCheckPhase, WorkerResponse,
+        request::RequestType,
     },
     secret::{ProtectedHeader, ProtectedHeaderSet, Zeroizing},
     state::{ClusterId, ConfigState},
@@ -47,7 +47,7 @@ use crate::{
     Interest, Token,
     backends::{
         Backend, BackendMap, BackendStatus, PassiveTransition, publish_availability,
-        publish_passive_outcome,
+        publish_passive_outcome, push_health_event,
     },
     probe_schedule::ProbeSchedule,
     probe_tokens::ProbeTokens,
@@ -60,7 +60,6 @@ use crate::{
         },
         serializer::H2_PRI,
     },
-    server::push_event,
     transport::{Network, Transport},
 };
 
@@ -1165,14 +1164,7 @@ impl<N: Network> HealthChecker<N> {
                 );
                 incr!(names::health_check::UP);
                 publish_availability(&backend, Some(cluster_id), None);
-                push_event(Event {
-                    kind: EventKind::HealthCheckHealthy as i32,
-                    cluster_id: Some(cluster_id.to_owned()),
-                    backend_id: Some(backend_id.to_owned()),
-                    address: Some(address.into()),
-                    metric_detail: None,
-                    worker_id: None,
-                });
+                push_health_event(&backend, cluster_id);
             }
             // Passive detection `on_error = mark_down` (sozu-proxy/sozu#1985):
             // a backend it took out of selection comes back only here, once
@@ -1242,14 +1234,7 @@ impl<N: Network> HealthChecker<N> {
                 );
                 incr!(names::health_check::DOWN);
                 publish_availability(&backend, Some(cluster_id), None);
-                push_event(Event {
-                    kind: EventKind::HealthCheckUnhealthy as i32,
-                    cluster_id: Some(cluster_id.to_owned()),
-                    backend_id: Some(backend_id.to_owned()),
-                    address: Some(address.into()),
-                    metric_detail: None,
-                    worker_id: None,
-                });
+                push_health_event(&backend, cluster_id);
             }
             count!(names::health_check::FAILURE, 1);
         }

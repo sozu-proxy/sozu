@@ -1017,14 +1017,14 @@ impl Model {
             let (backend, address) = identity.to_owned();
             self.notices.push((kind, id.to_owned(), backend, address));
         };
+        if changed {
+            notice(if up {
+                EventKind::HealthCheckHealthy
+            } else {
+                EventKind::HealthCheckUnhealthy
+            });
+        }
         if is_check {
-            if changed {
-                notice(if up {
-                    EventKind::HealthCheckHealthy
-                } else {
-                    EventKind::HealthCheckUnhealthy
-                });
-            }
             if reinstated {
                 notice(EventKind::BackendUp);
             }

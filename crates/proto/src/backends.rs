@@ -337,6 +337,25 @@ pub(crate) fn publish_availability(
     }
 }
 
+/// Push the event of a verdict that active health checks just changed: they marked
+/// `backend` UP or DOWN. `HealthChecker` (`crates/proto/src/health_check.rs`) and
+/// `UdpHealthChecker` (`crates/proto/src/udp/health.rs`) say it the same way.
+pub(crate) fn push_health_event(backend: &Backend, cluster_id: &str) {
+    let kind = if backend.health.is_healthy() {
+        EventKind::HealthCheckHealthy
+    } else {
+        EventKind::HealthCheckUnhealthy
+    };
+    push_event(Event {
+        kind: kind as i32,
+        cluster_id: Some(cluster_id.to_owned()),
+        backend_id: Some(backend.backend_id.to_owned()),
+        address: Some(backend.address.into()),
+        metric_detail: None,
+        worker_id: None,
+    });
+}
+
 /// Publish a [`PassiveOutcome`] of `backend` in `cluster_id`: the
 /// `backend.passive.errors.<kind>` counter of a counted failure, then for its
 /// transition the `backend.down` / `backend.up` counters, the
