@@ -482,6 +482,12 @@
 - `sozu metrics get` answers with what its filters name. `--backends` showed every backend of the cluster of the one it names, looked at the first cluster only when several have a backend of this id, and was ignored beside `--clusters`. A `--clusters` list with one cluster that a worker had no metric for made that worker answer nothing, about the others either. And `--names` did not hold for the metrics of the main process.
 - The answer to `sozu metrics get` says what it misses: the clusters and the backends that no worker has a metric for, and the workers that did not give theirs. It was a plain success in both cases.
 
+<!-- changelog-slot:quiet-gauge-in-statsd -->
+
+### Fixed
+
+- A gauge of a cluster or of a backend stays right in statsd however long it keeps its value. Sōzu forgets the statsd metrics of a cluster that did not change for ten minutes, and forgot such a gauge with the connections that it counted: with three connections to a backend for more than ten minutes, a fourth one sent `connections_per_backend` at 1 instead of 4, and their ends then logged errors about a gauge below zero. `sozu metrics get`, `sozu top` and the Prometheus connector were not concerned. A gauge that is not zero is now kept.
+
 <!-- changelog-slot:ids-in-statsd-lines -->
 
 ### Fixed
