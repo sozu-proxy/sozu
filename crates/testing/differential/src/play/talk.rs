@@ -5,7 +5,7 @@ use std::{net::SocketAddr, rc::Rc};
 use futures::future;
 use moonpool_core::{LocalNetworkProvider, LocalProviders};
 
-use super::{Ear, Ending, Mouth, Shared, Side, Stream, Tally, World, speech, wire};
+use super::{Ear, Mouth, Shared, Side, Stream, Tally, World, speech, wire};
 use crate::scenario::{End, Pace, Paces, Proxied, Talk};
 
 /// How many bytes each side received, `None` before it is there: the `101` can still be on
@@ -184,9 +184,6 @@ pub(super) async fn converse<P: LocalProviders>(
                     theirs.hear(bytes);
                     count(theirs.size);
                 }
-                // `Pipe::close` (`crates/proto/src/protocol/pipe.rs`) drops the `close_notify`
-                // that a full socket has no room for, so it depends on who is faster.
-                Err(Ending::Cut) => break Ending::End,
                 Err(end) => break end,
             }
         };

@@ -1144,12 +1144,20 @@ refused (at most 64 KiB) stays inside rustls: `Pipe::check_connections` counts
 flushes rustls on a WRITABLE edge that finds `backend_buffer` empty
 (`Pipe::flush_frontend_records`, then the same `check_connections` gate as any
 other drain), and `Pipe::backend_hup` keeps the session for the next WRITABLE
-edge instead of closing over those records. `Pipe::close` then queues the TLS
-`close_notify` and flushes it, and whatever rustls still held, with
-`drain_tls_close_notify` (`crates/proto/src/protocol/mux/shared.rs`, bounded to 16 empty
-writes), before `HttpsSession::close` shuts the write side down: a client sees
-`Ok(0)` and not an `UnexpectedEof`. A plaintext frontend has neither a
-`close_notify` nor records to flush, so `ws://` and TCP are unchanged.
+edge instead of closing over those records.
+
+A `wss://` tunnel with nothing left to carry (`Pipe::end`) then tells its client so:
+`Pipe::say_goodbye` queues the TLS `close_notify` and flushes it, before
+`HttpsSession::close` shuts the write side down. A client sees `Ok(0)` and not an
+`UnexpectedEof`. The last bytes of the backend can fill the client's socket, which then
+refuses the `close_notify`. The session waits for the next WRITABLE edge, and carries
+nothing more in the meantime. The timeouts of the tunnel run on and bound this wait. The
+access log line comes when the session closes, and is a success whatever ended the wait.
+A tunnel that Sōzu ends itself, at a timeout or a stop, does not wait: `Pipe::close`
+queues the `close_notify` and offers the socket what rustls holds, once
+(`drain_tls_close_notify`, `crates/proto/src/protocol/mux/shared.rs`, bounded to 16 empty
+writes). A plaintext frontend has neither a `close_notify` nor records to flush, so
+`ws://` and TCP make no call for it.
 
 Measured on the same rig as §6.7, `curl` through a TCP listener to the same
 backend, one connection per request. The `c086b456` column is the closing

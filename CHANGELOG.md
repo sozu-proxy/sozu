@@ -21,6 +21,12 @@
 
 - A timeout that elapses while the worker ends a turn of its event loop is served at once. The worker left it out of its next wait, so an idle worker served it up to one second late.
 
+<!-- changelog-slot:wss-goodbye-waits-for-room -->
+
+### Fixed
+
+- The client of a WebSocket over TLS (`wss://`) is always told that the tunnel ends, once it has read what came before. When the last bytes filled its connection, Sōzu dropped the TLS `close_notify` behind them. The client had every byte, but it could not tell this end from a cut, and some libraries report an error (`UnexpectedEof`). The session now waits until the client has room for it, no longer than its timeouts allow. `ws://` and TCP are not concerned.
+
 <!-- changelog-slot:core-and-runtime-crates -->
 
 ### Changed
