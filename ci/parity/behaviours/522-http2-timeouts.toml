@@ -12,51 +12,61 @@ tests = [
   "sozu_lib::protocol::mux::h2_stream_table::tests::collect_timed_out_idle_takes_precedence_on_a_tie",
   "sozu_lib::protocol::mux::h2_stream_table::tests::collect_timed_out_skips_untracked_and_already_rst_streams",
 ]
+runtimes = ["idle_stream"]
 
 [[behaviour]]
 name = "Without a configured stream idle timeout, a backend that was slow to connect to has all of its timeout to answer, and its client gets a 504"
 tests = []
 gap = "The initial state reset the stream, whose deadline ran from the request. `http::tests::a_slow_dial_leaves_its_time_to_the_backend` came with the fix, and the simulation `http_session_sim` after it."
+core = true
 
 [[behaviour]]
 name = "A configured stream idle timeout runs from the last byte, and the time to connect to the backend takes from it"
 tests = []
 gap = "No test of the initial state dials slowly. `http::tests::an_idle_timeout_that_is_set_does_not_cover_the_dials` proves it since."
+core = true
 
 [[behaviour]]
 name = "A connection keeps serving new streams after one timed out"
 tests = ["sozu_e2e::tests::h2_correctness_tests::test_h2_idle_stream_timeout_frees_slot"]
+runtimes = ["window_that_never_opens", "late_answer_in_http2"]
 
 [[behaviour]]
 name = "A slow upload that keeps sending DATA outlives the stream idle timeout"
 tests = ["sozu_e2e::tests::h2_correctness_tests::test_h2_active_upload_survives_idle_timeout"]
+runtimes = ["upload_slower_than_an_idle_stream"]
 
 [[behaviour]]
 name = "A slow response that keeps sending DATA outlives the stream idle timeout"
 tests = ["sozu_e2e::tests::h2_correctness_tests::test_h2_slow_backend_idle_timeout_cancels"]
+runtimes = ["answer_slower_than_an_idle_stream"]
 
 [[behaviour]]
 name = "Empty DATA frames do not postpone the idle timeout of their stream"
 tests = []
 gap = "No test of the initial state. `mux::h2::tests::empty_data_frames_do_not_postpone_the_idle_timeout_of_their_stream` proves it since."
+runtimes = ["idle_stream_that_sends_nothing"]
 
 [[behaviour]]
 name = "Activity on a stream the connection does not know starts no timer"
 tests = [
   "sozu_lib::protocol::mux::h2_stream_table::tests::touch_activity_does_not_insert_for_an_untracked_stream",
 ]
+core = true
 
 [[behaviour]]
 name = "A stream Sōzu already reset is not cancelled again by a timeout"
 tests = [
   "sozu_lib::protocol::mux::h2_stream_table::tests::collect_timed_out_skips_untracked_and_already_rst_streams",
 ]
+core = true
 
 [[behaviour]]
 name = "Streams that time out together are cancelled in ascending stream order"
 tests = [
   "sozu_lib::protocol::mux::h2_stream_table::tests::collect_timed_out_is_ascending_stream_id_order_deterministically",
 ]
+core = true
 
 [[behaviour]]
 name = "A response blocked by the client's flow-control window past the stream idle timeout, counted from the start of the stall, is reset with CANCEL"
@@ -66,10 +76,12 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::test_fc_stall_budget_blocked_arms_and_accumulates",
   "sozu_lib::protocol::mux::h2_stream_table::tests::fc_stall_arm_does_not_refresh_an_already_armed_deadline",
 ]
+runtimes = ["window_that_never_opens"]
 
 [[behaviour]]
 name = "The reset of a window-blocked response reaches a client that sends no further frame"
 tests = ["sozu_e2e::tests::h2_correctness_tests::test_h2_window_stall_silent_reaped"]
+runtimes = ["window_that_never_opens"]
 
 [[behaviour]]
 name = "A window-blocked response is reset in time even if the client keeps sending DATA on the stream"
@@ -77,6 +89,7 @@ tests = [
   "sozu_e2e::tests::h2_correctness_tests::test_h2_window_stall_inbound_drip_reaped",
   "sozu_lib::protocol::mux::h2_stream_table::tests::collect_timed_out_reaps_fc_stall_despite_fresh_liveness",
 ]
+runtimes = ["upload_under_a_closed_window"]
 
 [[behaviour]]
 name = "A window-blocked response is reset in time even if the client grants window credit one byte at a time"
@@ -84,6 +97,7 @@ tests = [
   "sozu_e2e::tests::h2_correctness_tests::test_h2_window_stall_wu_drip_reaped",
   "sozu_lib::protocol::mux::h2::tests::test_fc_stall_budget_wu_drip_ages_until_floor",
 ]
+runtimes = ["window_that_opens_by_a_byte"]
 
 [[behaviour]]
 name = "A stream is no longer timed out as window-blocked once its window opens or a full frame goes out"
@@ -91,21 +105,25 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::test_fc_stall_budget_floor_clears",
   "sozu_lib::protocol::mux::h2::tests::test_fc_stall_budget_open_window_always_clears",
 ]
+core = true
 
 [[behaviour]]
 name = "An upload blocked by the flow-control window of an HTTP/2 backend past the stream idle timeout ends the client stream instead of hanging"
 tests = ["sozu_e2e::tests::h2_correctness_tests::test_h2_backend_upload_window_stall_reaped"]
+runtimes = ["window_of_a_backend_that_never_opens"]
 
 [[behaviour]]
 name = "A client that is still sending a request when the timer of its backend fires keeps its connection if it has the whole response"
 tests = []
 gap = "The initial state closed the connection, with the other requests on it. `a_backend_timeout_behind_a_whole_response_leaves_the_other_streams_alone` came with the fix, and the simulation `http_session_sim` after it."
+runtimes = ["upload_behind_its_answer"]
 
 [[behaviour]]
 name = "A connection paused because a stream's buffer is full reads again once that stream times out"
 tests = [
   "sozu_lib::protocol::mux::h2::tests::reaping_a_stream_parked_on_buffer_pressure_resumes_reading",
 ]
+runtimes = ["full_buffer_of_an_idle_stream"]
 
 [[behaviour]]
 name = "A client that keeps sending frames but never acknowledges Sōzu's SETTINGS gets GOAWAY(SETTINGS_TIMEOUT) after five seconds, and not before"
@@ -113,6 +131,7 @@ tests = [
   "sozu_e2e::tests::h2_clock_tests::test_h2_settings_ack_timeout_goaways_the_frontend",
   "sozu_lib::protocol::mux::h2::tests::settings_ack_deadline_is_evaluated_against_the_connection_snapshot",
 ]
+runtimes = ["client_that_acknowledges_nothing_but_talks"]
 
 [[behaviour]]
 name = "A client that goes silent without acknowledging Sōzu's SETTINGS gets GOAWAY(SETTINGS_TIMEOUT) at five seconds, without waiting for the idle timeout"
@@ -120,17 +139,20 @@ tests = [
   "sozu_e2e::tests::h2_clock_tests::test_h2_settings_ack_timeout_goaways_a_silent_frontend",
   "sozu_lib::protocol::mux::h2::tests::a_frontend_publishes_its_settings_ack_deadline_to_the_timer",
 ]
+runtimes = ["settings_that_nobody_acknowledges"]
 
 [[behaviour]]
 name = "An HTTP/2 backend that keeps sending frames but never acknowledges Sōzu's SETTINGS gets GOAWAY(SETTINGS_TIMEOUT)"
 tests = []
 gap = "No test of the initial state. `mux::h2::tests::a_backend_that_never_acknowledges_the_settings_gets_a_goaway` proves it since."
+runtimes = ["backend_that_acknowledges_nothing_but_talks"]
 
 [[behaviour]]
 name = "The timer of a backend connection follows its inactivity timeout only, not the SETTINGS ACK deadline"
 tests = [
   "sozu_lib::protocol::mux::h2::tests::a_backend_connection_keeps_its_settings_ack_deadline_off_the_timer",
 ]
+runtimes = ["backend_that_acknowledges_nothing_but_talks"]
 
 [[behaviour]]
 name = "A peer that only sends PING or SETTINGS frames does not keep an idle connection open"
@@ -138,6 +160,7 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::a_ping_only_peer_does_not_postpone_the_connection_deadline",
   "sozu_lib::protocol::mux::h2::tests::a_settings_only_peer_does_not_postpone_the_connection_deadline",
 ]
+runtimes = ["pings_of_an_idle_client"]
 
 [[behaviour]]
 name = "A write pass postpones the connection timeout only when it sends bytes of a stream, during a drain too"
@@ -145,22 +168,26 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::a_draining_write_pass_that_moves_stream_bytes_still_arms_the_deadline",
   "sozu_lib::protocol::mux::h2::tests::a_write_pass_that_moves_stream_bytes_arms_the_connection_deadline",
 ]
+runtimes = ["pings_of_an_idle_client", "answer_slower_than_an_idle_stream"]
 
 [[behaviour]]
 name = "A client idle past the frontend timeout receives a TLS close_notify"
 tests = [
   "sozu_lib::protocol::mux::h2::tests::a_frontend_timeout_makes_the_peer_receive_a_tls_close_notify",
 ]
+runtimes = ["idle_client_in_http2"]
 
 [[behaviour]]
 name = "A client idle past the frontend timeout receives GOAWAY(NO_ERROR) with the last stream that Sōzu may have acted on, before its connection ends, unless it never finished its preface and SETTINGS"
 tests = []
 gap = "The initial state closed it without a GOAWAY. `mux::tests::an_idle_http2_client_is_told_which_stream_was_the_last` came with the fix."
+runtimes = ["idle_client_in_http2"]
 
 [[behaviour]]
 name = "The close after the GOAWAY of an idle client waits for one second at most, and keeps no backend connection meanwhile"
 tests = []
 gap = "The initial state closed it at once. `mux::tests::an_idle_http2_client_has_a_second_to_read_its_goaway` came with the fix."
+runtimes = ["idle_client_in_http2"]
 
 [[behaviour]]
 name = "A request whose backend never answers is answered 504, whole, within the backend timeout"
@@ -168,19 +195,23 @@ tests = [
   "sozu_e2e::tests::h2_priority_rearm_tests::test_h2_backend_silent_triggers_504_within_back_timeout",
   "sozu_e2e::tests::h2_timeout_backend_detach_tests::test_h2_late_backend_answer_after_backend_timeout_stays_off_the_next_request",
 ]
+runtimes = ["silent_backend_in_http2", "silent_backend_in_http2_for_http1"]
 
 [[behaviour]]
 name = "After the frontend timeout answered a request 504, its late backend answer never reaches the next request of the connection"
 tests = [
   "sozu_e2e::tests::h2_timeout_backend_detach_tests::test_h2_late_backend_answer_after_frontend_timeout_stays_off_the_next_request",
 ]
+runtimes = ["answer_behind_the_deadline_of_the_client"]
 
 [[behaviour]]
 name = "After the backend timeout answered a request 504, its late backend answer never reaches the next request of the connection"
 tests = [
   "sozu_e2e::tests::h2_timeout_backend_detach_tests::test_h2_late_backend_answer_after_backend_timeout_stays_off_the_next_request",
 ]
+runtimes = ["late_answer_in_http2"]
 
 [[behaviour]]
 name = "A timer that fires at most 99 ms before the stream idle timeout resets nothing, and the idle stream is reset exactly once after it"
 tests = ["h2_simulation::h2_stream_idle_deadline_survives_the_wheel_earliness_window"]
+core = true

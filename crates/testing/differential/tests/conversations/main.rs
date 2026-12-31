@@ -4,6 +4,7 @@
 //! `.github/scripts/check_parity.py` refuses one that no behaviour names.
 
 mod closing;
+mod http2;
 mod messages;
 mod reuse;
 mod stops;
@@ -36,6 +37,7 @@ fn seed_sweep() {
         closing::all(),
         stops::all(),
         tls::all(),
+        http2::all(),
     ]
     .concat();
     let names: BTreeSet<_> = conversations.iter().map(|its| its.name).collect();

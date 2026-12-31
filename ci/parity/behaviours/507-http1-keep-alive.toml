@@ -145,7 +145,7 @@ name = "Bytes an idle HTTP/1.1 backend sends out of turn never answer the next H
 tests = [
   "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h2_bytes_an_h1_backend_sends_while_idle_never_answer_the_next_stream",
 ]
-one_runtime = "It is about HTTP/2, which is the next step of the second runtime."
+runtimes = ["idle_backend_that_speaks_behind_http2"]
 
 [[behaviour]]
 name = "A request sent on a kept-alive HTTP/1.1 backend connection counts as in flight until it ends"
