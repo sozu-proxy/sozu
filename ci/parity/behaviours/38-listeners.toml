@@ -7,6 +7,11 @@ tests = [
   "sozu_lib::server::listener_lifecycle_tests::*",
   "sozu_e2e::tests::listener_reactivation_tests::*",
 ]
+runtimes = [
+  "listener_that_stops_and_listens_again",
+  "listener_that_is_removed_and_comes_back",
+  "listener_that_stops_twice",
+]
 
 [[behaviour]]
 name = "A listener added next to another takes over its frontends, answers and certificates"
@@ -15,6 +20,7 @@ tests = [
   "sozu_lib::https::listener_sibling_tests::*",
   "sozu_e2e::tests::tests::test_listener_added_on_an_interface_serves_existing_frontends",
 ]
+core = true
 
 [[behaviour]]
 name = "A patch changes the fields it names, on a live listener, or changes nothing"
@@ -24,6 +30,7 @@ tests = [
   "sozu_lib::https::listener_sibling_tests::*patch*",
   "sozu_e2e::tests::listener_update_tests::*",
 ]
+runtimes = ["patch_of_a_live_listener", "patch_that_is_refused", "tcp_session_that_drains_when_its_listener_is_told"]
 
 [[behaviour]]
 name = "A listener rejects a setting it does not know, and maps every knob to its own effect"
@@ -31,6 +38,7 @@ tests = [
   "sozu_lib::http::tests::*",
   "sozu_lib::https::tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "A soft stop lets sessions finish until the deadline, a hard stop does not"
@@ -41,6 +49,14 @@ tests = [
   "sozu_e2e::tests::drain_tests::*",
   "sozu_e2e::tests::tests::test_soft_stop",
   "sozu_e2e::tests::tests::test_hard_stop",
+]
+runtimes = [
+  "tcp_session_that_drains",
+  "tcp_session_that_drains_too_long",
+  "answer_once_the_worker_stops",
+  "idle_connection_when_the_worker_stops",
+  "hard_stop",
+  "hard_stop_in_a_drain",
 ]
 
 [[behaviour]]
@@ -54,7 +70,13 @@ tests = [
   "sozu_lib::session_target_tests::*",
   "sozu_e2e::tests::close_sessions_tests::*",
 ]
+runtimes = [
+  "sessions_of_a_cluster_that_are_closed",
+  "sessions_of_a_backend_that_are_closed",
+  "tcp_sessions_that_are_closed",
+]
 
 [[behaviour]]
 name = "A worker answers each order once, however large the answer or short the channel"
 tests = ["sozu_lib::server::send_queue_tests::*"]
+runtimes = ["answer_that_the_channel_cannot_hold"]

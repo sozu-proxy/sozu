@@ -8,7 +8,7 @@ use sozu_differential::{
     conversation::{Step, backend, client, hard_stop, http, https, order, soft_stop, tcp, wait},
 };
 
-use crate::{A_MOMENT, GET, SECOND, asks, exchange, ok, upgrades};
+use crate::{A_MOMENT, GET, SECOND, asks, exchange, listeners, ok, upgrades};
 
 pub fn all() -> Vec<Conversation> {
     [drains(), requests()].concat()
@@ -43,6 +43,17 @@ fn greets() -> Vec<Step> {
         backend(0).sends("good morning"),
         client(0).hears("good morning"),
     ]
+}
+
+/// The listener of TCP is told that its sessions may drain for a minute.
+fn drains_a_minute() -> Step {
+    order(|front| {
+        RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+            address: front,
+            drain_timeout_seconds: Some(60),
+            ..Default::default()
+        })
+    })
 }
 
 fn drains() -> Vec<Conversation> {
@@ -90,13 +101,7 @@ fn drains() -> Vec<Conversation> {
             soft_stop(goes_on()),
         )
         .where_the_worker(never_drains)
-        .after(order(|front| {
-            RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
-                address: front,
-                drain_timeout_seconds: Some(60),
-                ..Default::default()
-            })
-        })),
+        .after(drains_a_minute()),
         tunnel("tunnel_that_drains", soft_stop(goes_on())).where_the_worker(drains_long),
         https(
             "tunnel_over_tls_that_drains",
@@ -120,6 +125,30 @@ fn drains() -> Vec<Conversation> {
                 ..Default::default()
             })
         })),
+        // Its listener still does as it is told.
+        relay(
+            "tcp_session_that_drains_longer_than_it_had_to",
+            soft_stop(
+                [
+                    vec![drains_a_minute(), client(0).hears_nothing_for(3 * SECOND)],
+                    goes_on(),
+                ]
+                .concat(),
+            ),
+        )
+        .where_the_worker(drains_briefly),
+        // But it never listens again.
+        tunnel(
+            "listener_that_goes_in_a_drain",
+            soft_stop(
+                [
+                    vec![listeners::activates_in_vain(), listeners::removes()],
+                    goes_on(),
+                ]
+                .concat(),
+            ),
+        )
+        .where_the_worker(drains_long),
         relay(
             "hard_stop_in_a_drain",
             soft_stop([greets(), vec![hard_stop()], forwards_nothing()].concat()),

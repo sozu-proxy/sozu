@@ -41,6 +41,9 @@ pub fn server_config(scenario: &Scenario) -> ServerConfig {
     };
     let config = ConfigBuilder::new(file, "").into_config();
     let mut config = ServerConfig::from(&config.expect("the defaults are valid"));
+    if let Traffic::Written(conversation) = &scenario.traffic {
+        (conversation.has)(&mut config);
+    }
     if let Traffic::Changed(Changes {
         room: Some(room), ..
     }) = &scenario.traffic

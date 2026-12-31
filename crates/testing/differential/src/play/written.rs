@@ -20,7 +20,7 @@ use super::{
     wire::{self, Refusal},
 };
 use crate::{
-    conversation::{Act, Conversation, Does, Expected, Front, Halt, Step, Who},
+    conversation::{Act, Conversation, Does, Expected, Front, Halt, Reply, Step, Who},
     scenario::{Pace, Tls},
 };
 
@@ -91,6 +91,11 @@ pub async fn play<P: LocalProviders, W: Worker>(
     stage.worker.into_inner()
 }
 
+/// The first letters of `text`.
+fn start(text: &str) -> String {
+    text.chars().take(200).collect()
+}
+
 impl Who {
     fn name(self) -> String {
         match self {
@@ -112,13 +117,20 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                         let both = future::join(self.follow(some), self.follow(others)).await;
                         both.0.and(both.1)?;
                     }
-                    Step::Order(order) => {
+                    Step::Order(order, reply) => {
                         let mut worker = self.worker.take().ok_or("the worker stopped")?;
                         let front = self.world.places.front.into();
                         let answer = worker.ask(order(front)).await;
                         self.worker.replace(Some(worker));
-                        if answer.status() != ResponseStatus::Ok {
-                            return Err(format!("the worker refuses an order: {answer:?}"));
+                        let content = answer.content.as_ref();
+                        let content = content.and_then(|its| its.content_type.as_ref());
+                        let is_right = match reply {
+                            Reply::Yes => answer.status() == ResponseStatus::Ok,
+                            Reply::No => answer.status() == ResponseStatus::Failure,
+                            Reply::With(is_it) => content.is_some_and(is_it),
+                        };
+                        if !is_right {
+                            return Err(format!("{answer:?} answers an order"));
                         }
                     }
                     Step::Stop(halt, meanwhile) => {
@@ -219,6 +231,15 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
     }
 
     async fn step(&self, who: Who, does: &Does) -> Result<(), Failure> {
+        if matches!(does, Does::ConnectsInVain) {
+            return match self.meet(who, does).await {
+                Ok(()) => Err("finds somebody".to_owned()),
+                Err(why) => {
+                    self.world.say(&who.name(), why);
+                    Ok(())
+                }
+            };
+        }
         self.meet(who, does).await?;
         match does {
             Does::Connects => Ok(()),
@@ -430,8 +451,7 @@ impl<P: LocalProviders> Listens<'_, P> {
                 while self.more().await.is_ok() {}
                 let (goodbyes, left) = self.left();
                 if !left.is_empty() {
-                    let surplus: String = left.chars().take(200).collect();
-                    return Err(format!("hears {surplus:?} before the end"));
+                    return Err(format!("hears {:?} before the end", start(&left)));
                 }
                 let ending = self.ending.expect("it ended");
                 match (does, ending) {
@@ -478,10 +498,7 @@ impl<P: LocalProviders> Listens<'_, P> {
             }
             Err(ending) => {
                 self.ending = Some(ending);
-                let held: String = String::from_utf8_lossy(&self.held)
-                    .chars()
-                    .take(200)
-                    .collect();
+                let held = start(&String::from_utf8_lossy(&self.held));
                 return Err(format!("hears {ending} behind {held:?}"));
             }
         }

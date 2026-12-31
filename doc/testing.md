@@ -811,6 +811,10 @@ HTTP/2, and `served_in_http2` gives them such backends: a step is then about a s
 `client(0).on(3)`. A client goes through a handshake before its first step, unless this step
 is about the handshake (`greets`, `greets_in_vain`, `connects`).
 
+The main process takes a step too: an order that the worker follows (`order`), answers with
+something (`order_that_tells`) or refuses (`order_in_vain`), or a stop. The limits of the
+worker, which no order gives, are in `where_the_worker_has`.
+
 A step starts once the one before is over, and a peer that hears something else than its
 step says fails the run, on either runtime. `backend(1)` is the second connection that the
 worker opens, so a conversation also says which connection carries a request. Each is played

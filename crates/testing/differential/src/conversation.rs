@@ -4,7 +4,9 @@
 use std::time::Duration;
 
 use rustls::AlertDescription;
-use sozu_command_lib::proto::command::{SocketAddress, request::RequestType};
+use sozu_command_lib::proto::command::{
+    ServerConfig, SocketAddress, request::RequestType, response_content::ContentType,
+};
 use sozu_sim::{
     peer::{
         Chat,
@@ -36,6 +38,8 @@ pub struct Conversation {
     /// What changes in the configuration of the worker.
     pub(crate) change: fn(&mut RequestType),
     pub(crate) refused: Refused,
+    /// What the worker has that no order gives.
+    pub(crate) has: fn(&mut ServerConfig),
     /// How often the worker looks for sessions where nothing happens, in seconds.
     pub(crate) looks_for_zombies: Option<u32>,
     pub(crate) steps: Vec<Step>,
@@ -76,6 +80,7 @@ pub fn http(name: &'static str, steps: Vec<Step>) -> Conversation {
         },
         change: |_| {},
         refused: Refused::AtOnce,
+        has: |_| {},
         looks_for_zombies: None,
         steps,
     }
@@ -161,6 +166,12 @@ impl Conversation {
         self.change = change;
         self
     }
+
+    /// With a worker that has other limits.
+    pub fn where_the_worker_has(mut self, has: fn(&mut ServerConfig)) -> Self {
+        self.has = has;
+        self
+    }
 }
 
 impl Step {
@@ -171,7 +182,7 @@ impl Step {
             Step::Peer(_, does) => is_it(does),
             Step::Both(some, others) => any(some) || any(others),
             Step::Stop(_, meanwhile) => any(meanwhile),
-            Step::Wait(_) | Step::Order(_) => false,
+            Step::Wait(_) | Step::Order(..) => false,
         }
     }
 }
@@ -199,10 +210,18 @@ pub enum Step {
     Wait(Duration),
     /// Two series of steps, at the same time.
     Both(Vec<Step>, Vec<Step>),
-    /// The main process gives an order, which succeeds. It knows where the worker listens.
-    Order(fn(SocketAddress) -> RequestType),
+    /// The main process gives an order. It knows where the worker listens.
+    Order(fn(SocketAddress) -> RequestType, Reply),
     /// The main process has the worker stop, which it has done once the steps are over.
     Stop(Halt, Vec<Step>),
+}
+
+/// What the worker has to answer to an order.
+#[derive(Clone, Copy, Debug)]
+pub enum Reply {
+    Yes,
+    With(fn(&ContentType) -> bool),
+    No,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +233,8 @@ pub enum Halt {
 #[derive(Clone, Debug)]
 pub enum Does {
     Connects,
+    /// Nobody listens.
+    ConnectsInVain,
     /// It goes through the handshake of TLS.
     Greets(Tls),
     /// It tries, and one side refuses the other, which it says so.
@@ -484,6 +505,11 @@ impl Who {
         Step::Peer(self, Does::Connects)
     }
 
+    /// Find that nobody listens.
+    pub fn connects_in_vain(self) -> Step {
+        Step::Peer(self, Does::ConnectsInVain)
+    }
+
     /// Go through the handshake that `offer` starts. What both sides agree on is in the
     /// record.
     pub fn greets(self, offer: Offer) -> Step {
@@ -648,8 +674,22 @@ pub fn both(some: Vec<Step>, others: Vec<Step>) -> Step {
     Step::Both(some, others)
 }
 
+/// The worker does as it is told.
 pub fn order(order: fn(SocketAddress) -> RequestType) -> Step {
-    Step::Order(order)
+    Step::Order(order, Reply::Yes)
+}
+
+/// The same, and its answer holds what `is_it` looks for.
+pub fn order_that_tells(
+    order: fn(SocketAddress) -> RequestType,
+    is_it: fn(&ContentType) -> bool,
+) -> Step {
+    Step::Order(order, Reply::With(is_it))
+}
+
+/// The worker refuses the order.
+pub fn order_in_vain(order: fn(SocketAddress) -> RequestType) -> Step {
+    Step::Order(order, Reply::No)
 }
 
 /// The worker stops once its sessions are over, or at its drain deadline.
