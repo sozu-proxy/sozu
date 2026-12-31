@@ -207,6 +207,33 @@ note = "a timer had a session write to its client: the model took it for a sessi
 
 [[seed]]
 harness = "main_process_simulation"
+seed = "0x2d3170a"
+steps = 400
+moonpool = "0.9.0"
+commit = "244e50a8a"
+issue = "https://github.com/sozu-proxy/sozu/pull/2298"
+note = "a replacement given its sockets in several messages was ready one turn later than the model said"
+
+[[seed]]
+harness = "main_process_simulation"
+seed = "0x2d32617"
+steps = 400
+moonpool = "0.9.0"
+commit = "244e50a8a"
+issue = "https://github.com/sozu-proxy/sozu/pull/2298"
+note = "the undo of a listener that a file adds and activates left an upgrade with one socket too many"
+
+[[seed]]
+harness = "main_process_simulation"
+seed = "0x2d3369b"
+steps = 400
+moonpool = "0.9.0"
+commit = "3993f0cab"
+issue = "https://github.com/sozu-proxy/sozu/pull/2298"
+note = "the model had the main process read a worker that ended behind a link already cut"
+
+[[seed]]
+harness = "main_process_simulation"
 seed = "0x165a0cf8a"
 steps = 400
 moonpool = "0.9.0"

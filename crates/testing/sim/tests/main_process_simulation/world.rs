@@ -605,15 +605,15 @@ impl World {
         }
         self.unproven.clear();
         sometimes!(requests > self.unread_requests() + 1, TWO_AT_ONCE);
-        // Once it has cut its link with a worker that runs, it reads nothing of it.
+        // Once it has cut its link with a worker that runs, it reads nothing more of it.
         let sessions = self.hub.workers.values();
         let cut_off = sessions.filter(|session| session.channel.readiness.is_hup());
         let cut_off: BTreeSet<u32> = cut_off
             .map(|session| self.machine.number(session.id))
             .collect();
         for (number, worker) in self.machine.workers.borrow_mut().iter_mut() {
-            let is_lost = worker.is_running() && cut_off.contains(number);
-            if !unread.contains(number) && !is_lost {
+            worker.is_cut_off |= worker.is_running() && cut_off.contains(number);
+            if !unread.contains(number) && !worker.is_cut_off {
                 worker.events_read = worker.events.len();
             }
         }
@@ -1450,40 +1450,51 @@ impl World {
     }
 
     /// The pace at which the main process launches workers by itself. At the top of its
-    /// turn, which began at `began`, it learns that a worker will never be ready. It
-    /// launches the missing ones, then reads what the others say.
+    /// turn, which began at `began`, it ends the tasks that are over, in their order: it
+    /// learns there that a worker will never be ready, or that one uses the sockets that it
+    /// was given in several messages. It launches the missing ones, then reads what the
+    /// others say.
     fn check_pace(&mut self, began: Duration) {
         let (before, after) = (&self.doubts, &self.unsettled);
         let workers = self.machine.workers.borrow();
-        let has_done = |id, order| workers[&self.machine.number(id)].done.contains(order);
-        // One that is given its sockets in several messages waits to be told to use them.
-        // It is not ready if the main process learns with its answer that it has ended.
-        let kept: BTreeSet<_> = self.kept().collect();
-        let is_ready = |id| {
-            let worker = &workers[&self.machine.number(id)];
-            worker.heir_of.is_none() || (worker.has_taken_over() && kept.contains(&id))
-        };
-        let (mut is_one_lost, mut is_one_ready) = (false, false);
+        let worker = |id| &workers[&self.machine.number(id)];
+        // Whether each start that is over by now gave a worker, and whether one was read.
+        let (mut starts, mut is_one_ready) = (BTreeMap::new(), false);
         for order in &self.upkeep {
-            let (worker, task, index) = parts_of(order);
+            let (id, task, index) = parts_of(order);
             let is_awaited = before.unanswered.contains(order);
+            let has_done = || worker(id).done.contains(order);
+            let is_unready = index == 0 && before.unready_workers.contains(&id);
             if after.tasks.contains_key(&task) {
-                is_one_ready |= index == 0
-                    && before.unready_workers.contains(&worker)
+                is_one_ready |= is_unready
                     && is_awaited
                     && !after.unanswered.contains(order)
-                    && has_done(worker, order)
-                    && is_ready(worker);
+                    && has_done()
+                    // It has yet to be told to use its sockets.
+                    && worker(id).heir_of.is_none();
             } else if before.tasks.get(&task) == Some(&START_TASK) {
-                is_one_lost |= is_awaited || !has_done(worker, order);
+                if is_awaited || !has_done() {
+                    starts.insert(task, false);
+                }
+            } else if before.tasks.contains_key(&task)
+                && is_unready
+                && !is_awaited
+                && has_done()
+                && worker(id).has_taken_over()
+            {
+                starts.insert(task, true);
             }
         }
         drop(workers);
-        if is_one_lost && self.pause.is_none_or(|end| end <= began) {
-            let pause = LAUNCH_PACE * 2u32.pow(self.false_starts.min(5));
-            self.pause = Some(began + pause.min(LONGEST_PAUSE));
-            self.false_starts += 1;
-            sometimes!(pause > LONGEST_PAUSE, NONE_STARTS);
+        for is_ready in starts.into_values() {
+            if is_ready {
+                self.has_a_start();
+            } else if self.pause.is_none_or(|end| end <= began) {
+                let pause = LAUNCH_PACE * 2u32.pow(self.false_starts.min(5));
+                self.pause = Some(began + pause.min(LONGEST_PAUSE));
+                self.false_starts += 1;
+                sometimes!(pause > LONGEST_PAUSE, NONE_STARTS);
+            }
         }
         if let Some((at, has_failed)) = self.machine.replacement.take() {
             assert!(

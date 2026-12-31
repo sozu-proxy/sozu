@@ -236,6 +236,8 @@ pub struct Worker {
     pub events: Vec<Event>,
     /// How many of them the main process had read when its last turn ended.
     pub events_read: usize,
+    /// The main process closed its link with it while it ran, and reads nothing more of it.
+    pub is_cut_off: bool,
     /// The listeners that its proxies have, whatever its configuration says.
     listeners: BTreeSet<Listener>,
     /// The metrics that it collects (`MetricDetail`), as it told last.
@@ -310,6 +312,7 @@ impl Worker {
             has_spoken: false,
             events: Vec::new(),
             events_read: 0,
+            is_cut_off: false,
             listeners: BTreeSet::new(),
             level: MetricDetail::DetailCluster.into(),
             lease: None,

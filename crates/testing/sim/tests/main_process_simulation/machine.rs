@@ -227,8 +227,9 @@ pub struct Machine {
     pub faults: RefCell<Vec<Fault>>,
     /// How many times something went wrong: an order can fail for that reason only.
     pub troubles: Cell<usize>,
-    /// How many times the main process undid the activation of a listener. It no longer
-    /// wants its socket, which a worker may be about to hand over.
+    /// How many times the main process lost a listener that accepts traffic, because it undid
+    /// its activation or its addition. It no longer wants its socket, which a worker may be
+    /// about to hand over.
     pub deactivations: Cell<usize>,
     /// Which main process runs: each one replaces the one before.
     pub generation: Cell<u32>,
