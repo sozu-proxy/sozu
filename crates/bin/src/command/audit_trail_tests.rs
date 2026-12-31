@@ -1464,3 +1464,25 @@ fn a_listed_uid_is_not_refused() {
     rig.end();
     assert_eq!(outcomes(&rig.lines()), ["cluster_added ok"; 2]);
 }
+
+/// A logging filter becomes the `RUST_LOG` of the workers to come, so one that the
+/// environment cannot hold is refused. A NUL stopped the main process, and with a filter
+/// of 128 KiB no worker could start.
+///
+/// TO SEE THIS RED: in `set_logging_level` (`crates/bin/src/command/requests.rs`), leave
+/// `refusal_of_environment` out.
+#[test]
+fn a_filter_that_the_environment_cannot_hold_is_refused() {
+    let mut rig = Rig::new();
+    let client = rig.connect();
+    let long = "x".repeat(128 * 1024);
+    for name in ["so\0zu", &long] {
+        rig.send(&client, RequestType::Logging(format!("error,{name}=info")));
+    }
+    for line in rig.lines() {
+        assert_eq!(line["result"], "err");
+        assert_eq!(line["extras"]["error_code"], "invalid_input");
+    }
+    assert_eq!(rig.lines().len(), 2);
+    assert_eq!(rig.hub.live_task_count(), 0, "no order left for the worker");
+}

@@ -474,6 +474,7 @@ impl PausedCommandHub {
     /// before COMMIT changes nothing the old main can observe.
     pub fn enable_cloexec_after_upgrade(&self) -> Result<(), ServerError> {
         let fds = std::iter::once(self.server.unix_listener.as_raw_fd())
+            .chain(self.events_listener.iter().map(AsRawFd::as_raw_fd))
             .chain(self.clients.iter().map(PausedClientSession::channel_fd))
             .chain(
                 self.workers
@@ -4186,7 +4187,7 @@ pub(super) mod tests {
 
     /// What a main process hands over that has two clients, one of which asked for this, and
     /// two workers that have stopped for sure: nobody needs their processes. The descriptors
-    /// are copies, for the new main process to own.
+    /// are copies, for the new main process to own, and stay open on `exec`.
     fn handed_over(prepare: impl FnOnce(&mut CommandHub)) -> serde_json::Value {
         use std::os::fd::BorrowedFd;
 
@@ -4209,23 +4210,32 @@ pub(super) mod tests {
         let client = *hub.clients.keys().next().expect("a client");
         let data = hub.generate_upgrade_data(client).expect("a snapshot");
         let mut wire = serde_json::to_value(data).expect("a snapshot on the wire");
-        for field in [
-            "command_socket_fd",
-            "clients/0/channel_fd",
-            "clients/1/channel_fd",
-            "workers/0/channel_fd",
-            "workers/0/scm_fd",
-            "workers/1/channel_fd",
-            "workers/1/scm_fd",
-        ] {
+        for field in DESCRIPTORS {
             let fd = field_of(&mut wire, field);
-            let number = fd.as_i64().expect("a descriptor") as i32;
+            let Some(number) = fd.as_i64() else {
+                assert_eq!(field, "events_socket_fd", "the other descriptors are there");
+                continue;
+            };
             // SAFETY: `hub` holds it open.
-            let copy = unsafe { BorrowedFd::borrow_raw(number) }.try_clone_to_owned();
-            *fd = copy.expect("a copy").into_raw_fd().into();
+            let copy = unsafe { BorrowedFd::borrow_raw(number as i32) }.try_clone_to_owned();
+            let copy = copy.expect("a copy").into_raw_fd();
+            disable_close_on_exec(copy).expect("a flag of the copy");
+            *fd = copy.into();
         }
         wire
     }
+
+    /// The descriptors of `handed_over`. The one of the events socket is null without it.
+    const DESCRIPTORS: [&str; 8] = [
+        "command_socket_fd",
+        "events_socket_fd",
+        "clients/0/channel_fd",
+        "clients/1/channel_fd",
+        "workers/0/channel_fd",
+        "workers/0/scm_fd",
+        "workers/1/channel_fd",
+        "workers/1/scm_fd",
+    ];
 
     fn field_of<'a>(wire: &'a mut serde_json::Value, field: &str) -> &'a mut serde_json::Value {
         let field = wire.pointer_mut(&format!("/snapshot/{field}"));
@@ -4279,6 +4289,29 @@ pub(super) mod tests {
         assert_eq!(held.certificate, certificate);
         let chain: Vec<_> = held.certificate_chain.iter().map(|c| c.trim()).collect();
         assert_eq!(chain, [link.trim()]);
+    }
+
+    /// The descriptors that the new main process took over stay with it: a worker that it
+    /// starts, or the next main process that fails to take over, must not hold a listener
+    /// that still answers once its owner has closed it.
+    ///
+    /// TO SEE THIS RED: leave the events listener out of
+    /// `PausedCommandHub::enable_cloexec_after_upgrade`.
+    #[test]
+    fn what_a_new_main_process_takes_over_closes_on_exec_again() {
+        let mut wire = handed_over(|hub| {
+            let directory = tempfile::tempdir().expect("a directory");
+            let listener = UnixListener::bind(directory.path().join("events.sock"));
+            hub.events_listener = Some(listener.expect("the events socket"));
+        });
+        let hub = new_main_process(wire.clone()).expect("a new main process");
+        hub.enable_cloexec_after_upgrade().expect("the flags");
+        for field in DESCRIPTORS {
+            let fd = field_of(&mut wire, field).as_i64().expect("a descriptor") as i32;
+            // SAFETY: F_GETFD only reads a flag of a descriptor that `hub` owns.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC, "{field}");
+        }
     }
 
     /// A reader of the events socket takes a `sequence` that goes back for a publisher that

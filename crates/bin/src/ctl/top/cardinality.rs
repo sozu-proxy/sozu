@@ -115,8 +115,8 @@ enum DetailRequest {
     /// Periodic renew, sent by the renewer thread once per `ttl/2`.
     /// The owner thread reconstructs the request from its cached
     /// `client_id` / `detail` / `ttl_seconds` / `reason`. On failure
-    /// the owner publishes a status note and exits; that breaks the
-    /// renewer's send loop too (its sender clone fails).
+    /// the owner publishes a status note, and the next renewal is a new
+    /// lease on a new connection.
     Renew,
     /// Best-effort revoke, sent by `Drop`. The owner attempts the
     /// write and ignores the outcome — TTL expiry is the backstop.
@@ -177,7 +177,7 @@ impl DetailGuard {
         status: StatusSlot,
     ) -> Result<Self, CtlError> {
         let ttl_seconds = lease_ttl_seconds(ttl_seconds);
-        let client_id = format!("top:{}:{}", process::id(), short_random_suffix());
+        let client_id = new_client_id();
         let proto_detail = match detail {
             TopDetail::Process => MetricDetail::DetailProcess,
             TopDetail::Frontend => MetricDetail::DetailFrontend,
@@ -195,8 +195,10 @@ impl DetailGuard {
         // out-paces the owner.
         let (tx, rx) = crossbeam_channel::unbounded::<DetailRequest>();
 
+        let config = config.clone();
         let owner_handle = spawn_owner(
             channel,
+            move || create_channel(&config),
             rx,
             client_id.clone(),
             proto_detail,
@@ -288,6 +290,12 @@ impl Drop for DetailGuard {
     }
 }
 
+/// Who holds the lease. The workers bind it to one connection of the main process
+/// for as long as it runs, so another connection needs another identifier.
+fn new_client_id() -> String {
+    format!("top:{}:{}", process::id(), short_random_suffix())
+}
+
 /// The duration that the workers give to a lease of `asked` seconds: 0 asks for
 /// their default. The renewer has to know it, to send a renewal at half of it.
 fn lease_ttl_seconds(asked: u32) -> u32 {
@@ -300,9 +308,13 @@ fn lease_ttl_seconds(asked: u32) -> u32 {
 /// Spawn the owner thread. It owns the `Channel`, caches the lease
 /// parameters, and dispatches `DetailRequest`s into wire-level
 /// `SetMetricDetail` writes. The lease goes on when only some of the workers
-/// hold it, and `status` says once what the others answered.
+/// hold it, and `status` says once what the others answered. A renewal that
+/// failed is tried again at the next one on another connection, which `connect`
+/// opens: the main process may have restarted, with workers that hold no lease.
+#[allow(clippy::too_many_arguments)]
 fn spawn_owner(
-    mut channel: Channel<Request, Response>,
+    channel: Channel<Request, Response>,
+    mut connect: impl FnMut() -> Result<Channel<Request, Response>, CtlError> + Send + 'static,
     rx: Receiver<DetailRequest>,
     client_id: String,
     detail: MetricDetail,
@@ -313,6 +325,7 @@ fn spawn_owner(
     std::thread::Builder::new()
         .name("sozu-top-detail-owner".into())
         .spawn(move || {
+            let mut lease = Some((channel, client_id));
             let mut noted = None;
             let mut note = |refusals: Option<String>| {
                 if refusals == noted {
@@ -329,9 +342,12 @@ fn spawn_owner(
             while let Ok(msg) = rx.recv() {
                 match msg {
                     DetailRequest::Apply { reply } => {
+                        let Some((channel, client_id)) = &mut lease else {
+                            return;
+                        };
                         let result = send_set_detail(
-                            &mut channel,
-                            &client_id,
+                            channel,
+                            client_id,
                             Some(detail),
                             Some(ttl_seconds),
                             Some(&reason),
@@ -351,14 +367,22 @@ fn spawn_owner(
                         }
                     }
                     DetailRequest::Renew => {
-                        let renewed = send_set_detail(
-                            &mut channel,
-                            &client_id,
-                            Some(detail),
-                            Some(ttl_seconds),
-                            Some(&format!("{reason} (renew)")),
-                            false,
+                        let held = lease.take().map_or_else(
+                            || connect().map(|channel| (channel, new_client_id())),
+                            Ok,
                         );
+                        let renewed = held.and_then(|(mut channel, client_id)| {
+                            let refusals = send_set_detail(
+                                &mut channel,
+                                &client_id,
+                                Some(detail),
+                                Some(ttl_seconds),
+                                Some(&format!("{reason} (renew)")),
+                                false,
+                            )?;
+                            lease = Some((channel, client_id));
+                            Ok(refusals)
+                        });
                         match renewed {
                             Ok(refusals) => note(refusals),
                             Err(e) => {
@@ -369,7 +393,6 @@ fn spawn_owner(
                                         why(&e)
                                     ),
                                 );
-                                return;
                             }
                         }
                     }
@@ -378,9 +401,12 @@ fn spawn_owner(
                         // dropped revokes. We do not surface failures
                         // through the status slot because the TUI is
                         // already tearing down by this point.
+                        let Some((channel, client_id)) = &mut lease else {
+                            continue;
+                        };
                         let _ = send_set_detail(
-                            &mut channel,
-                            &client_id,
+                            channel,
+                            client_id,
                             None,
                             None,
                             Some(&format!("{reason} (clear)")),
@@ -592,7 +618,7 @@ mod tests {
     //! the renewer to reach — so it does not require a behavioural test
     //! beyond reading the code at `spawn_renewer`.
     use super::*;
-    use sozu_command_lib::proto::command::WorkerMetricDetailStatus;
+    use sozu_command_lib::{channel::ChannelError, proto::command::WorkerMetricDetailStatus};
     use std::time::Instant;
 
     /// TO SEE THIS RED: return `asked` as it is: a lease of 60 seconds is then
@@ -692,6 +718,7 @@ mod tests {
         let (tx, rx) = crossbeam_channel::unbounded();
         let owner = spawn_owner(
             ours,
+            || Err(CtlError::WriteRequest(ChannelError::Connection(None))),
             rx,
             "top:1:cafe".to_owned(),
             MetricDetail::DetailBackend,
@@ -718,6 +745,70 @@ mod tests {
             };
             assert_eq!(order.reason.as_deref(), Some(reason));
         }
+    }
+
+    /// The main process restarts: its new workers hold no lease, and they get one at the
+    /// next renewal, under a name that no lease of another connection has.
+    ///
+    /// TO SEE THIS RED: in `spawn_owner`, return when a renewal failed.
+    #[test]
+    fn a_lease_lost_with_the_main_process_is_taken_again() {
+        let done = Response {
+            status: ResponseStatus::Ok.into(),
+            message: String::new(),
+            content: None,
+        };
+        let pair = || {
+            let (ours, mut main) = Channel::<Request, Response>::generate(4096, 65536).unwrap();
+            main.blocking().unwrap();
+            main.write_message(&done).unwrap();
+            (ours, main)
+        };
+        let (ours, mut old_main) = pair();
+        let (again, mut new_main) = pair();
+        let mut again = Some(again);
+        let status = new_status_slot();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let owner = spawn_owner(
+            ours,
+            move || Ok(again.take().expect("one new connection")),
+            rx,
+            "top:1:cafe".to_owned(),
+            MetricDetail::DetailBackend,
+            60,
+            "a test".to_owned(),
+            Arc::clone(&status),
+        );
+        let (reply, applied) = bounded(1);
+        tx.send(DetailRequest::Apply { reply }).unwrap();
+        assert!(matches!(applied.recv(), Ok(Ok(()))));
+        let order = |main: &mut Channel<Response, Request>| {
+            let request = main.read_message().expect("an order").request_type;
+            let Some(RequestType::SetMetricDetail(order)) = request else {
+                panic!("the owner sent {request:?}");
+            };
+            (order.client_id, order.reason.unwrap_or_default())
+        };
+        let first = order(&mut old_main);
+        assert_eq!(first, ("top:1:cafe".to_owned(), "a test".to_owned()));
+
+        drop(old_main);
+        for request in [
+            DetailRequest::Renew,
+            DetailRequest::Renew,
+            DetailRequest::Stop,
+        ] {
+            tx.send(request).unwrap();
+        }
+        owner.join().expect("the owner panicked");
+        let note = take_status(&status).expect("the renewal that failed");
+        assert!(
+            note.starts_with("metric detail lease not renewed"),
+            "{note}"
+        );
+        let (client_id, reason) = order(&mut new_main);
+        assert_eq!(reason, "a test (renew)");
+        assert_ne!(client_id, "top:1:cafe");
     }
 
     /// TO SEE THIS RED: make `some_worker_did_it` true for every failure that has a

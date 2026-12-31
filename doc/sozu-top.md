@@ -29,6 +29,9 @@ sozu --version       # reports `+tui` when the subcommand is linked
     once, so quitting never waits out the 5 s or 30 s cadence: the
     longest wait left is the events thread's 1 s bounded read, plus a
     round trip already in flight.
+  - A thread whose connection is lost opens another one: at its next poll
+    for the first three, a second later for the events. `sozu top` therefore
+    goes on after a restart of Sōzu, without the events published meanwhile.
 - A single UI thread owns the terminal, polls crossterm input on a
   30 fps cap, and synchronises frame output via DEC mode 2026
   (`BeginSynchronizedUpdate` / `EndSynchronizedUpdate`) so tmux and
@@ -39,6 +42,8 @@ sozu --version       # reports `+tui` when the subcommand is linked
   self-expires server-side if the TUI crashes — within TTL plus the
   worker's 5 s janitor cadence and 1 s poll timeout, without any further
   command — so a dead `sozu top` cannot permanently elevate cardinality. Renewal runs at half-TTL.
+  A renewal that fails shows in the status bar, and the next one asks for a
+  new lease on a new connection.
 
 ## Panes
 
@@ -218,7 +223,9 @@ even after a hard crash.
 - Transport layout: `sozu top` opens five connections to the command socket,
   one for each of its four transport threads and one for the cardinality
   lease, and a sixth to the events socket when `events_socket` is
-  configured. Sized for a single operator on one terminal: each one also
+  configured. That one closes at each main upgrade: the backend events come
+  from the command socket, without the tags of the cluster nor the worker,
+  until `sozu top` is connected to it again. Sized for a single operator on one terminal: each one also
   polls the metrics of every worker once per `--refresh-ms`.
 - Privacy: `sozu top` writes `sozu top` as the reason of its lease in the
   audit log (text + JSON sinks). Another client that sends
