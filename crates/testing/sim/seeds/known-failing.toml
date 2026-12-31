@@ -222,3 +222,12 @@ moonpool = "0.9.0"
 commit = "f250ec10b"
 issue = "https://github.com/sozu-proxy/sozu/issues/2202"
 note = "the model forgot that the main process had closed the link of a worker before it was replaced"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x275385ae"
+steps = 400
+moonpool = "0.9.0"
+commit = "21c8d8349"
+issue = "https://github.com/sozu-proxy/sozu/issues/2230"
+note = "a client made room after the last write of a forced close, before the close: the model claimed the GOAWAY"

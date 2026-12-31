@@ -123,6 +123,11 @@ pub struct ConnectionView {
     /// tell it when there is again. Without it, a proxy that sleeps on bytes it
     /// has to write sleeps for ever.
     pub waits_for_room: bool,
+    /// Whether the proxy closed it while it knew of no room: it had been told that
+    /// there was none, and no event and no write had told it otherwise. The peer
+    /// may have made room since, as `waits_for_room` then says, but what the proxy
+    /// still had to write is lost all the same.
+    pub left_without_room: bool,
     /// Whether the proxy ended its stream, behind the bytes that it wrote.
     pub send_ended: bool,
     /// What went wrong, as long as no call told the proxy.
@@ -664,6 +669,13 @@ struct Socket {
     send_ended: bool,
     /// The proxy was told that there was no room, and waits (`SOCK_NOSPACE`).
     no_room: bool,
+    /// Room came back after the proxy was told that there was none, and neither an
+    /// event nor a write told it yet: for the proxy, there is still none.
+    room_unheard: bool,
+    /// The proxy closed the socket while it knew of no room (`no_room` or
+    /// `room_unheard`). What the peer receives afterwards makes room that nobody
+    /// will use, so it stays.
+    left_without_room: bool,
 
     /// What went wrong, until a call reports it (`SO_ERROR`).
     error: Option<ErrorKind>,
@@ -770,6 +782,7 @@ impl Kernel {
         let socket = &mut self.sockets[id.0];
         if socket.no_room && socket.phase != Phase::Closed && socket.is_writable() {
             socket.no_room = false;
+            socket.room_unheard = true;
             self.wake(id, Wake::Writable);
         }
     }
@@ -845,6 +858,8 @@ impl Socket {
             send_buffer,
             send_ended: false,
             no_room: false,
+            room_unheard: false,
+            left_without_room: false,
             error: None,
             ending: None,
         }
@@ -855,6 +870,8 @@ impl Socket {
     fn event(&mut self) -> Option<(Token, Ready)> {
         let Watch { token, interest } = self.watch.expect("epoll only looks at what it watches");
         let mask = self.poll().asked(interest);
+        // A socket reported writable is how the proxy hears that room came back.
+        self.room_unheard &= !mask.writable;
         (!mask.is_empty()).then(|| (token, mask.into()))
     }
 
@@ -871,7 +888,10 @@ impl Socket {
         if self.phase != Phase::Connecting {
             mask.readable |= !self.arrived.is_empty() || self.farewell == Farewell::Unread;
             mask.writable = self.send_ended || self.is_writable();
-            self.no_room |= !mask.writable;
+            if !mask.writable {
+                self.no_room = true;
+                self.room_unheard = false;
+            }
         }
         mask
     }
@@ -931,6 +951,9 @@ impl Socket {
         }
         let asked: usize = bufs.iter().map(|buf| buf.len()).sum();
         let size = asked.min(self.send_buffer.saturating_sub(self.sending.len()));
+        // Whatever room came back, a proxy that writes something now knows how much
+        // there is. An empty write answers 0 whatever the room, and tells it nothing.
+        self.room_unheard &= asked == 0;
         self.no_room |= size < asked;
         if size == 0 && asked > 0 {
             return Err(ErrorKind::WouldBlock.into());
@@ -960,6 +983,7 @@ impl Socket {
     /// `close(2)`.
     fn close(&mut self) {
         self.held = false;
+        self.left_without_room = self.no_room || self.room_unheard;
         match self.phase {
             Phase::Closed => {}
             Phase::Connecting => self.phase = Phase::Closed,
@@ -1007,6 +1031,7 @@ impl Socket {
             unread: self.arrived.len(),
             unsent: self.sending.len(),
             waits_for_room: self.no_room,
+            left_without_room: self.left_without_room,
             send_ended: self.send_ended,
             error: self.error,
             ending: self.ending,
@@ -1038,6 +1063,18 @@ impl Socket {
         debug_assert!(
             self.error.is_none() || self.phase == Phase::Closed,
             "every error ends the connection"
+        );
+        debug_assert!(
+            !(self.no_room && self.room_unheard),
+            "room is missing or came back unheard, never both"
+        );
+        debug_assert!(
+            self.held || !self.room_unheard || self.left_without_room,
+            "a socket closed while room it did not know of had come back was left without room"
+        );
+        debug_assert!(
+            !self.left_without_room || !self.held,
+            "only a socket that the proxy closed was left"
         );
     }
 }
@@ -1078,6 +1115,51 @@ mod tests {
         assert!(!network.connection(peer).waits_for_room);
         network.receive(peer, 60);
         assert!(network.epoll_wait().is_empty(), "it is announced once");
+    }
+
+    /// Room that comes back between a short write and the close is room that the
+    /// proxy never heard of: it left words behind for want of room, whatever the
+    /// peer received in between. One that heard of it, by an event or by writing
+    /// again, did not. `http_session_sim` excuses the lost GOAWAY of the first
+    /// (sozu-proxy/sozu#2230).
+    ///
+    /// To SEE THIS RED: in `Kernel::wake_for_room`, leave `room_unheard` alone.
+    #[test]
+    fn a_proxy_that_closes_before_it_hears_of_room_leaves_without_it() {
+        for (hears, by_writing) in [(false, false), (true, false), (true, true)] {
+            let network = SimNetwork::new(90, 90);
+            let (peer, mut stream) = network.accept(address(1), address(2));
+            network
+                .register(&mut stream, Token(0), BOTH)
+                .expect("a registration");
+            let _connected = network.epoll_wait();
+
+            assert_eq!(stream.raw_write(&[1; 100]).expect("a short write"), 90);
+            network.receive(peer, usize::MAX);
+            let view = network.connection(peer);
+            assert!(!view.waits_for_room, "the room came back");
+            assert!(!view.left_without_room, "nobody left yet");
+            match (hears, by_writing) {
+                (false, _) => {}
+                (true, false) => {
+                    assert_eq!(network.epoll_wait(), [(Token(0), Ready::WRITABLE)]);
+                }
+                (true, true) => {
+                    assert_eq!(stream.raw_write(&[1; 10]).expect("a write"), 10);
+                }
+            }
+            drop(stream);
+
+            let view = network.connection(peer);
+            assert!(!view.held && !view.waits_for_room);
+            assert_eq!(
+                view.left_without_room, !hears,
+                "hears {hears}, by writing {by_writing}"
+            );
+            // What the peer receives after the close changes nothing.
+            network.receive(peer, usize::MAX);
+            assert_eq!(network.connection(peer).left_without_room, !hears);
+        }
     }
 
     #[test]
