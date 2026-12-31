@@ -3435,15 +3435,19 @@ impl World {
             let id = self.clients[*client].id;
             before.get(&id).is_some_and(|view| view.held) && !self.network.connection(id).held
         });
-        let unheard = |client: &usize| {
+        let work = |client: &usize| {
             let view = self.network.connection(self.clients[*client].id);
-            (view.read, view.written) == (0, 0)
+            (view.read, view.written)
         };
+        let unheard = |client: &usize| work(client) == (0, 0);
         // Those that said something make room only where the worker may close them for that.
-        let silent = refused + if self.limits.evicts { 0 } else { evicted };
+        // One that said nothing does at any time, even while it is told that it was too slow.
+        let silent = |client: &usize| self.limits.evicts || work(client).0 == 0;
+        let count = |makes_room: &dyn Fn(&usize) -> bool| {
+            gone.iter().filter(|client| makes_room(client)).count()
+        };
         assert!(
-            gone.len() >= evicted + refused
-                && gone.iter().filter(|client| unheard(client)).count() >= silent,
+            count(&silent) >= evicted + refused && count(&unheard) >= refused,
             "{evicted} sessions and {refused} connections make room, not {gone:?}"
         );
         assert_sometimes!(evicted > 0, "a session is closed to make room");
