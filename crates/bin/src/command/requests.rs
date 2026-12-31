@@ -1534,17 +1534,32 @@ pub(crate) fn new_state_file(path: &Path) -> Result<NamedTempFile, SaveStateErro
         .map_err(|error| SaveStateError::Create(path.to_owned(), error))
 }
 
+/// The longest logging filter that the main process takes. `execve(2)` refuses a longer
+/// variable than 128 KiB (`MAX_ARG_STRLEN`), so no worker would start with one.
+const MAX_LOGGING_FILTER_BYTES: usize = 64 * 1024;
+
+/// Why `filter` cannot be the `RUST_LOG` of the workers to come. `env::set_var` panics
+/// on a NUL.
+fn refusal_of_environment(filter: &str) -> Option<String> {
+    if filter.contains('\0') {
+        return Some("a filter holds no NUL character".to_owned());
+    }
+    (filter.len() > MAX_LOGGING_FILTER_BYTES)
+        .then(|| format!("a filter takes {MAX_LOGGING_FILTER_BYTES} bytes at most"))
+}
+
 /// change logging level on the main process, and on all workers
 fn set_logging_level(server: &mut Server, client: &mut ClientSession, logging_filter: String) {
     debug!("Changing main process log level to {}", logging_filter);
     let (directives, errors) = logging::parse_logging_spec(&logging_filter);
-    if !errors.is_empty() {
+    let refusals: Vec<String> = errors
+        .iter()
+        .map(logging::LogSpecParseError::to_string)
+        .chain(refusal_of_environment(&logging_filter))
+        .collect();
+    if !refusals.is_empty() {
         let (verb, counter) = audit_verb!("logging_level_changed");
-        let reason = errors
-            .iter()
-            .map(logging::LogSpecParseError::to_string)
-            .collect::<Vec<String>>()
-            .join("; ");
+        let reason = refusals.join("; ");
         audit_emit_inline(
             server,
             client,
