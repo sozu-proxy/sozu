@@ -594,6 +594,8 @@ listener keeps them (`https_listener_readdition_restores_frontend_certificate_an
 which has no inverse for a certificate. A worker that starts from such a state holds them
 until the listener comes back (`ConfigState::waits_for_its_listener`,
 `crates/command/src/state.rs`). Any other order of its initial state that fails stops it.
+Meanwhile they are in the state only, so an order that removes or replaces one of them ends
+there, without a word to the proxies (`ConfigState::changes_what_waits_for_its_listener`).
 `compute_rollback` covers the four listener
 adds (inverted to `RemoveListener` on the same address, interface and proxy type) and all
 four frontend adds — HTTP, HTTPS, TCP and UDP — each inverted to its

@@ -388,6 +388,12 @@ fn validated_listener_key(key: ListenerKey) -> Result<ListenerKey, StateError> {
     Ok(key)
 }
 
+/// Whether none of `listeners` is at `address`, whatever its interface.
+fn is_absent<T>(listeners: &BTreeMap<ListenerKey, T>, address: SocketAddress) -> bool {
+    let address = SocketAddr::from(address);
+    !listeners.keys().any(|key| key.address == address)
+}
+
 /// The one listener an update patch names by `address`: the patch carries no
 /// interface, so it applies when exactly one listener sits on that address,
 /// whatever its interface, and is refused when several do.
@@ -3948,10 +3954,6 @@ impl ConfigState {
     /// removed, and a worker gives them to the listener that comes back
     /// (`Worker::notify_add_https_listener`, `crates/proto/src/server.rs`).
     pub fn waits_for_its_listener(&self, request: &RequestType) -> bool {
-        fn is_absent<T>(listeners: &BTreeMap<ListenerKey, T>, address: SocketAddress) -> bool {
-            let address = SocketAddr::from(address);
-            !listeners.keys().any(|key| key.address == address)
-        }
         match request {
             RequestType::AddHttpFrontend(front)
             | RequestType::AddHttpFrontendWithSilentClose(front)
@@ -3972,6 +3974,37 @@ impl ConfigState {
             RequestType::AddCertificate(add) => is_absent(&self.https_listeners, add.address),
             RequestType::AddTcpFrontend(front) => is_absent(&self.tcp_listeners, front.address),
             RequestType::AddUdpFrontend(front) => is_absent(&self.udp_listeners, front.address),
+            _ => false,
+        }
+    }
+
+    /// Whether `request` removes or replaces a frontend or a certificate at an address
+    /// where this state holds no listener that takes it. No proxy has it then
+    /// ([`Self::waits_for_its_listener`]): this state is all there is to change.
+    pub fn changes_what_waits_for_its_listener(&self, request: &RequestType) -> bool {
+        match request {
+            RequestType::RemoveHttpFrontend(front)
+            | RequestType::RemoveHttpFrontendWithHeaderPredicates(front) => {
+                is_absent(&self.http_listeners, front.address)
+            }
+            RequestType::ReplaceHttpFrontend(replace) => {
+                is_absent(&self.http_listeners, replace.frontend.address)
+            }
+            RequestType::RemoveHttpsFrontend(front)
+            | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front) => {
+                is_absent(&self.https_listeners, front.address)
+            }
+            RequestType::ReplaceHttpsFrontend(replace) => {
+                is_absent(&self.https_listeners, replace.frontend.address)
+            }
+            RequestType::RemoveCertificate(remove) => {
+                is_absent(&self.https_listeners, remove.address)
+            }
+            RequestType::ReplaceCertificate(replace) => {
+                is_absent(&self.https_listeners, replace.address)
+            }
+            RequestType::RemoveTcpFrontend(front) => is_absent(&self.tcp_listeners, front.address),
+            RequestType::RemoveUdpFrontend(front) => is_absent(&self.udp_listeners, front.address),
             _ => false,
         }
     }

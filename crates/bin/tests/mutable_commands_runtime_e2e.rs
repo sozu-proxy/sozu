@@ -65,9 +65,9 @@ use sozu_command_lib::{
         ActivateListener, AddBackend, AddCertificate, CertificateAndKey, Cluster,
         ClusterInformation, DeactivateListener, HttpListenerConfig, ListWorkers, ListenerType,
         PathRule, PathRuleKind, QueryCertificatesFilters, QueryMetricsOptions, RemoveBackend,
-        RemoveCertificate, RemoveListener, ReplaceCertificate, Request, RequestHttpFrontend,
-        RequestTcpFrontend, RequestUdpFrontend, Response, ResponseStatus, RulePosition,
-        SocketAddress, UpdateHttpListenerConfig, UpgradeMain, WorkerRequest,
+        RemoveCertificate, RemoveListener, ReplaceCertificate, ReplaceHttpFrontend, Request,
+        RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, Response, ResponseStatus,
+        RulePosition, SocketAddress, UpdateHttpListenerConfig, UpgradeMain, WorkerRequest,
         filtered_metrics::Inner, request::RequestType, response_content::ContentType,
     },
     state::ConfigState,
@@ -2166,14 +2166,17 @@ fn http_frontend_and_listener_mutations_change_state_and_socket_behavior() {
     );
 }
 
-/// The first `PRE` rule that matches a request answers it. A worker cannot remove one
-/// while the listener is away: that rule still answers first once the listener is back,
-/// and on the worker that replaces this one.
+/// The first `PRE` rule that matches a request answers it. While its listener is away, such
+/// a rule can be replaced, and keeps its place, then be removed. Both stand once the
+/// listener is back, and on the worker that replaces this one.
+///
+/// TO SEE THIS RED: in `Worker::notify_proxys_inner` (`crates/proto/src/server.rs`), drop the
+/// return for `ConfigState::changes_what_waits_for_its_listener`. The replacement fails.
 #[test]
-#[ignore = "process-level: removes a frontend while its listener is away, then replaces the worker"]
-fn a_frontend_that_no_worker_could_remove_still_answers_first() {
+#[ignore = "process-level: changes a frontend while its listener is away, then replaces the worker"]
+fn a_frontend_is_replaced_then_removed_while_its_listener_is_away() {
     let (mut instance, _backend, listener_address, frontend) =
-        start_http_without_frontend(Instance::start(1), "removal-in-vain", "open");
+        start_http_without_frontend(Instance::start(1), "changed-while-away", "open");
     let listener: SocketAddress = listener_address.into();
     // A frontend without a cluster denies every request.
     let denied = RequestHttpFrontend {
@@ -2189,53 +2192,74 @@ fn a_frontend_that_no_worker_could_remove_still_answers_first() {
     for rule in [&denied, &open] {
         send_ok(&mut instance, RequestType::AddHttpFrontend(rule.to_owned()));
     }
-    let assert_denied = |stage: &str| {
+    let assert_answer = |expected: &str, stage: &str| {
         let answer = wait_until(stage, Duration::from_secs(10), || {
             http_response(listener_address, HTTP_HOST)
         });
-        assert!(answer.starts_with("HTTP/1.1 401"), "{stage}: {answer:?}");
+        assert!(answer.starts_with(expected), "{stage}: {answer:?}");
     };
-    assert_denied("with both rules");
+    assert_answer("HTTP/1.1 401", "with both rules");
     let config = saved_http_listener(&mut instance, listener).expect("the listener");
 
-    send_ok(
-        &mut instance,
-        RequestType::DeactivateListener(DeactivateListener {
+    let replacement = ReplaceHttpFrontend {
+        frontend: RequestHttpFrontend {
+            tags: BTreeMap::from([("test".to_owned(), "replaced".to_owned())]),
+            ..denied.to_owned()
+        },
+        current_cluster_id: None,
+    };
+    for (change, expected) in [
+        (
+            RequestType::ReplaceHttpFrontend(replacement),
+            "HTTP/1.1 401",
+        ),
+        (RequestType::RemoveHttpFrontend(denied), "HTTP/1.1 200"),
+    ] {
+        let deactivate = RequestType::DeactivateListener(DeactivateListener {
             address: listener,
             proxy: ListenerType::Http as i32,
             to_scm: false,
             interface: None,
-        }),
-    );
-    send_ok(
-        &mut instance,
-        RequestType::RemoveListener(RemoveListener {
-            address: listener,
-            proxy: ListenerType::Http as i32,
-            interface: None,
-        }),
-    );
-    let response = send_raw(
-        &mut instance.control,
-        RequestType::RemoveHttpFrontend(denied),
-        COMMAND_TIMEOUT,
-    );
-    assert_failure("RemoveHttpFrontend without a listener", &response);
-    send_ok(&mut instance, RequestType::AddHttpListener(config));
-    send_ok(
-        &mut instance,
-        RequestType::ActivateListener(ActivateListener {
-            address: listener,
-            proxy: ListenerType::Http as i32,
-            from_scm: false,
-            interface: None,
-        }),
-    );
-    assert_denied("once the listener is back");
+        });
+        // No order changes the configuration until the main process knows that the process
+        // of the former worker ended.
+        let response = wait_until("exit of the worker", Duration::from_secs(10), || {
+            let response = send_raw(
+                &mut instance.control,
+                deactivate.to_owned(),
+                COMMAND_TIMEOUT,
+            );
+            (!response.message.contains("worker exit is unconfirmed")).then_some(response)
+        });
+        assert_terminal_ok("DeactivateListener", &response);
+        send_ok(
+            &mut instance,
+            RequestType::RemoveListener(RemoveListener {
+                address: listener,
+                proxy: ListenerType::Http as i32,
+                interface: None,
+            }),
+        );
+        send_ok(&mut instance, change);
+        send_ok(
+            &mut instance,
+            RequestType::AddHttpListener(config.to_owned()),
+        );
+        send_ok(
+            &mut instance,
+            RequestType::ActivateListener(ActivateListener {
+                address: listener,
+                proxy: ListenerType::Http as i32,
+                from_scm: false,
+                interface: None,
+            }),
+        );
+        assert_answer(expected, "once the listener is back");
 
-    let (worker_id, _) = worker_records(&mut instance)[0];
-    send_ok(&mut instance, RequestType::UpgradeWorker(worker_id));
-    assert_denied("on the next worker");
+        let (worker_id, _) = worker_records(&mut instance)[0];
+        send_ok(&mut instance, RequestType::UpgradeWorker(worker_id));
+        assert_answer(expected, "on the next worker");
+    }
 }
 
 #[test]

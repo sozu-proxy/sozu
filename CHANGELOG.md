@@ -204,6 +204,12 @@
 
 - A worker reads the orders that reach it together with a frame that it refuses, because its length is shorter than the length prefix or because it does not decode. It dropped the refused frame, then left the orders behind it in its buffer until the main process sent something else: they got no answer, and were applied late. Only the main process writes to a worker, and none of its versions is known to write such a frame. The orders behind a short length are affected since 2.0.0, those behind a frame that does not decode since 2.3.0.
 
+<!-- changelog-slot:frontend-of-a-removed-listener -->
+
+### Fixed
+
+- The frontends and the certificates of a listener that was removed can be removed, or replaced, while it is away. Sōzu keeps them, so that they serve again once the listener is back. But each worker refused their removal with `found no listener at <address>`, and the main process took it back: `sozu frontend list` kept a frontend that nothing could remove or move to another cluster, short of removing its cluster or adding the listener again. A frontend added at an address without a listener is still refused.
+
 <!-- changelog-slot:worker-starts-without-a-listener -->
 
 ### Fixed
@@ -1984,8 +1990,8 @@
   (`command/src/config.rs`), `test_a_worker_built_from_the_state_keeps_protecting_admin`,
   `test_an_http_listener_added_back_keeps_protecting_admin`,
   `test_an_https_listener_added_back_keeps_protecting_admin`,
-  `test_a_refused_http_removal_keeps_protecting_admin` and
-  `test_a_refused_https_removal_keeps_protecting_admin`
+  `test_an_http_rule_replaced_without_its_listener_keeps_protecting_admin` and
+  `test_an_https_rule_replaced_without_its_listener_keeps_protecting_admin`
   (`e2e/src/tests/state_replay_rule_order_tests.rs`).
 <!-- changelog-slot:ephemeral-default-certificate -->
 
