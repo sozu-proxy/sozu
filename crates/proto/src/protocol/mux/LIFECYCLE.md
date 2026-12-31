@@ -1834,6 +1834,10 @@ Two independent per-stream deadlines, both from
   same branch takes a dial whose WRITABLE edge carries an `SO_ERROR`; a
   WRITABLE on a socket `getpeername(2)` still reports `ENOTCONN` for is one
   sozu raised itself, and is dropped until the kernel's completion edge.
+  A first event that carries bytes and the close of the backend, with no error,
+  is a dial that succeeded (`answered_and_closed_while_connecting`): the backend
+  took the connection and answered at once, as one that refuses work does. The
+  same first event without a byte is a failed dial.
   `Router::plan_connect` bounds the re-links with the cluster's
   `max_connection_attempts` and answers 503 once they are spent. The
   pending-links loop of `Mux::ready_inner` sets the frontend's nominal timeout
@@ -3930,7 +3934,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       `ConnectionClosed` is the one a WebSocket upgrade moves into a `Pipe`: it
       leaves `router.backends` with its `Backend` handle, and `Pipe::close`
       calls `Backend::dec_connections` itself. That is the single embedder-side
-      write to `active_connections` outside the ledger.
+      write to `active_connections` outside the ledger. A connection that no pipe
+      can take, because it is not an established HTTP/1.1 one, is released with
+      the others (`Pipe::from_mux`).
 
       A dial that connects but is then abandoned releases it too
       ([#1713](https://github.com/sozu-proxy/sozu/issues/1713)). Every exit

@@ -356,12 +356,22 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         // `active_connections` reservation and its three backend gauges held.
         // Release them now, while the mux is whole and before any error below, each
         // of which ends the session. The connection of the upgrading stream is the
-        // one exception: it moves into the pipe, whose `close` releases it. An error
-        // below drops it unreleased, as no pipe takes it.
+        // one exception: it moves into the pipe, whose `close` releases it. One that
+        // no pipe can take is released with the others.
         let kept = match &handed {
             Ok((mux::StreamState::Linked(back_token), ..)) => Some(*back_token),
             _ => None,
-        };
+        }
+        .filter(|back_token| {
+            matches!(mux.frontend, mux::Connection::H1(_))
+                && mux.router.backends.get(back_token).is_some_and(|backend| {
+                    matches!(backend, mux::Connection::H1(_))
+                        && matches!(
+                            backend.position(),
+                            mux::Position::Client(_, _, mux::BackendStatus::Connected)
+                        )
+                })
+        });
         mux.release_backend_connections_except(kept, proxy);
 
         let (state, context, (frontend_buffer, backend_buffer)) = handed?;
