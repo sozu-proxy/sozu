@@ -2361,6 +2361,19 @@ impl<R: Runtime> Worker<R> {
             }
             error!("Could not execute order on config state: {}", e);
         } else {
+            // The frontends and the certificates of a listener that was removed are in the
+            // state only, until it comes back: the order is over. Sent to the proxies, it
+            // would fail on the listener they do not have, the main process would take it
+            // back, and nothing could remove them.
+            if let Some(request_type) = &request.content.request_type
+                && self
+                    .config_state
+                    .changes_what_waits_for_its_listener(request_type)
+            {
+                debug!("{} changes what waits for its listener", request.id);
+                push_queue(WorkerResponse::ok(request.id));
+                return Ok(());
+            }
             rollback = rollback_candidate;
         }
 
@@ -10210,6 +10223,24 @@ mod remove_cluster_cascade_tests {
         }
     }
 
+    /// A listener of each type at `address`, in the state of the worker and not in its
+    /// proxies: they refuse what the state accepts at this address.
+    fn hold_listeners_that_no_proxy_has(server: &mut Server, address: SocketAddress) {
+        let http = ListenerBuilder::new_http(address).to_http(None);
+        let https = ListenerBuilder::new_https(address).to_tls(None);
+        let tcp = ListenerBuilder::new_tcp(address).to_tcp(None);
+        let udp = ListenerBuilder::new_udp(address).to_udp(None);
+        for add in [
+            RequestType::AddHttpListener(http.expect("an HTTP listener")),
+            RequestType::AddHttpsListener(https.expect("an HTTPS listener")),
+            RequestType::AddTcpListener(tcp.expect("a TCP listener")),
+            RequestType::AddUdpListener(udp.expect("a UDP listener")),
+        ] {
+            let held = server.config_state.dispatch(&add.into());
+            held.expect("the listener must enter the worker state");
+        }
+    }
+
     /// A proxy can reject an order after the worker's `ConfigState` accepted
     /// it. The worker must then restore its state, or `QueryClusterById`
     /// reports an object the runtime never installed and disagrees with the
@@ -10348,6 +10379,7 @@ mod remove_cluster_cascade_tests {
 
         for (protocol, add, remove) in cases {
             let mut server = bare_server();
+            hold_listeners_that_no_proxy_has(&mut server, address);
             server
                 .config_state
                 .dispatch(
@@ -10387,8 +10419,8 @@ mod remove_cluster_cascade_tests {
     }
 
     /// A listener added back gets the rules of its address in the order of the worker's
-    /// state, and the first `PRE` rule that matches answers. The worker refuses to remove
-    /// the first one while the listener is away: that rule stays ahead of the other one.
+    /// state, and the first `PRE` rule that matches answers. A proxy that does not have the
+    /// listener refuses to remove the first one: that rule stays ahead of the other one.
     ///
     /// TO SEE THIS RED: in `Worker::finish_proxy_order`, give the inverse alone to the
     /// state: `self.config_state.dispatch(&rollback.request)`.
@@ -10402,6 +10434,7 @@ mod remove_cluster_cascade_tests {
         };
         let [ahead, behind] = ["protected.test", "*.test"].map(rule);
         let mut server = bare_server();
+        hold_listeners_that_no_proxy_has(&mut server, address);
         for front in [&ahead, &behind] {
             for add in [
                 RequestType::AddHttpFrontend(front.to_owned()),
@@ -10432,8 +10465,8 @@ mod remove_cluster_cascade_tests {
 
     /// A proxy finds a rule by its route alone: a replacement that the state refuses,
     /// here for its cluster, stops there. One that the state accepts and the proxy
-    /// refuses (this worker has no listener) leaves the frontend and its place as they
-    /// were (sozu-proxy/sozu#2181).
+    /// refuses (here it does not have the listener) leaves the frontend and its place as
+    /// they were (sozu-proxy/sozu#2181).
     ///
     /// TO SEE THIS RED: in `Worker::notify_proxys_inner`, drop the early answer to a
     /// refused replacement: the proxy answers in its place. Or in
@@ -10449,6 +10482,7 @@ mod remove_cluster_cascade_tests {
         };
         let ahead = rule("protected.test");
         let mut server = bare_server();
+        hold_listeners_that_no_proxy_has(&mut server, address);
         for front in [&ahead, &rule("*.test")] {
             for add in [
                 RequestType::AddHttpFrontend(front.to_owned()),
@@ -12718,14 +12752,14 @@ mod initial_protected_bootstrap_tests {
             AddCertificate, CertificateAndKey, CountRequests, HeaderMatchKind, HeaderPredicate,
             HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue, InitialState,
             LoadBalancingParams, PathRule, ProtectedHealthCheckOrder, ProtectedHealthCheckPhase,
-            QueryCertificatesFilters, QueryProtectedHealthCheckSupport, RemoveListener,
-            RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, SetProtectedHealthCheck,
-            Status,
+            QueryCertificatesFilters, QueryProtectedHealthCheckSupport, RemoveCertificate,
+            RemoveListener, ReplaceHttpFrontend, RequestHttpFrontend, RequestTcpFrontend,
+            RequestUdpFrontend, SetProtectedHealthCheck, Status,
         },
         secret::{FingerprintKey, ProtectedHeader, SecretValue, Zeroizing},
     };
 
-    use super::*;
+    use super::{listener_lifecycle_tests::bare_server, *};
     use crate::{
         L7ListenerHandler,
         protocol::kawa_h1::parser::Method,
@@ -13589,19 +13623,11 @@ mod initial_protected_bootstrap_tests {
         );
     }
 
-    /// The state keeps the frontends and the certificates of a listener that was removed:
-    /// they serve again once it is added back. A worker that starts from such a state
-    /// holds them the same way, for each type of listener.
-    ///
-    /// TO SEE THIS RED: in `Worker::notify_proxys_inner`, drop the return for the orders
-    /// that `ConfigState::waits_for_its_listener` (`crates/command/src/state.rs`) names.
-    /// The worker then refuses its state, as every worker that follows it.
-    /// Or empty `retained_frontends` in one of `Worker::notify_add_http_listener`,
-    /// `Worker::notify_add_https_listener`, `Worker::notify_add_tcp_listener` and
-    /// `Worker::notify_add_udp_listener`: the listener comes back without its frontend.
-    #[test]
-    fn a_worker_starts_from_a_state_that_lost_a_listener() {
-        let address = SocketAddr::from(([127, 0, 0, 1], 8443));
+    /// A listener of each type at `address`, with what it serves: a frontend of `CLUSTER`,
+    /// and a certificate for the HTTPS one.
+    fn listeners_with_a_frontend(
+        address: SocketAddr,
+    ) -> [(ListenerType, RequestType, Vec<RequestType>); 4] {
         let http_frontend = RequestHttpFrontend {
             cluster_id: Some(CLUSTER.to_owned()),
             address: address.into(),
@@ -13622,7 +13648,7 @@ mod initial_protected_bootstrap_tests {
         let https = ListenerBuilder::new_https(address.into()).to_tls(None);
         let tcp = ListenerBuilder::new_tcp(address.into()).to_tcp(None);
         let udp = ListenerBuilder::new_udp(address.into()).to_udp(None);
-        let cases = [
+        [
             (
                 ListenerType::Http,
                 RequestType::AddHttpListener(http.expect("an HTTP listener")),
@@ -13654,8 +13680,51 @@ mod initial_protected_bootstrap_tests {
                     ..Default::default()
                 })],
             ),
-        ];
-        for (proxy, add_listener, dependants) in cases {
+        ]
+    }
+
+    /// The cluster that the listener of type `proxy` at `address` gives its clients to.
+    fn cluster_served(server: &Server, proxy: ListenerType, address: SocketAddr) -> Option<String> {
+        let key = ListenerKey::from(address);
+        let route_of = |listener: &dyn L7ListenerHandler| {
+            listener
+                .frontend_from_request("lolcatho.st", "/", &Method::Get, &NoHeaders)
+                .ok()
+                .and_then(|route| route.cluster_id)
+        };
+        let cluster = match proxy {
+            ListenerType::Http => {
+                let http = server.http.borrow();
+                let token = http.listener_token(&key).expect("the HTTP listener");
+                let listener = http.get_listener(&token).expect("the HTTP listener");
+                route_of(&*listener.borrow())
+            }
+            ListenerType::Https => {
+                let https = server.https.borrow();
+                let token = https.listener_token(&key).expect("the HTTPS listener");
+                let listener = https.get_listener(&token).expect("the HTTPS listener");
+                route_of(&*listener.borrow())
+            }
+            ListenerType::Tcp => server.tcp.borrow().listener_cluster(&key),
+            ListenerType::Udp => server.udp.borrow().listener_cluster(&key),
+        };
+        cluster.map(|cluster_id| cluster_id.to_string())
+    }
+
+    /// The state keeps the frontends and the certificates of a listener that was removed:
+    /// they serve again once it is added back. A worker that starts from such a state
+    /// holds them the same way, for each type of listener.
+    ///
+    /// TO SEE THIS RED: in `Worker::notify_proxys_inner`, drop the return for the orders
+    /// that `ConfigState::waits_for_its_listener` (`crates/command/src/state.rs`) names.
+    /// The worker then refuses its state, as every worker that follows it.
+    /// Or empty `retained_frontends` in one of `Worker::notify_add_http_listener`,
+    /// `Worker::notify_add_https_listener`, `Worker::notify_add_tcp_listener` and
+    /// `Worker::notify_add_udp_listener`: the listener comes back without its frontend.
+    #[test]
+    fn a_worker_starts_from_a_state_that_lost_a_listener() {
+        let address = SocketAddr::from(([127, 0, 0, 1], 8443));
+        for (proxy, add_listener, dependants) in listeners_with_a_frontend(address) {
             let mut state = ConfigState::new();
             let cluster = RequestType::AddCluster(Cluster {
                 cluster_id: CLUSTER.to_owned(),
@@ -13706,34 +13775,136 @@ mod initial_protected_bootstrap_tests {
                 .sum();
             assert_eq!(served, usize::from(is_https), "{proxy:?}");
 
-            let key = ListenerKey::from(address);
-            let route_of = |listener: &dyn L7ListenerHandler| {
-                listener
-                    .frontend_from_request("lolcatho.st", "/", &Method::Get, &NoHeaders)
-                    .ok()
-                    .and_then(|route| route.cluster_id)
-            };
-            let cluster = match proxy {
-                ListenerType::Http => {
-                    let http = server.http.borrow();
-                    let token = http.listener_token(&key).expect("the HTTP listener");
-                    let listener = http.get_listener(&token).expect("the HTTP listener");
-                    route_of(&*listener.borrow())
-                }
-                ListenerType::Https => {
-                    let https = server.https.borrow();
-                    let token = https.listener_token(&key).expect("the HTTPS listener");
-                    let listener = https.get_listener(&token).expect("the HTTPS listener");
-                    route_of(&*listener.borrow())
-                }
-                ListenerType::Tcp => server.tcp.borrow().listener_cluster(&key),
-                ListenerType::Udp => server.udp.borrow().listener_cluster(&key),
-            };
             assert_eq!(
-                cluster.as_deref(),
+                cluster_served(&server, proxy, address).as_deref(),
                 Some(CLUSTER),
                 "{proxy:?}: the listener that is back serves the frontend that was kept"
             );
+        }
+    }
+
+    /// What waits for a listener that was removed can be removed or replaced meanwhile: the
+    /// listener comes back with what the state then holds.
+    ///
+    /// TO SEE THIS RED: in `Worker::notify_proxys_inner`, drop the return for the orders that
+    /// `ConfigState::changes_what_waits_for_its_listener` (`crates/command/src/state.rs`)
+    /// names. The worker answers that it found no listener.
+    #[test]
+    fn what_waits_for_a_removed_listener_can_be_changed() {
+        const OTHER: &str = "other";
+        let address = SocketAddr::from(([127, 0, 0, 1], 8443));
+        for (proxy, add_listener, dependants) in listeners_with_a_frontend(address) {
+            let mut server = bare_server();
+            let mut give = |order: RequestType| {
+                let answer = run(&mut server, request("order", order));
+                assert_eq!(answer, WorkerResponse::ok("order"), "{proxy:?}");
+            };
+            for cluster_id in [CLUSTER, OTHER] {
+                give(RequestType::AddCluster(Cluster {
+                    cluster_id: cluster_id.to_owned(),
+                    ..Default::default()
+                }));
+            }
+            give(add_listener.to_owned());
+            dependants.iter().cloned().for_each(&mut give);
+            give(RequestType::RemoveListener(RemoveListener {
+                address: address.into(),
+                proxy: proxy.into(),
+                interface: None,
+            }));
+
+            let moved = |front: &RequestHttpFrontend| ReplaceHttpFrontend {
+                frontend: RequestHttpFrontend {
+                    cluster_id: Some(OTHER.to_owned()),
+                    ..front.to_owned()
+                },
+                current_cluster_id: Some(CLUSTER.to_owned()),
+            };
+            for dependant in &dependants {
+                match dependant {
+                    RequestType::AddHttpFrontend(front) => {
+                        give(RequestType::ReplaceHttpFrontend(moved(front)));
+                    }
+                    RequestType::AddHttpsFrontend(front) => {
+                        give(RequestType::ReplaceHttpsFrontend(moved(front)));
+                    }
+                    RequestType::AddCertificate(add) => {
+                        let fingerprint = add.certificate.fingerprint();
+                        give(RequestType::RemoveCertificate(RemoveCertificate {
+                            address: add.address,
+                            fingerprint: fingerprint.expect("a fingerprint").to_string(),
+                        }));
+                    }
+                    RequestType::AddTcpFrontend(front) => {
+                        give(RequestType::RemoveTcpFrontend(front.to_owned()));
+                    }
+                    RequestType::AddUdpFrontend(front) => {
+                        give(RequestType::RemoveUdpFrontend(front.to_owned()));
+                    }
+                    other => panic!("no order changes {other:?}"),
+                }
+            }
+            give(add_listener);
+            let is_moved = matches!(proxy, ListenerType::Http | ListenerType::Https);
+            assert_eq!(
+                cluster_served(&server, proxy, address).as_deref(),
+                is_moved.then_some(OTHER),
+                "{proxy:?}"
+            );
+            assert!(
+                server
+                    .config_state
+                    .certificates
+                    .values()
+                    .all(|held| held.is_empty())
+            );
+        }
+    }
+
+    /// The HTTP and HTTPS frontends of the test above are moved. Here they are removed, and a
+    /// frontend added without its listener is still refused.
+    #[test]
+    fn a_frontend_that_waits_for_its_listener_can_be_removed() {
+        let address = SocketAddr::from(([127, 0, 0, 1], 8443));
+        for (proxy, add_listener, dependants) in listeners_with_a_frontend(address) {
+            let mut server = bare_server();
+            let cluster = RequestType::AddCluster(Cluster {
+                cluster_id: CLUSTER.to_owned(),
+                ..Default::default()
+            });
+            let remove_listener = RequestType::RemoveListener(RemoveListener {
+                address: address.into(),
+                proxy: proxy.into(),
+                interface: None,
+            });
+            let front = dependants.last().expect("a frontend").to_owned();
+            let removal = match front.to_owned() {
+                RequestType::AddHttpFrontend(front) => RequestType::RemoveHttpFrontend(front),
+                RequestType::AddHttpsFrontend(front) => RequestType::RemoveHttpsFrontend(front),
+                RequestType::AddTcpFrontend(front) => RequestType::RemoveTcpFrontend(front),
+                RequestType::AddUdpFrontend(front) => RequestType::RemoveUdpFrontend(front),
+                other => panic!("not a frontend: {other:?}"),
+            };
+            let orders = [cluster, add_listener.to_owned(), front.to_owned()];
+            for order in orders
+                .into_iter()
+                .chain([remove_listener, removal.to_owned()])
+            {
+                let answer = run(&mut server, request("order", order));
+                assert_eq!(answer, WorkerResponse::ok("order"), "{proxy:?}");
+            }
+
+            for refused in [removal, front] {
+                let answer = run(&mut server, request("order", refused));
+                assert_eq!(
+                    answer.status,
+                    ResponseStatus::Failure as i32,
+                    "{proxy:?}: {answer:?}"
+                );
+            }
+            let answer = run(&mut server, request("order", add_listener));
+            assert_eq!(answer, WorkerResponse::ok("order"), "{proxy:?}");
+            assert_eq!(cluster_served(&server, proxy, address), None, "{proxy:?}");
         }
     }
 

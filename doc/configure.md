@@ -515,6 +515,11 @@ interface = "wg0"
   discards only the new listener and reports the add as failed; existing
   listeners are left intact. A worker that starts in the meantime retains these
   objects too.
+- While that listener is away, its frontends and certificates can be removed
+  (`sozu frontend <protocol> remove`, `sozu certificate remove`) or replaced: the
+  listener comes back with what is left of them. A frontend cannot be added at an
+  address that has no listener of its protocol: each worker refuses it with
+  `found no listener at <address>`.
 - `interface` cannot be patched with `sozu listener <protocol> update`: moving a
   listener to another interface means removing it and adding it again. An update
   names its listener by address, and is refused when several listeners share
@@ -4973,12 +4978,12 @@ the worker, and that is not always the order of the configuration file:
   refuses the removal of a frontend, or none answers it within
   `worker_timeout`, the main process puts the frontend back in its state where
   it was, ahead of the rules added after it. A worker that refuses the removal
-  does the same. It refuses it when its router does not hold the rule, because
-  the last listener of the address was removed for example, and the rule is in
-  its place again once a listener is added back. Two workers are the exception:
-  one that started between the removal and its failure, without the rule, and one
-  that only did the removal once its time was over. Each then gets the rule last,
-  and keeps it there until it is replaced.
+  does the same. It refuses it when its router does not hold the rule. A rule
+  whose listener was removed is not such a case: it waits for the listener to
+  come back, and its removal is accepted. Two workers do not put the rule back
+  in its place: one that started between the removal and its failure, without
+  the rule, and one that only did the removal once its time was over. Each then
+  gets the rule last, and keeps it there until it is replaced.
 
 Keep overlapping `PRE` rules, and overlapping `POST` rules, mutually exclusive, or
 give them a `priority`, rather than relying on their order.

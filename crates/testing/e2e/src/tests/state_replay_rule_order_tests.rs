@@ -30,11 +30,10 @@
 //! `Worker::notify_add_http_listener` and `Worker::notify_add_https_listener`
 //! (`crates/proto/src/server.rs`) from the worker's own state.
 //!
-//! A worker refuses to remove a frontend while no listener is on its address, and puts it
-//! back in its state (`ConfigState::undo`, `crates/command/src/state.rs`). It used to come
-//! back as a frontend added last. The first rule of a pair, whose removal was refused, then
-//! answered after the second one once the listener was added back, and `/admin` answered
-//! without credentials.
+//! The frontends that wait for a listener can be replaced while it is away, and each keeps
+//! its place (`ConfigState::replace_frontend_in`, `crates/command/src/state.rs`). Added
+//! last instead, the first rule of a pair would answer after the second one once the
+//! listener is added back, and `/admin` would answer without credentials.
 //!
 //! A frontend with a priority depends on none of that: it answers before the ones of its
 //! hostname that rank below it, whatever the order the worker received them in
@@ -47,20 +46,20 @@
 //! 1. [`test_a_worker_built_from_the_state_keeps_protecting_admin`]
 //! 2. [`test_an_http_listener_added_back_keeps_protecting_admin`]
 //! 3. [`test_an_https_listener_added_back_keeps_protecting_admin`]
-//! 4. [`test_a_refused_http_removal_keeps_protecting_admin`]
-//! 5. [`test_a_refused_https_removal_keeps_protecting_admin`]
+//! 4. [`test_an_http_rule_replaced_without_its_listener_keeps_protecting_admin`]
+//! 5. [`test_an_https_rule_replaced_without_its_listener_keeps_protecting_admin`]
 //! 6. [`test_an_http_priority_keeps_protecting_admin`]
 //! 7. [`test_an_https_priority_keeps_protecting_admin`]
 
-use std::{net::SocketAddr, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
         ActivateListener, AddCertificate, CertificateAndKey, Cluster, DeactivateListener,
-        ListenerType, PathRule, RemoveListener, RequestHttpFrontend, ResponseStatus, RulePosition,
-        request::RequestType,
+        ListenerType, PathRule, RemoveListener, ReplaceHttpFrontend, RequestHttpFrontend,
+        ResponseStatus, RulePosition, request::RequestType,
     },
 };
 
@@ -316,14 +315,13 @@ pub(super) fn remove_and_add_back(
     remove_and_add_back_around(worker, front_address, proxy, add, Vec::new())
 }
 
-/// [`remove_and_add_back`], with orders that the worker must refuse while the listener is
-/// away: it returns `true` when it refused each of them too.
+/// [`remove_and_add_back`], with orders to accept as well while the listener is away.
 fn remove_and_add_back_around(
     worker: &mut Worker,
     front_address: SocketAddr,
     proxy: ListenerType,
     add: RequestType,
-    refused: Vec<RequestType>,
+    meanwhile: Vec<RequestType>,
 ) -> bool {
     let away = [
         RequestType::DeactivateListener(DeactivateListener {
@@ -347,24 +345,26 @@ fn remove_and_add_back_around(
             from_scm: false,
         }),
     ];
-    let mut as_expected = true;
-    let refusals = refused.len();
-    for (orders, expected) in [
-        (away.into(), ResponseStatus::Ok),
-        (refused, ResponseStatus::Failure),
-        (back.into(), ResponseStatus::Ok),
-    ] {
-        for order in orders {
-            worker.send_proxy_request_type(order);
-            as_expected &= worker
-                .read_proxy_response()
-                .is_some_and(|response| response.status == expected as i32);
-        }
+    let mut all_ok = true;
+    for order in away.into_iter().chain(meanwhile).chain(back) {
+        worker.send_proxy_request_type(order);
+        all_ok &= worker
+            .read_proxy_response()
+            .is_some_and(|response| response.status == ResponseStatus::Ok as i32);
     }
-    println!(
-        "STATE-ORDER: {proxy:?} listener removed and added back around {refusals} refused orders, every answer as expected={as_expected}"
-    );
-    as_expected
+    println!("STATE-ORDER: {proxy:?} listener removed and added back, every answer ok={all_ok}");
+    all_ok
+}
+
+/// `front`, with a tag that it did not have.
+fn tagged(front: RequestHttpFrontend) -> ReplaceHttpFrontend {
+    ReplaceHttpFrontend {
+        current_cluster_id: front.cluster_id.to_owned(),
+        frontend: RequestHttpFrontend {
+            tags: BTreeMap::from([("owner".to_owned(), "sozu".to_owned())]),
+            ..front
+        },
+    }
 }
 
 /// To SEE THIS RED: in `fronts_in_replay_order` (`crates/command/src/state.rs`),
@@ -471,13 +471,14 @@ fn test_an_http_listener_added_back_keeps_protecting_admin() {
     );
 }
 
-/// To SEE THIS RED: in `ConfigState::undo` (`crates/command/src/state.rs`), return after the
-/// dispatch. The worker protects `/admin` on every hostname until it refuses the removals,
-/// and serves it without credentials on every one once the listener is added back.
-fn try_a_refused_http_removal_keeps_protecting_admin() -> State {
+/// To SEE THIS RED: in `ConfigState::replace_frontend_in` (`crates/command/src/state.rs`),
+/// call `record_front_order` for every replacement. The worker protects `/admin` on every
+/// hostname until its listener is removed, and serves it without credentials on every one
+/// once the listener is added back.
+fn try_an_http_rule_replaced_without_its_listener_keeps_protecting_admin() -> State {
     let front_address = create_local_address();
     let back_address = create_local_address();
-    let mut worker = http_worker("STATE-ORDER-HTTP-REFUSED", front_address, back_address);
+    let mut worker = http_worker("STATE-ORDER-HTTP-REPLACED", front_address, back_address);
 
     let mut backend = AsyncBackend::spawn_detached_backend(
         "BACKEND_0",
@@ -498,10 +499,10 @@ fn try_a_refused_http_removal_keeps_protecting_admin() -> State {
                 .expect("could not build the http listener config"),
         ),
         first_of_each_pair
-            .map(RequestType::RemoveHttpFrontend)
+            .map(|front| RequestType::ReplaceHttpFrontend(tagged(front)))
             .collect(),
     );
-    let after = admin_is_protected(front_address, "removals refused");
+    let after = admin_is_protected(front_address, "rules replaced");
 
     worker.soft_stop();
     let stopped = worker.wait_for_server_stop();
@@ -518,12 +519,12 @@ fn try_a_refused_http_removal_keeps_protecting_admin() -> State {
 }
 
 #[test]
-fn test_a_refused_http_removal_keeps_protecting_admin() {
+fn test_an_http_rule_replaced_without_its_listener_keeps_protecting_admin() {
     assert_eq!(
         repeat_until_error_or(
             2,
-            "state replay: an HTTP frontend that the worker refuses to remove keeps its place among the rules",
-            try_a_refused_http_removal_keeps_protecting_admin,
+            "state replay: an HTTP frontend replaced while its listener is away keeps its place among the rules",
+            try_an_http_rule_replaced_without_its_listener_keeps_protecting_admin,
         ),
         State::Success,
     );
@@ -709,13 +710,14 @@ fn test_an_https_listener_added_back_keeps_protecting_admin() {
     );
 }
 
-/// To SEE THIS RED: in `ConfigState::undo` (`crates/command/src/state.rs`), return after the
-/// dispatch. The worker protects `/admin` and `/pre/admin` until it refuses the removals,
-/// and serves both without credentials once the listener is added back.
-fn try_a_refused_https_removal_keeps_protecting_admin() -> State {
+/// To SEE THIS RED: in `ConfigState::replace_frontend_in` (`crates/command/src/state.rs`),
+/// call `record_front_order` for every replacement. The worker protects `/admin` and
+/// `/pre/admin` until its listener is removed, and serves both without credentials once the
+/// listener is added back.
+fn try_an_https_rule_replaced_without_its_listener_keeps_protecting_admin() -> State {
     let front_address = create_local_address();
     let back_address = create_local_address();
-    let mut worker = https_worker("STATE-ORDER-HTTPS-REFUSED", front_address, back_address);
+    let mut worker = https_worker("STATE-ORDER-HTTPS-REPLACED", front_address, back_address);
 
     let mut backend = AsyncBackend::spawn_detached_backend(
         "BACKEND_0",
@@ -732,10 +734,10 @@ fn try_a_refused_https_removal_keeps_protecting_admin() -> State {
         ListenerType::Https,
         https_listener(front_address),
         first_of_each_pair
-            .map(RequestType::RemoveHttpsFrontend)
+            .map(|front| RequestType::ReplaceHttpsFrontend(tagged(front)))
             .collect(),
     );
-    let after = https_admin_is_protected(front_address, "removals refused");
+    let after = https_admin_is_protected(front_address, "rules replaced");
 
     worker.soft_stop();
     let stopped = worker.wait_for_server_stop();
@@ -752,12 +754,12 @@ fn try_a_refused_https_removal_keeps_protecting_admin() -> State {
 }
 
 #[test]
-fn test_a_refused_https_removal_keeps_protecting_admin() {
+fn test_an_https_rule_replaced_without_its_listener_keeps_protecting_admin() {
     assert_eq!(
         repeat_until_error_or(
             2,
-            "state replay: an HTTPS frontend that the worker refuses to remove keeps its place among the rules",
-            try_a_refused_https_removal_keeps_protecting_admin,
+            "state replay: an HTTPS frontend replaced while its listener is away keeps its place among the rules",
+            try_an_https_rule_replaced_without_its_listener_keeps_protecting_admin,
         ),
         State::Success,
     );
