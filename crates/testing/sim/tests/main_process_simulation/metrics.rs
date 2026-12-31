@@ -16,6 +16,10 @@ const REQUESTS: &str = "http.requests";
 const ACTIVE_REQUESTS: &str = "http.active_requests";
 const CLIENTS: &str = "client.connections";
 const SERVERS: &str = "backend.connections";
+/// The sessions of the TCP listeners, and those that go on although the worker was told to
+/// leave.
+const TUNNELS: &str = "tcp.requests";
+const DRAINING: &str = "server.drain.tcp_sessions";
 /// The time that each request took.
 const REQUEST_TIME: &str = "request_time";
 /// It comes with a histogram, which is what the main process can add up.
@@ -35,6 +39,8 @@ pub fn names() -> Vec<String> {
         ACTIVE_REQUESTS,
         CLIENTS,
         SERVERS,
+        TUNNELS,
+        DRAINING,
         REQUEST_TIME,
     ];
     let names = names.into_iter().map(str::to_owned);
@@ -88,7 +94,13 @@ impl Figures {
         self.count(None, REQUESTS, 1);
     }
 
-    /// A request for `cluster` is over, with this `status` if there was an answer.
+    /// A session of a TCP listener begins.
+    pub fn opens_a_tunnel(&mut self) {
+        self.count(None, TUNNELS, 1);
+    }
+
+    /// A request for `cluster` is over, with this `status` if there was an answer. A session of
+    /// a TCP listener counts as one.
     pub fn answers(&mut self, cluster: Option<&str>, status: Option<u16>) {
         self.count(None, HISTOGRAM, 1);
         if cluster.is_some() {
@@ -105,6 +117,11 @@ impl Figures {
 
     pub fn has_clients(&mut self, clients: usize) {
         self.count(None, CLIENTS, clients as u64);
+    }
+
+    /// These sessions of a TCP listener go on although the worker was told to leave.
+    pub fn drains(&mut self, tunnels: usize) {
+        self.count(None, DRAINING, tunnels as u64);
     }
 
     /// The connections to the servers.

@@ -1931,6 +1931,7 @@ impl World {
                     let is_cut_short = |worker: &Worker| worker.is_cut_short;
                     workers.get(&number).is_none_or(is_cut_short)
                         || loss.is_turned_away
+                        || loss.is_sent_away
                         || (loss.is_regular && !loss.is_read)
                 }
             };

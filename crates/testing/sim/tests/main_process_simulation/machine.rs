@@ -137,9 +137,9 @@ pub enum Event {
     GivenUp {
         question: usize,
     },
-    /// The connection ends without the answer.
+    /// The connection ends without the answer, or while the visitor still wanted it.
     Lost {
-        question: usize,
+        question: Option<usize>,
         /// The number of the process that had accepted it.
         worker: Option<u32>,
     },
