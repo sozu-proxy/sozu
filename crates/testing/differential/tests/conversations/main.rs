@@ -3,6 +3,7 @@
 //! connection a request takes. Each is played on mio and on Moonpool, and
 //! `.github/scripts/check_parity.py` refuses one that no behaviour names.
 
+mod backends;
 mod closing;
 mod http2;
 mod listeners;
@@ -42,6 +43,7 @@ fn seed_sweep() {
         room::all(),
         listeners::all(),
         main_process::all(),
+        backends::all(),
         tls::all(),
         http2::all(),
     ]
