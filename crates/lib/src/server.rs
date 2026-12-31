@@ -52,7 +52,7 @@ use crate::{
     health_check::HealthChecker,
     http, https,
     load_balancing::ShuffleSharding,
-    metrics::METRICS,
+    metrics::{METRICS, MetricSocket},
     pool::Pool,
     protected_health_check::ProtectedWorker,
     socket::register,
@@ -628,9 +628,14 @@ impl Server {
         .map_err(ServerError::RegisterChannel)?;
 
         METRICS.with(|metrics| {
-            if let Some(sock) = (*metrics.borrow_mut()).socket_mut() {
-                register(poll.registry(), sock, Token(2), Interest::WRITABLE)
-                    .expect("should register the metrics socket");
+            if let Some(statsd) = (*metrics.borrow_mut()).socket_mut::<MetricSocket>() {
+                register(
+                    poll.registry(),
+                    &mut statsd.socket,
+                    Token(2),
+                    Interest::WRITABLE,
+                )
+                .expect("should register the metrics socket");
             }
         });
 

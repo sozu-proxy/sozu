@@ -1,27 +1,18 @@
-#[cfg(target_env = "musl")]
-use std::mem;
-use std::{
-    io::{self, Write},
-    net::SocketAddr,
-};
+use std::io::{self, IoSlice, Write};
 #[cfg(target_os = "linux")]
-use std::{
-    io::{Error, ErrorKind},
-    os::unix::io::{AsRawFd, RawFd},
-};
+use std::io::{Error, ErrorKind};
 
-#[cfg(target_os = "linux")]
-use libc::{c_uint, c_void, iovec, msghdr};
-use mio::net::UdpSocket;
+use super::StatsdSocket;
 
-pub struct MetricSocket {
-    pub addr: SocketAddr,
-    pub socket: UdpSocket,
-}
+/// The socket of the collector as a writer: what one call is given leaves in one datagram.
+pub struct Collector(pub Box<dyn StatsdSocket>);
 
-impl Write for MetricSocket {
+impl Write for Collector {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.socket.send_to(buf, self.addr)
+        match self.0.send_packets(&[IoSlice::new(buf)])? {
+            0 => Ok(0),
+            _ => Ok(buf.len()),
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -30,7 +21,7 @@ impl Write for MetricSocket {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub type MetricsWriter = sozu_command::writer::MultiLineWriter<MetricSocket>;
+pub type MetricsWriter = sozu_command::writer::MultiLineWriter<Collector>;
 
 /// The payload a packet may reach before the line that would pass it opens the next one.
 #[cfg(target_os = "linux")]
@@ -38,9 +29,10 @@ const PACKET_SIZE: usize = 502;
 
 /// Writes metrics on its UDP socket
 ///
-/// The lines wait in `buf`, cut into packets that end on a line boundary, and one
-/// `sendmmsg(2)` sends every packet that is closed. The packet that is still open stays in
-/// `buf` until a later line closes it, or `MetricsWriter::flush_lines` does.
+/// The lines wait in `buf`, cut into packets that end on a line boundary, and one call to
+/// [`StatsdSocket::send_packets`] sends every packet that is closed. The packet that is
+/// still open stays in `buf` until a later line closes it, or `MetricsWriter::flush_lines`
+/// does.
 ///
 /// `packet_indexes`, `last_packet_start` and `last_newline` are offsets into `buf`. Whatever
 /// removes bytes from the front of `buf` moves all three back by as much, and only
@@ -48,7 +40,7 @@ const PACKET_SIZE: usize = 502;
 /// leaves the offsets where the bytes are.
 #[cfg(target_os = "linux")]
 pub struct MetricsWriter {
-    inner: Option<MetricSocket>,
+    inner: Option<Collector>,
     buf: Vec<u8>,
     /// Offset of the last newline written, or 0 when `buf` holds none.
     last_newline: usize,
@@ -63,11 +55,11 @@ pub struct MetricsWriter {
 
 #[cfg(target_os = "linux")]
 impl MetricsWriter {
-    pub fn new(inner: MetricSocket) -> MetricsWriter {
+    pub fn new(inner: Collector) -> MetricsWriter {
         MetricsWriter::with_capacity(16384, inner)
     }
 
-    pub fn with_capacity(capacity: usize, inner: MetricSocket) -> MetricsWriter {
+    pub fn with_capacity(capacity: usize, inner: Collector) -> MetricsWriter {
         MetricsWriter {
             inner: Some(inner),
             buf: Vec::with_capacity(capacity),
@@ -78,11 +70,11 @@ impl MetricsWriter {
         }
     }
 
-    pub fn get_ref(&self) -> &MetricSocket {
+    pub fn get_ref(&self) -> &Collector {
         self.inner.as_ref().unwrap()
     }
 
-    pub fn get_mut(&mut self) -> &mut MetricSocket {
+    pub fn get_mut(&mut self) -> &mut Collector {
         self.inner.as_mut().unwrap()
     }
 
@@ -102,71 +94,70 @@ impl MetricsWriter {
 
     /// Send every closed packet on the socket.
     fn flush_buf(&mut self) -> io::Result<()> {
-        let fd = self.get_ref().socket.as_raw_fd();
-        // SAFETY: `flush_with` hands over headers it has just built over `self.buf`, which
-        // nothing touches until the call returns.
-        self.flush_with(|messages| unsafe { send_messages(fd, messages) })
+        // The socket is out of the writer for the call: the packets borrow the writer. A
+        // panic in the call leaves the writer without it, and `Drop` sends nothing.
+        let Some(mut collector) = self.inner.take() else {
+            return Ok(());
+        };
+        let outcome = self.flush_with(|packets| collector.0.send_packets(packets));
+        self.inner = Some(collector);
+        outcome
     }
 
     /// Hand the closed packets to `send` until none is left or `send` fails. `send` answers
-    /// how many of the messages it was given left, counted from the first.
+    /// how many of the packets it was given left, counted from the first.
     ///
     /// The packets that left are released after each call, so the writer describes its
-    /// buffer exactly whenever this returns: after a batch the kernel took in part, and
+    /// buffer exactly whenever this returns: after a batch the socket took in part, and
     /// after an error that follows such a batch.
     fn flush_with<F>(&mut self, mut send: F) -> io::Result<()>
     where
-        F: FnMut(&mut [libc::mmsghdr]) -> io::Result<usize>,
+        F: FnMut(&mut [IoSlice<'_>]) -> io::Result<usize>,
     {
         while !self.packet_indexes.is_empty() {
-            let Some(iovs) = self.packet_iovecs() else {
-                // Offsets that do not describe `buf` cannot be sent and cannot be repaired:
-                // drop what is buffered instead of describing memory that is not a packet.
-                debug_assert!(false, "a packet offset points outside the buffer");
-                self.discard();
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    "the metrics packets were out of step with their buffer and were dropped",
-                ));
-            };
-            let mut messages = iovs.iter().map(message_for).collect::<Vec<_>>();
-
             self.panicked = true;
-            let outcome = send(&mut messages);
+            let outcome = self.packet_iovecs().map(|mut packets| send(&mut packets));
             self.panicked = false;
 
             match outcome {
-                Ok(0) => {
+                None => {
+                    // Offsets that do not describe `buf` cannot be sent and cannot be
+                    // repaired: drop what is buffered instead of sending what is not a packet.
+                    debug_assert!(false, "a packet offset points outside the buffer");
+                    self.discard();
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "the metrics packets were out of step with their buffer and were dropped",
+                    ));
+                }
+                Some(Ok(0)) => {
                     return Err(Error::new(
                         ErrorKind::WriteZero,
                         "failed to write the buffered data",
                     ));
                 }
-                Ok(sent) => {
-                    debug_assert!(sent <= messages.len(), "more packets left than were given");
-                    self.release_sent(sent.min(messages.len()));
+                Some(Ok(sent)) => {
+                    let given = self.packet_indexes.len();
+                    debug_assert!(sent <= given, "more packets left than were given");
+                    self.release_sent(sent.min(given));
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+                Some(Err(e)) if e.kind() == ErrorKind::Interrupted => {}
+                Some(Err(e)) => return Err(e),
             }
         }
         Ok(())
     }
 
-    /// The closed packets as `iovec`s over `buf`, or `None` if an offset does not fit `buf`.
-    fn packet_iovecs(&self) -> Option<Vec<iovec>> {
+    /// The closed packets over `buf`, or `None` if an offset does not fit `buf`.
+    fn packet_iovecs(&self) -> Option<Vec<IoSlice<'_>>> {
         let mut start = 0;
-        let mut iovs = Vec::with_capacity(self.packet_indexes.len());
+        let mut packets = Vec::with_capacity(self.packet_indexes.len());
         for &end in &self.packet_indexes {
             // `get` refuses an end before its start as well as one past the buffer.
-            let packet = self.buf.get(start..end)?;
-            iovs.push(iovec {
-                iov_base: packet.as_ptr() as *mut c_void,
-                iov_len: packet.len(),
-            });
+            packets.push(IoSlice::new(self.buf.get(start..end)?));
             start = end;
         }
-        Some(iovs)
+        Some(packets)
     }
 
     /// The first `sent` packets left: remove their bytes from `buf` and move every offset
@@ -226,7 +217,7 @@ impl MetricsWriter {
         self.last_newline = 0;
     }
 
-    /// What `flush_with` relies on before it describes `buf` to the kernel, checked after
+    /// What `flush_with` relies on before it cuts `buf` for the socket, checked after
     /// every change of the buffer or of an offset. Compiled out in release.
     #[cfg(debug_assertions)]
     fn check_invariants(&self) {
@@ -257,66 +248,6 @@ impl MetricsWriter {
             "last_newline ({}) must be 0 or the offset of a newline",
             self.last_newline
         );
-    }
-}
-
-/// The `sendmmsg(2)` header of one packet.
-#[cfg(all(target_os = "linux", not(target_env = "musl")))]
-fn message_for(iov: &iovec) -> libc::mmsghdr {
-    libc::mmsghdr {
-        msg_hdr: msghdr {
-            msg_name: std::ptr::null_mut(),
-            msg_namelen: 0,
-            msg_iov: iov as *const iovec as *mut iovec,
-            msg_iovlen: 1,
-            msg_control: std::ptr::null_mut(),
-            msg_controllen: 0,
-            msg_flags: 0,
-        },
-        msg_len: 0,
-    }
-}
-
-/// The `sendmmsg(2)` header of one packet.
-#[cfg(all(target_os = "linux", target_env = "musl"))]
-fn message_for(iov: &iovec) -> libc::mmsghdr {
-    // Musl's `msghdr` has private padding fields, so we cannot construct it with struct
-    // literal syntax. `mem::uninitialized` has been UB since Rust 1.39 (its frozen-bits
-    // guarantee was removed in favour of `MaybeUninit`). All non-padding fields are explicit
-    // pointers, lengths, or flags for which zero is the valid null / empty representation,
-    // so `MaybeUninit::zeroed` is both safe and correct.
-    // SAFETY: `msghdr` is a C POD — every byte pattern is a legal representation, so
-    // zero-init satisfies `assume_init`'s invariant.
-    let mut mhdr: msghdr = unsafe { mem::MaybeUninit::zeroed().assume_init() };
-    mhdr.msg_name = std::ptr::null_mut();
-    mhdr.msg_namelen = 0;
-    mhdr.msg_iov = iov as *const iovec as *mut _;
-    mhdr.msg_iovlen = 1;
-    mhdr.msg_control = std::ptr::null_mut();
-    mhdr.msg_controllen = 0;
-    mhdr.msg_flags = 0;
-    libc::mmsghdr {
-        msg_hdr: mhdr,
-        msg_len: 0,
-    }
-}
-
-/// One `sendmmsg(2)` on `fd`: how many of `messages` left, counted from the first.
-///
-/// # Safety
-///
-/// Every header's `msg_iov` must point to one `iovec` that describes initialized memory, and
-/// both must stay alive and unchanged until the call returns.
-#[cfg(target_os = "linux")]
-unsafe fn send_messages(fd: RawFd, messages: &mut [libc::mmsghdr]) -> io::Result<usize> {
-    // SAFETY: the pointer and the length come from one live slice, and the caller vouches
-    // for what the headers point to. The kernel writes `msg_len` in place and returns the
-    // number of messages sent, or -1.
-    let sent = unsafe { libc::sendmmsg(fd, messages.as_mut_ptr(), messages.len() as c_uint, 0) };
-    if sent < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(sent as usize)
     }
 }
 
@@ -379,9 +310,17 @@ impl Drop for MetricsWriter {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::{net::UdpSocket as StdUdpSocket, time::Duration};
+    use std::{
+        any::Any,
+        net::UdpSocket as StdUdpSocket,
+        os::fd::{AsRawFd, BorrowedFd, RawFd},
+        time::Duration,
+    };
+
+    use mio::net::UdpSocket;
 
     use super::*;
+    use crate::{metrics::MetricSocket, statsd::send_packets};
 
     /// A collector on the loopback interface.
     fn collector() -> StdUdpSocket {
@@ -397,18 +336,31 @@ mod tests {
     fn unconnected_writer() -> MetricsWriter {
         let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
-        MetricsWriter::new(MetricSocket {
+        MetricsWriter::new(Collector(Box::new(MetricSocket {
             addr: socket.local_addr().unwrap(),
             socket: UdpSocket::from_std(socket),
-        })
+        })))
+    }
+
+    fn socket(writer: &MetricsWriter) -> &UdpSocket {
+        let socket: &dyn Any = &*writer.get_ref().0;
+        &socket.downcast_ref::<MetricSocket>().unwrap().socket
     }
 
     fn connect(writer: &MetricsWriter, collector: &StdUdpSocket) {
-        writer
-            .get_ref()
-            .socket
+        socket(writer)
             .connect(collector.local_addr().unwrap())
             .unwrap();
+    }
+
+    /// What [`MetricSocket`] does of `messages`, for a test that takes its place.
+    ///
+    /// # Safety
+    ///
+    /// `fd` must be a socket that stays open until the call returns.
+    unsafe fn send_messages(fd: RawFd, messages: &mut [IoSlice<'_>]) -> io::Result<usize> {
+        // SAFETY: the caller vouches for it.
+        send_packets(unsafe { BorrowedFd::borrow_raw(fd) }, messages)
     }
 
     /// The next `count` datagrams `collector` receives.
@@ -533,7 +485,7 @@ mod tests {
         let collector = collector();
         let mut writer = unconnected_writer();
         connect(&writer, &collector);
-        let fd = writer.get_ref().socket.as_raw_fd();
+        let fd = socket(&writer).as_raw_fd();
         let mut taken = Vec::new();
 
         for value in 0..120 {
@@ -551,7 +503,7 @@ mod tests {
             .flush_with(|messages| {
                 calls += 1;
                 if calls == 1 {
-                    // SAFETY: the headers are the ones `flush_with` built, over its buffer.
+                    // SAFETY: `writer` keeps the socket open.
                     unsafe { send_messages(fd, &mut messages[..2]) }
                 } else {
                     Err(Error::from(ErrorKind::ConnectionRefused))
@@ -589,7 +541,7 @@ mod tests {
             let collector = collector();
             let mut writer = unconnected_writer();
             connect(&writer, &collector);
-            let fd = writer.get_ref().socket.as_raw_fd();
+            let fd = socket(&writer).as_raw_fd();
             let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let mut taken = Vec::new();
             let mut received = Vec::new();
@@ -623,8 +575,7 @@ mod tests {
                         }
                         cut = take < messages.len();
                         sent += take;
-                        // SAFETY: the headers are the ones `flush_with` built, over its
-                        // buffer.
+                        // SAFETY: `writer` keeps the socket open.
                         unsafe { send_messages(fd, &mut messages[..take]) }
                     });
                     assert!(

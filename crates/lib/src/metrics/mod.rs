@@ -12,21 +12,21 @@ mod network_drain;
 mod writer;
 
 use std::{
+    any::Any,
     cell::RefCell,
     collections::{BTreeMap, HashMap},
-    io::{self, Write},
-    net::SocketAddr,
+    io::{self, IoSlice},
     num::NonZeroU64,
     str,
     time::{Duration, Instant},
 };
 
-use mio::net::UdpSocket;
 use sozu_command::config::MetricDetailLevel;
 use sozu_command::proto::command::{
     FilteredMetrics, MetricsConfiguration, QueryMetricsOptions, ResponseContent,
 };
 
+pub use crate::statsd::{MetricSocket, setup, udp_bind};
 use crate::{
     clock,
     metrics::{local_drain::LocalDrain, network_drain::NetworkDrain},
@@ -342,30 +342,14 @@ impl StoredMetricValue {
     }
 }
 
-pub fn setup<O: Into<String>>(
-    metrics_host: &SocketAddr,
-    origin: O,
-    use_tagged_metrics: bool,
-    prefix: Option<String>,
-    detail: MetricDetailLevel,
-) -> Result<(), MetricError> {
-    let metrics_socket = udp_bind()?;
-
-    debug!(
-        "setting up metrics: local address = {:?}",
-        metrics_socket.local_addr()
-    );
-
-    METRICS.with(|metrics| {
-        if let Some(p) = prefix {
-            (*metrics.borrow_mut()).set_up_prefix(p);
-        }
-        (*metrics.borrow_mut()).set_up_remote(metrics_socket, *metrics_host);
-        (*metrics.borrow_mut()).set_up_origin(origin.into());
-        (*metrics.borrow_mut()).set_up_tagged_metrics(use_tagged_metrics);
-        (*metrics.borrow_mut()).set_up_detail(detail);
-    });
-    Ok(())
+/// The socket that the statsd lines leave on, connected to the collector.
+///
+/// The one of a process is [`MetricSocket`], over a socket of the kernel. A simulation
+/// brings its own. It is `Send`, so that an [`Aggregator`] is.
+pub trait StatsdSocket: Any + Send {
+    /// Send `packets` in order, each in a datagram of its own. Answers how many left,
+    /// counted from the first. An error says that none did.
+    fn send_packets(&mut self, packets: &[IoSlice<'_>]) -> io::Result<usize>;
 }
 
 pub trait Subscriber {
@@ -566,8 +550,10 @@ impl Aggregator {
         self.prefix = prefix;
     }
 
-    pub fn set_up_remote(&mut self, socket: UdpSocket, addr: SocketAddr) {
-        self.network = Some(NetworkDrain::new(self.prefix.clone(), socket, addr));
+    /// Send the metrics of this thread on `socket`, on top of what is kept to answer a
+    /// query.
+    pub fn set_up_remote(&mut self, socket: impl StatsdSocket) {
+        self.network = Some(NetworkDrain::new(self.prefix.clone(), Box::new(socket)));
     }
 
     pub fn set_up_origin(&mut self, origin: String) {
@@ -896,14 +882,16 @@ impl Aggregator {
         );
     }
 
-    pub fn socket(&self) -> Option<&UdpSocket> {
-        self.network.as_ref().map(|n| &n.remote.get_ref().socket)
+    /// The socket given to [`Self::set_up_remote`], if there is one and it is an `S`.
+    pub fn socket<S: StatsdSocket>(&self) -> Option<&S> {
+        let socket: &dyn Any = &*self.network.as_ref()?.remote.get_ref().0;
+        socket.downcast_ref()
     }
 
-    pub fn socket_mut(&mut self) -> Option<&mut UdpSocket> {
-        self.network
-            .as_mut()
-            .map(|n| &mut n.remote.get_mut().socket)
+    /// The socket given to [`Self::set_up_remote`], if there is one and it is an `S`.
+    pub fn socket_mut<S: StatsdSocket>(&mut self) -> Option<&mut S> {
+        let socket: &mut dyn Any = &mut *self.network.as_mut()?.remote.get_mut().0;
+        socket.downcast_mut()
     }
 
     pub fn count_add(&mut self, key: &'static str, count_value: i64) {
@@ -1157,38 +1145,6 @@ impl Subscriber for Aggregator {
     }
 }
 
-pub struct MetricSocket {
-    pub addr: SocketAddr,
-    pub socket: UdpSocket,
-}
-
-impl Write for MetricSocket {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.socket.send_to(buf, self.addr)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-pub fn udp_bind() -> Result<UdpSocket, MetricError> {
-    let address = "0.0.0.0:0";
-
-    let udp_address =
-        address
-            .parse::<SocketAddr>()
-            .map_err(|parse_error| MetricError::WrongUdpAddress {
-                address: address.to_owned(),
-                error: parse_error.to_string(),
-            })?;
-
-    UdpSocket::bind(udp_address).map_err(|parse_error| MetricError::UdpBind {
-        address: udp_address.to_string(),
-        error: parse_error.to_string(),
-    })
-}
-
 /// adds a value to a counter
 #[macro_export]
 macro_rules! count (
@@ -1412,6 +1368,8 @@ macro_rules! record_backend_metrics (
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
     use sozu_command::proto::command::filtered_metrics;
 
@@ -2456,5 +2414,70 @@ mod tests {
         assert!(matches!(outcome, LeaseApplyOutcome::Applied { .. }));
         let entry = agg.leases.get("max").unwrap();
         assert_eq!(entry.expires_at, now + LEASE_TTL_MAX);
+    }
+
+    /// A socket without a kernel: it takes `room` packets a call, and shows what it took.
+    struct Memory {
+        room: usize,
+        taken: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl StatsdSocket for Memory {
+        fn send_packets(&mut self, packets: &[IoSlice<'_>]) -> io::Result<usize> {
+            let mut taken = self.taken.lock().expect("one thread");
+            taken.extend(packets.iter().take(self.room).map(|packet| packet.to_vec()));
+            Ok(packets.len().min(self.room))
+        }
+    }
+
+    /// The lines leave on whichever socket the aggregator was given, and the runtime finds
+    /// its own there, to watch it.
+    ///
+    /// TO SEE THIS RED: in `MetricsWriter::flush_with`, release every packet given and not
+    /// only those that left. The lines of the others are lost.
+    #[test]
+    fn the_lines_leave_on_the_socket_that_was_given() {
+        let taken = Arc::default();
+        let mut aggregator = Aggregator::new("sozu".to_owned());
+        assert!(aggregator.socket::<Memory>().is_none());
+        aggregator.set_up_remote(Memory {
+            room: 1,
+            taken: Arc::clone(&taken),
+        });
+        aggregator.set_up_origin("WRK-00".to_owned());
+
+        // More than the buffer of a writer holds: the packets that are full leave before
+        // the end.
+        const BACKENDS: usize = 600;
+        aggregator.set_up_detail(MetricDetailLevel::Backend);
+        for backend in 0..BACKENDS {
+            let backend = format!("backend-{backend}");
+            aggregator.receive_metric(
+                "bytes_in",
+                Some("cluster"),
+                Some(&backend),
+                MetricValue::Count(1),
+            );
+        }
+        aggregator.send_and_flush_last();
+
+        let taken = taken.lock().expect("one thread");
+        let bytes = taken.concat();
+        let text = str::from_utf8(&bytes).expect("lines of text");
+        let mut lines: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+        let mut expected: Vec<String> = (0..BACKENDS)
+            .map(|i| format!("sozu.WRK-00.cluster.cluster.backend.backend-{i}.bytes_in:1|c"))
+            .collect();
+        lines.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(lines, expected);
+        assert!(taken.len() > 1, "a packet per call");
+
+        assert_eq!(
+            aggregator.socket::<Memory>().map(|socket| socket.room),
+            Some(1)
+        );
+        assert!(aggregator.socket_mut::<Memory>().is_some());
+        assert!(aggregator.socket_mut::<MetricSocket>().is_none());
     }
 }
