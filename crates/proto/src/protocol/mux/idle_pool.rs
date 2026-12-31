@@ -235,6 +235,35 @@ impl<C: Reusable> IdlePool<C> {
         entry.map(|entry| &mut entry.connection)
     }
 
+    /// The connection that came back first: the one that [`Self::evict_oldest`] takes.
+    pub fn oldest(&self) -> Option<&C> {
+        let entry = self.entries.get(self.all.oldest?);
+        debug_assert!(entry.is_some(), "the oldest one is there");
+        entry.map(|entry| &entry.connection)
+    }
+
+    /// The connection to `backend` that came back first: the one that
+    /// [`Self::evict_oldest_of`] takes.
+    pub fn oldest_of(&self, backend: BackendKey) -> Option<&C> {
+        let slot = self.backends.get(&backend)?.oldest?;
+        let entry = self.entries.get(slot);
+        debug_assert!(
+            entry.is_some_and(|entry| entry.backend == backend),
+            "a backend lists its own connections"
+        );
+        entry.map(|entry| &entry.connection)
+    }
+
+    /// Every connection at rest with its token, the first one back first.
+    pub fn iter(&self) -> impl Iterator<Item = (Token, &C)> {
+        let mut next = self.all.oldest;
+        std::iter::from_fn(move || {
+            let entry = &self.entries[next?];
+            next = entry.links[Order::Pool as usize].newer;
+            Some((entry.token, &entry.connection))
+        })
+    }
+
     /// Take the connection that came back first, to close it.
     pub fn evict_oldest(&mut self) -> Option<(Token, C)> {
         let slot = self.all.oldest?;

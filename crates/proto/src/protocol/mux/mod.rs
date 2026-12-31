@@ -154,6 +154,7 @@ mod h2_scheduler;
 mod h2_stream_table;
 mod h2_write_pass;
 mod hpack_state;
+pub mod idle_backends;
 pub mod idle_pool;
 pub mod parser;
 mod pkawa;
@@ -429,6 +430,10 @@ pub struct BackendId {
     /// passive layer-4/7 detection pays nothing per response. A change of
     /// `observe` reaches the connections dialled after it.
     observe: ObserveMode,
+    /// `Backend::dial_generation` when this connection was dialled. Once the backend is
+    /// dialled another way, no other session may have the connection
+    /// ([`idle_backends::IdleConnection`]).
+    dial_generation: u64,
 }
 
 impl BackendId {
@@ -448,6 +453,7 @@ impl BackendId {
             address,
             metric_incarnation: Default::default(),
             observe: ObserveMode::Connect,
+            dial_generation: 0,
         }
     }
 
@@ -499,6 +505,10 @@ impl BackendId {
             (&self.backend_id, self.address),
             (&minted.backend_id, minted.address),
             "a connection never changes backend"
+        );
+        debug_assert_eq!(
+            self.dial_generation, minted.dial_generation,
+            "a session takes a connection that leads where a new one would"
         );
         let opened_in = self.metric_incarnation;
         self.slot = minted.slot;
@@ -698,6 +708,7 @@ impl BackendRegistry {
             address: entry.address,
             metric_incarnation: Default::default(),
             observe: ObserveMode::Connect,
+            dial_generation: entry.handle.borrow().dial_generation,
         }
     }
 
@@ -3511,11 +3522,7 @@ impl<
                     // Going through the ledger rather than mutating here is
                     // what lets the invariant-14 balance be read off one
                     // stream of deltas — see `Mux::apply_backend_deltas`.
-                    let (slot, backend_id, metric_incarnation) = (
-                        backend.slot(),
-                        backend.backend_id.clone(),
-                        backend.metric_incarnation(),
-                    );
+                    let slot = backend.slot();
                     // A dial that has not completed charged nothing to
                     // `active_requests`: its streams are charged at the
                     // connect edge in `Mux::ready_inner`, so releasing them
@@ -3538,24 +3545,7 @@ impl<
                         slot,
                         change: BackendChange::ConnectionClosed,
                     });
-                    gauge_add!(names::backend::CONNECTIONS, -1);
-                    // Second `-1` site for `backend.pool.size` (the first is
-                    // in `connection.rs::pre_close_client_bookkeeping`). This
-                    // path runs during session teardown when the frontend
-                    // session iterates the backends map directly without
-                    // routing through `Connection::close`. Both `-1` sites
-                    // mirror the single `+1` in router.rs::connect and the
-                    // matching `backend.connections, -1` calls already
-                    // present here, so symmetry follows from
-                    // `backend.connections` correctness.
-                    gauge_add!(names::backend::POOL_SIZE, -1);
-                    gauge_add!(
-                        names::backend::CONNECTIONS_PER_BACKEND,
-                        -1,
-                        Some(cluster_id),
-                        Some(&backend_id),
-                        metric_incarnation
-                    );
+                    connection::uncount_backend_connection(cluster_id, backend);
                     trace!(
                         "{} connection (session) closed: {:?}",
                         log_context_lite!(self),
@@ -3751,19 +3741,13 @@ impl<
         // `Backend::try_connect` used to leave it.
         // A backend with a `unix_path` is dialed over that UNIX socket, and
         // TCP_NODELAY means nothing there. An id without a registry handle
-        // (an embedder's own selector) names a TCP backend.
-        let (dialed, nodelay) = {
-            let handle = backend_registry
-                .handle(&backend)
-                .map(|handle| handle.borrow());
-            let unix_path = handle
-                .as_ref()
-                .and_then(|handle| handle.unix_path.as_deref());
-            let dialed = proxy
-                .borrow()
-                .dial(context.session_ulid, backend.address, unix_path);
-            (dialed, unix_path.is_none())
-        };
+        // (an embedder's own selector) names a TCP backend. Nobody holds a backend while
+        // it dials (`Network::make_room_with`, `crates/proto/src/transport.rs`).
+        let unix_path = (backend_registry.handle(&backend))
+            .and_then(|handle| handle.borrow().unix_path.clone());
+        let nodelay = unix_path.is_none();
+        let dialed =
+            (proxy.borrow()).dial(context.session_ulid, backend.address, unix_path.as_deref());
         let socket = match dialed {
             Ok(socket) => socket,
             Err(io_error) => {
@@ -3925,11 +3909,11 @@ impl<
         stream.metrics.backend_id = stream.context.backend_id.clone();
         gauge_add!(names::backend::CONNECTIONS, 1);
         // `backend.pool.size` mirrors `backend.connections` exactly: one entry
-        // per `Router::backends` token. The `-1` partners live in
-        // `connection.rs::pre_close_client_bookkeeping` (graceful close), in
-        // `Mux::close` (session teardown) and, for the one connection a
-        // WebSocket upgrade moves out of the map, in `Pipe::close`
-        // (`crates/proto/src/protocol/pipe.rs`). Symmetric pairing with every
+        // per `Router::backends` token. The `-1` partner is
+        // `connection::uncount_backend_connection`, for the graceful close, the
+        // session teardown and a connection at rest, and `Pipe::close`
+        // (`crates/proto/src/protocol/pipe.rs`) for the one connection a
+        // WebSocket upgrade moves out of the map. Symmetric pairing with every
         // decrement site is the only defence against the gauge underflow
         // class of bug fixed by ff401b54 / aadb3fa4.
         gauge_add!(names::backend::POOL_SIZE, 1);

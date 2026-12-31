@@ -18259,6 +18259,7 @@ pub(super) mod tests {
                 address: "127.0.0.1:1".parse().expect("a literal socket address"),
                 metric_incarnation: Default::default(),
                 observe: sozu_command::proto::command::ObserveMode::Connect,
+                dial_generation: 0,
             },
             BackendStatus::Connected,
         );
@@ -30185,6 +30186,7 @@ pub(super) mod tests {
                 address: "127.0.0.1:1".parse().expect("a literal socket address"),
                 metric_incarnation: Default::default(),
                 observe: sozu_command::proto::command::ObserveMode::Connect,
+                dial_generation: 0,
             },
             BackendStatus::Connected,
         );
@@ -30389,6 +30391,13 @@ pub(super) mod tests {
         exchange_for_a_new_session(&mut connection, &pool, 1, &block);
         assert!(connection.is_at_rest(), "nothing of the session is left");
         (connection, pool)
+    }
+
+    /// [`connection_at_rest`], for the tests of the pool that keeps such connections.
+    pub(in crate::protocol::mux) fn idle_connection()
+    -> (Connection<impl transport::Transport>, Rc<RefCell<Pool>>) {
+        let (connection, pool) = connection_at_rest();
+        (Connection::H2(connection), pool)
     }
 
     /// Another session gets the connection as its backend knows it, and under its own

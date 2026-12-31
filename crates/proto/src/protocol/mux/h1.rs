@@ -3229,6 +3229,7 @@ mod tests {
             address,
             metric_incarnation: Default::default(),
             observe: sozu_command::proto::command::ObserveMode::Connect,
+            dial_generation: 0,
         }
     }
 

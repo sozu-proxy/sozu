@@ -45,7 +45,7 @@ use crate::{
     admission::{
         Admission, BUFFERS_PER_REQUEST, Connection, Evictions, IdleGrace, Step, WorkerFacts,
     },
-    backends::{Backend, BackendMap, PassiveDetection},
+    backends::{Backend, BackendMap, BackendStatus, PassiveDetection},
     clock,
     features::FEATURES,
     health_check::HealthChecker,
@@ -54,10 +54,11 @@ use crate::{
     metrics::METRICS,
     pool::Pool,
     protected_health_check::ProtectedWorker,
+    protocol::mux::idle_backends::IdleBackends,
     runtime::{Handoff, Runtime, WorkerNetwork},
     system_roots, tcp,
     timer::Timer,
-    transport::Network,
+    transport::{Named, Network},
     turn::{self, AfterRun, AfterTurn, SessionQueue, SharedSession},
     udp::{self, UdpProbeNetwork},
 };
@@ -482,6 +483,8 @@ pub struct Worker<R: Runtime> {
     health_checker: HealthChecker<R::Network>,
     http: Rc<RefCell<http::HttpProxy<R::Network>>>,
     https: Rc<RefCell<https::HttpsProxy<R::Network>>>,
+    /// The backend connections that no session holds.
+    idle_backends: Rc<RefCell<IdleBackends<Named<R::Network>>>>,
     last_sessions_len: usize,
     last_shutting_down_message: Option<Instant>,
     last_zombie_check: Instant,
@@ -676,7 +679,7 @@ impl<R: Runtime> Worker<R> {
     /// they are not given.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        network: R::Network,
+        mut network: R::Network,
         channel: WorkerChannel<R::Channel>,
         scm: R::Handoff,
         sessions: Rc<RefCell<SessionManager>>,
@@ -694,6 +697,14 @@ impl<R: Runtime> Worker<R> {
         });
 
         let base_sessions_count = sessions.borrow().slab.len();
+        let idle_backends = IdleBackends::new(sessions.clone(), clock::now());
+        let idle_backends = Rc::new(RefCell::new(idle_backends));
+        // Every proxy below gets a clone of this network. The pool does not outlive the
+        // worker for it: the sessions that it knows hold those proxies.
+        let pool_of_the_worker = Rc::downgrade(&idle_backends);
+        network.make_room_with(Rc::new(move || {
+            (pool_of_the_worker.upgrade()).is_some_and(|pool| IdleBackends::make_room(&pool))
+        }));
 
         let http = Rc::new(RefCell::new(match http {
             Some(http) => http,
@@ -750,6 +761,7 @@ impl<R: Runtime> Worker<R> {
             health_checker: HealthChecker::new(clock::tls_time(), system_roots::shared()),
             http,
             https,
+            idle_backends,
             last_sessions_len: 0, // to be reset by `Worker::start`
             last_shutting_down_message: None,
             last_zombie_check: clock::now(), // to be reset by `Worker::start`
@@ -892,6 +904,11 @@ impl<R: Runtime> Worker<R> {
         &self.sessions
     }
 
+    /// The backend connections that no session of this worker holds.
+    pub fn idle_backends(&self) -> &Rc<RefCell<IdleBackends<Named<R::Network>>>> {
+        &self.idle_backends
+    }
+
     fn replay_initial_state(&mut self, state: InitialState) -> Result<(), ServerError> {
         // The queue belongs to the thread and can hold replies from a previous server.
         QUEUE.with(|queue| queue.borrow_mut().clear());
@@ -983,7 +1000,7 @@ impl<R: Runtime> Worker<R> {
     /// Start the clocks of the loop. To be called once, before the first
     /// [`Self::before_wait`].
     pub fn start(&mut self) {
-        self.last_sessions_len = self.sessions.borrow().slab.len();
+        self.last_sessions_len = self.sessions.borrow().slots_besides_idle();
 
         self.last_zombie_check = clock::now();
         self.loop_start = clock::now();
@@ -1004,6 +1021,15 @@ impl<R: Runtime> Worker<R> {
     /// registration. The runtime that waited makes it, and gives an empty one when the
     /// wait only ran out.
     pub fn turn(&mut self, events: impl IntoIterator<Item = (Token, Ready)>) -> AfterTurn {
+        let after = self.take_turn(events);
+        if after == AfterTurn::Stop {
+            // However the worker stops, before its last metrics leave.
+            self.idle_backends.borrow_mut().close_all();
+        }
+        after
+    }
+
+    fn take_turn(&mut self, events: impl IntoIterator<Item = (Token, Ready)>) -> AfterTurn {
         // Before anything can open a socket, see
         // `Worker::ready_if_same_socket`.
         self.sessions.borrow_mut().slab.begin_turn();
@@ -1114,6 +1140,8 @@ impl<R: Runtime> Worker<R> {
         }
         self.handle_remaining_readiness();
         self.create_sessions();
+        // Behind everything that opens a connection in this turn, but the probes.
+        self.tend_idle_backends();
 
         self.should_poll_at = TIMER.with(|timer| timer.borrow().next_poll_date());
 
@@ -1311,7 +1339,7 @@ impl<R: Runtime> Worker<R> {
                         // deadlines back: they count from the first one.
                         self.soft_stop_at.get_or_insert_with(clock::now);
                         self.shutting_down = Some(request.id.clone());
-                        self.last_sessions_len = self.sessions.borrow().slab.len();
+                        self.last_sessions_len = self.sessions.borrow().slots_besides_idle();
                         self.notify(request);
                     }
                     Some(RequestType::ListenerHandoff(ref handoff)) => {
@@ -1478,6 +1506,9 @@ impl<R: Runtime> Worker<R> {
     /// sets the `server.drain.*_sessions` gauges to the sessions still
     /// draining, logs the start of the drain once, and logs every pass whose
     /// deadline closes sessions.
+    ///
+    /// The backend connections at rest wait for the sessions, which may still need
+    /// them, and the worker does not wait for them: they close with the last session.
     fn shut_down_sessions(&mut self) -> bool {
         // PRE: only a soft stop drains, and its request is what the last pass
         // answers.
@@ -1489,7 +1520,7 @@ impl<R: Runtime> Worker<R> {
         // Set when the `SoftStop` arrived; a pass driven without one (a unit
         // test) starts the clock here.
         let soft_stop_at = *self.soft_stop_at.get_or_insert(now);
-        let sessions_count = self.sessions.borrow().slab.len();
+        let sessions_count = self.sessions.borrow().slots_besides_idle();
         let mut sessions_to_shut_down = HashSet::new();
         // A session holds one slab entry per token and is asked once per
         // entry, as before the drain existed; it is counted once, under its
@@ -1587,7 +1618,7 @@ impl<R: Runtime> Worker<R> {
         gauge!(names::server::DRAIN_HTTP1_SESSIONS, tally.draining_http1);
         let _ = self.shut_down_sessions_by_frontend_tokens(sessions_to_shut_down);
 
-        let new_sessions_count = self.sessions.borrow().slab.len();
+        let new_sessions_count = self.sessions.borrow().slots_besides_idle();
 
         if new_sessions_count < sessions_count {
             let now = clock::now();
@@ -1607,6 +1638,7 @@ impl<R: Runtime> Worker<R> {
         // A connection that waits for its session gets it on a later turn.
         if new_sessions_count <= self.base_sessions_count && self.admission.queued() == 0 {
             info!("last session stopped, shutting down!");
+            self.idle_backends.borrow_mut().close_all();
             // The run loop sends the metrics at the top of its next turn,
             // which this worker will not take: send the last values now, so
             // that `server.live` and the drain gauges do not stay at their
@@ -1677,6 +1709,8 @@ impl<R: Runtime> Worker<R> {
         }
         let closed = to_close.len() as u64;
         self.shut_down_sessions_by_frontend_tokens(to_close);
+        // No client loses anything with these, so they are not in the count.
+        self.idle_backends.borrow_mut().close_targets(target);
 
         // Post: every session left draining is tracked for the next ticks.
         debug_assert!(
@@ -2813,6 +2847,8 @@ impl<R: Runtime> Worker<R> {
         );
         backends.set_health_check_config(&cluster.cluster_id, cluster.health_check.to_owned());
         backends.set_cluster_http2(&cluster.cluster_id, cluster.http2.unwrap_or(false));
+        drop(backends);
+        self.settle_idle_backends(&cluster.cluster_id, &[]);
     }
 
     fn add_backend(&mut self, req_id: &str, add_backend: &AddBackend) -> WorkerResponse {
@@ -2835,8 +2871,37 @@ impl<R: Runtime> Worker<R> {
         self.backends
             .borrow_mut()
             .add_backend(&add_backend.cluster_id, new_backend);
+        self.settle_idle_backends(&add_backend.cluster_id, &[]);
 
         WorkerResponse::ok(req_id)
+    }
+
+    /// Have the connections at rest follow an order that was applied to the `BackendMap`:
+    /// a backend of `cluster_id` may have fewer connections than before, or be dialed
+    /// another way, and those of `removed` may have none at rest
+    /// ([`IdleBackends::settle`]).
+    fn settle_idle_backends(&self, cluster_id: &str, removed: &[Rc<RefCell<Backend>>]) {
+        // The orders of a reload come by the thousand, to a pool that may be empty.
+        if self.idle_backends.borrow().is_empty() {
+            return;
+        }
+        let backends = self.backends.borrow();
+        let mut idle_backends = self.idle_backends.borrow_mut();
+        for backend in removed {
+            debug_assert!(
+                backend.borrow().status != BackendStatus::Normal,
+                "a removed backend takes no request"
+            );
+            idle_backends.settle(backend, None);
+        }
+        let Some(cluster) = backends.backends.get(cluster_id) else {
+            return;
+        };
+        let default = cluster.max_connections_per_backend();
+        for backend in &cluster.backends {
+            let limit = backend.borrow().connection_limit(default);
+            idle_backends.settle(backend, limit);
+        }
     }
 
     /// Remove from the proxies and the `BackendMap` the frontends and backends
@@ -2895,7 +2960,13 @@ impl<R: Runtime> Worker<R> {
                 );
             }
         }
+        // Those that the state did not have.
+        let left = match self.backends.borrow().backends.get(cluster_id) {
+            Some(cluster) => cluster.backends.to_owned(),
+            None => Vec::new(),
+        };
         self.backends.borrow_mut().remove_cluster(cluster_id);
+        self.settle_idle_backends(cluster_id, &left);
         debug_assert!(
             !self.backends.borrow().backends.contains_key(cluster_id),
             "a removed cluster must leave no backend list behind"
@@ -2939,11 +3010,17 @@ impl<R: Runtime> Worker<R> {
         // id: it is dropped only once no entry of that id remains at any
         // address, and is still tidied when the backend was already gone,
         // clearing any orphan row.
-        let id_still_live = {
+        let (removed, id_still_live) = {
             let mut backends = self.backends.borrow_mut();
+            let removed = backends.find_backend(&backend.cluster_id, &backend.backend_id, &address);
             backends.remove_backend(&backend.cluster_id, &backend.backend_id, &address);
-            backends.has_backend_id(&backend.cluster_id, &backend.backend_id)
+            let id_still_live = backends.has_backend_id(&backend.cluster_id, &backend.backend_id);
+            (removed, id_still_live)
         };
+        // Before its metrics go: the connections at rest are counted there until they
+        // close. The backend goes too, unless a session holds it, and says so.
+        self.settle_idle_backends(&backend.cluster_id, removed.as_slice());
+        drop(removed);
         if !id_still_live {
             METRICS.with(|metrics| {
                 (*metrics.borrow_mut()).remove_backend(&backend.cluster_id, &backend.backend_id);
@@ -4223,6 +4300,24 @@ impl<R: Runtime> Worker<R> {
         }
 
         gauge!(names::accept_queue::CONNECTIONS, self.admission.queued());
+    }
+
+    /// Close the backend connections whose time at rest is over, and those whose descriptor
+    /// the worker needs for its sessions and for the accepted connections that wait for
+    /// one.
+    fn tend_idle_backends(&mut self) {
+        if self.sessions.borrow().idle_slots() == 0 {
+            debug_assert!(self.idle_backends.borrow().is_empty());
+            return;
+        }
+        let waiting = self.admission.queued();
+        self.idle_backends
+            .borrow_mut()
+            .tend(self.loop_start, waiting);
+        debug_assert!(
+            self.sessions.borrow().idle_slots_in_excess(waiting) == 0,
+            "a connection at rest takes the descriptor of a client"
+        );
     }
 
     /// Give a session to each queued connection, as far as there is room.
@@ -6443,6 +6538,732 @@ mod closing_sessions_tests {
         assert!(server.closing_sessions.is_empty());
     }
 }
+/// The backend connections that no session holds, and what a worker does about them:
+/// [`IdleBackends`] has the tests of each close.
+#[cfg(test)]
+mod idle_backends_tests {
+    use std::{
+        cell::RefMut,
+        fs::File,
+        io::{ErrorKind, Read, Write},
+        net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream, UdpSocket},
+        os::{fd::AsRawFd, unix::net::UnixListener},
+        process::Command,
+    };
+
+    use rusty_ulid::Ulid;
+    use sozu_command::{
+        config::ListenerBuilder,
+        proto::command::{
+            CloseSessions, EventKind, HealthCheckConfig, PathRule, QueryMetricsOptions,
+            RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, SetHealthCheck,
+            SocketAddress, SoftStop, response_content::ContentType,
+        },
+    };
+
+    use super::{
+        listener_lifecycle_tests::{bare_server, bare_server_with_command_channel},
+        silent_connection_tests::http_worker,
+        soft_stop_drain_tests::insert_pipe,
+        *,
+    };
+    use crate::{
+        network::MioNetwork,
+        protocol::mux::{
+            connection::Connection,
+            idle_backends::tests::{gauges, kept_alive},
+        },
+        testing::provide_port,
+        transport::HttpStream,
+    };
+
+    const CLUSTER: &str = "idle-worker";
+    type Idle = IdleBackends<Named<MioNetwork>>;
+    type Open = Connection<Named<MioNetwork>>;
+
+    /// A worker, a cluster of it, and the server that its backend `a` is.
+    struct Fixture {
+        server: Server,
+        listener: StdTcpListener,
+    }
+
+    impl Fixture {
+        fn new(server: Server) -> Fixture {
+            METRICS.with(|metrics| {
+                let mut metrics = metrics.borrow_mut();
+                // Those of the thread, which may have had another worker.
+                metrics.clear_local();
+                metrics.set_up_detail(MetricDetailLevel::Backend);
+            });
+            let listener = StdTcpListener::bind("127.0.0.1:0").expect("a free port");
+            let mut fixture = Fixture { server, listener };
+            fixture.order(RequestType::AddCluster(Cluster {
+                cluster_id: CLUSTER.to_owned(),
+                ..Default::default()
+            }));
+            let backend = fixture.add_backend(None);
+            fixture.order(RequestType::AddBackend(backend));
+            fixture.server.start();
+            fixture
+        }
+
+        fn address(&self) -> SocketAddr {
+            self.listener.local_addr().expect("a bound socket")
+        }
+
+        fn add_backend(&self, max_connections: Option<u32>) -> AddBackend {
+            AddBackend {
+                cluster_id: CLUSTER.to_owned(),
+                backend_id: "a".to_owned(),
+                address: self.address().into(),
+                max_connections,
+                ..Default::default()
+            }
+        }
+
+        fn remove_backend(&self) -> RequestType {
+            RequestType::RemoveBackend(RemoveBackend {
+                cluster_id: CLUSTER.to_owned(),
+                backend_id: "a".to_owned(),
+                address: self.address().into(),
+            })
+        }
+
+        /// Give the worker `order`, which it accepts. Returns how often it said since the
+        /// last one that nobody uses a removed backend any more.
+        #[track_caller]
+        fn order(&mut self, order: RequestType) -> usize {
+            self.server.notify(WorkerRequest {
+                id: "order".to_owned(),
+                content: order.into(),
+            });
+            let answers = |answer: &&WorkerResponse| answer.id == "order";
+            QUEUE.with(|queue| {
+                let queue = queue.borrow();
+                let answers: Vec<_> = queue.iter().filter(answers).collect();
+                assert!(
+                    matches!(answers[..], [one] if one.status == ResponseStatus::Ok as i32),
+                    "one answer, and it is ok: {answers:?}"
+                );
+            });
+            self.backends_out_of_use()
+        }
+
+        /// How often the worker said, since the last look, that nobody uses a removed
+        /// backend any more.
+        fn backends_out_of_use(&self) -> usize {
+            let is_said = |response: &WorkerResponse| {
+                let content = response
+                    .content
+                    .as_ref()
+                    .and_then(|c| c.content_type.as_ref());
+                matches!(content, Some(ContentType::Event(event))
+                    if event.kind == EventKind::RemovedBackendHasNoConnections as i32)
+            };
+            QUEUE.with(|queue| queue.borrow_mut().drain(..).filter(is_said).count())
+        }
+
+        fn backend(&self) -> Rc<RefCell<Backend>> {
+            let backends = self.server.backends.borrow();
+            let backend = backends.find_backend(CLUSTER, "a", &self.address());
+            backend.expect("the cluster has its backend")
+        }
+
+        fn idle(&self) -> RefMut<'_, Idle> {
+            self.server.idle_backends.borrow_mut()
+        }
+
+        /// Open a connection of `session` to the backend, which has served a request.
+        /// Returns the end of the backend too.
+        fn open(&self, session: &SharedSession) -> (Token, Open, StdTcpStream) {
+            let address = self.address();
+            let socket = StdTcpStream::connect(address).expect("the backend listens");
+            socket
+                .set_nonblocking(true)
+                .expect("a socket that may not block");
+            let (peer, _) = self.listener.accept().expect("the worker connected");
+            let socket = crate::socket::MioStream::from_std(socket);
+            let socket = socket.named(Ulid::generate(), Some(address));
+            let sessions = self.server.sessions();
+            let (token, connection) =
+                kept_alive(sessions, session, &self.backend(), CLUSTER, socket);
+            (token, connection, peer)
+        }
+
+        /// Have a connection to the backend come to rest. Returns the end of the backend
+        /// too.
+        fn rest(&self) -> (Token, StdTcpStream) {
+            let last_session: SharedSession = Rc::new(RefCell::new(ListenSession {
+                protocol: Protocol::HTTP,
+            }));
+            let (token, connection, peer) = self.open(&last_session);
+            self.check_in(token, connection);
+            (token, peer)
+        }
+
+        fn check_in(&self, token: Token, connection: Open) {
+            let expires = Instant::now() + Duration::from_secs(3600);
+            let idle = self.server.idle_backends();
+            IdleBackends::check_in(idle, &self.backend(), None, token, expires, connection);
+        }
+
+        #[track_caller]
+        fn assert_nothing_is_left(&self) {
+            assert!(self.idle().is_empty());
+            assert_eq!(self.server.sessions().borrow().idle_slots(), 0);
+            assert_eq!(connections_counted(), [], "nothing is open");
+        }
+    }
+
+    /// The gauges that count the connections to backends, those that are zero left out.
+    fn connections_counted() -> Vec<(String, u64)> {
+        let counts = [
+            names::backend::CONNECTIONS,
+            names::backend::POOL_SIZE,
+            names::backend::CONNECTIONS_PER_BACKEND,
+        ];
+        let is_one = |(name, _): &(String, u64)| counts.iter().any(|count| name.ends_with(count));
+        gauges().into_iter().filter(is_one).collect()
+    }
+
+    /// How many backends of the cluster have metrics.
+    fn backends_with_metrics() -> usize {
+        let query = QueryMetricsOptions::default();
+        let answer = METRICS.with(|metrics| metrics.borrow_mut().query(&query));
+        let answer = answer.expect("a worker answers with its metrics");
+        let Some(ContentType::WorkerMetrics(worker)) = answer.content_type else {
+            panic!("a worker answers with its metrics");
+        };
+        worker.clusters[CLUSTER].backends.len()
+    }
+
+    /// Whether the worker closed the connection that `peer` is the other end of.
+    fn is_closed(mut peer: &StdTcpStream) -> bool {
+        let wait = Some(Duration::from_millis(200));
+        peer.set_read_timeout(wait).expect("a read timeout");
+        match peer.read(&mut [0]) {
+            Ok(read) => read == 0,
+            Err(error) => !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        }
+    }
+
+    /// A session that does one thing when it runs for the first time.
+    struct OnceSession {
+        frontend: Token,
+        work: Option<Box<dyn FnOnce(SharedSession)>>,
+        /// What it was told of.
+        heard: Vec<Token>,
+    }
+
+    impl OnceSession {
+        fn insert(fixture: &Fixture) -> (Token, Rc<RefCell<OnceSession>>) {
+            let session = Rc::new(RefCell::new(OnceSession {
+                frontend: Token(0),
+                work: None,
+                heard: Vec::new(),
+            }));
+            let shared: SharedSession = session.clone();
+            let mut sessions = fixture.server.sessions().borrow_mut();
+            let frontend = Token(sessions.slab.insert(shared));
+            sessions.incr();
+            session.borrow_mut().frontend = frontend;
+            (frontend, session)
+        }
+    }
+
+    impl ProxySession for OnceSession {
+        fn protocol(&self) -> Protocol {
+            Protocol::HTTP
+        }
+        fn ready(&mut self, session: SharedSession) -> SessionIsToBeClosed {
+            if let Some(work) = self.work.take() {
+                work(session);
+            }
+            false
+        }
+        fn update_readiness(&mut self, token: Token, _events: Ready) {
+            self.heard.push(token);
+        }
+        fn shutting_down(&mut self) -> SessionIsToBeClosed {
+            true
+        }
+        fn close(&mut self) {}
+        fn timeout(&mut self, _token: Token) -> SessionIsToBeClosed {
+            false
+        }
+        fn last_event(&self) -> Instant {
+            Instant::now()
+        }
+        fn print_session(&self) {}
+        fn frontend_token(&self) -> Token {
+            self.frontend
+        }
+    }
+
+    /// In one result of the wait, the last event of a session and the close of its
+    /// backend: the first gives the connection back, and the second is for the pool,
+    /// which closes it. A turn later, a session takes a connection before its event
+    /// comes, and hears of it.
+    ///
+    /// To SEE THIS RED: have `SessionSlab::set_owner` (`crates/proto/src/session_slab.rs`)
+    /// call `SessionSlab::replace`. Nobody hears that the backend closed.
+    #[test]
+    fn an_event_of_the_turn_goes_to_the_new_owner_of_the_connection() {
+        let mut fixture = Fixture::new(bare_server());
+        let (frontend, giver) = OnceSession::insert(&fixture);
+        let shared: SharedSession = giver.clone();
+        let (given, connection, peer) = fixture.open(&shared);
+        let (idle, backend) = (Rc::clone(fixture.server.idle_backends()), fixture.backend());
+        let its_idle = Rc::clone(&idle);
+        giver.borrow_mut().work = Some(Box::new(move |_| {
+            let expires = Instant::now() + Duration::from_secs(3600);
+            IdleBackends::check_in(&its_idle, &backend, None, given, expires, connection);
+        }));
+        drop(peer);
+        let events = [
+            (frontend, Ready::READABLE),
+            (given, Ready::READABLE | Ready::HUP),
+        ];
+        assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+        assert_eq!(
+            giver.borrow().heard,
+            [frontend],
+            "it gave the other one back"
+        );
+        assert!(giver.borrow().work.is_none(), "premise: it ran");
+        fixture.assert_nothing_is_left();
+
+        let (frontend, taker) = OnceSession::insert(&fixture);
+        let (rested, _peer) = fixture.rest();
+        let (its_idle, backend) = (Rc::clone(&idle), fixture.backend());
+        let taken = Rc::new(RefCell::new(None));
+        let its = Rc::clone(&taken);
+        taker.borrow_mut().work = Some(Box::new(move |session| {
+            *its.borrow_mut() = its_idle.borrow_mut().check_out(&backend, &session);
+        }));
+        let events = [(frontend, Ready::READABLE), (rested, Ready::READABLE)];
+        assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+        assert!(taken.borrow().is_some(), "premise: it got the connection");
+        assert_eq!(taker.borrow().heard, [frontend, rested]);
+    }
+
+    /// A soft stop waits for the sessions. Those that are left may still take a connection
+    /// at rest, so these stay open, and close with the last session: the worker waits for
+    /// none of them.
+    ///
+    /// To SEE THIS RED: in `Worker::shut_down_sessions`, compare the length of the slab
+    /// instead of `SessionManager::slots_besides_idle`. The stop never ends.
+    #[test]
+    fn a_soft_stop_ends_with_connections_at_rest() {
+        let mut fixture = Fixture::new(bare_server());
+        let (_, first) = fixture.rest();
+        let (_, second) = fixture.rest();
+        let long = Some(Duration::from_secs(3600));
+        let (client, _) = insert_pipe(&fixture.server, DrainedSession::Tcp, long);
+        fixture.server.shutting_down = Some("soft".to_owned());
+        fixture.server.notify_proxys(WorkerRequest {
+            id: "soft".to_owned(),
+            content: RequestType::SoftStop(SoftStop {}).into(),
+        });
+
+        assert_eq!(fixture.server.turn([]), AfterTurn::Wait, "a client is left");
+        assert_eq!(fixture.idle().len(), 2, "a session may need them");
+        let clients = HashSet::from([client]);
+        fixture
+            .server
+            .shut_down_sessions_by_frontend_tokens(clients);
+        assert_eq!(fixture.server.turn([]), AfterTurn::Stop);
+        assert!(is_closed(&first) && is_closed(&second));
+        fixture.assert_nothing_is_left();
+    }
+
+    /// A worker that leaves at once closes them too, before its last metrics leave.
+    #[test]
+    fn a_worker_that_leaves_closes_the_connections_at_rest() {
+        let (server, main) = bare_server_with_command_channel(1000, 10000);
+        let mut fixture = Fixture::new(server);
+        let (_, peer) = fixture.rest();
+        assert_eq!(fixture.server.turn([]), AfterTurn::Wait);
+        assert!(!is_closed(&peer), "premise: it is at rest");
+
+        drop(main);
+        let gone = [(Token(0), Ready::HUP)];
+        assert_eq!(fixture.server.turn(gone), AfterTurn::Stop);
+        assert!(is_closed(&peer));
+        fixture.assert_nothing_is_left();
+    }
+
+    /// Removing a backend closes its connections at rest. The worker says once that nobody
+    /// uses it any more, at the order or as soon as the last session that uses it ends.
+    ///
+    /// To SEE THIS RED: drop the call of `Worker::settle_idle_backends` from
+    /// `Worker::remove_backend`. The connection at rest keeps the backend, and nothing is
+    /// said. Or make it once the metrics of the backend are gone: they come back.
+    #[test]
+    fn a_removed_backend_says_once_that_nobody_uses_it() {
+        for is_used in [false, true] {
+            let mut fixture = Fixture::new(bare_server());
+            let (_, at_rest) = fixture.rest();
+            assert_eq!(connections_counted().len(), 3, "premise: it is counted");
+            assert_eq!(backends_with_metrics(), 1, "premise: its backend has some");
+            let session: SharedSession = Rc::new(RefCell::new(ListenSession {
+                protocol: Protocol::HTTP,
+            }));
+            let used = is_used.then(|| (fixture.open(&session), fixture.backend()));
+
+            let said = fixture.order(fixture.remove_backend());
+            assert!(is_closed(&at_rest));
+            assert!(fixture.idle().is_empty());
+            assert_eq!(said, usize::from(!is_used), "a session uses it: {is_used}");
+            if let Some(((token, connection, _peer), backend)) = used {
+                assert_eq!(fixture.server.turn([]), AfterTurn::Wait);
+                assert_eq!(fixture.backends_out_of_use(), 0, "a session uses it");
+                assert_eq!(backend.borrow().active_connections, 1);
+                fixture.server.sessions().borrow_mut().slab.remove(token.0);
+                backend.borrow_mut().dec_connections();
+                drop((connection, backend));
+                assert_eq!(fixture.backends_out_of_use(), 1, "the last one ended");
+            } else {
+                fixture.assert_nothing_is_left();
+                assert_eq!(backends_with_metrics(), 0, "its metrics went with it");
+            }
+            assert_eq!(fixture.server.turn([]), AfterTurn::Wait);
+            assert_eq!(fixture.backends_out_of_use(), 0, "it says so once");
+        }
+    }
+
+    /// The other orders about a backend reach its connections at rest: a lower limit for
+    /// it or for its cluster, another way to it, the end of its cluster, and the order to
+    /// close its connections, which counts those of the clients alone.
+    ///
+    /// To SEE THIS RED: drop one of the calls of `Worker::settle_idle_backends`, or that of
+    /// `IdleBackends::close_targets` from `Worker::close_sessions`.
+    #[test]
+    fn an_order_reaches_the_connections_at_rest() {
+        type Order = fn(&Fixture) -> RequestType;
+        let cluster = |limit| {
+            RequestType::AddCluster(Cluster {
+                cluster_id: CLUSTER.to_owned(),
+                max_connections_per_backend: limit,
+                ..Default::default()
+            })
+        };
+        let orders: [(&str, Order, usize); 6] = [
+            (
+                "the same backend again",
+                |fixture| RequestType::AddBackend(fixture.add_backend(None)),
+                2,
+            ),
+            (
+                "one connection for the backend",
+                |fixture| RequestType::AddBackend(fixture.add_backend(Some(1))),
+                1,
+            ),
+            (
+                "another way to the backend",
+                |fixture| {
+                    RequestType::AddBackend(AddBackend {
+                        unix_path: Some("/tmp/no-such-backend.sock".to_owned()),
+                        ..fixture.add_backend(None)
+                    })
+                },
+                0,
+            ),
+            (
+                "the end of the cluster",
+                |_| RequestType::RemoveCluster(CLUSTER.to_owned()),
+                0,
+            ),
+            (
+                "to close the connections of the backend",
+                |_| {
+                    RequestType::CloseSessions(CloseSessions {
+                        cluster_id: CLUSTER.to_owned(),
+                        backend_id: Some("a".to_owned()),
+                        address: None,
+                    })
+                },
+                0,
+            ),
+            (
+                "to close those of another backend",
+                |_| {
+                    RequestType::CloseSessions(CloseSessions {
+                        cluster_id: CLUSTER.to_owned(),
+                        backend_id: Some("b".to_owned()),
+                        address: None,
+                    })
+                },
+                2,
+            ),
+        ];
+        for (what, order, left) in orders {
+            let mut fixture = Fixture::new(bare_server());
+            let (_, first) = fixture.rest();
+            let (_, second) = fixture.rest();
+            fixture.order(order(&fixture));
+            assert_eq!(fixture.idle().len(), left, "{what}");
+            assert_eq!(is_closed(&first), left < 2, "{what}: the first one");
+            assert_eq!(is_closed(&second), left < 1, "{what}: the second one");
+            if left == 0 {
+                fixture.assert_nothing_is_left();
+            }
+        }
+
+        let mut fixture = Fixture::new(bare_server());
+        let (_, first) = fixture.rest();
+        let (_, second) = fixture.rest();
+        fixture.order(cluster(Some(1)));
+        assert!(is_closed(&first), "one connection for each backend");
+        assert!(!is_closed(&second), "it may have one");
+    }
+
+    /// The worker has as many connections at rest as fit, and one session left. Two clients
+    /// come: one gets it in the same turn, and the other waits with its connection open.
+    /// The two connections that came back first make room for them.
+    ///
+    /// To SEE THIS RED: drop the call of `Worker::tend_idle_backends` from
+    /// `Worker::take_turn`, or have it tell the pool that nobody waits.
+    #[test]
+    fn a_client_never_waits_for_a_connection_at_rest() {
+        const MOST_CLIENTS: usize = 6;
+        let (server, listener, address) = http_worker(100, MOST_CLIENTS, false);
+        let mut fixture = Fixture::new(server);
+        let room = 2 * MOST_CLIENTS - fixture.server.sessions().borrow().slab.len();
+        let mut rested: Vec<StdTcpStream> = (0..room).map(|_| fixture.rest().1).collect();
+        assert_eq!(fixture.server.turn([]), AfterTurn::Wait);
+        assert_eq!(fixture.idle().len(), room, "premise: they all fit");
+
+        fixture.server.sessions().borrow_mut().nb_connections = MOST_CLIENTS - 1;
+        let connect = || StdTcpStream::connect(address).expect("the worker listens");
+        let _clients = [connect(), connect()];
+        let events = [(Token(listener.0), Ready::READABLE)];
+        assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+        let served = fixture.server.sessions().borrow().nb_connections;
+        assert_eq!(served, MOST_CLIENTS, "one has its session");
+        assert_eq!(fixture.server.admission.queued(), 1, "the other waits");
+        assert_eq!(fixture.idle().len(), room - 2);
+        assert!(rested.drain(..2).all(|peer| is_closed(&peer)));
+        assert!(!rested.iter().any(is_closed), "no other one closes");
+    }
+
+    /// Run the calling test, `name`, in a process of its own, where this answers `true`:
+    /// what it does to the limits of its process reaches no other test.
+    fn is_alone(name: &str) -> bool {
+        const ALONE: &str = "SOZU_TEST_IS_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let tests = std::env::current_exe().expect("the binary of the tests");
+        let alone = Command::new(tests)
+            .args([name, "--exact", "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .expect("it runs once more");
+        let said = String::from_utf8_lossy(&alone.stdout);
+        assert!(
+            alone.status.success() && said.contains("1 passed"),
+            "{said}\n{}",
+            String::from_utf8_lossy(&alone.stderr)
+        );
+        false
+    }
+
+    /// Change how many descriptors this process may have. Returns how many it could.
+    fn limit_descriptors(limit: libc::rlim_t) -> libc::rlim_t {
+        let mut limits = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limits` is an `rlimit` that lives through both calls. The first one only
+        // writes it, and the second one only reads it.
+        let (before, answers) = unsafe {
+            let read = libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits);
+            let before = std::mem::replace(&mut limits.rlim_cur, limit);
+            (
+                before,
+                [read, libc::setrlimit(libc::RLIMIT_NOFILE, &limits)],
+            )
+        };
+        assert_eq!(answers, [0, 0], "a limit under the one of the system");
+        before
+    }
+
+    /// Take every descriptor that this process may still have.
+    fn take_every_descriptor(taken: &mut Vec<File>) {
+        let refused = loop {
+            match File::open("/dev/null") {
+                Ok(file) => taken.push(file),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(refused.raw_os_error(), Some(libc::EMFILE));
+    }
+
+    /// The process has no descriptor left, and the connections at rest hold some. Whoever
+    /// needs one gets it from them, one each: a client of each protocol, the backend that
+    /// serves it, a probe, and a backend behind a Unix socket. Without any connection at
+    /// rest, the next dial fails as it always did.
+    ///
+    /// `accept(2)` looks for a descriptor before it looks for a client. So the call that
+    /// finds no client any more closes a connection at rest too: whoever comes next gets
+    /// the descriptor.
+    ///
+    /// To SEE THIS RED: drop the call of `Network::make_room_with` from `Worker::new`. Or
+    /// hold the backend while it is dialed, in `BackendMap::backend_from_cluster_id`
+    /// (`crates/proto/src/backends.rs`) or in `HealthChecker::begin_probe`
+    /// (`crates/proto/src/health_check.rs`): the connections at rest here are its own.
+    #[test]
+    fn whoever_lacks_a_descriptor_gets_one_from_the_connections_at_rest() {
+        if !is_alone(
+            "server::idle_backends_tests::\
+             whoever_lacks_a_descriptor_gets_one_from_the_connections_at_rest",
+        ) {
+            return;
+        }
+        const SERVED: &str = "served";
+        let (server, _main) = bare_server_with_command_channel(1000, 10000);
+        // The turn closes none of them: this worker may have many more descriptors.
+        server.sessions().borrow_mut().max_connections = 1_000;
+        let mut fixture = Fixture::new(server);
+        let on_a_free_port = || SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let (http, tcp, udp) = (on_a_free_port(), on_a_free_port(), on_a_free_port());
+        let http_listener = ListenerBuilder::new_http(http).to_http(None);
+        let tcp_listener = ListenerBuilder::new_tcp(tcp).to_tcp(None);
+        let udp_listener = ListenerBuilder::new_udp(udp).to_udp(None);
+        let activate = |address, proxy: ListenerType| {
+            RequestType::ActivateListener(ActivateListener {
+                interface: None,
+                address,
+                proxy: proxy as i32,
+                from_scm: false,
+            })
+        };
+        // TCP and UDP do not share their ports.
+        let (backend, udp_backend) = (0..100)
+            .find_map(|_| {
+                let backend = StdTcpListener::bind("127.0.0.1:0").ok()?;
+                let udp_backend = UdpSocket::bind(backend.local_addr().ok()?).ok()?;
+                Some((backend, udp_backend))
+            })
+            .expect("a port that is free for both");
+        let backend_address = backend.local_addr().expect("a bound socket");
+        let orders = [
+            RequestType::AddHttpListener(http_listener.expect("a listener")),
+            RequestType::AddTcpListener(tcp_listener.expect("a listener")),
+            RequestType::AddUdpListener(udp_listener.expect("a listener")),
+            activate(http, ListenerType::Http),
+            activate(tcp, ListenerType::Tcp),
+            activate(udp, ListenerType::Udp),
+            RequestType::AddCluster(Cluster {
+                cluster_id: SERVED.to_owned(),
+                ..Default::default()
+            }),
+            RequestType::AddBackend(AddBackend {
+                cluster_id: SERVED.to_owned(),
+                backend_id: "b".to_owned(),
+                address: backend_address.into(),
+                ..Default::default()
+            }),
+            RequestType::AddHttpFrontend(RequestHttpFrontend {
+                cluster_id: Some(SERVED.to_owned()),
+                address: http,
+                hostname: "served.test".to_owned(),
+                path: PathRule::prefix("/"),
+                ..Default::default()
+            }),
+            RequestType::AddTcpFrontend(RequestTcpFrontend {
+                cluster_id: CLUSTER.to_owned(),
+                address: tcp,
+                ..Default::default()
+            }),
+            RequestType::AddUdpFrontend(RequestUdpFrontend {
+                cluster_id: SERVED.to_owned(),
+                address: udp,
+                ..Default::default()
+            }),
+            RequestType::SetHealthCheck(SetHealthCheck {
+                cluster_id: CLUSTER.to_owned(),
+                config: HealthCheckConfig {
+                    uri: "/health".to_owned(),
+                    interval: 3600,
+                    timeout: 3600,
+                    healthy_threshold: 1,
+                    unhealthy_threshold: 1,
+                    ..Default::default()
+                },
+            }),
+        ];
+        for order in orders {
+            fixture.order(order);
+        }
+        let unix_name = format!("sozu-idle-{}.sock", std::process::id());
+        let unix_path = std::env::temp_dir().join(unix_name);
+        let _unix = UnixListener::bind(&unix_path).expect("a free name");
+
+        // Everything that the test opens is open before the last descriptor goes.
+        let rested: Vec<StdTcpStream> = (0..12).map(|_| fixture.rest().1).collect();
+        let mut http_client = StdTcpStream::connect(SocketAddr::from(http)).expect("it listens");
+        let request = b"GET / HTTP/1.1\r\nHost: served.test\r\n\r\n";
+        http_client.write_all(request).expect("it is sent");
+        let tcp_client = StdTcpStream::connect(SocketAddr::from(tcp)).expect("it listens");
+        let udp_client = UdpSocket::bind("127.0.0.1:0").expect("a free port");
+        let mut taken: Vec<File> = (0..64)
+            .map(|_| File::open("/dev/null").expect("there are many more"))
+            .collect();
+        let highest = taken.last().map(File::as_raw_fd).expect("the last one");
+        let limit = libc::rlim_t::try_from(highest + 1).expect("a descriptor is positive");
+        let limit = limit_descriptors(limit);
+        take_every_descriptor(&mut taken);
+
+        let mut events = mio::Events::with_capacity(16);
+        let mut work = |fixture: &mut Fixture| {
+            for _ in 0..30 {
+                let wait = Some(Duration::from_millis(10));
+                fixture.server.poll.poll(&mut events, wait).expect("a wait");
+                let events = events.iter();
+                let events = events.map(|event| (Token(event.token().0), Ready::from(event)));
+                assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+            }
+            fixture.idle().len()
+        };
+        // Two accepts, two dials and a probe, and each accept that finds nobody.
+        let left = work(&mut fixture);
+        assert!((4..=7).contains(&left), "{left} are at rest");
+        take_every_descriptor(&mut taken);
+        let sent = udp_client.send_to(b"ping", SocketAddr::from(udp));
+        assert!(matches!(sent, Ok(4)), "{sent:?}");
+        assert_eq!(work(&mut fixture), left - 1, "its flow took one");
+        let network = &fixture.server.network;
+        let over_unix = network.dial(backend_address, unix_path.to_str());
+        assert!(over_unix.is_ok(), "{over_unix:?}");
+        assert_eq!(fixture.idle().len(), left - 2, "this dial took one");
+        fixture.idle().close_all();
+        take_every_descriptor(&mut taken);
+        let refused = network.dial(backend_address, None).expect_err("none left");
+        assert_eq!(refused.raw_os_error(), Some(libc::EMFILE));
+
+        drop(taken);
+        limit_descriptors(limit);
+        std::fs::remove_file(&unix_path).expect("the name is there");
+        assert!(rested.iter().all(is_closed));
+        assert!(!is_closed(&http_client) && !is_closed(&tcp_client));
+        let reached = |backend: &StdTcpListener| {
+            backend.set_nonblocking(true).expect("a listening socket");
+            std::iter::from_fn(|| backend.accept().ok()).count()
+        };
+        assert_eq!(reached(&backend), 1, "the HTTP client");
+        assert_eq!(
+            reached(&fixture.listener),
+            2,
+            "the TCP client and the probe"
+        );
+        udp_backend.set_nonblocking(true).expect("a socket");
+        let got = udp_backend.recv(&mut [0; 16]);
+        assert!(matches!(got, Ok(4)), "the UDP client: {got:?}");
+    }
+}
+
 /// A soft stop keeps a TCP session or a WebSocket pipe forwarding until its
 /// listener's `drain_timeout_seconds` has elapsed from the `SoftStop`, then
 /// closes it; without a drain it closes it on the first pass, as before
@@ -15440,7 +16261,7 @@ mod silent_connection_tests {
 
     /// A worker with one activated plain HTTP listener, a pool of
     /// `max_buffers` buffers and a cap of `max_connections`.
-    fn http_worker(
+    pub(super) fn http_worker(
         max_buffers: usize,
         max_connections: usize,
         evict: bool,

@@ -6,6 +6,9 @@
 //!
 //! 1. The sessions the worker counts are the ones that are open, never more
 //!    than `max_connections`, and listeners and UDP flows take none of the room.
+//!    Nor do the backend connections at rest, which no session holds: they close
+//!    before a client waits or is refused, and leave the slab no larger than
+//!    sessions alone can make it.
 //! 2. A connection the worker accepted gets its session in the same turn, as
 //!    long as the worker has what a session takes. When it has not, the
 //!    connection is refused, or waits for a later turn, `accept_queue_timeout`
@@ -42,10 +45,13 @@
 //!    leaves none open any more. A TCP connection of the queue, which gets no session
 //!    then, has none closed.
 //! 6. An event is for one socket. It is delivered to the session of that socket,
-//!    or dropped if the socket closed since the poll that returned it.
+//!    or dropped if the socket closed since the poll that returned it. A backend
+//!    connection that went from one session to rest, or from there to another
+//!    session, takes its events along.
 //! 7. The connections counted for a source are the ones a recount finds, and
 //!    nothing is left once they are closed.
 //! 8. The metrics say what happened.
+//! 9. A worker that stops waits for its sessions, and for no connection at rest.
 //!
 //! # How it is driven
 //!
@@ -129,6 +135,11 @@ const IDLE_CLOSED: &str = "a stop closes its idle connections for a client that 
 const IDLE_CLOSED_TO_SERVE: &str = "a stop closes them for what a client sent";
 const IDLE_LEFT: &str = "a stop leaves a connection open between two requests";
 const STOPPED: &str = "a soft stop finds connections in the queue";
+const CAME_TO_REST: &str = "an event is for a backend connection that no session holds any more";
+const CHANGED_SESSION: &str = "an event is for a backend connection that another session took";
+const LOST_AT_REST: &str = "a backend closes a connection at rest";
+const TRIMMED: &str = "connections at rest close for clients that wait";
+const STOPPED_AT_REST: &str = "a worker stops with connections at rest";
 
 /// `Worker::poll_timeout`: how long a poll waits when nothing happens.
 const POLL_TIMEOUT: Duration = Duration::from_secs(1);
@@ -234,6 +245,9 @@ enum Event {
     Dropped(Token),
     HeldBack(Id),
     Yielded(Id),
+    CameToRest(Id, u64),
+    Resumed(Id, u64),
+    ClosedAtRest(u64, &'static str),
     Buffers(usize),
     Paused(bool),
     Stopping,
@@ -456,7 +470,7 @@ enum Stage {
     Http2 { open: usize, idle: usize },
 }
 
-/// A connection of a session to a backend.
+/// A connection to a backend, of a session or at rest.
 #[derive(Clone, Copy, Debug)]
 struct Backend {
     /// Its slab key.
@@ -567,6 +581,11 @@ struct Worker {
     starved: Later,
     /// Those that had no time for their clients, `Worker::yielded_sessions`.
     yielded: Later,
+    /// The connections to backends that no session holds, the one that came back
+    /// first in front. `idle_pool_walk` is about the choice among them.
+    at_rest: VecDeque<Backend>,
+    /// What the slab holds for each of them, `IdleBackends`.
+    pool: SharedSession,
     /// When an accept failed, the first since the worker last tried again.
     accept_failed_at: Option<Duration>,
 
@@ -642,10 +661,22 @@ impl Worker {
 
     // ── What the operator reads in the documentation ─────────────────────
 
-    /// The slab slots that are not those of listeners nor of UDP flows.
+    /// The slab slots that are not those of listeners, of UDP flows nor of
+    /// connections at rest.
     fn slots(&self) -> usize {
         let sessions: usize = self.served().map(|(_, s)| s.slots()).sum();
         SYSTEM_SLOTS + sessions
+    }
+
+    /// The slab slots under which one more session fits.
+    fn most_slots(&self) -> usize {
+        10 + 2 * self.settings.max_connections
+    }
+
+    /// The slab entries, whatever they are for, that leave room for a connection at rest:
+    /// each one is a descriptor, and a worker may be allowed no more than those.
+    fn most_descriptors(&self) -> usize {
+        2 * self.settings.max_connections
     }
 
     /// Whether one more session fits, under every cap.
@@ -665,7 +696,7 @@ impl Worker {
             }
         }
         sessions < self.settings.max_connections
-            && slots < 10 + 2 * self.settings.max_connections
+            && slots < self.most_slots()
             && buffers >= BUFFERS_PER_SESSION
     }
 
@@ -835,6 +866,7 @@ impl Worker {
         self.resume(yielded, YIELDED, cx);
         self.accept_from_parked_listeners(cx);
         let deferred = self.create_sessions(cx);
+        self.tend(cx);
         if self.stopping {
             self.close_idle_sessions(cx);
         }
@@ -894,12 +926,10 @@ impl Worker {
                 Place::Served(session) => session.token,
                 place => panic!("client {client} is not registered: {place:?}"),
             },
-            Fd::Backend(number) => self
-                .served()
-                .flat_map(|(_, session)| &session.backends)
-                .find(|backend| backend.number == number)
-                .map(|backend| Token(backend.key))
-                .expect("a backend connection belongs to a session"),
+            Fd::Backend(number) => {
+                let (_, backend) = self.backend(number).expect("an open backend connection");
+                Token(backend.key)
+            }
         }
     }
 
@@ -908,7 +938,7 @@ impl Worker {
         match fd {
             Fd::Listener(_) => None,
             Fd::Client(client) => Some(client),
-            Fd::Backend(number) => Some(self.backend(number).0),
+            Fd::Backend(number) => self.backend(number).and_then(|(client, _)| client),
         }
     }
 
@@ -925,7 +955,7 @@ impl Worker {
         let still_there = match fd {
             Fd::Listener(number) => self.listeners.contains_key(&number),
             Fd::Client(client) => self.clients.contains_key(&client),
-            Fd::Backend(number) => under_the_token == Some(number),
+            Fd::Backend(number) => self.backend(number).is_some(),
         };
         if !still_there && self.sessions.borrow().slab.contains(token.0) {
             sometimes!(under_the_token.is_none(), REUSED_TOKEN);
@@ -951,20 +981,39 @@ impl Worker {
             }
             Fd::Client(client) => self.ready(client, None, cx),
             Fd::Backend(number) => {
-                let client = client.expect("a backend connection belongs to a session");
-                self.ready(client, Some(number), cx);
+                let (holder, backend) = self.backend(number).expect("it is still there");
+                let owner = match holder {
+                    Some(holder) => self.in_the_slab(holder),
+                    None => Rc::clone(&self.pool),
+                };
+                assert!(
+                    Rc::ptr_eq(&self.sessions.borrow().slab[token.0], &owner),
+                    "the event of {fd:?} is for the one who holds it, {holder:?}"
+                );
+                sometimes!(holder.is_none() && client.is_some(), CAME_TO_REST);
+                sometimes!(holder.is_some() && holder != client, CHANGED_SESSION);
+                match holder {
+                    Some(client) => self.ready(client, Some(number), cx),
+                    None if backend.lost => {
+                        sometimes!(true, LOST_AT_REST);
+                        self.at_rest.retain(|b| b.number != number);
+                        self.close_at_rest(backend, "its backend closed it", cx);
+                    }
+                    None => {}
+                }
             }
         }
     }
 
-    /// The session that holds the backend connection `number`.
-    fn backend(&self, number: u64) -> (Id, Backend) {
-        self.served()
-            .find_map(|(id, session)| {
-                let backend = session.backends.iter().find(|b| b.number == number)?;
-                Some((id, *backend))
-            })
-            .expect("a backend connection belongs to a session")
+    /// The backend connection `number` and the client whose session holds it, or
+    /// nobody when it is at rest. `None` once it is closed.
+    fn backend(&self, number: u64) -> Option<(Option<Id>, Backend)> {
+        let held = self.served().flat_map(|(id, session)| {
+            let backends = session.backends.iter();
+            backends.map(move |backend| (Some(id), *backend))
+        });
+        held.chain(self.at_rest.iter().map(|backend| (None, *backend)))
+            .find(|(_, backend)| backend.number == number)
     }
 
     /// `Worker::ready`: the session is told of an event, on the connection of its
@@ -1060,6 +1109,7 @@ impl Worker {
         let http2_backends = self.facts().http2_backends;
         let session = self.session(client).expect("a session");
         if session.hung_up {
+            self.let_rest(client, 1, cx);
             return self.close(client, cx);
         }
         let mut promise = Promise {
@@ -1290,23 +1340,101 @@ impl Worker {
             // The client gets a 503.
             return;
         }
-        let number = self.number();
         let entry = self.in_the_slab(client);
-        let key = self.sessions.borrow_mut().slab.insert(entry);
+        // The one that came back last, unless the request goes to another backend of
+        // the cluster. Its backend may have closed it, and the worker not know yet.
+        let has_one = cx.rng().chance(1, 2);
+        let at_rest = (self.at_rest.iter())
+            .rposition(|backend| has_one && backend.cluster == cluster && backend.http2 == http2);
+        let backend = match at_rest.and_then(|at| self.at_rest.remove(at)) {
+            Some(backend) => {
+                let token = Token(backend.key);
+                assert!(self.sessions.borrow_mut().resume_backend_slot(token, entry));
+                cx.record(Event::Resumed(client, backend.number));
+                backend
+            }
+            None => Backend {
+                number: self.number(),
+                key: self.sessions.borrow_mut().slab.insert(entry),
+                cluster,
+                http2,
+                lost: false,
+            },
+        };
         let session = self.session(client).expect("a session");
-        session.backends.push(Backend {
-            key,
-            number,
-            cluster,
-            http2,
-            lost: false,
-        });
+        session.backends.push(backend);
         self.tell(client);
+    }
+
+    /// The session needs some of its connections to backends no more, `one_in` of
+    /// them on average, and another session may: they come to rest, and hold no
+    /// buffer there. A TCP session shares none of its own.
+    fn let_rest(&mut self, client: Id, one_in: u64, cx: &mut Cx<'_, Self>) {
+        let session = self.session(client).expect("a session");
+        if session.stage == Stage::Tcp {
+            return;
+        }
+        let (done, kept) = (std::mem::take(&mut session.backends).into_iter())
+            .partition::<Vec<_>, _>(|backend| !backend.lost && cx.rng().chance(1, one_in));
+        session.backends = kept;
+        self.tell(client);
+        for backend in done {
+            let (token, pool) = (Token(backend.key), Rc::clone(&self.pool));
+            assert!(self.sessions.borrow_mut().rest_backend_slot(token, pool));
+            self.free_buffers += usize::from(backend.http2);
+            cx.record(Event::CameToRest(client, backend.number));
+            self.at_rest.push_back(backend);
+        }
+    }
+
+    /// What holds a descriptor: every entry of the slab, and each client that waits for a
+    /// session.
+    fn descriptors(&self) -> usize {
+        // The listener of the UDP flows is not among the others.
+        let (flows, listeners) = (self.flows.len(), 1 + self.listeners.len());
+        self.slots() + flows + listeners + self.at_rest.len() + self.queued().count()
+    }
+
+    /// `Worker::tend_idle_backends`: connections at rest close, the one that came
+    /// back first before the others, once their time is over, and as soon as something
+    /// else needs their descriptors.
+    fn tend(&mut self, cx: &mut Cx<'_, Self>) {
+        if cx.rng().chance(1, 128)
+            && let Some(backend) = self.at_rest.pop_front()
+        {
+            self.close_at_rest(backend, "its time is over", cx);
+        }
+        let waiting = self.admission.queued();
+        let excess = self.sessions.borrow().idle_slots_in_excess(waiting);
+        sometimes!(excess > 0 && waiting > 0, TRIMMED);
+        for _ in 0..excess {
+            let backend = self.at_rest.pop_front();
+            let backend = backend.expect("no more close than there are");
+            assert!(
+                self.descriptors() >= self.most_descriptors(),
+                "a connection at rest closes, and there is room for it: {}",
+                self.describe()
+            );
+            self.close_at_rest(backend, "something else needs the descriptor", cx);
+        }
+        assert!(
+            self.at_rest.is_empty() || self.descriptors() <= self.most_descriptors(),
+            "connections at rest take the descriptors of the others: {}",
+            self.describe()
+        );
+    }
+
+    /// Close `backend`, which was at rest.
+    fn close_at_rest(&mut self, backend: Backend, why: &'static str, cx: &mut Cx<'_, Self>) {
+        cx.record(Event::ClosedAtRest(backend.number, why));
+        self.ready.remove(&Fd::Backend(backend.number));
+        let token = Token(backend.key);
+        assert!(self.sessions.borrow_mut().remove_idle_slot(token));
     }
 
     /// A backend took some of the upload, or answered, or closed its connection.
     fn hear(&mut self, client: Id, number: u64, promise: &mut Promise, cx: &mut Cx<'_, Self>) {
-        let (_, backend) = self.backend(number);
+        let (_, backend) = self.backend(number).expect("a connection of the session");
         let session = self.session(client).expect("a session");
         let behind_an_upload = session.paused && session.readable;
         session.paused = false;
@@ -1314,6 +1442,10 @@ impl Worker {
             self.lose_backend(client, backend, promise, cx);
         } else if cx.rng().chance(1, 2) {
             self.end_stream(client, cx);
+            let session = self.session(client).expect("a session");
+            if !matches!(session.stage, Stage::Http2 { open: 1.., .. }) {
+                self.let_rest(client, 16, cx);
+            }
         }
         let next = self.clients.get(&client).and_then(|c| c.unread.front());
         sometimes!(
@@ -1614,10 +1746,7 @@ impl Worker {
         );
         if !self.has_room() {
             sometimes!(self.free_buffers < BUFFERS_PER_SESSION, POOL_SHORT);
-            sometimes!(
-                self.slots() >= 10 + 2 * self.settings.max_connections,
-                SLAB_SHORT
-            );
+            sometimes!(self.slots() >= self.most_slots(), SLAB_SHORT);
         }
         deferred
     }
@@ -1805,7 +1934,7 @@ impl Worker {
         // Buffers may be all that is missing, and some sessions hold none.
         let only_buffers = served.is_some()
             || (self.served().count() < self.settings.max_connections
-                && self.slots() < 10 + 2 * self.settings.max_connections);
+                && self.slots() < self.most_slots());
         let (silent, spoken): (Vec<_>, Vec<_>) = self.served().partition(|(_, s)| s.silent);
         let is_victim = |(id, _): &&(Id, &Session)| victims.contains(id);
         let is_spared = |(id, session): &&(Id, &Session)| {
@@ -2155,9 +2284,15 @@ impl Worker {
 
     /// A backend closes its connection to the worker.
     fn close_backend_side(&mut self, number: u64) {
-        let (client, _) = self.backend(number);
-        let session = self.session(client).expect("a session");
-        for backend in &mut session.backends {
+        let (client, _) = self.backend(number).expect("an open backend connection");
+        let backends: Vec<&mut Backend> = match client {
+            Some(client) => {
+                let session = self.session(client).expect("a session");
+                session.backends.iter_mut().collect()
+            }
+            None => self.at_rest.iter_mut().collect(),
+        };
+        for backend in backends {
             backend.lost |= backend.number == number;
         }
         self.ready.insert(Fd::Backend(number));
@@ -2185,6 +2320,7 @@ impl Worker {
         let mut backends: Vec<Backend> = self
             .served()
             .flat_map(|(_, session)| session.backends.iter().copied())
+            .chain(self.at_rest.iter().copied())
             .collect();
         let Some(picked) = rng.pick(&backends).copied() else {
             return Vec::new();
@@ -2436,6 +2572,10 @@ impl Model for Worker {
             entries: BTreeMap::new(),
             starved: Later::default(),
             yielded: Later::default(),
+            at_rest: VecDeque::new(),
+            pool: Rc::new(RefCell::new(ListenSession {
+                protocol: Protocol::IdleBackends,
+            })),
             accept_failed_at: None,
             settings,
             listeners: BTreeMap::new(),
@@ -2517,6 +2657,17 @@ impl Model for Worker {
         }
         if self.stopping && self.clients.is_empty() {
             self.end_flows();
+            sometimes!(!self.at_rest.is_empty(), STOPPED_AT_REST);
+            {
+                // `Worker::shut_down_sessions` ends the worker on this count.
+                let sessions = self.sessions.borrow();
+                assert_eq!(
+                    sessions.slots_besides_idle(),
+                    SYSTEM_SLOTS + sessions.listener_slots(),
+                    "a worker without a client waits for something else: {}",
+                    self.describe()
+                );
+            }
             if let Err(state) = self.converged() {
                 panic!("a worker without a client still holds something: {state}");
             }
@@ -2555,6 +2706,11 @@ impl Model for Worker {
             sessions.flow_slots(),
             self.flows.len(),
             "the slab slots of UDP flows"
+        );
+        assert_eq!(
+            sessions.idle_slots(),
+            self.at_rest.len(),
+            "the slab slots of connections at rest"
         );
         assert_eq!(
             self.admission.queued(),
@@ -2645,13 +2801,18 @@ impl Model for Worker {
             IDLE_CLOSED_TO_SERVE,
             IDLE_LEFT,
             STOPPED,
+            CAME_TO_REST,
+            CHANGED_SESSION,
+            LOST_AT_REST,
+            TRIMMED,
+            STOPPED_AT_REST,
         ]
     }
 
     fn describe(&self) -> String {
         let sessions = self.sessions.borrow();
         let mut state = format!(
-            "at {:?}, gate {}, {} of {} buffers free, {} slots, {:?}\n",
+            "at {:?}, gate {}, {} of {} buffers free, {} slots, {} connections at rest, {:?}\n",
             self.now,
             if sessions.can_accept {
                 "open"
@@ -2661,6 +2822,7 @@ impl Model for Worker {
             self.free_buffers,
             self.settings.buffers,
             self.slots(),
+            self.at_rest.len(),
             self.settings,
         );
         for (id, client) in &self.clients {

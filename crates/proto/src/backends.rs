@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
+    io,
     net::SocketAddr,
     ops::Deref,
     rc::{Rc, Weak},
@@ -1194,35 +1195,39 @@ impl Backend {
         now: Instant,
         rng: &mut R,
     ) -> Result<N::Stream, BackendError> {
-        self.try_connect_observed(network, now, rng).0
+        let (address, unix_path) = self.dial_target()?;
+        let dialed = network.dial(address, unix_path.as_deref());
+        self.count_dial(dialed, now, rng).0
     }
 
-    /// [`Self::try_connect`], also returning what a failure did to passive
-    /// detection, for [`BackendMap::backend_from_cluster_id`] to publish
-    /// under the cluster's id.
-    fn try_connect_observed<N: Network, R: Rng + ?Sized>(
+    /// Where a connection to this backend leads: its address, and its Unix socket when it
+    /// has one. It is a copy, because nobody holds a backend while it dials
+    /// ([`Network::make_room_with`]).
+    fn dial_target(&self) -> Result<(SocketAddr, Option<String>), BackendError> {
+        if self.status != BackendStatus::Normal {
+            return Err(BackendError::Status(self.status.to_owned()));
+        }
+        Ok((self.address, self.unix_path.clone()))
+    }
+
+    /// Count what became of a dial to [`Self::dial_target`]: one more connection, or one
+    /// more failure. Also returns what a failure did to passive detection, for
+    /// [`BackendMap::backend_from_cluster_id`] to publish under the cluster's id.
+    fn count_dial<S, R: Rng + ?Sized>(
         &mut self,
-        network: &N,
+        dialed: io::Result<S>,
         now: Instant,
         rng: &mut R,
-    ) -> (Result<N::Stream, BackendError>, PassiveOutcome) {
-        if self.status != BackendStatus::Normal {
-            return (
-                Err(BackendError::Status(self.status.to_owned())),
-                PassiveTransition::Unchanged.into(),
-            );
-        }
-        // Reaching the connect attempt implies we passed the status gate; the
-        // failure counter is whatever prior attempts accumulated.
+    ) -> (Result<S, BackendError>, PassiveOutcome) {
         debug_assert_eq!(
             self.status,
             BackendStatus::Normal,
-            "try_connect only attempts a connection on a Normal backend"
+            "only a Normal backend is dialed"
         );
         let failures_before = self.failures;
         let connections_before = self.active_connections;
 
-        match network.dial(self.address, self.unix_path.as_deref()) {
+        match dialed {
             Ok(tcp_stream) => {
                 //self.retry_policy.succeed();
                 self.inc_connections();
@@ -1827,6 +1832,23 @@ impl BackendMap {
         }
     }
 
+    /// The backend of `cluster_id` that `backend_id` and `address` identify.
+    pub fn find_backend(
+        &self,
+        cluster_id: &str,
+        backend_id: &str,
+        address: &SocketAddr,
+    ) -> Option<Rc<RefCell<Backend>>> {
+        let backends = self.backends.get(cluster_id)?;
+        let found = backends.find_backend_by_identity(backend_id, address)?;
+        debug_assert_eq!(
+            found.borrow().status,
+            BackendStatus::Normal,
+            "a backend leaves its cluster when it is removed"
+        );
+        Some(Rc::clone(found))
+    }
+
     /// Whether `cluster_id` still holds a backend carrying `backend_id`, at
     /// any address. Backend metrics are labelled by id alone, so every entry
     /// sharing an id feeds one metrics row.
@@ -1874,21 +1896,26 @@ impl BackendMap {
         let demand = Demand::Connection(RequestUnit::Session);
         let next_backend = self.select_backend(cluster_id, key, now, &[], demand, false)?;
 
-        let tcp_stream = {
-            let mut borrowed_backend = next_backend.borrow_mut();
-
+        let target = {
+            let backend = next_backend.borrow();
             debug!(
                 "Connecting {} -> {:?}",
                 cluster_id,
                 (
-                    borrowed_backend.address,
-                    borrowed_backend.active_connections,
-                    borrowed_backend.failures
+                    backend.address,
+                    backend.active_connections,
+                    backend.failures
                 )
             );
-
-            let (connected, outcome) =
-                borrowed_backend.try_connect_observed(network, now, &mut self.rng);
+            backend.dial_target()
+        };
+        let dialed = target.map(|(address, unix_path)| network.dial(address, unix_path.as_deref()));
+        let tcp_stream = {
+            let mut borrowed_backend = next_backend.borrow_mut();
+            let (connected, outcome) = match dialed {
+                Ok(dialed) => borrowed_backend.count_dial(dialed, now, &mut self.rng),
+                Err(refused) => (Err(refused), PassiveTransition::Unchanged.into()),
+            };
             if outcome != PassiveTransition::Unchanged.into() {
                 log_passive_transition(
                     outcome.transition,

@@ -83,6 +83,20 @@ macro_rules! forward {
     };
 }
 
+/// Take back from the gauges what the open of a connection to `backend` added to them
+/// (`Mux::attach_dialed`, `crates/proto/src/protocol/mux/mod.rs`), under the same labels.
+pub(super) fn uncount_backend_connection(cluster_id: &ClusterId, backend: &BackendId) {
+    gauge_add!(names::backend::CONNECTIONS, -1);
+    gauge_add!(names::backend::POOL_SIZE, -1);
+    gauge_add!(
+        names::backend::CONNECTIONS_PER_BACKEND,
+        -1,
+        Some(cluster_id),
+        Some(&backend.backend_id),
+        backend.metric_incarnation()
+    );
+}
+
 impl<Front: transport::Transport> Connection<Front> {
     pub fn new_h1_server(
         session_ulid: Ulid,
@@ -817,19 +831,10 @@ impl<Front: transport::Transport> Connection<Front> {
             // it and holds the "decreased by one, unless already at zero"
             // relation — see `BackendRegistry::apply`.
             context.record_backend_delta(backend, BackendChange::ConnectionClosed);
-            gauge_add!(names::backend::CONNECTIONS, -1);
-            // Pair with the `+1` at `router.rs::connect` (new-dial path).
             // This is the graceful-close decrement, used both by the dead
             // backend path in `mod.rs::back_readable` (which routes through
             // `client.close()`) and by any explicit Connection::close.
-            gauge_add!(names::backend::POOL_SIZE, -1);
-            gauge_add!(
-                names::backend::CONNECTIONS_PER_BACKEND,
-                -1,
-                Some(cluster_id),
-                Some(&backend.backend_id),
-                backend.metric_incarnation()
-            );
+            uncount_backend_connection(cluster_id, backend);
             trace!("{} connection close: {:?}", log_module_context!(), backend);
         }
     }

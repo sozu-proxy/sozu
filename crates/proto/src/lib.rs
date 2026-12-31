@@ -124,6 +124,9 @@ pub enum Protocol {
     Channel,
     Metrics,
     Timer,
+    /// The backend connections that no session holds
+    /// ([`IdleBackends`](protocol::mux::idle_backends::IdleBackends)).
+    IdleBackends,
 }
 
 /// trait that must be implemented by listeners and client sessions

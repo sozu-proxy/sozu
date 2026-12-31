@@ -493,11 +493,17 @@ impl Model for Worker {
     fn check(&mut self) {
         assert_eq!(self.pool.len(), self.at_rest.len(), "connections at rest");
         assert_eq!(self.pool.is_empty(), self.at_rest.is_empty());
+        let listed = self.pool.iter().map(|(token, _)| token);
+        let expected = self.at_rest.iter().map(|at_rest| Token(at_rest.token));
+        assert!(listed.eq(expected), "they are listed as they came back");
         for (name, backend) in self.backends.iter().enumerate() {
             let key = BackendKey::of(backend);
             let is_there = |at_rest: &&AtRest| at_rest.backend == key;
             let expected = self.at_rest.iter().filter(is_there).count();
             assert_eq!(self.pool.len_of(key), expected, "at rest for {name}");
+            let oldest = self.pool.oldest_of(key).map(|connection| connection.number);
+            let first = self.at_rest.iter().find(is_there);
+            assert_eq!(oldest, first.map(|at_rest| at_rest.number), "for {name}");
             let is_held = |held: &&Held| BackendKey::of(&held.connection.backend) == key;
             let held = self.held.iter().filter(is_held).count();
             assert_eq!(

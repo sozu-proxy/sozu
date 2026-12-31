@@ -472,19 +472,26 @@ impl Worker {
     }
 
     /// How many clients the worker serves, and how many tokens they hold with those
-    /// of their backends.
+    /// of their backends. The connections at rest are of no client
+    /// ([`Self::idle_connections`]).
     pub fn sessions(&self) -> (usize, usize) {
         let its_own = [
             Protocol::Channel,
             Protocol::Timer,
             Protocol::Metrics,
             Protocol::HTTPListen,
+            Protocol::IdleBackends,
         ];
         self.look(|sessions| {
             let held = sessions.slab.iter();
             let held = held.filter(|(_, session)| !its_own.contains(&session.borrow().protocol()));
             (sessions.nb_connections, held.count())
         })
+    }
+
+    /// How many connections to backends the worker keeps, that no session holds.
+    pub fn idle_connections(&self) -> usize {
+        self.look(SessionManager::idle_slots)
     }
 
     /// Whether a session still counts for `client` against the limit of `cluster`

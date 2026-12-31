@@ -20,6 +20,7 @@ use std::{
     fmt,
     io::{self, ErrorKind, IoSlice, Read, Write},
     net::{Shutdown, SocketAddr},
+    rc::Rc,
     time::Duration,
 };
 
@@ -383,6 +384,10 @@ pub trait HttpsStream: HttpStream + Read + Write {
         + AsMut<FrontRustls<Self>>;
 }
 
+/// Have a worker give a descriptor back, one that it keeps open for nobody in particular.
+/// `true` when it did: another one can be opened now.
+pub type MakeRoom = Rc<dyn Fn() -> bool>;
+
 /// The network, as a proxy sees it. It opens the connections to the backends, accepts
 /// those of the clients, and reports the events of every one it was asked to watch.
 ///
@@ -403,6 +408,16 @@ pub trait Network {
     /// A network that only dials names [`Infallible`](std::convert::Infallible), which
     /// has no value, and leaves out the calls from [`Self::listen`] on: they refuse.
     type Listener: fmt::Debug;
+
+    /// Call `make_room` when the process has no descriptor left for a connection or a
+    /// socket that this network has to open, then try once more. The handles cloned from
+    /// this one do the same.
+    ///
+    /// `make_room` closes a backend connection at rest (`IdleBackends::make_room`,
+    /// `crates/proto/src/protocol/mux/idle_backends.rs`), so nobody may hold a borrow of a
+    /// `Backend` or of the `SessionManager` while it opens something here. A network
+    /// without descriptors has nothing to do.
+    fn make_room_with(&mut self, _make_room: MakeRoom) {}
 
     /// Start to connect to `address`, or to the Unix socket `unix_path` when it
     /// is given, without waiting for the answer.
