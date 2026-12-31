@@ -129,6 +129,18 @@
 
 - **BREAKING (library API).** A `sozu_lib::metrics::MetricSocket` is made by `MetricSocket::connect_to`, and no longer from its two fields.
 
+<!-- changelog-slot:answers-beside-a-dropped-frame -->
+
+### Fixed
+
+- The answers of an HTTP/2 connection no longer wait for the end of a frame that Sōzu drops. Sōzu drops a request that it refuses, because the client already has `h2_max_concurrent_streams` open or the worker has no free buffer, and what still comes of a stream that is over. The client got the answers to its other requests once the last byte of that frame was there: late on a slow link, and never if it stopped there, until its timeout closed the connection without a `GOAWAY`. In the same way, new requests to an HTTP/2 backend waited behind what it still sent for a cancelled one.
+
+<!-- changelog-slot:backend-told-behind-a-timeout -->
+
+### Fixed
+
+- An HTTP/2 backend hears at once that a timeout ended a request. Behind the `504` of `back_timeout`, or the reset of a stream that was idle for `h2_stream_idle_timeout_seconds`, Sōzu kept its `RST_STREAM(CANCEL)` until the client sent something more or its connection closed. The backend worked on meanwhile for an answer that nobody waited for, and the request still counted against the streams it accepts at once. An HTTP/1.1 client was concerned with a `504` page of yours that keeps the connection open, since the default page closes it. HTTP/1.1 backends are not concerned.
+
 <!-- changelog-slot:settings-ack-unread-in-the-socket -->
 
 ### Fixed

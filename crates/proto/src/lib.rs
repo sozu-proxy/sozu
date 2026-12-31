@@ -206,7 +206,9 @@ pub trait ProxySession {
     /// backend (dialling, registering the new socket) needs the `ready` path
     /// (sozu-proxy/sozu#1800). Another is an upload the timeout answered
     /// while its full buffer kept an HTTP/2 connection from being read: the
-    /// frames behind it have been in the socket for long. The last is a tunnel
+    /// frames behind it have been in the socket for long. A third is a request
+    /// that the timeout ended: its HTTP/2 backend is told with a frame, and its
+    /// socket has had room for one all along. The last is a tunnel
     /// that begins there, because the timer wrote the end of the `101` that its
     /// client waited for: both peers may have spoken already.
     fn needs_ready_pass(&self) -> bool {

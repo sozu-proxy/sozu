@@ -274,39 +274,47 @@ Declared in `h2.rs` (`pub enum H2State`):
   rather than on where it sits (sozu-proxy/sozu#1447). Do not convert it back.
 - `Continuation*` states handle multi-frame HEADERS per RFC 9113 §4.3 — enter in
   `ConnectionH2::handle_headers_frame` (`h2.rs`).
+- **Discard does not hold the other streams.** A frame that is dropped takes as
+  long to come as its peer wants, so a write pass sends the streams in `Discard`
+  as it does between two frames (`ConnectionH2::dispatch_writable_state`): what
+  is read goes through `zero`, what is written through `output` (invariant 28). They
+  used to wait for the end of that frame. A client that stopped in the middle of a
+  refused HEADERS got none of the answers to its other requests, and its session
+  closed at its timeout as that of a client that does not read; the requests of an
+  H2 backend that sent a frame for a cancelled one waited in the same way. Pinned
+  by `an_answer_does_not_wait_for_the_end_of_a_dropped_frame`,
+  `a_client_silent_inside_a_dropped_frame_is_told_goodbye` and
+  `a_request_does_not_wait_for_a_frame_that_its_backend_sends_for_nobody`
+  (`mod.rs`), and by
+  `test_a_client_that_stops_inside_a_refused_request_has_its_other_answers`.
 - **Discard does not spin on WRITABLE.** The RST_STREAM of a refusal
   (`enqueue_rst`) and the connection WINDOW_UPDATE of
   `skip_orphaned_data_payload` arm WRITABLE, and the payload to discard may
-  not be readable yet: it follows in a later TCP segment or TLS record. The
-  `writable()` pass that serialises that frame has nothing else to do in
-  `Discard`, because stream frames wait for `Header`, so a WRITABLE interest
-  left armed has `Mux::ready_inner` call the same pass on every inner
-  iteration until `MAX_LOOP_ITERATIONS`: `http.infinite_loop.error`, then a
-  closed session with every stream of the connection unless other output is
-  queued. The `H2State::Discard` arm of `ConnectionH2::dispatch_writable_state`
-  therefore withdraws the WRITABLE interest, as the `ServerSettings` arm of a
-  backend does, except while rustls still holds records (`tls_wants_write`):
-  only a write pass flushes them, so the interest stays and
-  `ensure_tls_flushed` keeps the retry alive. What the withdrawn interest
-  swallowed while the payload was read — a response a backend queued on
-  another stream, a parked write — armed an edge that does not come back
-  (invariants 15 and 16), so the `H2State::Discard` arm of
-  `ConnectionH2::handle_read` raises WRITABLE (`Readiness::arm_writable`) when
-  the discard ends with the interest down, on a frontend and on a backend
-  connection alike. The write pass it earns settles through
-  `FinalizeAction::Quiesce` when nothing is queued. A discard that ends in
-  `ConnectionH2::goaway` arms WRITABLE itself. A peer that ends its stream, or
-  resets it, inside the dropped frame ends the discard as well
-  (`ConnectionH2::end_discard`), also when its last octets come in the same
-  read, as they do over TLS: the rest of the frame never comes, and the other
-  streams of a client that only ended its side have their answers to receive.
-  A DATA frame whose stream is removed once that end was read
-  (`ConnectionH2::remove_dead_stream`) is over as soon as it is dropped, because
-  no read is left to find it cut.
-  Pinned by
+  not be readable yet: it follows in a later TCP segment or TLS record. A
+  WRITABLE interest left armed then has `Mux::ready_inner` call the same
+  `writable()` pass on every inner iteration until `MAX_LOOP_ITERATIONS`:
+  `http.infinite_loop.error`, then a closed session with every stream of the
+  connection unless other output is queued. `ConnectionH2::finalize_write`
+  withdraws it once nothing is left to write, as between two frames, except while
+  rustls still holds records, which only a write pass flushes. Pinned by
   `a_discarded_field_block_still_in_flight_does_not_spin_the_loop_to_its_limit`,
-  `a_discard_with_nothing_to_flush_withdraws_the_write_interest`,
-  `a_discard_with_tls_records_pending_keeps_the_write_interest`,
+  `a_discard_with_nothing_to_flush_withdraws_the_write_interest` and
+  `a_discard_with_tls_records_pending_keeps_the_write_interest`.
+- **The final GOAWAY of a drain waits for the end of a discard**, because the
+  connection reads nothing more behind it (`ConnectionH2::finalize_write`, and
+  `Mux::shutting_down_inner`, which holds the session). The discard ends with the
+  last octet of the frame, or with the stream of the peer, behind which the rest
+  never comes (`ConnectionH2::is_discarding`). The pass that sent the last stream
+  withdrew WRITABLE, so either end raises it when the interest is down
+  (`ConnectionH2::write_behind_discard`), on a frontend and on a backend connection
+  alike. The write pass it earns settles through `FinalizeAction::Quiesce` when
+  nothing is queued. A discard that ends in `ConnectionH2::goaway` arms WRITABLE
+  itself. Over TLS the end of the peer comes in the read of its last octets, and no
+  other read tells of it (`ConnectionH2::end_input`). Pinned by
+  `a_drain_waits_for_the_rest_of_a_frame_that_is_dropped`,
+  `the_last_goaway_of_a_drain_comes_behind_a_dropped_frame`,
+  `a_drain_does_not_wait_for_a_dropped_frame_that_its_client_cut`,
+  `a_drain_ends_with_the_last_octets_of_a_tls_client`,
   `the_end_of_a_discard_raises_the_write_interest_its_pass_withdrew`,
   `a_client_that_ends_inside_a_dropped_frame_has_its_other_answers`,
   `a_dropped_frame_ends_with_the_last_octets_of_a_tls_client` and
@@ -1877,6 +1885,12 @@ Two independent per-stream deadlines, both from
   on with its other streams, which its own timer bounds. Pinned by
   `a_backend_timeout_behind_a_whole_response_leaves_the_other_streams_alone`
   (`mod.rs`).
+- An HTTP/2 backend is told with RST_STREAM(CANCEL), which `ConnectionH2::end_stream`
+  (`h2.rs`) queues. Its socket has room and no event will say so again:
+  `Mux::has_backend_to_write` has `Mux::needs_ready_pass` ask for the pass that
+  writes it, whichever timer ended the request (§7.1, §7.2). That pass moves no
+  deadline. Pinned by `a_timer_that_ends_a_request_tells_its_http2_backend_at_once`
+  and `a_request_that_a_timer_ends_leaves_the_others_alone` (`mod.rs`).
 - Access-log discriminator: the "response not started" arm sets
   `stream.context.access_log_message = Some("backend_timeout")`; the "response
   in progress" `forcefully_terminate_answer(InternalError)` arm sets it to

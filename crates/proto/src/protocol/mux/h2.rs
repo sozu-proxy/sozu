@@ -2288,15 +2288,14 @@ impl ConnectionH2 {
             .set_expect_read(Some((H2StreamId::Zero, 9)));
     }
 
-    /// The frame that was dropped as it came is over, or never comes whole.
-    ///
-    /// The writable arm of `Discard` withdraws WRITABLE (see
-    /// `Self::dispatch_writable_state`), and it also swallows what armed it
-    /// while the payload was being read: a response a backend queued on another
-    /// stream, a parked write, a frame queued behind the RST_STREAM. Those
-    /// wake-ups are edges that do not come back, so raise one for the write pass
-    /// `Header` runs. It settles in that pass: `finalize_write` withdraws the
-    /// interest again once nothing is left.
+    /// Whether the rest of a frame that is dropped is still to come. It never comes
+    /// once the peer has ended its side. The streams do not wait for it (see
+    /// [`Self::dispatch_writable_state`]), and the final GOAWAY of a drain does.
+    pub(super) fn is_discarding(&self) -> bool {
+        matches!(self.state, H2State::Discard) && !self.input_ended
+    }
+
+    /// The frame that was dropped as it came is over, and the next one is read.
     fn end_discard(&mut self) {
         debug_assert!(
             matches!(self.state, H2State::Discard) && self.discarded_field_block.is_none(),
@@ -2304,6 +2303,30 @@ impl ConnectionH2 {
         );
         self.attribute_bytes_to_overhead();
         self.expect_header();
+        self.write_behind_discard();
+    }
+
+    /// The peer sends nothing more. Its last octets may come in the same read, as they do
+    /// over TLS (`FrontRustls::socket_read`).
+    fn end_input(&mut self) {
+        let discarding = self.is_discarding();
+        self.input_ended = true;
+        if discarding {
+            self.write_behind_discard();
+        }
+    }
+
+    /// Ask for a write pass once nothing more comes of a frame that was dropped.
+    ///
+    /// The final GOAWAY of a drain may have waited for that (see
+    /// [`Self::finalize_write`]): the pass that sent the last stream withdrew WRITABLE,
+    /// and nothing else asks for the one that sends that GOAWAY. A pass that finds
+    /// nothing to write withdraws the interest again.
+    fn write_behind_discard(&mut self) {
+        debug_assert!(
+            !self.is_discarding(),
+            "the rest of the frame is still to come"
+        );
         if !self.readiness.interest.is_writable() {
             self.readiness.arm_writable();
         }
@@ -3068,6 +3091,13 @@ impl ConnectionH2 {
         L: ListenerHandler + L7ListenerHandler,
     {
         let skipping = self.skipping_orphaned_payload();
+        if let H2ReadOutcome::Filled {
+            status: SocketResult::Closed | SocketResult::Error,
+            ..
+        } = outcome
+        {
+            self.end_input();
+        }
         let kawa = read_buffer(
             &mut self.zero,
             &mut context.streams,
@@ -3095,28 +3125,13 @@ impl ConnectionH2 {
                 let event = self.position.bytes_in_event(size);
                 self.metric_events.push(event);
                 self.bytes.zero_bytes_read += size;
-                self.input_ended |= matches!(status, SocketResult::Closed | SocketResult::Error);
                 // The connection to the client broke: see the same check in
                 // `ConnectionH1::handle_read`.
                 if status == SocketResult::Error && self.position.is_server() {
                     self.readiness.event.insert(Ready::ERROR);
                     return MuxResult::CloseSession;
                 }
-                // The rest of a frame that is dropped never comes once the peer
-                // has ended the connection, and the streams wait for its end to
-                // write. The last octets can come with that end: a TLS
-                // connection answers both at once (`FrontRustls::socket_read`).
-                let missing = self.stream_table.expect_read().map_or(0, |(_, left)| left);
-                let cut_short =
-                    self.input_ended && matches!(self.state, H2State::Discard) && size < missing;
-                let nothing_came = update_readiness_after_read(size, status, &mut self.readiness);
-                if nothing_came || cut_short {
-                    if cut_short {
-                        if self.discarded_field_block.take().is_some() {
-                            kawa.storage.clear();
-                        }
-                        self.end_discard();
-                    }
+                if update_readiness_after_read(size, status, &mut self.readiness) {
                     if matches!(self.position, Position::Server)
                         && self.drain.draining()
                         && status == SocketResult::Closed
@@ -4726,12 +4741,6 @@ impl ConnectionH2 {
         self.stream_table
             .set_expect_read(Some((H2StreamId::Zero, remaining)));
         self.readiness.interest.insert(Ready::READABLE);
-        // The peer ended the connection inside this frame, and that end is read:
-        // no other read comes to find the frame cut short (see
-        // `Self::handle_read`).
-        if self.input_ended {
-            self.end_discard();
-        }
     }
 
     /// Whether the read in progress is an orphaned DATA remainder that is
@@ -4819,8 +4828,11 @@ impl ConnectionH2 {
         L: ListenerHandler + L7ListenerHandler,
     {
         // RFC 9113 §6.8: if draining and all streams have completed,
-        // send the final GOAWAY with the actual last_stream_id
-        if self.drain.draining() && self.stream_table.streams().is_empty() {
+        // send the final GOAWAY with the actual last_stream_id. The rest of a
+        // frame that is dropped comes first: `Self::write_behind_discard` asks
+        // for the pass that sends this GOAWAY.
+        if self.drain.draining() && self.stream_table.streams().is_empty() && !self.is_discarding()
+        {
             // A connection already in `H2State::GoAway` or `H2State::Error`
             // has sent (or failed to send) its final GOAWAY and gets no second
             // one, as in `ConnectionH2::goaway_before_forced_close`. The resume
@@ -5116,17 +5128,15 @@ impl ConnectionH2 {
     /// reads nothing else, while the `H2State::GoAway` arm asks for a second
     /// flush through [`H2WritableStateTarget::Flush`]. ONE read serves
     /// whichever of the two runs — only one of them can — and nothing mutates
-    /// the socket between the caller's read and this call. The
-    /// `H2State::Discard` arm consults it too, to keep its WRITABLE interest
-    /// while rustls holds records. The arms that never consult it discard it,
-    /// exactly as `H2Shell::write_streams` discards the
+    /// the socket between the caller's read and this call. The arms that never
+    /// consult it discard it, exactly as `H2Shell::write_streams` discards the
     /// answer it reads before [`Self::finalize_write`]'s graceful-GOAWAY
     /// check; `H2Shell::tls_wants_write` is free of side effects, which is what
     /// makes both unobservable.
     ///
     /// Answers [`H2WritableStateTarget`]. Every arm but two ends the pass with
     /// [`H2WritableStateTarget::Done`]; the `H2State::GoAway` arm may ask for
-    /// the TLS flush step, and the four proxying states name
+    /// the TLS flush step, and the five proxying states name
     /// [`H2WritableStateTarget::WriteStreams`]. That last one is the caller's
     /// to run for the same reason the flush is — `H2Shell::write_streams` owns
     /// the socket and this function does not — and it is why this function
@@ -5187,28 +5197,6 @@ impl ConnectionH2 {
                 H2WritableStateTarget::Done(self.force_disconnect())
             }
             (H2State::ClientPreface, Position::Server) => {
-                H2WritableStateTarget::Done(MuxResult::Continue)
-            }
-            // Discard state: pending data (e.g. RST_STREAM) was already
-            // written in the caller's control-frame preamble; let the readable
-            // path consume the remaining frame payload. Stream frames wait
-            // for `Header`, so nothing is left for this pass to write, and a
-            // WRITABLE interest kept armed makes `Mux::ready_inner` call it
-            // again on every inner iteration, until `MAX_LOOP_ITERATIONS` and
-            // a closed session, whenever the payload is not readable yet
-            // (the refusal's RST_STREAM arms WRITABLE, and the block follows
-            // in a later segment or TLS record). The interest is withdrawn,
-            // as the `(ServerSettings, Client)` arm does, and the
-            // `H2State::Discard` arm of `Self::handle_read` raises it again
-            // when the discard ends, for what was queued meanwhile. Records
-            // rustls still holds keep the interest: only a write pass can
-            // flush them, and the kernel's next WRITABLE edge calls it.
-            (H2State::Discard, _) => {
-                if tls_wants_write {
-                    self.ensure_tls_flushed(tls_wants_write);
-                } else {
-                    self.readiness.interest.remove(Ready::WRITABLE);
-                }
                 H2WritableStateTarget::Done(MuxResult::Continue)
             }
             // A stream parked by a stalled write still has whole frames
@@ -5299,8 +5287,14 @@ impl ConnectionH2 {
             // "application data is being written". The frontend timeout is
             // therefore armed by `ConnectionH2::handle_write`, per stream
             // transmit that moved bytes, and not on the way in here.
+            //
+            // They are not a filter on what the peer is sending either. A frame
+            // that is dropped (`Discard`) keeps its reader for as long as it takes
+            // to come, and that is up to the peer: the other streams do not wait
+            // for it.
             (H2State::Header, _)
             | (H2State::Frame(_), _)
+            | (H2State::Discard, _)
             | (H2State::ContinuationFrame(_), _)
             | (H2State::ContinuationHeader(_), _) => H2WritableStateTarget::WriteStreams,
         }
@@ -20715,18 +20709,17 @@ pub(super) mod tests {
     // ── `Discard` and the WRITABLE interest ───────────────────────────────
     //
     // A refusal's RST_STREAM arms WRITABLE, and the discarded payload may
-    // follow in a later segment. Nothing in `Discard` writes stream frames,
-    // so a WRITABLE interest left armed has `Mux::ready_inner` call
-    // `writable()` again on every inner iteration. The `Discard` arm of
-    // `dispatch_writable_state` withdraws it, and the arm of `handle_read`
-    // that ends the discard raises it again, for whatever the withdrawn
-    // interest swallowed meanwhile.
+    // follow in a later segment. A WRITABLE interest left armed has
+    // `Mux::ready_inner` call `writable()` again on every inner iteration.
+    // `finalize_write` withdraws it once nothing is left to write, and
+    // `write_behind_discard` raises it again, for the final GOAWAY of a drain,
+    // which waits for the end of the discard.
 
     /// A `writable()` pass in `Discard` with nothing left to flush withdraws
     /// the WRITABLE interest, so `Mux::ready_inner` stops calling it.
     ///
-    /// TO SEE THIS RED: in the `(H2State::Discard, _)` arm of
-    /// [`ConnectionH2::dispatch_writable_state`], delete the
+    /// TO SEE THIS RED: in the `FinalizeAction::Quiesce` arm of
+    /// [`ConnectionH2::finalize_write`], delete the
     /// `self.readiness.interest.remove(Ready::WRITABLE);` call. The
     /// interest assertion then fails with `a discard with nothing to flush
     /// must stop asking to write`.
@@ -20773,11 +20766,10 @@ pub(super) mod tests {
     /// Records rustls still holds keep the WRITABLE interest through a
     /// `Discard` pass: only a write pass flushes them.
     ///
-    /// TO SEE THIS RED: in the `(H2State::Discard, _)` arm of
-    /// [`ConnectionH2::dispatch_writable_state`], remove the
-    /// `if tls_wants_write` branch and withdraw the interest
-    /// unconditionally. The interest assertion then fails with `records
-    /// still buffered must keep the write interest`.
+    /// TO SEE THIS RED: in [`ConnectionH2::finalize_write_after_flush`],
+    /// withdraw the interest in the `FinalizeAction::ReArm` arm, in place of
+    /// the call of `ensure_tls_flushed`. The interest assertion then fails
+    /// with `records still buffered must keep the write interest`.
     #[test]
     fn a_discard_with_tls_records_pending_keeps_the_write_interest() {
         let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
@@ -20816,17 +20808,15 @@ pub(super) mod tests {
     /// The end of a discard raises the WRITABLE interest the `Discard` pass
     /// withdrew, and the write pass it earns withdraws it again.
     ///
-    /// While the payload was being read, a backend may have queued a response
-    /// on another stream: it armed WRITABLE, the `Discard` pass swallowed
-    /// that, and edge-triggered epoll does not report it twice. Without the
-    /// raise, the response waits for an unrelated event.
+    /// The final GOAWAY of a drain waits for the end of the discard: the pass
+    /// that sent the last stream withdrew WRITABLE, and edge-triggered epoll
+    /// does not report it twice. Without the raise, the GOAWAY waits for an
+    /// unrelated event.
     ///
-    /// TO SEE THIS RED: in the `H2State::Discard` arm of
-    /// [`ConnectionH2::handle_read`], delete the `if
-    /// !self.readiness.interest.is_writable()` block that follows
-    /// `self.expect_header();`. The interest assertion then fails with `the
-    /// end of a discard must raise the write interest the discard pass
-    /// withdrew`.
+    /// TO SEE THIS RED: in [`ConnectionH2::write_behind_discard`], delete the `if
+    /// !self.readiness.interest.is_writable()` block. The interest assertion
+    /// then fails with `the end of a discard must raise the write interest
+    /// the discard pass withdrew`.
     #[test]
     fn the_end_of_a_discard_raises_the_write_interest_its_pass_withdrew() {
         use std::io::Write;

@@ -2722,7 +2722,8 @@ impl<
 
     /// Whether the last `Mux::timeout` left work that only `Mux::ready` can do and
     /// that no socket event will announce: a dial that failed, a request the
-    /// timeout answered, whose frames still hold the frontend back, a linger that
+    /// timeout answered, whose frames still hold the frontend back, the
+    /// RST_STREAM that tells an HTTP/2 backend that its request is over, a linger that
     /// it started behind a GOAWAY, a read that decides whether an HTTP/2 client
     /// acknowledged the SETTINGS in time, or a session to close, whose time is over or
     /// whose client ended its stream and waits for nothing more. The session answers
@@ -2731,10 +2732,20 @@ impl<
     pub fn needs_ready_pass(&self) -> bool {
         self.has_pending_backend_failure()
             || self.abandoned_request().is_some()
+            || self.has_backend_to_write()
             || self.timeouts.is_over
             || self.has_unread_h2_linger()
             || matches!(&self.frontend, Connection::H2(h2) if h2.core.owes_settings_ack_read())
             || (self.frontend.readiness().event.is_hup() && !self.frontend_exchange_in_flight())
+    }
+
+    /// Whether something waits to be written to a backend whose socket has room. A
+    /// pass writes until no backend is in that case, so a timeout left it: the
+    /// RST_STREAM of a request that `ConnectionH2::end_stream` ended
+    /// (`crates/proto/src/protocol/mux/h2.rs`).
+    fn has_backend_to_write(&self) -> bool {
+        let mut backends = self.router.backends.iter();
+        backends.any(|(_, backend)| backend.readiness().filter_interest().is_writable())
     }
 
     /// Whether an HTTP/2 frontend lingers and has yet to look for what its client
@@ -7048,10 +7059,9 @@ mod tests {
     /// drops the field block through `H2State::Discard`. Only the 9-byte
     /// frame header has arrived; the block follows in a later segment. The
     /// pass flushes the RST_STREAM and finds nothing more to read, so it must
-    /// stop and wait for the next readable event. The `(H2State::Discard, _)`
-    /// arm of `ConnectionH2::dispatch_writable_state` leaves the WRITABLE
-    /// interest and event armed, so every inner iteration calls the same
-    /// no-op `writable()` until the loop limit, and the session is then
+    /// stop and wait for the next readable event. It used to leave the WRITABLE
+    /// interest and event armed: every inner iteration called the same
+    /// no-op `writable()` until the loop limit, and the session was then
     /// closed, with every other stream on the connection and without a
     /// GOAWAY.
     ///
@@ -11892,6 +11902,186 @@ mod tests {
             } else {
                 assert_eq!(fire_front_timer(&mut mux), (false, vec![]));
             }
+        }
+    }
+
+    /// Which timer of a session fires.
+    #[derive(Debug, Clone, Copy)]
+    enum Fires {
+        /// The backend was silent for `back_timeout`.
+        Backend,
+        /// The client was silent for `front_timeout`.
+        Client,
+        /// The same, and the stream was idle, or its window shut, for
+        /// `h2_stream_idle_timeout_seconds`.
+        IdleStream,
+    }
+
+    /// Make `which` the timer of `mux` that has just elapsed, and fire it.
+    fn fire(mux: &mut MemoryMux, which: Fires) {
+        if let (Fires::IdleStream, Connection::H2(h2)) = (which, &mut mux.frontend) {
+            h2.core.stream_idle_timeout = Duration::ZERO;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let token = if let Fires::Backend = which {
+            let deadline = Some(Instant::now() - Duration::from_millis(1));
+            match memory_backend(mux) {
+                Connection::H1(h1) => h1.timeout_deadline = deadline,
+                Connection::H2(h2) => h2.core.timeout_deadline = deadline,
+            }
+            mux.reschedule();
+            MEMORY_BACKEND
+        } else {
+            front_timeout_elapsed(mux);
+            Token(0)
+        };
+        let result = mux.timeout(token, &mut SessionMetrics::new(None));
+        assert_eq!(
+            result,
+            StateResult::Continue,
+            "premise: the session goes on"
+        );
+    }
+
+    /// The codes of the RST_STREAM frames that the backend of `mux` got on stream 1.
+    fn resets_of_the_backend(mux: &mut MemoryMux) -> Vec<u32> {
+        h2_reset_codes(&memory_backend(mux).socket_handler_mut().sent, 1)
+    }
+
+    /// The deadlines of the client and of the backend.
+    fn deadlines(mux: &MemoryMux) -> [Option<Instant>; 2] {
+        let backend = mux.router.backends.get(&MEMORY_BACKEND);
+        let backend = backend.expect("the session keeps its backend");
+        [mux.frontend.poll_timeout(), backend.poll_timeout()]
+    }
+
+    /// A timer that ends a request tells its HTTP/2 backend at once, with a
+    /// RST_STREAM(CANCEL), that nobody waits for the answer: no event of a socket
+    /// will come to have it written. The backend used to work on until the client
+    /// said something, or until its session ended. The pass that writes it moves no
+    /// deadline and closes nothing, and a timer that leaves nothing to write asks for
+    /// no pass.
+    ///
+    /// TO SEE THIS RED: drop `Mux::has_backend_to_write` from `Mux::needs_ready_pass`.
+    #[test]
+    fn a_timer_that_ends_a_request_tells_its_http2_backend_at_once() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 256, 16384)));
+        let [(_, whole), ..] = memory_responses(1000);
+        let [(_, long), ..] = memory_responses(100_000);
+        let half = &whole[..whole.len() - parser::FRAME_HEADER_SIZE];
+        let (none, whole) = (&[][..], &whole[..]);
+        // More than the client takes, or than its window lets through.
+        let long = &long[..];
+
+        // Whether the client speaks HTTP/2, whether it ended its request, what the
+        // backend answered so far, the timer, and whether the backend has to be told.
+        let (http1, http2) = (false, true);
+        let cases = [
+            ("no answer", http1, true, none, Fires::Backend, true),
+            ("no answer", http2, true, none, Fires::Backend, true),
+            ("no answer", http1, true, none, Fires::Client, true),
+            ("no answer", http2, true, none, Fires::Client, true),
+            ("no answer", http2, true, none, Fires::IdleStream, true),
+            ("half", http1, true, half, Fires::Backend, true),
+            ("half", http2, true, half, Fires::Backend, true),
+            ("half", http2, true, half, Fires::IdleStream, true),
+            ("upload", http2, false, whole, Fires::Backend, true),
+            ("upload", http2, false, whole, Fires::IdleStream, true),
+            ("not read", http1, true, long, Fires::Client, true),
+            ("not read", http2, true, long, Fires::Client, true),
+            ("not read", http2, true, long, Fires::IdleStream, true),
+            // The backend may still go on.
+            ("half", http1, true, half, Fires::Client, false),
+            ("half", http2, true, half, Fires::Client, false),
+            ("not read", http1, true, long, Fires::Backend, false),
+            ("not read", http2, true, long, Fires::Backend, false),
+            // It has nothing left to do.
+            ("whole", http1, true, whole, Fires::Backend, false),
+            ("whole", http2, true, whole, Fires::Backend, false),
+        ];
+        for (answer, http2, ended, response, timer, is_told) in cases {
+            let case = format!("{answer}, http2={http2}, ended={ended}, {timer:?}");
+            let mut request = memory_request(http2, 1);
+            if !ended {
+                request[4] &= !parser::FLAG_END_STREAM;
+            }
+            if http2 {
+                request.splice(0..0, SETTINGS_ACK);
+            }
+            let mut mux = memory_client(&pool, http2, &request);
+            memory_dial(&mut mux, &pool, true, MEMORY_BACKEND);
+            memory_backend(&mut mux).socket_handler_mut().arrived = response.to_vec();
+            for _ in 0..8 {
+                memory_pass(&mut mux, 8000);
+            }
+            assert!(resets_of_the_backend(&mut mux).is_empty(), "{case}");
+
+            fire(&mut mux, timer);
+            assert_eq!(mux.needs_ready_pass(), is_told, "{case}");
+            let before = deadlines(&mux);
+            assert_eq!(quiet_pass(&mut mux), SessionResult::Continue, "{case}");
+            let expected: &[u32] = if is_told {
+                &[H2Error::Cancel as u32]
+            } else {
+                &[]
+            };
+            assert_eq!(resets_of_the_backend(&mut mux), expected, "{case}");
+            assert_eq!(deadlines(&mux), before, "{case}: a deadline moved");
+            assert!(!mux.needs_ready_pass(), "{case}: nothing is left to do");
+        }
+    }
+
+    /// The pass that tells a backend that its request is over leaves the other
+    /// requests of the client alone: their backend keeps its deadline, and answers.
+    /// A backend whose socket has no room is told once it has some, and meanwhile the
+    /// session waits for that event.
+    ///
+    /// TO SEE THIS RED: drop `Mux::has_backend_to_write` from `Mux::needs_ready_pass`.
+    #[test]
+    fn a_request_that_a_timer_ends_leaves_the_others_alone() {
+        const OTHER: Token = Token(2);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+        for has_room in [true, false] {
+            let mut mux = memory_client(&pool, true, &memory_request(true, 1));
+            memory_dial(&mut mux, &pool, true, MEMORY_BACKEND);
+            mux.frontend.socket_handler_mut().arrived =
+                [&SETTINGS_ACK, &memory_request(true, 3)[..]].concat();
+            memory_io(&mut mux);
+            let other = memory_dial(&mut mux, &pool, true, OTHER);
+            if !has_room {
+                memory_backend(&mut mux).socket_handler_mut().room = 0;
+            }
+            let deadline = |mux: &MemoryMux| mux.router.backends.get(&OTHER)?.poll_timeout();
+            let before = deadline(&mux);
+            assert!(before.is_some(), "premise: the other one has a deadline");
+
+            fire(&mut mux, Fires::Backend);
+            assert!(mux.needs_ready_pass(), "has_room={has_room}");
+            assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+            assert!(!mux.needs_ready_pass(), "the next event is soon enough");
+            if !has_room {
+                assert!(resets_of_the_backend(&mut mux).is_empty(), "no room");
+                memory_backend(&mut mux).socket_handler_mut().room = usize::MAX;
+                mux.update_readiness(MEMORY_BACKEND, Ready::WRITABLE);
+                assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+            }
+            assert_eq!(resets_of_the_backend(&mut mux), [H2Error::Cancel as u32]);
+            assert_eq!(deadline(&mux), before, "has_room={has_room}");
+            assert_eq!(
+                mux.context.streams[other].state,
+                StreamState::Linked(OTHER),
+                "has_room={has_room}"
+            );
+
+            let [(_, response), ..] = memory_responses(1000);
+            let backend = mux.router.backends.get_mut(&OTHER);
+            let backend = backend.expect("the session keeps its backends");
+            backend.socket_handler_mut().arrived = response;
+            memory_pass(&mut mux, usize::MAX);
+            memory_pass(&mut mux, usize::MAX);
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            assert_eq!(h2_stream_data(sent, 3), [b'r'; 1000], "has_room={has_room}");
         }
     }
 
@@ -18436,6 +18626,184 @@ mod tests {
         }
     }
 
+    /// The frames of a client that Sōzu drops as they come.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Dropped {
+        /// One more request than the client may have open.
+        RefusedRequest,
+        /// DATA behind the end of a request (RFC 9113 §5.1).
+        DataOfAnEndedRequest,
+        /// DATA of an upload whose backend dies, in the middle of its answer, before the
+        /// end of that frame.
+        DataOfAResetUpload,
+    }
+
+    const DROPPED: [Dropped; 3] = [
+        Dropped::RefusedRequest,
+        Dropped::DataOfAnEndedRequest,
+        Dropped::DataOfAResetUpload,
+    ];
+
+    /// The backend of the request that waits while a frame is dropped.
+    const SLOW_BACKEND: Token = Token(2);
+
+    fn slow_backend_answers(mux: &mut MemoryMux) {
+        let backend = mux.router.backends.get_mut(&SLOW_BACKEND);
+        let backend = backend.expect("the request waits for its backend");
+        backend.socket_handler_mut().arrived =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nslow".to_vec();
+    }
+
+    /// A client that waits for the answer to its request on stream 3, which
+    /// [`SLOW_BACKEND`] has, and that sent on stream 5 the header and ten octets of a
+    /// frame that is dropped. The ninety octets to come are answered with the session.
+    fn client_inside_a_dropped_frame(
+        pool: &Rc<RefCell<Pool>>,
+        dropped: Dropped,
+    ) -> (MemoryMux, Vec<u8>) {
+        const OTHER_BACKEND: Token = Token(3);
+
+        let mut mux = answered_memory_client(pool, true);
+        mux.frontend.socket_handler_mut().arrived = memory_request(true, 3);
+        memory_io(&mut mux);
+        memory_dial(&mut mux, pool, false, SLOW_BACKEND);
+
+        let mut frame = vec![0, 0, 100];
+        if dropped == Dropped::RefusedRequest {
+            let Connection::H2(h2) = &mut mux.frontend else {
+                unreachable!("the client speaks HTTP/2")
+            };
+            h2.core.local_settings.settings_max_concurrent_streams = 1;
+            let flags = parser::FLAG_END_HEADERS | parser::FLAG_END_STREAM;
+            frame.extend([1, flags, 0, 0, 0, 5]);
+            // `:method: GET`, from the static table.
+            frame.resize(9 + 100, 0x82);
+        } else {
+            let mut request = memory_request(true, 5);
+            if dropped == Dropped::DataOfAResetUpload {
+                request[4] &= !parser::FLAG_END_STREAM;
+            }
+            mux.frontend.socket_handler_mut().arrived = request;
+            memory_io(&mut mux);
+            memory_dial(&mut mux, pool, false, OTHER_BACKEND);
+            frame.extend([0, 0, 0, 0, 0, 5]);
+            frame.resize(9 + 100, b'd');
+        }
+        let rest = frame.split_off(9 + 10);
+        mux.frontend.socket_handler_mut().arrived = frame;
+        memory_pass(&mut mux, usize::MAX);
+        if dropped == Dropped::DataOfAResetUpload {
+            let backend = mux.router.backends.get_mut(&OTHER_BACKEND);
+            let backend = backend.expect("the upload has its backend");
+            let socket = backend.socket_handler_mut();
+            socket.arrived = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ncut".to_vec();
+            socket.ended = true;
+            mux.update_readiness(OTHER_BACKEND, Ready::HUP);
+            memory_pass(&mut mux, usize::MAX);
+        }
+        assert!(
+            mux.frontend.is_discarding(),
+            "premise: the frame is dropped, {dropped:?}"
+        );
+        (mux, rest)
+    }
+
+    /// A frame that is dropped takes as long to come as its client wants, and the
+    /// other requests of that client are answered meanwhile, whether or not its socket
+    /// takes the whole answer at once. They used to wait for the end of the frame: a
+    /// client that sent a part of one and waited for its answers got none of them.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::dispatch_writable_state`
+    /// (`crates/proto/src/protocol/mux/h2.rs`), end the pass in `H2State::Discard`.
+    #[test]
+    fn an_answer_does_not_wait_for_the_end_of_a_dropped_frame() {
+        for dropped in DROPPED {
+            for room in [usize::MAX, 5] {
+                let case = format!("{dropped:?}, room for {room} octets");
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+                let (mut mux, rest) = client_inside_a_dropped_frame(&pool, dropped);
+                slow_backend_answers(&mut mux);
+                memory_pass(&mut mux, room);
+                memory_pass(&mut mux, usize::MAX);
+                assert!(mux.frontend.is_discarding(), "the rest is to come, {case}");
+                let sent = &mux.frontend.socket_handler_mut().sent;
+                assert_eq!(h2_stream_data(sent, 3), b"slow", "{case}");
+                assert!(h2_stream_ended(sent, 3), "{case}");
+
+                // The frame ends where its header said, and the next one is read.
+                mux.frontend.socket_handler_mut().arrived =
+                    [rest, memory_request(true, 7)].concat();
+                memory_io(&mut mux);
+                assert!(!mux.frontend.is_discarding(), "{case}");
+                assert_eq!(mux.context.pending_links.len(), 1, "{case}");
+            }
+        }
+    }
+
+    /// A client that says nothing more in the middle of a frame that is dropped has its
+    /// answer, then the GOAWAY(NO_ERROR) of its idle timeout, like any other client. That
+    /// answer waited for the end of the frame, and two timeouts later the session closed
+    /// without a word, as that of a client that does not read.
+    ///
+    /// TO SEE THIS RED: as for `an_answer_does_not_wait_for_the_end_of_a_dropped_frame`.
+    #[test]
+    fn a_client_silent_inside_a_dropped_frame_is_told_goodbye() {
+        for dropped in DROPPED {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+            let (mut mux, _) = client_inside_a_dropped_frame(&pool, dropped);
+            slow_backend_answers(&mut mux);
+            memory_pass(&mut mux, usize::MAX);
+            assert_eq!(
+                fire_front_timer(&mut mux),
+                (true, vec![(5, 0)]),
+                "it has a second to read it, {dropped:?}"
+            );
+            assert!(mux.frontend.is_lingering(), "{dropped:?}");
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            assert_eq!(h2_stream_data(sent, 3), b"slow", "{dropped:?}");
+        }
+    }
+
+    /// The same for a backend: what it sends of a request that its client cancelled is
+    /// dropped, and the next request goes to it meanwhile.
+    ///
+    /// TO SEE THIS RED: as for `an_answer_does_not_wait_for_the_end_of_a_dropped_frame`.
+    #[test]
+    fn a_request_does_not_wait_for_a_frame_that_its_backend_sends_for_nobody() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+        let (mut mux, _) = memory_exchange(&pool, true, true);
+        mux.frontend.socket_handler_mut().arrived = h2_cancel_frame(1);
+        memory_pass(&mut mux, usize::MAX);
+        assert_eq!(
+            resets_of_the_backend(&mut mux),
+            [H2Error::Cancel as u32],
+            "premise: the backend is told"
+        );
+        // DATA that crossed the reset: a hundred octets, of which ten arrive.
+        let mut late = vec![0, 0, 100, 0, 0, 0, 0, 0, 1];
+        late.resize(9 + 10, b'd');
+        memory_backend(&mut mux).socket_handler_mut().arrived = late;
+        memory_pass(&mut mux, usize::MAX);
+        assert!(
+            memory_backend(&mut mux).is_discarding(),
+            "premise: the frame is dropped"
+        );
+
+        mux.frontend.socket_handler_mut().arrived = memory_request(true, 3);
+        memory_io(&mut mux);
+        let kept = mux.router.backends.remove(&MEMORY_BACKEND);
+        let kept = kept.expect("premise: the backend keeps its connection");
+        memory_send(&mut mux, kept, MEMORY_BACKEND);
+        let backend = memory_backend(&mut mux);
+        assert!(backend.is_discarding(), "the rest is still to come");
+        let requests: Vec<u32> = h2_frames(&backend.socket_handler_mut().sent)
+            .iter()
+            .filter(|&&(kind, ..)| kind == 1)
+            .map(|&(_, _, stream_id, _)| stream_id)
+            .collect();
+        assert_eq!(requests, [1, 3]);
+    }
+
     /// The final GOAWAY of a drain is sent between two frames of the client. A
     /// frame that is dropped, here the DATA of a request that was already over,
     /// is waited for like any other. The session used to close in the middle of
@@ -18480,14 +18848,85 @@ mod tests {
         assert_eq!(h2_goaways(&received), drained_after(1));
     }
 
-    /// A client can end its connection in the middle of a frame that is dropped.
-    /// The rest of that frame never comes, and the other requests are answered
-    /// without waiting for it. The session used to keep the answers until a
-    /// timeout closed it, and so did that of a client that had left: nothing was
-    /// written to it, so nothing told that it was gone.
+    /// The answers of a client leave while a frame is dropped, and the last GOAWAY of a
+    /// drain, behind which nothing more is read, does not: it leaves with the last octet
+    /// of that frame, though no socket says that it can be written.
     ///
-    /// TO SEE THIS RED: in `ConnectionH2::handle_read`, drop the call to
-    /// `ConnectionH2::end_discard` for a client whose stream ended.
+    /// TO SEE THIS RED: in `ConnectionH2::finalize_write`
+    /// (`crates/proto/src/protocol/mux/h2.rs`), drop `!self.is_discarding()`. Or delete
+    /// the `if` block of `ConnectionH2::write_behind_discard`.
+    #[test]
+    fn the_last_goaway_of_a_drain_comes_behind_a_dropped_frame() {
+        for dropped in DROPPED {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+            let (mut mux, rest) = client_inside_a_dropped_frame(&pool, dropped);
+            assert!(!mux.shutting_down(), "an answer is due, {dropped:?}");
+            slow_backend_answers(&mut mux);
+            memory_pass(&mut mux, usize::MAX);
+            assert!(!mux.shutting_down(), "the rest is to come, {dropped:?}");
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            assert_eq!(h2_stream_data(sent, 3), b"slow", "{dropped:?}");
+            assert_eq!(h2_goaways(sent), drained_after(5)[..1], "{dropped:?}");
+
+            mux.frontend.socket_handler_mut().arrived = rest;
+            mux.update_readiness(Token(0), Ready::READABLE);
+            quiet_pass(&mut mux);
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            assert_eq!(h2_goaways(sent), drained_after(5), "{dropped:?}");
+        }
+    }
+
+    /// The rest of that frame never comes once the client has ended its side, and the
+    /// drain does not wait for it either: the session ends behind the last answer and the
+    /// last GOAWAY, whichever of the end and the answer comes first, and even if the
+    /// client makes room for them later.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::is_discarding`
+    /// (`crates/proto/src/protocol/mux/h2.rs`), drop `!self.input_ended`: the session
+    /// waits for its deadline. Or drop the call of `ConnectionH2::write_behind_discard`
+    /// in `ConnectionH2::end_input`: the client that ends behind its answer has no last
+    /// GOAWAY.
+    #[test]
+    fn a_drain_does_not_wait_for_a_dropped_frame_that_its_client_cut() {
+        for dropped in DROPPED {
+            for ends_first in [true, false] {
+                for room in [usize::MAX, 5, 0] {
+                    let case = format!("{dropped:?}, {ends_first}, room for {room} octets");
+                    let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+                    let (mut mux, _) = client_inside_a_dropped_frame(&pool, dropped);
+                    assert!(!mux.shutting_down(), "an answer is due, {case}");
+                    if ends_first {
+                        mux.frontend.socket_handler_mut().ended = true;
+                        memory_pass(&mut mux, usize::MAX);
+                        assert!(!mux.shutting_down(), "an answer is due, {case}");
+                        slow_backend_answers(&mut mux);
+                    } else {
+                        slow_backend_answers(&mut mux);
+                        memory_pass(&mut mux, room);
+                        assert!(!mux.shutting_down(), "the rest is to come, {case}");
+                        mux.frontend.socket_handler_mut().ended = true;
+                    }
+                    if room != usize::MAX {
+                        memory_pass(&mut mux, room);
+                        assert!(!mux.shutting_down(), "it has not read it all, {case}");
+                    }
+                    mux.frontend.socket_handler_mut().room = usize::MAX;
+                    assert_eq!(memory_turn(&mut mux), SessionResult::Close, "{case}");
+                    let sent = &mux.frontend.socket_handler_mut().sent;
+                    assert_eq!(h2_stream_data(sent, 3), b"slow", "{case}");
+                    assert_eq!(h2_goaways(sent), drained_after(5), "{case}");
+                }
+            }
+        }
+    }
+
+    /// A client can end its connection in the middle of a frame that is dropped.
+    /// The rest of that frame never comes, and the session ends once the other
+    /// requests are answered. It used to keep the answers until a timeout closed it,
+    /// and so did that of a client that had left: nothing was written to it, so
+    /// nothing told that it was gone.
+    ///
+    /// TO SEE THIS RED: as for `an_answer_does_not_wait_for_the_end_of_a_dropped_frame`.
     #[test]
     fn a_client_that_ends_inside_a_dropped_frame_has_its_other_answers() {
         use std::io::Write;
@@ -18513,7 +18952,7 @@ mod tests {
             ready_pass(&mut mux);
         }
 
-        // The answer is there before the end of the client, and waits.
+        // The answer is there before the end of the client.
         answer_with_a_page(&mut mux, slots[1]);
         ready_pass(&mut mux);
         half_close(&mut mux, &client);
@@ -18538,8 +18977,7 @@ mod tests {
     /// backend dies in the middle of its answer. The rest of the frame is then
     /// dropped, and no read is left to find that it never comes.
     ///
-    /// TO SEE THIS RED: in `ConnectionH2::skip_orphaned_data_payload`, drop the call
-    /// to `ConnectionH2::end_discard`.
+    /// TO SEE THIS RED: as for `an_answer_does_not_wait_for_the_end_of_a_dropped_frame`.
     #[test]
     fn a_frame_that_is_dropped_behind_the_end_of_its_client_is_over() {
         const BACKEND: Token = Token(1);
@@ -18608,8 +19046,7 @@ mod tests {
     /// client together with its `close_notify`. Those octets were taken for a
     /// frame under way, whose rest was waited for.
     ///
-    /// TO SEE THIS RED: in `ConnectionH2::handle_read`, have `cut_short` ask for
-    /// `size == 0`.
+    /// TO SEE THIS RED: as for `an_answer_does_not_wait_for_the_end_of_a_dropped_frame`.
     #[test]
     fn a_dropped_frame_ends_with_the_last_octets_of_a_tls_client() {
         use std::io::Write;
@@ -18663,6 +19100,81 @@ mod tests {
             }
         }
         assert!(!h2_stream_data(&received, 3).is_empty(), "the whole page");
+    }
+
+    /// The same end over TLS behind the last answer of a worker that stops. The read of
+    /// those last octets is the only one that tells of it, and the last GOAWAY waited for
+    /// nothing else.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_read`
+    /// (`crates/proto/src/protocol/mux/h2.rs`), call `ConnectionH2::end_input` for a read
+    /// without an octet alone.
+    #[test]
+    fn a_drain_ends_with_the_last_octets_of_a_tls_client() {
+        use std::io::Write;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (socket, mut wire, mut client) = h2::tests::handshaken_front_rustls();
+        let mut mux = h2_mux_past_its_preface_over(&pool, socket);
+        let mut say =
+            |mux: &mut Mux<crate::over_mio::FrontRustls, _>, octets: &[u8], over: bool| {
+                client.writer().write_all(octets).expect("room for it");
+                if over {
+                    client.send_close_notify();
+                }
+                // One segment, whatever the number of records.
+                let mut segment = Vec::new();
+                while client.wants_write() {
+                    client.write_tls(&mut segment).expect("a vector takes it");
+                }
+                wire.write_all(&segment).expect("the client must send");
+                test_support::wait_for_input(mux.frontend.socket());
+                let socket = mux.frontend.socket_handler_mut();
+                socket.readiness_delivered(Ready::READABLE);
+            };
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut requests = h2_get_frame(&mut encoder, 1, b"/over");
+        requests.extend(h2_get_frame(&mut encoder, 3, b"/page"));
+        say(&mut mux, &requests, false);
+        let slots = read_h2_requests(&mut mux, &mut std::io::sink(), &[], 2);
+
+        // Ten of the hundred octets of DATA behind the end of a request.
+        let mut late = vec![0, 0, 100, 0, 0, 0, 0, 0, 1];
+        late.resize(9 + 10, b'd');
+        say(&mut mux, &late, false);
+        let events = Ready::READABLE | Ready::WRITABLE;
+        assert_eq!(pass(&mut mux, Token(0), events), SessionResult::Continue);
+        assert!(mux.frontend.is_discarding(), "premise: it is dropped");
+        assert!(!mux.shutting_down(), "one answer is due");
+        answer_with_a_page(&mut mux, slots[1]);
+        let result = pass(&mut mux, Token(0), Ready::WRITABLE);
+        assert_eq!(result, SessionResult::Continue, "the rest is to come");
+        assert!(!mux.shutting_down(), "the rest is to come");
+
+        say(&mut mux, &[b'd'; 10], true);
+        let result = pass(&mut mux, Token(0), Ready::READABLE);
+        assert_eq!(result, SessionResult::Close, "nothing is due any more");
+
+        wire.set_nonblocking(false)
+            .and_then(|()| wire.set_read_timeout(Some(Duration::from_secs(5))))
+            .expect("the client waits for what was said, and not for ever");
+        let mut received = Vec::new();
+        while !is_drained(&received) {
+            let size = client.read_tls(&mut wire).expect("the end must come");
+            assert_ne!(
+                size,
+                0,
+                "the last GOAWAY, behind {:?}",
+                h2_goaways(&received)
+            );
+            client.process_new_packets().expect("whole records");
+            let mut chunk = [0u8; 4096];
+            while let Ok(size @ 1..) = std::io::Read::read(&mut client.reader(), &mut chunk) {
+                received.extend_from_slice(&chunk[..size]);
+            }
+        }
+        assert!(h2_stream_ended(&received, 3), "the whole page");
+        assert_eq!(h2_goaways(&received), drained_after(3));
     }
 
     /// The rest of an upload that is already answered is read and dropped: it
