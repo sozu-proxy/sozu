@@ -5,14 +5,15 @@
 //! audit-log envelope guarding control-plane mutations. Submodules:
 //! `server` (event loop + worker bookkeeping), `tasks` (the orders the
 //! workers have not answered yet), `sessions` (per-client request state),
-//! `requests` (verb dispatch + audit), `upgrade` (binary reload). Long-form
-//! lifecycle: `crates/bin/src/command/LIFECYCLE.md`.
+//! `requests` (verb dispatch + audit), `rehearsal` (a start without a proxy,
+//! for `sozu config check`), `upgrade` (binary reload). Long-form lifecycle: `crates/bin/src/command/LIFECYCLE.md`.
 
 #[cfg(test)]
 mod audit_trail_tests;
 mod paths;
 mod protected;
 mod refusals;
+mod rehearsal;
 mod requests;
 mod rollback;
 mod saved_state;
@@ -39,8 +40,11 @@ use sozu_command_lib::{
     sd_notify,
 };
 
-pub(crate) use self::requests::{answer_pages, rfc3339_utc, without_header_files};
 use self::server::{HubError, ServerError};
+pub(crate) use self::{
+    rehearsal::{LeftOut, Rehearsal, http_frontend},
+    requests::{answer_pages, rfc3339_utc, without_header_files},
+};
 use crate::{
     cli::Args,
     command::server::CommandHub,

@@ -13,11 +13,13 @@ use sozu_command_lib::{
     channel::{Channel, ChannelError},
     config::{ClusterConfig, Config, ConfigError, HttpFrontendConfig},
     logging::{
-        LogError, check_target, eprint_line, setup_default_logging, setup_logging_with_config,
+        LOGGER, LogError, check_target, eprint_line, setup_default_logging,
+        setup_logging_with_config,
     },
     proto::{
         DisplayError,
         command::{RedirectPolicy, Request, Response, request::RequestType},
+        display::format_request_type,
     },
     secret::HeaderValueReadError,
 };
@@ -25,7 +27,7 @@ use sozu_lib::protocol::kawa_h1::answers::HttpAnswers;
 
 use crate::{
     cli::{self, *},
-    command::{answer_pages, without_header_files},
+    command::{LeftOut, Rehearsal, answer_pages, http_frontend, without_header_files},
     util::{UtilError, get_config_file_path},
 };
 
@@ -101,6 +103,9 @@ pub enum CtlError {
         "custom answer pages that do not compile: {0}. The proxy would start without the listeners and the clusters that carry them"
     )]
     AnswerPages(usize),
+    /// So is each of these entries.
+    #[error("entries that the proxy would leave out when it starts: {0}")]
+    LeftOut(usize),
     #[error("could not read the password from standard input: {0}")]
     ReadPassword(std::io::Error),
     #[error("could not draw a Basic-auth salt: {0}")]
@@ -218,7 +223,7 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
     } = args.cmd
     {
         check_log_targets(&config).map_err(CtlError::SetupLogging)?;
-        check_answer_pages(&config)?;
+        check_entries(&config)?;
         println!("Configuration file is valid");
         std::process::exit(0);
     }
@@ -301,42 +306,67 @@ fn check_log_targets(config: &Config) -> Result<(), LogError> {
     }
 }
 
-/// What `config check` tells of the custom answer pages: it compiles every
-/// one, as the proxy does.
+/// What `config check` tells of the entries that the proxy would leave out.
 ///
-/// The outcome is the one the proxy has at its start. A listener or a cluster
-/// with a page that does not compile is left out while the others are served
-/// (`load_static_config` in `crates/bin/src/command/requests.rs`), so the
-/// configuration is not valid. A frontend whose `redirect_template` does not
-/// compile is served, and answers the page every other redirect of its status
-/// gets: the check names the template and still finds the configuration valid.
+/// The outcome is the one the proxy has at its start. It leaves out an entry
+/// that it refuses and serves the others (`load_static_config` in
+/// `crates/bin/src/command/requests.rs`), so the configuration is not valid: a
+/// frontend that is not there may be the one that protects a path. Each entry
+/// is named, with the reason, and so is every custom answer page that does not
+/// compile. A frontend written twice, with the same settings, is named and the
+/// configuration stays valid: the first one does all that the second one says.
+/// So is a frontend whose `redirect_template` does not compile: it is served,
+/// and answers the page every other redirect of its status gets.
 ///
 /// A cluster with a health check header in a `value_file` yields no order, so
-/// the pages are read without these references, as the proxy does.
-fn check_answer_pages(config: &Config) -> Result<(), CtlError> {
-    let mut refused = 0;
-    for message in without_header_files(config, false)
+/// the entries are read without these references, as the proxy does.
+fn check_entries(config: &Config) -> Result<(), CtlError> {
+    // What a start logs of these entries is told below, on the standard error.
+    LOGGER.with_borrow_mut(|logger| logger.set_directives(Vec::new()));
+
+    let mut pages = 0;
+    let mut left_out_for_a_page = 0;
+    let mut left_out = 0;
+    let mut start = Rehearsal::default();
+    let orders: Vec<RequestType> = without_header_files(config, false)
         .generate_config_messages()
         .map_err(CtlError::LoadConfig)?
-    {
-        let Some(request) = &message.content.request_type else {
-            continue;
-        };
-        let carrier = match request {
-            RequestType::AddHttpListener(listener) => format!("HTTP listener {}", listener.address),
-            RequestType::AddHttpsListener(listener)
-            | RequestType::AddHttpsListenerWithClientAuth(listener) => {
-                format!("HTTPS listener {}", listener.address)
-            }
-            RequestType::AddCluster(cluster) => format!("cluster {}", cluster.cluster_id),
-            _ => continue,
-        };
-        for (name, page) in answer_pages(request) {
-            if let Err((_, error)) = HttpAnswers::template(&name, &page) {
+        .into_iter()
+        .filter_map(|message| message.content.request_type)
+        .collect();
+    for (index, order) in orders.iter().enumerate() {
+        let name = || entry_name(order, orders.get(index + 1));
+        let pages_before = pages;
+        for (status, page) in answer_pages(order) {
+            if let Err((_, error)) = HttpAnswers::template(&status, &page) {
                 eprint_line(format_args!(
-                    "{carrier}: answer page {name:?} does not compile: {error}"
+                    "{}: answer page {status:?} does not compile: {error}",
+                    name()
                 ));
-                refused += 1;
+                pages += 1;
+            }
+        }
+        match start.take(order.to_owned()) {
+            Ok(()) => {}
+            // Its page is the reason, and it was named.
+            Err(_) if pages > pages_before => {
+                left_out_for_a_page += 1;
+                left_out += 1;
+            }
+            Err(LeftOut::Taken { by, same: true }) => eprint_line(format_args!(
+                "warning: {}: cluster {by} already has this route with the same settings, this one does nothing",
+                name()
+            )),
+            Err(LeftOut::Taken { by, same: false }) => {
+                eprint_line(format_args!(
+                    "{}: cluster {by} already has this route",
+                    name()
+                ));
+                left_out += 1;
+            }
+            Err(LeftOut::Refused(reason)) => {
+                eprint_line(format_args!("{}: {reason}", name()));
+                left_out += 1;
             }
         }
     }
@@ -359,9 +389,56 @@ fn check_answer_pages(config: &Config) -> Result<(), CtlError> {
         }
     }
 
-    match refused {
+    match left_out {
         0 => Ok(()),
-        _ => Err(CtlError::AnswerPages(refused)),
+        _ if left_out == left_out_for_a_page => Err(CtlError::AnswerPages(pages)),
+        _ => Err(CtlError::LeftOut(left_out)),
+    }
+}
+
+/// How `config check` names an entry of the file: its kind, its cluster and its
+/// address. `next` is the order that follows it: a certificate comes right
+/// before the frontend that it is for.
+fn entry_name(order: &RequestType, next: Option<&RequestType>) -> String {
+    if let Some((_, front)) = http_frontend(order) {
+        let method = match &front.method {
+            Some(method) => format!("{method}, "),
+            None => String::new(),
+        };
+        return format!(
+            "frontend {}/{} ({method}{}) on {}",
+            front.cluster_id.as_deref().unwrap_or_default(),
+            front.hostname,
+            front.path,
+            front.address,
+        );
+    }
+    match order {
+        RequestType::AddHttpListener(listener) => format!("HTTP listener {}", listener.address),
+        RequestType::AddHttpsListener(listener)
+        | RequestType::AddHttpsListenerWithClientAuth(listener) => {
+            format!("HTTPS listener {}", listener.address)
+        }
+        RequestType::AddTcpListener(listener) => format!("TCP listener {}", listener.address),
+        RequestType::AddUdpListener(listener) => format!("UDP listener {}", listener.address),
+        RequestType::AddCluster(cluster) => format!("cluster {}", cluster.cluster_id),
+        RequestType::AddTcpFrontend(front) => {
+            format!("TCP frontend {} on {}", front.cluster_id, front.address)
+        }
+        RequestType::AddUdpFrontend(front) => {
+            format!("UDP frontend {} on {}", front.cluster_id, front.address)
+        }
+        RequestType::AddBackend(backend) | RequestType::AddUnixBackend(backend) => format!(
+            "backend {} of cluster {} at {}",
+            backend.backend_id, backend.cluster_id, backend.address
+        ),
+        RequestType::AddCertificate(certificate) => match next {
+            Some(next) if http_frontend(next).is_some() => {
+                format!("certificate of {}", entry_name(next, None))
+            }
+            _ => format!("certificate on {}", certificate.address),
+        },
+        other => format_request_type(other).to_owned(),
     }
 }
 

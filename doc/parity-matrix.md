@@ -22,7 +22,7 @@ of the second runtime.
 
 | Family | Behaviours | Unit | E2E | Simulation | Without a test | Moonpool: played | Core | No |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
-| [Configuration file](#configuration-file) | 23 | 157 | 9 |  | 3 |  |  |  |
+| [Configuration file](#configuration-file) | 24 | 157 | 9 |  | 4 |  |  |  |
 | [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |  |  |  |
 | [Configuration state](#configuration-state) | 16 | 176 | 12 | 6 | 5 |  |  |  |
 | [Protected health-check headers](#protected-health-check-headers) | 10 | 180 | 3 |  | 1 |  |  |  |
@@ -82,7 +82,7 @@ of the second runtime.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |  |  |  |
 | [Real services](#real-services) | 3 |  | 10 |  |  |  |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |  |  |  |
-| **Distinct tests** | 1379 | 3458 | 955 | 45 | | 137 | 122 | 10 |
+| **Distinct tests** | 1380 | 3458 | 955 | 45 | | 137 | 122 | 10 |
 
 ## Configuration file
 
@@ -112,6 +112,7 @@ The TOML file `sozu start` reads: what each key accepts, what is refused before 
 | `sozu config check` and client commands follow the log targets of the file without creating them<br><sub>`client_log_targets::*`</sub><br><sub>`sozu_command_lib::logging::logs::log_file_tests::a_check_*`</sub> | 3 | 5 |  |  |
 | A file that loads says which of its keys have no effect where they stand<br><sub>**Gap:** The initial state loaded such a file without a word: a certificate without its key, for example, whose site was then not served. `a_key_that_nothing_reads_is_told`, `a_certificate_without_its_key_is_told`, `a_key_that_changes_nothing_is_not_told` and `a_tcp_cluster_on_another_listener_learns_its_protocol` came with the fix.</sub> |  |  |  |  |
 | A file that loads names its top-level keys that Sōzu does not know<br><sub>**Gap:** The initial state loaded such a file without a word, where every other table refuses an unknown key. `an_unknown_top_level_key_is_told` and `the_sample_files_give_no_warning` came with the fix.</sub> |  |  |  |  |
+| `sozu config check` names each entry of the file that a start leaves out, and fails<br><sub>**Gap:** The initial state found such a file valid and compiled its answer pages only: a frontend whose route another one already had, for example, was then missing from the running proxy. The tests of `config_check_left_out` came with the fix.</sub> |  |  |  |  |
 | A log level or a log filter that cannot be read is named when the file loads<br><sub>**Gap:** The initial state told it on the standard output only, at startup, and `sozu config check` said nothing. `a_log_level_that_cannot_be_read_is_told` came with the fix.</sub> |  |  |  |  |
 
 ## Command protocol

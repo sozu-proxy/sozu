@@ -2679,7 +2679,7 @@ Use the --json option to get a much more verbose result, with certificate conten
 pub enum ConfigCmd {
     #[clap(
         name = "check",
-        about = "check the configuration file and the custom answer pages it names, and exit"
+        about = "check the configuration file and the custom answer pages it names, name the entries that a start would leave out, and exit"
     )]
     Check,
     #[clap(
