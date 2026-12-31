@@ -3855,11 +3855,11 @@ pub(super) mod order_tests {
 
     /// The object of an unacknowledged order may be gone when the order is
     /// undone: here with its cluster, whose removal a worker accepted. The state
-    /// refuses the inverse, and nothing else changes.
+    /// has nothing left to undo, and nothing changes.
     ///
-    /// TO SEE THIS RED: replace the `error!` for an inverse that is refused, in
+    /// TO SEE THIS RED: in one of the two `Ok(None)` arms for an undo, in
     /// `WorkerTask::on_finish` or in `revert_unacknowledged`
-    /// (`crates/bin/src/command/requests.rs`), by a panic.
+    /// (`crates/bin/src/command/requests.rs`), panic.
     #[test]
     fn an_inverse_with_nothing_left_to_undo_changes_nothing() {
         for replayed in [false, true] {
@@ -3887,6 +3887,70 @@ pub(super) mod order_tests {
             assert_eq!(main.hub.state.hash_state(), before);
             assert_eq!(main.last_answer().status, ResponseStatus::Failure as i32);
             assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+        }
+    }
+
+    /// The frontend of an order that nobody acknowledges goes with its cluster before the
+    /// order is over: the main process has nothing left to undo. Nor has a worker that
+    /// removed the cluster too. But a worker that had refused the cluster refuses its
+    /// removal as well, and still has the frontend: the undo takes it away, from a late
+    /// worker and from one that started with the order, even if the cluster is back.
+    ///
+    /// TO SEE THIS RED: send nothing in one of the two `Ok(None)` arms for an undo, in
+    /// `crates/bin/src/command/requests.rs`. Or in `ConfigState::undo`
+    /// (`crates/command/src/state.rs`), return the error once the cluster is back.
+    #[test]
+    fn a_frontend_that_went_with_its_cluster_stays_on_no_worker() {
+        for case in 0..16 {
+            let [replayed, is_new, has_cluster, is_back] = [1, 2, 4, 8].map(|bit| case & bit != 0);
+            let mut main = Supervised::with_workers(1);
+            main.order(add_cluster("cluster_1"));
+            let answer = if has_cluster {
+                ResponseStatus::Ok
+            } else {
+                ResponseStatus::Failure
+            };
+            main.answer(0, answer);
+            let mut state = main.hub.state.clone();
+            if replayed {
+                main.replay(&[add("a.example.com")]);
+            } else {
+                main.order(add("a.example.com"));
+            }
+            if is_new {
+                main.hub
+                    .launch_new_worker(None)
+                    .expect("the system launches a worker");
+                main.answer(1, ResponseStatus::Ok);
+                state = main.hub.state.clone();
+            }
+            if !has_cluster {
+                state.clusters.clear();
+            }
+            main.order(RequestType::RemoveCluster("cluster_1".to_owned()));
+            assert_eq!(main.frontends(), 0, "it goes with its cluster");
+            if is_back {
+                main.order(add_cluster("cluster_1"));
+            }
+            if is_new {
+                main.answer(0, ResponseStatus::Failure);
+            } else {
+                main.wait(TIMEOUT + PER_ENTRY + TICK);
+            }
+
+            let worker = usize::from(is_new);
+            for order in main.received(worker) {
+                let status = match state.dispatch(&order.content) {
+                    Err(error) if !state.removed_with_its_cluster(&order.content, &error) => {
+                        ResponseStatus::Failure
+                    }
+                    _ => ResponseStatus::Ok,
+                };
+                main.answer_to(worker, vec![order], status);
+            }
+            let context = format!("{replayed} {is_new} {has_cluster} {is_back}");
+            assert_eq!(state.count_frontends(), 0, "{context}");
+            assert_eq!(main.hub.live_task_count(), 0, "{context}");
         }
     }
 

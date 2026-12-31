@@ -1182,7 +1182,8 @@ impl ConfigState {
     /// - the frontend that a replacement put in place went with its cluster: the
     ///   replaced one is added back;
     /// - what an addition or a replacement put in place went with its cluster, and the
-    ///   inverse removes it: nothing is left to undo, and the answer is `None`.
+    ///   inverse removes it: nothing is left to undo, and the answer is `None`. The cluster
+    ///   can be back since, without this frontend.
     pub fn undo(&mut self, undo: &Undo) -> Result<Option<Request>, StateError> {
         let applied = match &undo.request.request_type {
             Some(RequestType::ReplaceHttpFrontend(replace))
@@ -1200,10 +1201,19 @@ impl ConfigState {
             _ => undo.request.to_owned(),
         };
         if let Err(error) = self.dispatch(&applied) {
-            return if self.removed_with_its_cluster(&applied, &error) {
-                Ok(None)
-            } else {
-                Err(error)
+            return match (&applied.request_type, &error) {
+                (
+                    Some(
+                        RequestType::RemoveHttpFrontend(_)
+                        | RequestType::RemoveHttpFrontendWithHeaderPredicates(_)
+                        | RequestType::RemoveHttpsFrontend(_)
+                        | RequestType::RemoveHttpsFrontendWithHeaderPredicates(_)
+                        | RequestType::RemoveTcpFrontend(_)
+                        | RequestType::RemoveUdpFrontend(_),
+                    ),
+                    StateError::NotFound { .. } | StateError::NoChange,
+                ) => Ok(None),
+                _ => Err(error),
             };
         }
         let Some(place) = &undo.place else {
@@ -18609,6 +18619,59 @@ pub(crate) mod tests {
                 assert_eq!(replayed_paths(&state, https), ["/a", "/b"]);
                 let stored = &stored_fronts(&state, https)[&new.to_string()];
                 assert_eq!(*stored, front("/a").to_frontend().expect("it converts"));
+            }
+        }
+    }
+
+    /// A frontend goes with its cluster, and the cluster comes back without it, alone or
+    /// with another frontend. Nothing is left to undo of its addition.
+    ///
+    /// To SEE THIS RED: in `ConfigState::undo`, return the error unless
+    /// `removed_with_its_cluster` accepts it: the cluster is there. Or leave `NoChange` out,
+    /// the answer for a TCP or UDP frontend when the cluster has another one.
+    #[test]
+    fn an_addition_has_nothing_left_to_undo_once_its_cluster_is_back() {
+        let http = |https: bool, hostname: &str| {
+            let front = regex_test_front(https, hostname, PathRule::prefix("/"));
+            add_front(https, &front)
+        };
+        let tcp = |port: u16| {
+            RequestType::AddTcpFrontend(RequestTcpFrontend {
+                cluster_id: "cluster_1".to_owned(),
+                address: SocketAddress::new_v4(0, 0, 0, 0, port),
+                ..Default::default()
+            })
+        };
+        let udp = |port: u16| {
+            RequestType::AddUdpFrontend(RequestUdpFrontend {
+                cluster_id: "cluster_1".to_owned(),
+                address: SocketAddress::new_v4(0, 0, 0, 0, port),
+                ..Default::default()
+            })
+        };
+        for [added, other] in [
+            [http(false, "a.test"), http(false, "b.test")],
+            [http(true, "a.test"), http(true, "b.test")],
+            [tcp(5432), tcp(5433)],
+            [udp(5353), udp(5354)],
+        ] {
+            for has_other in [false, true] {
+                let mut state = state_with_cluster();
+                let cluster = state.clusters["cluster_1"].to_owned();
+                let undo = state.undo_for(&added).expect("an addition has an inverse");
+                for order in [
+                    added.to_owned(),
+                    RequestType::RemoveCluster("cluster_1".to_owned()),
+                    RequestType::AddCluster(cluster),
+                ] {
+                    dispatch_ok(&mut state, order);
+                }
+                if has_other {
+                    dispatch_ok(&mut state, other.to_owned());
+                }
+                let before = state.to_owned();
+                assert_eq!(state.undo(&undo).expect("nothing is wrong"), None);
+                assert_eq!(configuration(&state), configuration(&before));
             }
         }
     }

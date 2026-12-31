@@ -714,6 +714,11 @@ both and ends with what the main process has. Until it reads the revert it has t
   the late one for that reason: it still has the frontend that it did not remove. The
   revert of the late one would take that frontend away. So a worker that undoes an order
   also undoes the older ones of the stack that are undone.
+- The frontend can have gone with its cluster before the order is over, and the cluster can
+  even be back. `ConfigState::undo` then finds nothing to undo, and the workers are told all
+  the same: one that had refused the cluster could not remove it, and still has the
+  frontend. One that did remove it answers ok (`ConfigState::removed_with_its_cluster`),
+  or that it has no such frontend if the cluster is back.
 - An order that is kept, or that has no inverse, sends nothing. Nor does an order that the
   end of the main process cuts short: its workers have stopped by then, or stop with it.
 - A worker that has finished its stop, or that is gone, is sent nothing
