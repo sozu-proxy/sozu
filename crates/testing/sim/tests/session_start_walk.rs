@@ -118,6 +118,10 @@ const LONG: Duration = Duration::from_secs(30);
 /// (`SETTINGS_ACK_TIMEOUT`, `crates/lib/src/protocol/mux/h2.rs`).
 const SETTINGS_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long it has after that to read what already waits in the socket, where the
+/// acknowledgement may be (`SETTINGS_ACK_READ_TIME`, same file).
+const SETTINGS_READ_TIME: Duration = Duration::from_secs(1);
+
 /// How long a client of HTTP/2 has to take its answer once the worker stops
 /// (`h2_graceful_shutdown_deadline_seconds`).
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1311,6 +1315,8 @@ struct Session {
     began: Duration,
     /// When it sent its settings to a client of HTTP/2, which has to acknowledge them.
     settings: Option<Duration>,
+    /// When it first found that acknowledgement late.
+    overdue: Option<Duration>,
     /// When it was last given an event, or a timer that did not close it.
     served: Duration,
     /// When it last wrote to its client.
@@ -1539,6 +1545,7 @@ impl Worker {
             since: now,
             began: now,
             settings: None,
+            overdue: None,
             served: now,
             spoke: now,
             until: Duration::ZERO,
@@ -1739,6 +1746,13 @@ impl Worker {
         if let (true, false, Some(settings)) = (speaks_http2, is_settled, session.settings) {
             let settings = settings + SETTINGS_TIMEOUT;
             deadline = deadline.min(settings);
+            // It reads what is in the socket before it judges, and has a time for that.
+            if now >= settings {
+                let overdue = *session.overdue.get_or_insert(now);
+                if view.unread > 0 {
+                    deadline = overdue + SETTINGS_READ_TIME;
+                }
+            }
             if settings < now + TICK {
                 session.excuse.get_or_insert((LATE, None));
             }
