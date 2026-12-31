@@ -102,14 +102,14 @@ runtimes = ["answer_cut_behind_a_whole_one"]
 [[behaviour]]
 name = "An HTTP/1.1 client over TLS that stops reading a large response does not make the event loop spin, and gets the whole body once it reads again"
 tests = ["sozu_e2e::tests::h2_tests::test_tls_h1_stalled_reader_does_not_exhaust_loop_budget"]
-one_runtime = "It is about TLS, which is the next step of the second runtime."
+runtimes = ["client_over_tls_that_stops_reading"]
 
 [[behaviour]]
 name = "A TLS flush the socket refuses waits for the socket to become writable instead of retrying in a loop"
 tests = [
   "sozu_lib::protocol::mux::h1::tests::a_tls_flush_that_did_not_continue_leaves_writable_to_the_kernel",
 ]
-one_runtime = "It is about TLS, which is the next step of the second runtime."
+runtimes = ["client_over_tls_that_stops_reading"]
 
 [[behaviour]]
 name = "An HTTP/1.1 write pass allocates once on a new connection and nothing afterwards"

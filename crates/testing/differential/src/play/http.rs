@@ -2,10 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use futures::{
-    future,
-    io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
-};
+use futures::future;
 use moonpool_core::{LocalNetworkProvider, LocalProviders};
 use sozu_sim::{
     http1::Kind,
@@ -15,8 +12,8 @@ use sozu_sim::{
     },
 };
 
-use super::{Ear, Ending, Shared, Side, Stream, Tally, World, speech, talk};
-use crate::scenario::{Body, Client, Exchange, Expects, Fault, Framing, Host, Leave};
+use super::{Ear, Ending, Mouth, Shared, Side, Stream, Tally, World, speech, talk, wire};
+use crate::scenario::{Body, Client, Exchange, Expects, Fault, Framing, Host, Leave, Pace};
 
 /// The name of the host that `client` asks for.
 fn host(host: Host, client: usize) -> String {
@@ -70,26 +67,39 @@ pub async fn client<P: LocalProviders>(world: &World<P>, number: usize, client: 
             Ok(stream) => stream,
             Err(error) => return world.fail(&who, format!("cannot connect: {:?}", error.kind())),
         };
-        let (read, write) = stream.split();
+        let (mut ear, mut mouth) = wire::open(world, Side::Client, stream, client.paces.client);
+        if let Some(tls) = &client.tls {
+            match ear.greet(&mut mouth, tls).await {
+                Ok(greeting) => world.say(&who, greeting),
+                Err(refusal) => {
+                    return world.fail(&who, refusal.to_string());
+                }
+            }
+        }
         let progress = Shared::<Progress>::default();
-        let ask = ask(world, &who, number, client, write, &progress);
-        let listen = listen(world, &who, number, client, read, &progress);
-        let (mut write, (mut ear, rest)) = future::join(ask, listen).await;
+        let ask = ask(world, &who, number, client, mouth, &progress);
+        let listen = listen(world, &who, number, client, ear, &progress);
+        let (mut mouth, (mut ear, rest)) = future::join(ask, listen).await;
         match rest {
             Rest::Ended => {}
             Rest::Switched(first) => {
                 let last = client.exchanges.last().expect("at least one");
                 let talk = last.answer.switch.expect("an answer that switches");
-                talk::converse(world, &who, number, talk, (ear, write), first).await;
+                talk::converse(world, &who, number, talk, (ear, mouth), first).await;
+            }
+            Rest::Open if client.waits_for_the_worker() => {
+                let end = ear.hear_the_end().await;
+                world.say(&who, end);
+                // The worker may have closed already.
+                let _ = mouth.end_at_once().await;
             }
             Rest::Open => {
                 if client.leave == Leave::Reset {
-                    let stream = ear.half.reunite(write).expect("the halves of one stream");
-                    (world.reset)(stream);
+                    wire::reset(ear, mouth);
                     return world.say(&who, "resets");
                 }
                 if client.leave == Leave::End
-                    && let Err(error) = write.close().await
+                    && let Err(error) = mouth.end(world).await
                 {
                     world.fail(&who, format!("cannot end: {:?}", error.kind()));
                 }
@@ -107,9 +117,9 @@ async fn ask<P: LocalProviders>(
     who: &str,
     number: usize,
     client: &Client,
-    mut to: WriteHalf<Stream<P>>,
+    mut to: Mouth<P>,
     progress: &Shared<Progress>,
-) -> WriteHalf<Stream<P>> {
+) -> Mouth<P> {
     let pace = client.paces.client;
     for (n, exchange) in client.exchanges.iter().enumerate() {
         if !exchange.pipelined {
@@ -122,7 +132,7 @@ async fn ask<P: LocalProviders>(
         let mut wrote = Ok(());
         let waits = exchange.expects == Expects::Waits;
         if waits {
-            wrote = world.write(&mut to, &head, pace).await;
+            wrote = to.say(world, &head, pace).await;
             let may_go_on = |its: &Progress| its.go_ahead == Some(n) || its.answers > n;
             progress.until(|its| may_go_on(its) || its.over).await;
         } else {
@@ -130,7 +140,7 @@ async fn ask<P: LocalProviders>(
         }
         if wrote.is_ok() {
             let last = if waits { &body } else { &head };
-            wrote = world.write(&mut to, last, pace).await;
+            wrote = to.say(world, last, pace).await;
         }
         if let Err(error) = wrote {
             world.fail(who, format!("cannot ask {n}: {:?}", error.kind()));
@@ -143,7 +153,12 @@ async fn ask<P: LocalProviders>(
             .exchanges
             .iter()
             .any(|its| its.answer.switch.is_some());
-        if !switches && let Err(error) = to.close().await {
+        let ended = match client.waits_for_the_worker() {
+            _ if switches => Ok(()),
+            true => to.end_at_once().await,
+            false => to.end(world).await,
+        };
+        if let Err(error) = ended {
             world.fail(who, format!("cannot end: {:?}", error.kind()));
         }
     }
@@ -156,10 +171,9 @@ async fn listen<'a, P: LocalProviders>(
     who: &str,
     number: usize,
     client: &Client,
-    from: ReadHalf<Stream<P>>,
+    mut ear: Ear<'a, P>,
     progress: &Shared<Progress>,
 ) -> (Ear<'a, P>, Rest) {
-    let mut ear = Ear::new(world, Side::Client, from, client.paces.client);
     let mut reader = Reader::new(Kind::Response);
     let mut n = 0;
     let mut body = Tally::new(tag(number, n) + 1);
@@ -254,8 +268,10 @@ async fn listen<'a, P: LocalProviders>(
 /// One connection of the worker to the backend.
 pub async fn backend<P: LocalProviders>(world: &World<P>, clients: &[Client], stream: Stream<P>) {
     let play = async {
-        let (read, write) = stream.split();
-        serve(world, clients, read, write).await;
+        // The first client gives its pace to the backend, which knows nobody yet.
+        let pace = clients[0].paces.backend;
+        let (ear, mouth) = wire::open(world, Side::Backend, stream, pace);
+        serve(world, clients, ear, mouth).await;
     };
     world.patiently("backend", play).await;
 }
@@ -263,11 +279,9 @@ pub async fn backend<P: LocalProviders>(world: &World<P>, clients: &[Client], st
 async fn serve<P: LocalProviders>(
     world: &World<P>,
     clients: &[Client],
-    read: ReadHalf<Stream<P>>,
-    mut write: WriteHalf<Stream<P>>,
+    mut ear: Ear<'_, P>,
+    mut mouth: Mouth<P>,
 ) {
-    // The first client gives its pace to the backend, which knows nobody yet.
-    let mut ear = Ear::new(world, Side::Backend, read, clients[0].paces.backend);
     let mut reader = Reader::new(Kind::Request);
     let mut who = "backend of nobody".to_owned();
     let mut asked: Option<(usize, usize, Tally)> = None;
@@ -290,7 +304,7 @@ async fn serve<P: LocalProviders>(
                 let exchange = &clients[client].exchanges[n];
                 if exchange.expects == Expects::Waits {
                     let go_ahead = head_of("100 Continue", &[]);
-                    if let Err(error) = write.write_all(&go_ahead).await {
+                    if let Err(error) = mouth.say(world, &go_ahead, Pace::QUICK).await {
                         world.fail(&who, format!("cannot write: {:?}", error.kind()));
                     }
                 }
@@ -305,14 +319,14 @@ async fn serve<P: LocalProviders>(
                 let its = &clients[client];
                 let exchange = &its.exchanges[n];
                 let answer = answer(client, n, exchange);
-                let wrote = world.write(&mut write, &answer.wire, its.paces.backend);
+                let wrote = mouth.say(world, &answer.wire, its.paces.backend);
                 if let Err(error) = wrote.await {
                     world.fail(&who, format!("cannot answer: {:?}", error.kind()));
                     break ear.hear_the_end().await;
                 }
                 if let Some(talk) = exchange.answer.switch {
                     let first = reader.into_rest();
-                    talk::converse(world, &who, client, talk, (ear, write), first).await;
+                    talk::converse(world, &who, client, talk, (ear, mouth), first).await;
                     return;
                 }
                 if answer.ends {
@@ -321,7 +335,7 @@ async fn serve<P: LocalProviders>(
                     heads
                         .until(|its| heard(its).unwrap_or_default() >= answer.heard)
                         .await;
-                    if let Err(error) = write.close().await {
+                    if let Err(error) = mouth.end(world).await {
                         world.fail(&who, format!("cannot end: {:?}", error.kind()));
                     }
                     break ear.hear_the_end().await;

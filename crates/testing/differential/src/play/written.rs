@@ -9,16 +9,18 @@ use std::{
 use futures::{
     FutureExt,
     future::{self, LocalBoxFuture},
-    io::{AsyncReadExt, AsyncWriteExt, WriteHalf},
 };
 use moonpool_core::{LocalNetworkProvider, LocalProviders, LocalTcpListener, LocalTimeProvider};
 use sozu_command_lib::proto::command::{HardStop, ResponseStatus, SoftStop, request::RequestType};
 
 use super::talk::{PROXY_HEADER, read_proxy_header};
-use super::{Ear, Ending, LAST_ACCEPT, Listener, Side, Stream, Worker, World};
+use super::{
+    Ear, Ending, LAST_ACCEPT, Listener, Mouth, Side, Worker, World,
+    wire::{self, Refusal},
+};
 use crate::{
-    conversation::{Conversation, Does, Expected, Halt, Step, Who},
-    scenario::Pace,
+    conversation::{Conversation, Does, Expected, Front, Halt, Step, Who},
+    scenario::{Pace, Tls},
 };
 
 /// How long a peer that writes in pieces waits between two of them.
@@ -31,12 +33,14 @@ const UNTIL_A_CLOSE: Duration = Duration::from_millis(20);
 struct Stage<'a, P: LocalProviders, W> {
     world: &'a World<P>,
     listener: &'a Listener<P>,
+    /// How a client greets that no step says it of, over TLS.
+    greets: Option<Tls>,
     /// `None` once it stopped.
     worker: RefCell<Option<W>>,
     /// Whether a hard stop ended it.
     was_cut: Cell<bool>,
     ears: RefCell<BTreeMap<Who, Listens<'a, P>>>,
-    mouths: RefCell<BTreeMap<Who, WriteHalf<Stream<P>>>>,
+    mouths: RefCell<BTreeMap<Who, Mouth<P>>>,
 }
 
 /// The side of a connection that a peer reads.
@@ -60,6 +64,7 @@ pub async fn play<P: LocalProviders, W: Worker>(
     let stage = Stage {
         world,
         listener,
+        greets: matches!(conversation.front, Front::Https).then(Tls::default),
         worker: RefCell::new(Some(worker)),
         was_cut: Cell::new(false),
         ears: RefCell::default(),
@@ -147,7 +152,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
     }
 
     /// Connect a client, or wait for a connection to a backend, unless it is there.
-    async fn meet(&self, who: Who) -> Result<(), Failure> {
+    async fn meet(&self, who: Who, does: &Does) -> Result<(), Failure> {
         if self.ears.borrow().contains_key(&who) {
             return Ok(());
         }
@@ -165,21 +170,54 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                 (stream, Side::Backend)
             }
         };
-        let (read, write) = stream.split();
+        let (ear, mouth) = wire::open(world, side, stream, Pace::QUICK);
         let listens = Listens {
-            ear: Ear::new(world, side, read, Pace::QUICK),
+            ear,
             held: Vec::new(),
             ending: None,
         };
         self.ears.borrow_mut().insert(who, listens);
-        self.mouths.borrow_mut().insert(who, write);
-        Ok(())
+        self.mouths.borrow_mut().insert(who, mouth);
+        match &self.greets {
+            Some(tls) if side == Side::Client && !does.comes_before_tls() => {
+                self.greet(who, tls).await?.map_err(|why| why.to_string())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Go through the handshake of `tls`. When one side refuses the other, the worker has to
+    /// close the connection.
+    async fn greet(&self, who: Who, tls: &Tls) -> Result<Result<(), Refusal>, Failure> {
+        let (mut listens, mut mouth) = (self.listens(who)?, self.mouth(who)?);
+        let greeted = listens.ear.greet(&mut mouth, tls).await;
+        let greeted = match greeted {
+            Ok(agreed) => {
+                self.world.say(&who.name(), agreed);
+                Ok(())
+            }
+            Err(refusal) => {
+                self.world.say(&who.name(), refusal.to_string());
+                while listens.more().await.is_ok() {}
+                self.world.say(&who.name(), "a close");
+                Err(refusal)
+            }
+        };
+        self.ears.borrow_mut().insert(who, listens);
+        self.mouths.borrow_mut().insert(who, mouth);
+        Ok(greeted)
     }
 
     async fn step(&self, who: Who, does: &Does) -> Result<(), Failure> {
-        self.meet(who).await?;
+        self.meet(who, does).await?;
         match does {
             Does::Connects => Ok(()),
+            Does::Greets(tls) => self.greet(who, tls).await?.map_err(|why| why.to_string()),
+            Does::GreetsInVain(tls, told) => match self.greet(who, tls).await? {
+                Ok(()) => Err("is not refused".to_owned()),
+                Err(why) if why.to_string() == *told => Ok(()),
+                Err(why) => Err(format!("{why}, not {told:?}")),
+            },
             Does::Sends(bytes, by) => {
                 let pace = Pace {
                     writes: *by,
@@ -187,28 +225,33 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                     ..Pace::QUICK
                 };
                 let mut mouth = self.mouth(who)?;
-                let wrote = self.world.write(&mut mouth, bytes, pace).await;
+                let wrote = mouth.say(self.world, bytes, pace).await;
                 self.mouths.borrow_mut().insert(who, mouth);
                 wrote.map_err(|error| format!("cannot write: {:?}", error.kind()))
             }
             Does::SendsUntilAClose(size) => {
                 let mut mouth = self.mouth(who)?;
-                while mouth.write_all(&vec![b'x'; *size]).await.is_ok() {
+                let bytes = vec![b'x'; *size];
+                while mouth.say(self.world, &bytes, Pace::QUICK).await.is_ok() {
                     self.world.sleep(UNTIL_A_CLOSE).await;
                 }
                 self.mouths.borrow_mut().insert(who, mouth);
                 Ok(())
             }
-            Does::Ends => {
+            Does::Ends | Does::EndsAtOnce | Does::SaysGoodbye | Does::SaysNonsense => {
                 let mut mouth = self.mouth(who)?;
-                let ended = mouth.close().await;
+                let ended = match does {
+                    Does::EndsAtOnce => mouth.end_at_once().await,
+                    Does::SaysGoodbye => mouth.say_goodbye(self.world).await,
+                    Does::SaysNonsense => mouth.say_nonsense(self.world).await,
+                    _ => mouth.end(self.world).await,
+                };
                 self.mouths.borrow_mut().insert(who, mouth);
                 ended.map_err(|error| format!("cannot end: {:?}", error.kind()))
             }
             Does::Resets => {
                 let (listens, mouth) = (self.listens(who)?, self.mouth(who)?);
-                let half = listens.ear.half;
-                (self.world.reset)(half.reunite(mouth).expect("the halves of one stream"));
+                wire::reset(listens.ear, mouth);
                 self.world.say(&who.name(), "resets");
                 Ok(())
             }
@@ -222,7 +265,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
         }
     }
 
-    fn mouth(&self, who: Who) -> Result<WriteHalf<Stream<P>>, Failure> {
+    fn mouth(&self, who: Who) -> Result<Mouth<P>, Failure> {
         let mouth = self.mouths.borrow_mut().remove(&who);
         mouth.ok_or_else(|| "is gone".to_owned())
     }
@@ -294,6 +337,13 @@ impl<P: LocalProviders> Listens<'_, P> {
                 self.held.drain(..bytes.len());
                 Ok(format!("{} bytes, as expected", bytes.len()))
             }
+            Does::HearsSomething => {
+                while self.held.is_empty() {
+                    self.more().await?;
+                }
+                self.held.clear();
+                Ok("some bytes".to_owned())
+            }
             Does::HearsAProxyHeader => {
                 while self.held.len() < PROXY_HEADER {
                     self.more().await?;
@@ -325,7 +375,7 @@ impl<P: LocalProviders> Listens<'_, P> {
                 }
                 Ok("some bytes, then a close".to_owned())
             }
-            Does::HearsTheEnd | Does::HearsAReset | Does::HearsAClose => {
+            Does::HearsTheEnd | Does::HearsAReset | Does::HearsAClose | Does::HearsTheAlert(_) => {
                 while self.more().await.is_ok() {}
                 if !self.held.is_empty() {
                     let surplus: String = String::from_utf8_lossy(&self.held).into_owned();
@@ -336,6 +386,9 @@ impl<P: LocalProviders> Listens<'_, P> {
                 match (does, ending) {
                     (Does::HearsAClose, _) => Ok("a close".to_owned()),
                     (Does::HearsTheEnd, Ending::End) | (Does::HearsAReset, Ending::Reset) => {
+                        Ok(ending.to_string())
+                    }
+                    (Does::HearsTheAlert(its), Ending::Alert(alert)) if *its == alert => {
                         Ok(ending.to_string())
                     }
                     _ => Err(format!("hears {ending}")),

@@ -2,12 +2,12 @@
 
 mod http;
 mod talk;
+mod wire;
 mod written;
 
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    io::{self, ErrorKind},
     net::{Ipv4Addr, SocketAddr},
     pin::pin,
     rc::Rc,
@@ -18,24 +18,24 @@ use std::{
 use futures::{
     FutureExt, StreamExt,
     future::{self, join_all},
-    io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
     select,
     stream::FuturesUnordered,
 };
 use moonpool_core::{LocalNetworkProvider, LocalProviders, LocalTcpListener, LocalTimeProvider};
 use sozu_command_lib::proto::command::{
-    QueryMetricsOptions, ResponseStatus, SoftStop, WorkerResponse, request::RequestType,
-    response_content::ContentType,
+    ListenerType, QueryMetricsOptions, ResponseStatus, SoftStop, WorkerResponse,
+    request::RequestType, response_content::ContentType,
 };
 use sozu_lib::metrics::names;
 
 use crate::{
     record::{self, Counters, Log, Record, plain},
-    scenario::{Pace, Scenario, Traffic},
+    scenario::{Scenario, Traffic},
 };
 
 pub(crate) use http::{SERVED, refused};
 pub use talk::proxy_header;
+use wire::{Ear, Ending, Mouth};
 
 pub type Stream<P> = <<P as LocalProviders>::Network as LocalNetworkProvider>::TcpStream;
 pub type Listener<P> = <<P as LocalProviders>::Network as LocalNetworkProvider>::TcpListener;
@@ -182,7 +182,7 @@ pub async fn play<P: LocalProviders>(
     };
     // What the worker says that it sent, less what came. The length of a request depends on
     // the addresses that the worker writes in it, and the one of a cut answer on its client.
-    if scenario.traffic.is_http() {
+    if scenario.traffic.listener() != ListenerType::Tcp {
         // The other cluster that has a backend, in a conversation.
         if let Some(sent) = counters.remove("refused-0 bytes_out") {
             *counters.entry("served bytes_out".to_owned()).or_default() += sent;
@@ -313,117 +313,12 @@ impl<P: LocalProviders> World<P> {
         }
         done
     }
-
-    /// Write `bytes`, with pauses.
-    async fn write(
-        &self,
-        to: &mut WriteHalf<Stream<P>>,
-        bytes: &[u8],
-        pace: Pace,
-    ) -> io::Result<()> {
-        let mut left = bytes;
-        for _ in 0..PAUSES {
-            if left.len() <= pace.writes {
-                break;
-            }
-            let (piece, rest) = left.split_at(pace.writes);
-            to.write_all(piece).await?;
-            left = rest;
-            self.sleep(pace.pause).await;
-        }
-        to.write_all(left).await
-    }
-}
-
-/// Reads one side of a connection, with pauses.
-struct Ear<'a, P: LocalProviders> {
-    world: &'a World<P>,
-    half: ReadHalf<Stream<P>>,
-    pace: Pace,
-    since_pause: usize,
-    pauses: usize,
-    side: Side,
-    buffer: Vec<u8>,
-}
-
-impl<'a, P: LocalProviders> Ear<'a, P> {
-    fn new(world: &'a World<P>, side: Side, half: ReadHalf<Stream<P>>, pace: Pace) -> Self {
-        Ear {
-            world,
-            half,
-            pace,
-            since_pause: 0,
-            pauses: 0,
-            side,
-            buffer: vec![0; 16 * 1024],
-        }
-    }
-
-    /// The next bytes, or how the stream ended.
-    async fn hear(&mut self) -> Result<&[u8], Ending> {
-        self.hear_at_most(usize::MAX).await
-    }
-
-    async fn hear_at_most(&mut self, most: usize) -> Result<&[u8], Ending> {
-        if self.since_pause >= self.pace.reads && self.pauses < PAUSES {
-            self.since_pause = 0;
-            self.pauses += 1;
-            self.world.sleep(self.pace.pause).await;
-        }
-        let pace = match self.pauses < PAUSES {
-            true => self.pace.reads,
-            false => usize::MAX,
-        };
-        let most = most.min(pace).min(self.buffer.len());
-        match self.half.read(&mut self.buffer[..most]).await {
-            Ok(0) => Err(Ending::End),
-            Ok(size) => {
-                self.since_pause += size;
-                let heard = match self.side {
-                    Side::Client => &self.world.heard.clients,
-                    Side::Backend => &self.world.heard.backends,
-                };
-                heard.set(heard.get() + size as i64);
-                Ok(&self.buffer[..size])
-            }
-            Err(error) if error.kind() == ErrorKind::ConnectionReset => Err(Ending::Reset),
-            Err(error) => panic!("a read cannot fail with {error:?}"),
-        }
-    }
-
-    /// Read until the end, which is all that should come.
-    async fn hear_the_end(&mut self) -> String {
-        let mut surplus = 0;
-        loop {
-            match self.hear().await {
-                Ok(bytes) => surplus += bytes.len(),
-                Err(end) if surplus == 0 => return format!("{end}"),
-                Err(end) => return format!("{surplus} bytes too many, then {end}"),
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Side {
     Client,
     Backend,
-}
-
-/// How the other side ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ending {
-    End,
-    Reset,
-}
-
-impl std::fmt::Display for Ending {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Ending::End => "the end of the stream",
-            Ending::Reset => "a reset",
-        })
-    }
 }
 
 /// The bytes of a body. The first one is `tag`.

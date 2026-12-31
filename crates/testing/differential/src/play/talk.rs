@@ -2,13 +2,10 @@
 
 use std::{net::SocketAddr, rc::Rc};
 
-use futures::{
-    future,
-    io::{AsyncReadExt, AsyncWriteExt, WriteHalf},
-};
+use futures::future;
 use moonpool_core::{LocalNetworkProvider, LocalProviders};
 
-use super::{Ear, Shared, Side, Stream, Tally, World, speech};
+use super::{Ear, Ending, Mouth, Shared, Side, Stream, Tally, World, speech, wire};
 use crate::scenario::{End, Pace, Paces, Proxied, Talk};
 
 /// How many bytes each side received, `None` before it is there: the `101` can still be on
@@ -67,14 +64,13 @@ pub async fn client<P: LocalProviders>(
             Ok(stream) => stream,
             Err(error) => return world.fail(&who, format!("cannot connect: {:?}", error.kind())),
         };
-        let (read, mut write) = stream.split();
-        let ear = Ear::new(world, Side::Client, read, pace);
+        let (ear, mut mouth) = wire::open(world, Side::Client, stream, pace);
         if matches!(proxied, Proxied::FromClient | Proxied::Through)
-            && let Err(error) = world.write(&mut write, &proxy_header(), pace).await
+            && let Err(error) = mouth.say(world, &proxy_header(), pace).await
         {
             return world.fail(&who, format!("cannot write: {:?}", error.kind()));
         }
-        converse(world, &who, number, talk, (ear, write), Vec::new()).await;
+        converse(world, &who, number, talk, (ear, mouth), Vec::new()).await;
     };
     world.patiently(&who, play).await;
 }
@@ -87,9 +83,9 @@ pub async fn backend<P: LocalProviders>(
     stream: Stream<P>,
 ) {
     let play = async {
-        let (read, write) = stream.split();
         // Nobody knows whose connection it is, so how it reads neither.
-        let mut ear = Ear::new(world, Side::Backend, read, talks[0].1.backend);
+        let pace = talks[0].1.backend;
+        let (mut ear, mouth) = wire::open(world, Side::Backend, stream, pace);
         let mut first = Vec::new();
         let has_header = matches!(proxied, Proxied::ToBackend | Proxied::Through);
         let header = if has_header { PROXY_HEADER } else { 0 };
@@ -110,7 +106,7 @@ pub async fn backend<P: LocalProviders>(
         }
         let (talk, paces) = talks[number];
         ear.pace = paces.backend;
-        converse(world, &who, number, talk, (ear, write), rest).await;
+        converse(world, &who, number, talk, (ear, mouth), rest).await;
     };
     world.patiently("backend", play).await;
 }
@@ -121,7 +117,7 @@ pub(super) async fn converse<P: LocalProviders>(
     who: &str,
     number: usize,
     talk: Talk,
-    (mut ear, mut write): (Ear<'_, P>, WriteHalf<Stream<P>>),
+    (mut ear, mut mouth): (Ear<'_, P>, Mouth<P>),
     first: Vec<u8>,
 ) {
     let side = ear.side;
@@ -139,9 +135,9 @@ pub(super) async fn converse<P: LocalProviders>(
     let pace = ear.pace;
 
     let speak = async {
-        if let Err(error) = world.write(&mut write, &mine, pace).await {
+        if let Err(error) = mouth.say(world, &mine, pace).await {
             world.fail(who, format!("cannot write: {:?}", error.kind()));
-            return (write, false);
+            return (mouth, false);
         }
         let resets = match (talk.end, side) {
             (End::ClientEarly, Side::Client) | (End::BackendEarly, Side::Backend) => false,
@@ -167,10 +163,10 @@ pub(super) async fn converse<P: LocalProviders>(
                 false
             }
         };
-        if !resets && let Err(error) = write.close().await {
+        if !resets && let Err(error) = mouth.end(world).await {
             world.fail(who, format!("cannot end: {:?}", error.kind()));
         }
-        (write, resets)
+        (mouth, resets)
     };
     let listen = async {
         let mut theirs = theirs;
@@ -188,6 +184,9 @@ pub(super) async fn converse<P: LocalProviders>(
                     theirs.hear(bytes);
                     count(theirs.size);
                 }
+                // `Pipe::close` (`crates/proto/src/protocol/pipe.rs`) drops the `close_notify`
+                // that a full socket has no room for, so it depends on who is faster.
+                Err(Ending::Cut) => break Ending::End,
                 Err(end) => break end,
             }
         };
@@ -205,10 +204,9 @@ pub(super) async fn converse<P: LocalProviders>(
         let mut listen = Box::pin(listen);
         let speak = std::pin::pin!(speak);
         match future::select(speak, &mut listen).await {
-            future::Either::Left(((write, true), _)) => {
+            future::Either::Left(((mouth, true), _)) => {
                 drop(listen);
-                let stream = ear.half.reunite(write).expect("the halves of one stream");
-                (world.reset)(stream);
+                wire::reset(ear, mouth);
                 world.say(who, "received everything, and resets");
             }
             future::Either::Left(((_, false), _)) => {}
@@ -218,6 +216,6 @@ pub(super) async fn converse<P: LocalProviders>(
         }
         return;
     }
-    let ((_write, _), (theirs, end)) = future::join(speak, listen).await;
+    let ((_mouth, _), (theirs, end)) = future::join(speak, listen).await;
     world.weigh(who, format!("received {theirs}, then {end}"), &theirs);
 }

@@ -17,7 +17,8 @@ use std::{
 
 use rustls::{
     CertificateError, ClientConfig, ClientConnection, ConnectionCommon, DigitallySignedStruct,
-    Error, NamedGroup, ServerConfig, ServerConnection, SignatureScheme, SupportedProtocolVersion,
+    Error, NamedGroup, ProtocolVersion, ServerConfig, ServerConnection, SignatureScheme,
+    SupportedProtocolVersion,
     client::{
         Resumption,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -66,7 +67,7 @@ impl Handshake {
         server.send_tls13_tickets = 0;
         Handshake {
             server: Arc::new(server),
-            client: Arc::new(client_config(provider, &[&TLS13], true, most)),
+            client: Arc::new(client_config(provider, &[&TLS13], true, None, most)),
             most,
         }
     }
@@ -74,8 +75,8 @@ impl Handshake {
     /// A connection whose handshake is over, with nothing on its way.
     pub fn settle(&self) -> (ServerConnection, TlsClient) {
         let mut server = ServerConnection::new(Arc::clone(&self.server)).expect("a server");
-        let mut client =
-            ClientConnection::new(Arc::clone(&self.client), server_name()).expect("a client");
+        let mut client = ClientConnection::new(Arc::clone(&self.client), server_name(Some(HOST)))
+            .expect("a client");
         while server.is_handshaking() || client.is_handshaking() || client.wants_write() {
             pass(&mut client, &mut server);
             pass(&mut server, &mut client);
@@ -88,6 +89,8 @@ impl Handshake {
 /// What a client offers in its ClientHello, and what it makes of the answer.
 #[derive(Clone, Debug)]
 pub struct Offer {
+    /// The server that it asks for (SNI), when it says one.
+    pub name: Option<&'static str>,
     pub versions: Vec<&'static SupportedProtocolVersion>,
     /// The client brings a key for the first one. A server that wants another asks for a
     /// second ClientHello.
@@ -95,8 +98,25 @@ pub struct Offer {
     pub protocols: Vec<&'static str>,
     /// Whether it takes the certificate of the server.
     pub trusts: bool,
+    /// The certificate and the key that it shows to a server that asks for one, as PEM.
+    pub identity: Option<(&'static str, &'static str)>,
     /// How many bytes it puts in one record, at most.
     pub most: usize,
+}
+
+impl Offer {
+    /// TLS 1.3 and HTTP/1.1, for the server `name`, with nothing that a server refuses.
+    pub fn to(name: &'static str) -> Self {
+        Offer {
+            name: Some(name),
+            versions: vec![&TLS13],
+            groups: vec![NamedGroup::X25519],
+            protocols: vec!["http/1.1"],
+            trusts: true,
+            identity: None,
+            most: 16_384,
+        }
+    }
 }
 
 /// A server that shows [`CERTIFICATE`].
@@ -104,9 +124,7 @@ fn server_config(
     provider: Arc<CryptoProvider>,
     versions: &[&'static SupportedProtocolVersion],
 ) -> ServerConfig {
-    let certificate = CertificateDer::from_pem_slice(CERTIFICATE.as_bytes());
-    let certificate = certificate.expect("a certificate");
-    let key = PrivateKeyDer::from_pem_slice(KEY.as_bytes()).expect("its key");
+    let (certificate, key) = identity(CERTIFICATE, KEY);
     ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .expect("the provider has these versions")
@@ -115,29 +133,44 @@ fn server_config(
         .expect("the key is the one of the certificate")
 }
 
+/// What rustls makes of a certificate and its key.
+fn identity(certificate: &str, key: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+    let certificate = CertificateDer::from_pem_slice(certificate.as_bytes());
+    let key = PrivateKeyDer::from_pem_slice(key.as_bytes());
+    (certificate.expect("a certificate"), key.expect("its key"))
+}
+
 fn client_config(
     provider: Arc<CryptoProvider>,
     versions: &[&'static SupportedProtocolVersion],
     trusts: bool,
+    shows: Option<(&str, &str)>,
     most: usize,
 ) -> ClientConfig {
     let verifier = Arc::new(Verifier {
         provider: Arc::clone(&provider),
         trusts,
     });
-    let mut config = ClientConfig::builder_with_provider(provider)
+    let config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .expect("the provider has these versions")
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(verifier);
+    let mut config = match shows {
+        None => config.with_no_client_auth(),
+        Some((certificate, key)) => {
+            let (certificate, key) = identity(certificate, key);
+            let config = config.with_client_auth_cert(vec![certificate], key);
+            config.expect("the key is the one of the certificate")
+        }
+    };
     config.resumption = Resumption::disabled();
     config.max_fragment_size = Some(most + HEADER);
     config
 }
 
-fn server_name() -> ServerName<'static> {
-    ServerName::try_from(HOST).expect("a name")
+fn server_name(name: Option<&'static str>) -> ServerName<'static> {
+    ServerName::try_from(name.unwrap_or(HOST)).expect("a name")
 }
 
 /// Everything that one side has to send reaches the other one.
@@ -193,7 +226,7 @@ pub struct TlsClient {
 }
 
 impl TlsClient {
-    /// A client that has its ClientHello to send, and asks for [`HOST`].
+    /// A client that has its ClientHello to send.
     ///
     /// # Panics
     ///
@@ -207,11 +240,13 @@ impl TlsClient {
         };
         provider.kx_groups = offer.groups.iter().map(group).collect();
         let provider = Arc::new(provider);
-        let mut config = client_config(provider, &offer.versions, offer.trusts, offer.most);
+        let shows = offer.identity;
+        let mut config = client_config(provider, &offer.versions, offer.trusts, shows, offer.most);
         let protocols = offer.protocols.iter();
         config.alpn_protocols = protocols.map(|name| name.as_bytes().to_vec()).collect();
-        let session = ClientConnection::new(Arc::new(config), server_name()).expect("a client");
-        let mut client = Self::new(session, offer.most);
+        config.enable_sni = offer.name.is_some();
+        let session = ClientConnection::new(Arc::new(config), server_name(offer.name));
+        let mut client = Self::new(session.expect("a client"), offer.most);
         client.push(Brings::Hello);
         client
     }
@@ -235,6 +270,23 @@ impl TlsClient {
     /// The protocol that both sides chose (ALPN), once the client knows it.
     pub fn protocol(&self) -> Option<&[u8]> {
         self.session.alpn_protocol()
+    }
+
+    /// The version of TLS that both sides chose, once the client knows it.
+    pub fn version(&self) -> Option<ProtocolVersion> {
+        self.session.protocol_version()
+    }
+
+    /// The key exchange that both sides chose, once the client knows it.
+    pub fn group(&self) -> Option<NamedGroup> {
+        let group = self.session.negotiated_key_exchange_group();
+        group.map(|group| group.name())
+    }
+
+    /// The certificate that the server showed, as DER.
+    pub fn certificate(&self) -> Option<&[u8]> {
+        let shown = self.session.peer_certificates()?.first()?;
+        Some(shown.as_ref())
     }
 
     /// Put `bytes` in records.
@@ -449,7 +501,8 @@ mod tests {
     };
 
     use super::{
-        Brings, HEADER, Handshake, KEYS_IN_A_ROW, Offer, Read, TlsClient, Write, server_config,
+        Brings, HEADER, HOST, Handshake, KEYS_IN_A_ROW, Offer, Read, TlsClient, Write,
+        server_config,
     };
 
     /// What TLS 1.3 puts behind the bytes of a record: the type of its content and the tag
@@ -524,6 +577,7 @@ mod tests {
         let mut server = server_config(Arc::new(provider.clone()), &[&TLS12, &TLS13]);
         server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let offer = |version, first: NamedGroup| Offer {
+            name: Some(HOST),
             versions: vec![version],
             groups: match first == second[1] {
                 true => vec![second[1]],
@@ -531,6 +585,7 @@ mod tests {
             },
             protocols: vec!["http/1.1", "h2"],
             trusts: true,
+            identity: None,
             most: 1_000,
         };
 

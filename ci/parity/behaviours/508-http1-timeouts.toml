@@ -222,13 +222,13 @@ tests = [
   "sozu_lib::protocol::mux::tests::a_half_closed_slow_client_receives_the_whole_response_of_a_backend_that_closed",
   "sozu_lib::protocol::mux::tests::a_hang_up_without_error_closes_a_waiting_request",
 ]
-runtimes = ["client_that_ends_behind_its_request"]
+runtimes = ["client_that_ends_behind_its_request", "request_with_the_end_of_the_handshake"]
 
 [[behaviour]]
 name = "A client over TLS that ends with a close_notify and keeps its TCP connection open gets the one of Sōzu at once, behind the response that it is still owed"
 tests = []
 gap = "The initial state let such a client wait for a timeout. `test_a_client_that_says_goodbye_over_tls_is_let_go_at_once` came with the fix, and the simulation `http_session_sim` after it."
-one_runtime = "It is about TLS, which is the next step of the second runtime."
+runtimes = ["goodbye_behind_a_request", "goodbye_between_two_requests"]
 
 [[behaviour]]
 name = "A client still reading a response when its backend closes receives all of it"
@@ -406,7 +406,7 @@ runtimes = ["tunnel_that_drains"]
 [[behaviour]]
 name = "With drain_timeout_seconds, a WebSocket session on an HTTPS listener keeps forwarding both ways after a soft stop until a peer closes it"
 tests = ["sozu_e2e::tests::drain_tests::test_drain_keeps_a_wss_session_until_the_client_closes"]
-one_runtime = "It is about TLS, which is the next step of the second runtime."
+runtimes = ["tunnel_over_tls_that_drains"]
 
 [[behaviour]]
 name = "A draining TCP session no peer closes is closed at the drain deadline, not before"

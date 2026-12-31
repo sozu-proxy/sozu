@@ -6,14 +6,15 @@ use sozu_command_lib::{
     config::{ConfigBuilder, FileConfig, ListenerBuilder},
     logging::{LOGGER, setup_default_logging},
     proto::command::{
-        ActivateListener, AddBackend, Cluster, InitialState, ListenerType, LoadBalancingParams,
-        PathRule, ProxyProtocolConfig, RequestHttpFrontend, RequestTcpFrontend, RulePosition,
-        ServerConfig, request::RequestType,
+        ActivateListener, AddBackend, AddCertificate, Cluster, InitialState, ListenerType,
+        LoadBalancingParams, PathRule, ProxyProtocolConfig, RequestHttpFrontend,
+        RequestTcpFrontend, RulePosition, ServerConfig, request::RequestType,
     },
     state::ConfigState,
 };
 
 use crate::{
+    certificates::{self, Certificate},
     conversation::{Front, Refused},
     play::{Places, SERVED, refused},
     scenario::{Proxied, Scenario, Traffic},
@@ -67,12 +68,37 @@ fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestTy
         Traffic::Written(its) if its.refused == Refused::NotAtAll => places.backend,
         _ => places.nobody,
     };
+    let kind = scenario.traffic.listener();
     let http = |refused_hosts: usize| {
-        let its = listener(ListenerBuilder::new_http(front.into())).to_http(None);
-        let mut orders = vec![
-            RequestType::AddHttpListener(its.expect("a valid listener")),
-            activate(ListenerType::Http),
-        ];
+        let mut orders = match kind {
+            ListenerType::Https => {
+                let its = listener(ListenerBuilder::new_https(front.into())).to_tls(None);
+                let add_certificate = |certificate: Certificate| {
+                    RequestType::AddCertificate(AddCertificate {
+                        address: front.into(),
+                        certificate: certificate.with_its_key(),
+                        expired_at: None,
+                    })
+                };
+                vec![
+                    RequestType::AddHttpsListener(its.expect("a valid listener")),
+                    activate(kind),
+                    add_certificate(certificates::SERVED),
+                    add_certificate(certificates::OTHER),
+                ]
+            }
+            _ => {
+                let its = listener(ListenerBuilder::new_http(front.into())).to_http(None);
+                vec![
+                    RequestType::AddHttpListener(its.expect("a valid listener")),
+                    activate(kind),
+                ]
+            }
+        };
+        let frontend = match kind {
+            ListenerType::Https => RequestType::AddHttpsFrontend,
+            _ => RequestType::AddHttpFrontend,
+        };
         // Each cluster has the name of its host.
         let mut clusters = vec![(SERVED.to_owned(), places.backend)];
         clusters.extend((0..refused_hosts).map(|client| (refused(client), of_the_refused)));
@@ -81,7 +107,7 @@ fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestTy
                 cluster_id: cluster.clone(),
                 ..Default::default()
             }));
-            orders.push(RequestType::AddHttpFrontend(RequestHttpFrontend {
+            orders.push(frontend(RequestHttpFrontend {
                 cluster_id: Some(cluster.clone()),
                 address: front.into(),
                 hostname: cluster.clone(),
@@ -124,7 +150,7 @@ fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestTy
         Traffic::Tcp(proxied, _) => tcp(*proxied),
         Traffic::Written(conversation) => {
             let mut orders = match conversation.front {
-                Front::Http => http(1),
+                Front::Http | Front::Https => http(1),
                 Front::Tcp(proxied) => tcp(proxied),
             };
             orders.iter_mut().for_each(conversation.change);
