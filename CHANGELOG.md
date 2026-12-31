@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:upgrade-honours-timeout -->
+
+### Fixed
+
+- `sozu upgrade` waits for each worker as long as `--timeout` or `ctl_command_timeout` says, when that is more than 60 seconds, and without a limit with `0`. A shorter value does not shorten this wait. It waited 60 seconds in every case: a worker with a longer drain was reported as failed, and the command exited with an error, though its upgrade went on.
+
 <!-- changelog-slot:listening-sockets-in-the-proxy -->
 
 ### Changed

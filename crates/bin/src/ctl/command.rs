@@ -33,6 +33,16 @@ fn confirms_protected_health_check_support(response: &Response) -> bool {
     )
 }
 
+/// The least time that `sozu upgrade` gives a worker between two messages. The old worker
+/// answers once it is drained, which outlasts the wait for most commands.
+const WORKER_UPGRADE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The read timeout of each worker's upgrade in `sozu upgrade`, from that of the command:
+/// `--timeout` and `ctl_command_timeout` can lengthen it, and `None` removes the limit.
+fn worker_upgrade_timeout(command: Option<Duration>) -> Option<Duration> {
+    command.map(|timeout| timeout.max(WORKER_UPGRADE_TIMEOUT))
+}
+
 impl CommandManager {
     fn write_request_on_channel(&mut self, request: Request) -> Result<(), CtlError> {
         self.channel
@@ -212,6 +222,7 @@ impl CommandManager {
         }) {
             info!("trying to upgrade worker {}", worker.id);
             let config = self.config.clone();
+            let timeout = worker_upgrade_timeout(self.timeout);
 
             upgrade_jobs.push((
                 worker.id,
@@ -238,7 +249,7 @@ impl CommandManager {
 
                     let mut command_manager = CommandManager {
                         channel,
-                        timeout: Some(Duration::from_secs(60)), // overriden by upgrade_timeout anyway
+                        timeout,
                         config,
                         json: false,
                     };
@@ -277,5 +288,26 @@ impl CommandManager {
         info!("Finished upgrading");
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `sozu upgrade` waited 60 seconds for each worker whatever `--timeout` said, `0`
+    /// included, and called failed the upgrade of a worker that drained for longer.
+    ///
+    /// TO SEE THIS RED: let `worker_upgrade_timeout` be `Some(WORKER_UPGRADE_TIMEOUT)`.
+    #[test]
+    fn the_timeout_of_the_command_lengthens_the_wait_for_a_worker_upgrade() {
+        let seconds = |seconds| Some(Duration::from_secs(seconds));
+        assert_eq!(worker_upgrade_timeout(seconds(600)), seconds(600));
+        assert_eq!(
+            worker_upgrade_timeout(None),
+            None,
+            "`0` waits for the drain"
+        );
+        assert_eq!(worker_upgrade_timeout(seconds(30)), seconds(60), "default");
     }
 }

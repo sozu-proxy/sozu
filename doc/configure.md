@@ -568,9 +568,12 @@ long an upgrade takes to report:
   exits on its own. With `--timeout 0` the command waits for the whole drain,
   then prints `Upgrade successful`.
 - `sozu upgrade` (the main process, then every worker) reads each worker's
-  upgrade with a 60 s timeout per message, and reports a worker whose drain
+  upgrade with a timeout of 60 s per message, or `--timeout` (else
+  `ctl_command_timeout`) when that is longer: a shorter value does not shorten
+  this phase. It reports a worker whose drain
   outlasts it as failed (`main upgraded, but some worker upgrades failed`),
-  although that worker's upgrade goes on as above.
+  although that worker's upgrade goes on as above. With `--timeout 0` it waits
+  for every drain.
 - In the main process, the usual upgrade, whose listeners fit one hand-off
   frame, waits for the old worker's answer without a deadline. An upgrade that
   hands its listeners over in batches (more listeners than one frame carries)
