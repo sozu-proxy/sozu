@@ -40,7 +40,7 @@ use sozu_command::{logging::ansi_palette, ready::Ready};
 
 use crate::metrics::names;
 use crate::{
-    L7ListenerHandler, ListenerHandler, Protocol, Readiness, SessionMetrics,
+    L7ListenerHandler, ListenerHandler, Protocol, Readiness, SessionMetrics, Token,
     protocol::mux::{
         BackendChange, BackendDelta, BackendStatus, Context, DebugEvent, DebugHistory, Endpoint,
         GenericHttpStream, GlobalStreamId, MuxResult, Observation, Position, Stream, StreamId,
@@ -5299,7 +5299,7 @@ impl ConnectionH2 {
     fn snapshot_rtts<E: Endpoint>(
         &self,
         endpoint: &E,
-        linked_token: Option<mio::Token>,
+        linked_token: Option<Token>,
     ) -> (Option<Duration>, Option<Duration>) {
         if !self.position.is_server() {
             return (None, None);
@@ -5333,7 +5333,7 @@ impl ConnectionH2 {
         listener: std::rc::Rc<std::cell::RefCell<L>>,
         client_rtt: Option<Duration>,
         server_rtt: Option<Duration>,
-    ) -> Option<(StreamId, Option<mio::Token>)>
+    ) -> Option<(StreamId, Option<Token>)>
     where
         L: ListenerHandler + L7ListenerHandler,
     {
@@ -5420,7 +5420,7 @@ impl ConnectionH2 {
         listener: std::rc::Rc<std::cell::RefCell<L>>,
         client_rtt: Option<Duration>,
         server_rtt: Option<Duration>,
-    ) -> (Option<mio::Token>, [Option<MetricEvent>; 2])
+    ) -> (Option<Token>, [Option<MetricEvent>; 2])
     where
         L: ListenerHandler + L7ListenerHandler,
     {
@@ -13820,7 +13820,7 @@ pub(super) mod tests {
     fn a_half_closed_client_still_receives_the_frame_a_short_write_cut_while_draining() {
         let (_pool, mut connection, mut context, mut router, gid) = park_half_written_frame();
         // A stream being answered is linked, as the neighbouring tests set it.
-        context.streams[gid].state = StreamState::Linked(mio::Token(1));
+        context.streams[gid].state = StreamState::Linked(Token(1));
         connection.core.drain.__test_set_draining();
 
         // The client's FIN: HUP, no WRITE_CLOSED, no ERROR.
@@ -13894,7 +13894,7 @@ pub(super) mod tests {
             ack_after_half_written_frame(HALF_WRITTEN_PING, |connection, context, _, gid| {
                 // A stream being answered is linked; an idle one would be
                 // pruned by the closing connection before its frame resumes.
-                context.streams[gid].state = StreamState::Linked(mio::Token(1));
+                context.streams[gid].state = StreamState::Linked(Token(1));
                 let _ = connection.core.goaway(H2Error::NoError);
             });
 
@@ -14054,7 +14054,7 @@ pub(super) mod tests {
         let (_pool, mut connection, mut context, mut router, gid) = park_half_written_frame();
         // The stream is open and has no response to finish: it waits on its
         // backend. `Linked` keeps the closing connection from pruning it.
-        context.streams[gid].state = StreamState::Linked(mio::Token(1));
+        context.streams[gid].state = StreamState::Linked(Token(1));
         let _ = connection.core.goaway(H2Error::EnhanceYourCalm);
         connection.socket.budget = usize::MAX;
         assert!(
@@ -14613,7 +14613,7 @@ pub(super) mod tests {
             .create_stream(Ulid::generate(), 1 << 16)
             .expect("test context must create a stream");
         queue_backend_request(context, gid, b"alice-secret");
-        context.streams[gid].state = StreamState::Linked(mio::Token(1));
+        context.streams[gid].state = StreamState::Linked(Token(1));
         assert!(backend.start_stream(gid, context), "premise: stream 1");
         backend.core.readiness.event.insert(Ready::WRITABLE);
         backend.writable(context, EndpointClient(router));
@@ -14654,7 +14654,7 @@ pub(super) mod tests {
             .create_stream(Ulid::generate(), FLOW_CONTROL_MAX_WINDOW)
             .expect("test context must create a stream");
         queue_backend_request(&mut context, gid, b"key");
-        context.streams[gid].state = StreamState::Linked(mio::Token(1));
+        context.streams[gid].state = StreamState::Linked(Token(1));
         assert!(backend.start_stream(gid, &mut context), "premise: stream 1");
 
         let mut max_initial_window = vec![0, 4];
@@ -14734,7 +14734,7 @@ pub(super) mod tests {
                 .create_stream(Ulid::generate(), front_window)
                 .expect("test context must create a stream");
             queue_backend_request(&mut context, gid, b"key");
-            context.streams[gid].state = StreamState::Linked(mio::Token(1));
+            context.streams[gid].state = StreamState::Linked(Token(1));
             assert!(backend.start_stream(gid, &mut context), "premise: stream 1");
             assert_eq!(
                 context.streams[gid].back_window, BACKEND_WINDOW as i32,
@@ -15101,7 +15101,7 @@ pub(super) mod tests {
     /// whole.
     #[test]
     fn the_reserved_bit_of_the_last_stream_id_of_a_goaway_is_ignored() {
-        const BACKEND: mio::Token = mio::Token(1);
+        const BACKEND: Token = Token(1);
         for reserved in [0, 1 << 31] {
             let pool = make_pool_for_invariant_16();
             let mut backend = paced_backend(&pool, usize::MAX);
@@ -15326,7 +15326,7 @@ pub(super) mod tests {
                     .create_stream(Ulid::generate(), 1 << 16)
                     .expect("test context must create a stream");
                 queue_backend_request(&mut context, gid, b"key");
-                context.link_stream(gid, mio::Token(1));
+                context.link_stream(gid, Token(1));
                 assert_eq!(
                     backend.start_stream(gid, &mut context),
                     ended.is_none(),
@@ -15545,7 +15545,7 @@ pub(super) mod tests {
             .create_stream(Ulid::generate(), 1 << 16)
             .expect("test context must create a stream");
         queue_backend_upload(&mut context, gid, b"body");
-        context.link_stream(gid, mio::Token(1));
+        context.link_stream(gid, Token(1));
         assert!(backend.start_stream(gid, &mut context), "premise");
         let moved = counted(COUNTERS, || {
             backend.core.readiness.event.insert(Ready::WRITABLE);
@@ -15827,7 +15827,7 @@ pub(super) mod tests {
                     .create_stream(Ulid::generate(), 1 << 16)
                     .expect("test context must create a stream");
                 queue_backend_request(&mut context, gid, key);
-                context.link_stream(gid, mio::Token(1));
+                context.link_stream(gid, Token(1));
                 assert!(backend.start_stream(gid, &mut context), "premise");
                 gid
             });
@@ -17529,16 +17529,12 @@ pub(super) mod tests {
 
         let before = super::super::tcp_info_reads();
         let endpoint = ShellEndpoint::new(&mut inner, &connection.socket, &connection.local_rtt);
-        let first = connection
-            .core
-            .snapshot_rtts(&endpoint, Some(mio::Token(1)));
+        let first = connection.core.snapshot_rtts(&endpoint, Some(Token(1)));
         assert!(
             first.0.is_some(),
             "premise: TCP_INFO must answer on a live loopback frontend"
         );
-        let second = connection
-            .core
-            .snapshot_rtts(&endpoint, Some(mio::Token(2)));
+        let second = connection.core.snapshot_rtts(&endpoint, Some(Token(2)));
         assert_eq!(
             super::super::tcp_info_reads() - before,
             1,
@@ -17610,9 +17606,7 @@ pub(super) mod tests {
         let mut inner = EndpointClient(&mut router);
         let endpoint = ShellEndpoint::new(&mut inner, &connection.socket, &connection.local_rtt);
         assert_eq!(
-            connection
-                .core
-                .snapshot_rtts(&endpoint, Some(mio::Token(1))),
+            connection.core.snapshot_rtts(&endpoint, Some(Token(1))),
             (None, None),
             "a backend H2 connection must not report RTTs onto the shared stream"
         );
@@ -19362,7 +19356,7 @@ pub(super) mod tests {
     ) {
         let mut mux = crate::protocol::mux::Mux {
             configured_frontend_timeout: Duration::from_secs(10),
-            frontend_token: mio::Token(0),
+            frontend_token: Token(0),
             frontend: Connection::H2(connection),
             router,
             context,
@@ -19742,7 +19736,7 @@ pub(super) mod tests {
             Ready::READABLE | Ready::HUP | Ready::ERROR,
         );
         queue_request(&mut context, gid);
-        context.link_stream(gid, mio::Token(4242));
+        context.link_stream(gid, Token(4242));
         let request = drive_and_read_backend(&mut connection, &mut peer, &mut context, &mut router);
         assert!(
             peer_frames(&request)
@@ -21014,7 +21008,7 @@ pub(super) mod tests {
         let gid = context
             .create_stream(Ulid::generate(), 1 << 16)
             .expect("test context must create a stream");
-        context.streams[gid].state = StreamState::Linked(mio::Token(1));
+        context.streams[gid].state = StreamState::Linked(Token(1));
         // The backend is answering, so the request's HEADERS reached it: only
         // a stream opened on the wire is reset (sozu-proxy/sozu#1631).
         context.streams[gid].front.consumed = true;
@@ -21120,7 +21114,7 @@ pub(super) mod tests {
         let gid = context
             .create_stream(Ulid::generate(), 1 << 16)
             .expect("test context must create a stream");
-        context.streams[gid].state = StreamState::Linked(mio::Token(1));
+        context.streams[gid].state = StreamState::Linked(Token(1));
         // The backend is answering, so the request's HEADERS reached it.
         context.streams[gid].front.consumed = true;
         connection
@@ -21315,7 +21309,7 @@ pub(super) mod tests {
         let gid = context
             .create_stream(Ulid::generate(), 1 << 16)
             .expect("test context must create a stream");
-        context.streams[gid].state = StreamState::Linked(mio::Token(1));
+        context.streams[gid].state = StreamState::Linked(Token(1));
         context.streams[gid].front.consumed = true;
         connection
             .core
@@ -26950,7 +26944,7 @@ pub(super) mod tests {
         // be reacting to.
         connection.core.timeout_deadline = Some(Instant::now() - Duration::from_secs(60));
 
-        let frontend_token = mio::Token(0);
+        let frontend_token = Token(0);
         let mut mux = crate::protocol::mux::Mux {
             configured_frontend_timeout: Duration::from_secs(30),
             frontend_token,
@@ -27799,7 +27793,7 @@ pub(super) mod tests {
             let mut fixture = ledger_fixture(&pool);
             let gids = open_streams(&mut fixture, &mut context, 4);
             for (nth, &gid) in gids.iter().enumerate() {
-                context.link_stream(gid, mio::Token(1));
+                context.link_stream(gid, Token(1));
                 context.streams[gid].attempts = [1, 2][nth % 2];
             }
             context.streams[gids[1]].front.consumed = true;
@@ -27828,7 +27822,7 @@ pub(super) mod tests {
             );
             for (nth, &gid) in gids.iter().enumerate() {
                 let state = if kept.contains(&nth) {
-                    StreamState::Linked(mio::Token(1))
+                    StreamState::Linked(Token(1))
                 } else {
                     StreamState::Link
                 };
@@ -27951,7 +27945,7 @@ pub(super) mod tests {
 
         // What the router does before `start_stream`: the frontend stream is
         // `Linked` to the backend token and listed in the reverse index.
-        let backend_token = mio::Token(7);
+        let backend_token = Token(7);
         let gids = open_streams(&mut fixture, &mut context, 2);
         for gid in &gids {
             context.link_stream(*gid, backend_token);

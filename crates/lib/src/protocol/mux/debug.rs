@@ -8,8 +8,9 @@
 use std::collections::VecDeque;
 
 use kawa::ParsingPhase;
-use mio::Token;
 use sozu_command::{ready::Ready, state::ClusterId};
+
+use crate::Token;
 
 use super::{BackendConnectionError, MuxResult, Readiness, StreamState};
 

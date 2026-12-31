@@ -485,13 +485,15 @@ mod expect_test {
     };
 
     use mio::{
-        Events, Interest, Poll,
+        Events, Poll,
         net::{TcpListener, TcpStream},
     };
     use rusty_ulid::Ulid;
 
     use super::*;
-    use crate::{protocol::proxy_protocol::header::*, transport::MemoryTransport};
+    use crate::{
+        Interest, protocol::proxy_protocol::header::*, socket::register, transport::MemoryTransport,
+    };
 
     /// Address pair the upfront middleware encapsulates in its header. Under
     /// `Command::Local` these are the *forged* values a crafted peer would
@@ -818,15 +820,14 @@ mod expect_test {
 
         let mut frontend = TcpStream::from_std(accepted);
         let mut poll = Poll::new().expect("create poll");
-        poll.registry()
-            .register(&mut frontend, Token(0), Interest::READABLE)
+        register(poll.registry(), &mut frontend, Token(0), Interest::READABLE)
             .expect("register the accepted socket");
         let mut events = Events::with_capacity(4);
         poll.poll(&mut events, Some(Duration::from_secs(2)))
             .expect("poll the accepted socket");
         let ready = events
             .iter()
-            .find(|event| event.token() == Token(0))
+            .find(|event| Token(event.token().0) == Token(0))
             .map(Ready::from)
             .expect("the queued request and FIN produce an epoll event");
         assert!(

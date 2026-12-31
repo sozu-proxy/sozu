@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:own-token-and-interest -->
+
+### Changed
+
+- **BREAKING (library API).** `sozu_lib::Token` and `sozu_lib::Interest` are types of Sōzu. They were those of `mio`. Code that only uses these two paths compiles as before. Code that gives a `mio::Token` to `HttpListener::new`, `HttpsListener::try_new`, `TimeoutContainer::new`, or to a method of `ProxySession`, `L7Proxy`, `SessionManager` or `transport::Network`, gives `Token(token.0)`. `Interest` keeps what Sōzu used of it: `READABLE`, `WRITABLE`, `add`, `|`, `is_readable`, `is_writable` and its `Debug` output. `remove`, `|=`, its order and the interests that only some systems have (`PRIORITY`, `AIO`, `LIO`) are gone. Sōzu behaves as before.
+
 <!-- changelog-slot:worker-leaves-on-an-oversized-order -->
 
 ### Changed

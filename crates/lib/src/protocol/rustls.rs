@@ -763,14 +763,14 @@ mod tests {
         version::{TLS12, TLS13},
     };
 
-    use mio::{Token, net::TcpStream};
+    use mio::net::TcpStream;
     use rusty_ulid::Ulid;
 
     use super::{
         HandshakeReadFault, TlsHandshake, handshake_failure_reason, handshake_read, handshake_write,
     };
     use crate::{
-        Ready, SessionResult,
+        Interest, Ready, SessionResult, Token,
         metrics::names,
         protocol::SessionState,
         socket::rustls_read_tests::{fresh_pair, fresh_pair_with},
@@ -1629,8 +1629,7 @@ mod tests {
             .set_nonblocking(true)
             .expect("mio requires a nonblocking stream");
         let mut stream = TcpStream::from_std(accepted);
-        poll.registry()
-            .register(&mut stream, token, mio::Interest::READABLE)
+        crate::socket::register(poll.registry(), &mut stream, token, Interest::READABLE)
             .expect("the stream must register");
 
         let (server, mut client) = fresh_pair(Vec::new());
@@ -1647,7 +1646,7 @@ mod tests {
                 .expect("poll must succeed");
             events
                 .iter()
-                .any(|event| event.token() == token && event.is_readable())
+                .any(|event| Token(event.token().0) == token && event.is_readable())
         };
         let edge = std::time::Duration::from_secs(5);
         let quiet = std::time::Duration::from_millis(50);

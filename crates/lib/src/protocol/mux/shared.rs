@@ -20,11 +20,10 @@ use std::{
 };
 
 use kawa::response::holds_interim_head;
-use mio::Token;
 use sozu_command::ready::Ready;
 
 use crate::{
-    L7ListenerHandler, ListenerHandler, Readiness,
+    L7ListenerHandler, ListenerHandler, Readiness, Token,
     socket::{SocketResult, TransportProtocol},
     transport::Transport,
 };

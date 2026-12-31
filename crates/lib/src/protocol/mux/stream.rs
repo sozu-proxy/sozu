@@ -13,7 +13,6 @@ use std::{
     time::Duration,
 };
 
-use mio::Token;
 use sozu_command::logging::ansi_palette;
 
 use super::{
@@ -22,7 +21,7 @@ use super::{
 };
 use crate::metrics::names;
 use crate::{
-    L7ListenerHandler, ListenerHandler, Protocol, SessionMetrics,
+    L7ListenerHandler, ListenerHandler, Protocol, SessionMetrics, Token,
     protocol::http::{answers::HttpAnswers, editor::HttpContext, parser::Method},
 };
 

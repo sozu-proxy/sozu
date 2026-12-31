@@ -13,7 +13,7 @@ use std::{
 };
 
 use mio::{
-    Events, Interest, Poll, Registry, Token,
+    Events, Poll, Registry,
     net::{TcpListener as MioTcpListener, TcpStream, UdpSocket as MioUdpSocket},
 };
 use slab::Slab;
@@ -43,8 +43,8 @@ pub use crate::admission::{
 };
 use crate::metrics::names;
 use crate::{
-    AcceptError, DrainedSession, Protocol, ProxyConfiguration, ProxySession, SessionIsToBeClosed,
-    SessionTarget, SoftStopDrain,
+    AcceptError, DrainedSession, Interest, Protocol, ProxyConfiguration, ProxySession,
+    SessionIsToBeClosed, SessionTarget, SoftStopDrain, Token,
     admission::{Admission, BUFFERS_PER_REQUEST, Connection, Evictions, Step, WorkerFacts},
     backends::{Backend, BackendMap, PassiveDetection},
     clock,
@@ -55,6 +55,7 @@ use crate::{
     metrics::METRICS,
     pool::Pool,
     protected_health_check::ProtectedWorker,
+    socket::register,
     system_roots, tcp,
     timer::Timer,
     turn::{self, AfterRun, SessionQueue, SharedSession},
@@ -618,18 +619,17 @@ impl Server {
             // initializing feature flags
         });
 
-        poll.registry()
-            .register(
-                &mut channel,
-                Token(0),
-                Interest::READABLE | Interest::WRITABLE,
-            )
-            .map_err(ServerError::RegisterChannel)?;
+        register(
+            poll.registry(),
+            &mut channel,
+            Token(0),
+            Interest::READABLE | Interest::WRITABLE,
+        )
+        .map_err(ServerError::RegisterChannel)?;
 
         METRICS.with(|metrics| {
             if let Some(sock) = (*metrics.borrow_mut()).socket_mut() {
-                poll.registry()
-                    .register(sock, Token(2), Interest::WRITABLE)
+                register(poll.registry(), sock, Token(2), Interest::WRITABLE)
                     .expect("should register the metrics socket");
             }
         });
@@ -943,7 +943,7 @@ impl Server {
             self.send_queue();
 
             for event in events.iter() {
-                match event.token() {
+                match Token(event.token().0) {
                     // this is the command channel
                     Token(0) => {
                         // An error is a close too: the main process resets
@@ -4597,7 +4597,7 @@ mod eviction_tests {
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
-    use mio::Token;
+    use crate::Token;
 
     /// `select_nth_unstable_by_key` partitions in O(n) so that the first
     /// `pivot + 1` entries are the `pivot + 1` smallest by key. This guards
@@ -11700,9 +11700,13 @@ mod scm_listener_handoff_tests {
         let pre_registered = |address: SocketAddress| {
             let mut socket = server_bind(address.into(), None)
                 .expect("could not bind the test listening socket");
-            registry
-                .register(&mut socket, Token(usize::MAX - 2), Interest::READABLE)
-                .expect("could not pre-register the test socket");
+            register(
+                &registry,
+                &mut socket,
+                Token(usize::MAX - 2),
+                Interest::READABLE,
+            )
+            .expect("could not pre-register the test socket");
             socket
         };
 
@@ -11820,9 +11824,13 @@ mod scm_listener_handoff_tests {
             .expect("could not add the test UDP listener");
         let mut udp_socket =
             udp_bind(udp_address.into(), None).expect("could not bind the test UDP socket");
-        registry
-            .register(&mut udp_socket, Token(usize::MAX - 2), Interest::READABLE)
-            .expect("could not pre-register the test UDP socket");
+        register(
+            &registry,
+            &mut udp_socket,
+            Token(usize::MAX - 2),
+            Interest::READABLE,
+        )
+        .expect("could not pre-register the test UDP socket");
         assert!(
             udp_proxy
                 .activate_listener(&udp_address.into(), Some(udp_socket))
@@ -11874,9 +11882,13 @@ mod scm_listener_handoff_tests {
         let handed_out = |address: SocketAddress| {
             let mut socket = server_bind(address.into(), None)
                 .expect("could not bind the test listening socket");
-            registry
-                .register(&mut socket, Token(usize::MAX - 1), Interest::READABLE)
-                .expect("could not pre-register the test socket");
+            register(
+                &registry,
+                &mut socket,
+                Token(usize::MAX - 1),
+                Interest::READABLE,
+            )
+            .expect("could not pre-register the test socket");
             let fd = socket.as_raw_fd();
             (socket, fd)
         };
@@ -11982,9 +11994,13 @@ mod scm_listener_handoff_tests {
             .expect("could not add the test UDP listener");
         let mut socket =
             udp_bind(udp_address.into(), None).expect("could not bind the test UDP socket");
-        registry
-            .register(&mut socket, Token(usize::MAX - 1), Interest::READABLE)
-            .expect("could not pre-register the test UDP socket");
+        register(
+            &registry,
+            &mut socket,
+            Token(usize::MAX - 1),
+            Interest::READABLE,
+        )
+        .expect("could not pre-register the test UDP socket");
         let udp_fd = socket.as_raw_fd();
         let result = udp_proxy.activate_listener(&udp_address.into(), Some(socket));
         assert!(
@@ -12001,8 +12017,8 @@ mod scm_listener_handoff_tests {
 #[cfg(test)]
 mod tests {
     use super::{SessionManager, subnet_key};
+    use crate::Token;
     use crate::admission::{mask_ipv4, mask_ipv6};
-    use mio::Token;
     use slab::Slab;
     use sozu_command::state::ClusterId;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

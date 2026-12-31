@@ -103,7 +103,6 @@ use kawa::{
     field::compare_no_case,
     target::{is_routable, origin_form_target},
 };
-use mio::Token;
 use sozu_command::{
     logging::ansi_palette,
     proto::command::{
@@ -120,7 +119,7 @@ use super::{
 };
 use crate::{
     BackendConnectionError, FrontendFromRequestError, L7ListenerHandler, ListenerHandler,
-    Readiness, RetrieveClusterError,
+    Readiness, RetrieveClusterError, Token,
     backends::BackendError,
     load_balancing::{affinity_key_from_ip, affinity_key_from_value},
     protocol::http::editor::{HeaderEditMode, HeaderEditSnapshot, HttpContext, emits_x_forwarded},
@@ -2487,7 +2486,7 @@ mod tests {
         complete_empty_rewritten_path,
     };
     use crate::{
-        L7Proxy,
+        L7Proxy, Token,
         http::HttpProxy,
         protocol::{
             http::{editor::HttpContext, parser::Method},
@@ -2543,7 +2542,7 @@ mod tests {
             let pool = parts.pool.clone();
             let mut proxy =
                 HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
-            let token = mio::Token(0);
+            let token = Token(0);
             proxy
                 .add_listener(config, token)
                 .expect("test listener must register");
@@ -2637,7 +2636,7 @@ mod tests {
             .expect("test server parts must build");
         let pool = parts.pool.clone();
         let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
-        let token = mio::Token(0);
+        let token = Token(0);
         proxy
             .add_listener(config, token)
             .expect("test listener must register");
@@ -2837,7 +2836,7 @@ mod tests {
             .expect("test server parts must build");
         let pool = parts.pool.clone();
         let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
-        let token = mio::Token(0);
+        let token = Token(0);
         proxy
             .add_listener(config, token)
             .expect("test listener must register");
@@ -2931,7 +2930,7 @@ mod tests {
             .expect("test server parts must build");
         let pool = parts.pool.clone();
         let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
-        let token = mio::Token(0);
+        let token = Token(0);
         proxy
             .add_listener(config, token)
             .expect("test listener must register");
@@ -3032,7 +3031,7 @@ mod tests {
             .expect("test server parts must build");
         let pool = parts.pool.clone();
         let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
-        let token = mio::Token(0);
+        let token = Token(0);
         proxy
             .add_listener(config, token)
             .expect("test listener must register");
@@ -3120,7 +3119,7 @@ mod tests {
             .expect("test server parts must build");
         let pool = parts.pool.clone();
         let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
-        let token = mio::Token(0);
+        let token = Token(0);
         proxy
             .add_listener(config, token)
             .expect("test listener must register");
@@ -3298,7 +3297,7 @@ mod tests {
             .expect("test server parts must build");
         let pool = parts.pool.clone();
         let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
-        let token = mio::Token(0);
+        let token = Token(0);
         proxy
             .add_listener(config, token)
             .expect("test listener must register");
@@ -3625,7 +3624,7 @@ mod tests {
             .expect("test server parts must build");
         let pool = parts.pool.clone();
         let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
-        let token = mio::Token(0);
+        let token = Token(0);
         proxy
             .add_listener(config, token)
             .expect("test listener must register");
@@ -4050,7 +4049,7 @@ mod tests {
         let config = ListenerBuilder::new_https(address)
             .to_tls(None)
             .expect("test https listener config must build");
-        let mut listener = crate::https::HttpsListener::try_new(config, mio::Token(0))
+        let mut listener = crate::https::HttpsListener::try_new(config, Token(0))
             .expect("test https listener must build");
         listener
             .add_https_front(
@@ -4173,7 +4172,7 @@ mod tests {
             let pool = parts.pool.clone();
             let mut proxy =
                 HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
-            let token = mio::Token(0);
+            let token = Token(0);
             proxy
                 .add_listener(config, token)
                 .expect("test listener must register");
@@ -4322,7 +4321,7 @@ mod tests {
             .expect("test server parts must build");
         let pool = parts.pool.clone();
         let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
-        let token = mio::Token(0);
+        let token = Token(0);
         proxy
             .add_listener(config, token)
             .expect("test listener must register");
@@ -4739,7 +4738,7 @@ mod tests {
             let pool = parts.pool.clone();
             let mut proxy =
                 HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
-            let token = mio::Token(0);
+            let token = Token(0);
             proxy
                 .add_listener(config, token)
                 .expect("test listener must register");
@@ -4855,7 +4854,7 @@ mod tests {
             .expect("test server parts must build");
         let pool = parts.pool.clone();
         let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
-        let token = mio::Token(0);
+        let token = Token(0);
         proxy
             .add_listener(config, token)
             .expect("test listener must register");
@@ -4977,7 +4976,7 @@ mod tests {
             .expect("test server parts must build");
         let pool = parts.pool.clone();
         let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
-        let token = mio::Token(0);
+        let token = Token(0);
         proxy
             .add_listener(config, token)
             .expect("test listener must register");
@@ -5396,7 +5395,7 @@ mod authority_matched_cert_name_tests {
 mod backend_selection_order_tests {
     use std::{cell::RefCell, collections::HashMap, net::SocketAddr, rc::Rc, time::Duration};
 
-    use mio::Token;
+    use crate::Token;
     use rusty_ulid::Ulid;
     use sozu_command::{
         config::{DEFAULT_MAX_CONNECTION_ATTEMPTS, ListenerBuilder},
@@ -7208,7 +7207,7 @@ mod backend_selection_order_tests {
             &self,
             _socket: &mut SessionTcpStream,
             _token: Token,
-            _interest: mio::Interest,
+            _interest: crate::Interest,
         ) -> Result<(), std::io::Error> {
             Err(std::io::Error::from_raw_os_error(24)) // EMFILE
         }

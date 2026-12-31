@@ -12,16 +12,49 @@ use std::{
     net::SocketAddr,
 };
 
-use mio::net::{TcpListener, TcpStream, UdpSocket};
+use mio::{
+    Registry,
+    event::Source,
+    net::{TcpListener, TcpStream, UdpSocket},
+};
 use rustls::{ProtocolVersion, ServerConnection};
 use rusty_ulid::Ulid;
 use socket2::{Domain, Protocol, Socket, Type};
 use sozu_command::{config::MAX_LOOP_ITERATIONS, logging::ansi_palette, ready::Ready};
 
 use crate::{
+    Interest, Token,
     metrics::names,
     transport::{HttpStream, HttpsStream},
 };
+
+/// Have the `mio::Poll` of `registry` report the events of `source` under `token`.
+pub(crate) fn register<S: Source + ?Sized>(
+    registry: &Registry,
+    source: &mut S,
+    token: Token,
+    interest: Interest,
+) -> std::io::Result<()> {
+    registry.register(source, mio::Token(token.0), mio_interest(interest))
+}
+
+/// [`register`] for a `source` that already is, to change its `token` or `interest`.
+pub(crate) fn reregister<S: Source + ?Sized>(
+    registry: &Registry,
+    source: &mut S,
+    token: Token,
+    interest: Interest,
+) -> std::io::Result<()> {
+    registry.reregister(source, mio::Token(token.0), mio_interest(interest))
+}
+
+fn mio_interest(interest: Interest) -> mio::Interest {
+    match (interest.is_readable(), interest.is_writable()) {
+        (true, true) => mio::Interest::READABLE | mio::Interest::WRITABLE,
+        (true, false) => mio::Interest::READABLE,
+        _ => mio::Interest::WRITABLE,
+    }
+}
 
 #[derive(thiserror::Error, Debug)]
 pub enum ServerBindError {
@@ -2406,6 +2439,58 @@ pub mod stats {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// mio is asked for what Sōzu wants to hear of, no more and no less, and the log
+    /// lines write an interest as they did when it was the type of mio.
+    ///
+    /// To SEE THIS RED: exchange two arms of `mio_interest`, or make `Interest::add`
+    /// keep `self` alone.
+    #[test]
+    fn an_interest_asks_mio_for_the_same_events() {
+        const BOTH: Interest = Interest::READABLE.add(Interest::WRITABLE);
+        let cases = [
+            (Interest::READABLE, mio::Interest::READABLE),
+            (Interest::WRITABLE, mio::Interest::WRITABLE),
+            (BOTH, mio::Interest::READABLE | mio::Interest::WRITABLE),
+        ];
+        for (interest, expected) in cases {
+            assert_eq!(mio_interest(interest), expected);
+            assert_eq!(format!("{interest:?}"), format!("{expected:?}"));
+        }
+        assert_eq!(Interest::WRITABLE | Interest::READABLE, BOTH);
+        assert_ne!(BOTH, Interest::READABLE);
+        assert_ne!(BOTH, Interest::WRITABLE);
+    }
+
+    /// A token comes back as it was given, up to the last one, and is written the same
+    /// way in the log lines.
+    ///
+    /// To SEE THIS RED: register `mio::Token(token.0 + 1)` in `register`.
+    #[cfg(unix)]
+    #[test]
+    fn an_event_comes_under_the_token_of_its_registration() {
+        let mut poll = mio::Poll::new().expect("a poll instance must open");
+        let mut events = mio::Events::with_capacity(4);
+        let (mut near, _far) = mio::net::UnixStream::pair().expect("a pair of sockets");
+        let mut token_of_the_event = |poll: &mut mio::Poll| {
+            poll.poll(&mut events, Some(std::time::Duration::from_secs(5)))
+                .expect("poll must succeed");
+            let event = events.iter().next().expect("the socket can be written");
+            assert!(event.is_writable() && !event.is_readable());
+            Token(event.token().0)
+        };
+
+        let first = Token(0);
+        register(poll.registry(), &mut near, first, Interest::WRITABLE)
+            .expect("the socket must register");
+        assert_eq!(token_of_the_event(&mut poll), first);
+
+        let last = Token(usize::MAX - 1);
+        reregister(poll.registry(), &mut near, last, Interest::WRITABLE)
+            .expect("the socket must register again");
+        assert_eq!(token_of_the_event(&mut poll), last);
+        assert_eq!(format!("{last:?}"), format!("{:?}", mio::Token(last.0)));
+    }
 
     /// Binding a listener to an interface needs `CAP_NET_RAW` on kernels
     /// before 5.7; an environment without it cannot run the positive test.

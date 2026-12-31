@@ -11,7 +11,7 @@
 
 use std::{cell::RefCell, io::Write, net::SocketAddr, rc::Rc};
 
-use mio::{Token, net::TcpStream};
+use mio::net::TcpStream;
 use rusty_ulid::Ulid;
 use sozu_command::{
     config::MAX_LOOP_ITERATIONS,
@@ -25,7 +25,7 @@ use crate::metrics::names;
 use crate::transport;
 use crate::{
     L7ListenerHandler, L7Proxy, ListenerHandler, Protocol, Readiness, SessionMetrics,
-    SessionResult, StateResult,
+    SessionResult, StateResult, Token,
     backends::Backend,
     pool::Checkout,
     protocol::{
@@ -4188,7 +4188,7 @@ mod tests {
             &self,
             _socket: &mut S,
             _token: Token,
-            _interest: mio::Interest,
+            _interest: crate::Interest,
         ) -> Result<(), std::io::Error> {
             unreachable!("Pipe::ready never asks the proxy")
         }

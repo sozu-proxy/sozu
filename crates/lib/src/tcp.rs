@@ -9,7 +9,7 @@ use std::{
 };
 
 use mio::{
-    Interest, Registry, Token,
+    Registry,
     net::{TcpListener as MioTcpListener, TcpStream as MioTcpStream},
 };
 use rusty_ulid::Ulid;
@@ -29,9 +29,9 @@ use crate::metrics::names;
 use crate::router::pattern_trie::{InsertResult, TrieNode};
 use crate::{
     AcceptError, BackendConnectAction, BackendConnectionError, BackendConnectionStatus, CachedTags,
-    FrontendSilence, ListenerError, ListenerHandler, Protocol, ProxyConfiguration, ProxyError,
-    ProxySession, Readiness, SessionIsToBeClosed, SessionMetrics, SessionResult,
-    StateMachineBuilder,
+    FrontendSilence, Interest, ListenerError, ListenerHandler, Protocol, ProxyConfiguration,
+    ProxyError, ProxySession, Readiness, SessionIsToBeClosed, SessionMetrics, SessionResult,
+    StateMachineBuilder, Token,
     backends::{
         Backend, BackendError, BackendMap, PassiveError, PassiveOutcome, PassiveTransition,
         publish_passive_outcome,
@@ -50,7 +50,7 @@ use crate::{
         tcp_preread::{AlpnMatcher, PrereadConfig, shell::SniPreread},
     },
     server::{BUFFERS_PER_SESSION, ListenToken, SessionManager},
-    socket::server_bind,
+    socket::{register, server_bind},
     sozu_command::{
         proto::command::{
             Cluster, LoadBalancingAlgorithms, LoadMetric, ObserveMode, ProxyProtocolConfig,
@@ -3045,8 +3045,7 @@ impl TcpListener {
             );
         }
 
-        let registration = registry
-            .register(&mut listener, self.token, Interest::READABLE)
+        let registration = register(registry, &mut listener, self.token, Interest::READABLE)
             .map_err(ProxyError::RegisterListener);
         if let Err(error) = registration {
             // Park the socket instead of letting the `?` drop it. `register`
@@ -6983,13 +6982,13 @@ mod sni_routing_tests {
         let (front_fd, back_fd) = {
             let mut session = session.borrow_mut();
             let front_fd = session.state.front_socket().as_raw_fd();
-            registry
-                .register(
-                    &mut mio::unix::SourceFd(&front_fd),
-                    frontend_token,
-                    Interest::READABLE | Interest::WRITABLE,
-                )
-                .expect("register the front socket");
+            register(
+                &registry,
+                &mut mio::unix::SourceFd(&front_fd),
+                frontend_token,
+                Interest::READABLE | Interest::WRITABLE,
+            )
+            .expect("register the front socket");
             let back_fd = session
                 .back_socket_mut()
                 .expect("the dialed Pipe owns a backend socket")
@@ -8905,7 +8904,7 @@ mod sni_routing_tests {
     fn sni_preread_last_fragment_and_fin_in_one_event_is_routed_not_rejected() {
         use std::{io::Write as _, os::fd::AsRawFd};
 
-        use mio::{Events, Interest, Poll, unix::SourceFd};
+        use mio::{Events, Poll, unix::SourceFd};
 
         let mut fixture = dial_fixture(
             true,
@@ -8939,8 +8938,7 @@ mod sni_routing_tests {
             .expect("write the first fragment");
         let mut source = SourceFd(&frontend_fd);
         let mut poll = Poll::new().expect("create frontend poll");
-        poll.registry()
-            .register(&mut source, Token(7), Interest::READABLE)
+        register(poll.registry(), &mut source, Token(7), Interest::READABLE)
             .expect("register accepted frontend socket");
         let mut events = Events::with_capacity(4);
         poll.poll(&mut events, Some(Duration::from_secs(2)))

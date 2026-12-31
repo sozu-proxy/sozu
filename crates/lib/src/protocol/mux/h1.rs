@@ -3043,7 +3043,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        Protocol as TransportKind,
+        Protocol as TransportKind, Token,
         pool::Pool,
         protocol::{
             kawa_h1::editor::HttpContext,
@@ -3631,7 +3631,7 @@ mod tests {
         client.stream = Some(0);
 
         let stream = &mut context.streams[0];
-        stream.state = StreamState::Linked(mio::Token(1));
+        stream.state = StreamState::Linked(Token(1));
         stream.metrics.backend_id = Some("test-backend".into());
         stream.metrics.backend_start();
         stream.metrics.backend_connected();
@@ -3932,7 +3932,7 @@ mod tests {
     /// status bucket twice.
     #[test]
     fn a_deferred_tls_close_after_an_interim_response_logs_the_request_once() {
-        const BACKEND: mio::Token = mio::Token(1);
+        const BACKEND: Token = Token(1);
         for interim in [
             &b"HTTP/1.1 100 Continue\r\n\r\n"[..],
             &b"HTTP/1.1 102 Processing\r\n\r\n"[..],
@@ -4294,7 +4294,7 @@ mod tests {
     /// must be disconnected, not pooled`.
     #[test]
     fn a_request_error_after_a_linked_response_started_ends_the_backend_stream() {
-        const BACKEND: mio::Token = mio::Token(1);
+        const BACKEND: Token = Token(1);
 
         let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
         let mut context = test_context(&pool);
@@ -4427,7 +4427,7 @@ mod tests {
     /// index`.
     #[test]
     fn a_request_error_answered_400_after_linking_ends_the_backend_stream() {
-        const BACKEND: mio::Token = mio::Token(1);
+        const BACKEND: Token = Token(1);
 
         let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
         let mut context = test_context(&pool);
@@ -4602,7 +4602,7 @@ mod tests {
     #[test]
     fn keep_alive_requests_read_tcp_info_once_per_connection() {
         const REQUESTS: usize = 20;
-        const BACKEND: mio::Token = mio::Token(1);
+        const BACKEND: Token = Token(1);
         let (reads_sender, reads_receiver) = std::sync::mpsc::channel();
 
         let output = crate::capture_test_logs(move || {
@@ -4748,7 +4748,7 @@ mod tests {
     /// carries none because the router never ran for it.
     #[test]
     fn a_keep_alive_request_refused_before_routing_does_not_log_the_previous_requests_tags() {
-        const BACKEND: mio::Token = mio::Token(1);
+        const BACKEND: Token = Token(1);
         const PREVIOUS_FRONTEND_TAG: &str = "frontend-of-request-one=alpha";
 
         let output = crate::capture_test_logs(move || {
@@ -4983,7 +4983,7 @@ mod tests {
     /// incomplete request then leaves the connection `KeepAlive`.
     #[test]
     fn a_backend_that_answered_before_the_whole_request_is_not_pooled() {
-        const BACKEND: mio::Token = mio::Token(1);
+        const BACKEND: Token = Token(1);
         // (request phase, request bytes still unwritten, pooled?)
         for (request_phase, unwritten, expect_pooled) in [
             (kawa::ParsingPhase::Body, false, false),
@@ -5849,7 +5849,7 @@ mod tests {
     /// `Idle` instead of closing the session.
     #[test]
     fn a_deferred_tls_close_completes_the_response_once() {
-        const BACKEND: mio::Token = mio::Token(1);
+        const BACKEND: Token = Token(1);
         let (states_sender, states_receiver) = std::sync::mpsc::channel();
 
         let output = crate::capture_test_logs(move || {
@@ -7322,7 +7322,7 @@ mod tests {
     /// `Connection: close` the same path already ends cleanly.
     #[test]
     fn an_unframed_http11_response_without_connection_close_is_not_truncated_by_the_backend_eof() {
-        const FRONTEND: mio::Token = mio::Token(0);
+        const FRONTEND: Token = Token(0);
         let cases: [(&[u8], &str); 2] = [
             (
                 b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcd",
@@ -7417,15 +7417,15 @@ mod tests {
     struct PeerCore<'a>(&'a mut ConnectionH1);
 
     impl Endpoint for PeerCore<'_> {
-        fn readiness(&self, _: mio::Token) -> &Readiness {
+        fn readiness(&self, _: Token) -> &Readiness {
             &self.0.readiness
         }
 
-        fn readiness_mut(&mut self, _: mio::Token) -> &mut Readiness {
+        fn readiness_mut(&mut self, _: Token) -> &mut Readiness {
             &mut self.0.readiness
         }
 
-        fn peer_rtt(&self, _: mio::Token) -> Option<Duration> {
+        fn peer_rtt(&self, _: Token) -> Option<Duration> {
             None
         }
 
@@ -7433,13 +7433,13 @@ mod tests {
             None
         }
 
-        fn is_http2(&self, _: mio::Token) -> bool {
+        fn is_http2(&self, _: Token) -> bool {
             false
         }
 
         fn end_stream<L: ListenerHandler + L7ListenerHandler>(
             &mut self,
-            _: mio::Token,
+            _: Token,
             stream: GlobalStreamId,
             context: &mut Context<L>,
         ) {
@@ -7451,7 +7451,7 @@ mod tests {
 
         fn start_stream<L: ListenerHandler + L7ListenerHandler>(
             &mut self,
-            _: mio::Token,
+            _: Token,
             stream: GlobalStreamId,
             context: &mut Context<L>,
         ) -> bool {
@@ -7562,8 +7562,8 @@ mod tests {
     /// `the whole request is queued for a backend` fails.
     #[test]
     fn two_h1_cores_carry_an_exchange_over_byte_slices() {
-        const FRONTEND: mio::Token = mio::Token(0);
-        const BACKEND: mio::Token = mio::Token(1);
+        const FRONTEND: Token = Token(0);
+        const BACKEND: Token = Token(1);
 
         let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
         let mut context = test_context(&pool);
@@ -7665,8 +7665,8 @@ mod tests {
     /// two places that ask.
     #[test]
     fn a_reset_cuts_a_body_that_only_the_end_of_the_stream_delimits() {
-        const FRONTEND: mio::Token = mio::Token(0);
-        const BACKEND: mio::Token = mio::Token(1);
+        const FRONTEND: Token = Token(0);
+        const BACKEND: Token = Token(1);
         const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nabcd";
 
         for reset in [false, true] {

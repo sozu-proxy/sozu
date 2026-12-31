@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::{Token, net::TcpStream};
+use mio::net::TcpStream;
 use rusty_ulid::Ulid;
 use sozu_command::{logging::ansi_palette, ready::Ready, state::ClusterId};
 
@@ -36,7 +36,7 @@ use super::{
 };
 use crate::metrics::names;
 use crate::{
-    L7ListenerHandler, ListenerHandler, Readiness, clock, socket::SocketHandler, transport,
+    L7ListenerHandler, ListenerHandler, Readiness, Token, clock, socket::SocketHandler, transport,
 };
 
 /// Module-level prefix used on every log line emitted from this module.

@@ -2516,8 +2516,9 @@ mod tests {
             }
             poll.poll(events, Some(Duration::from_millis(50))).unwrap();
             for event in events.iter() {
-                if checker.owns_token(event.token()) {
-                    checker.ready(event.token());
+                let token = Token(event.token().0);
+                if checker.owns_token(token) {
+                    checker.ready(token);
                 }
             }
             checker.progress_checks(backends, poll.registry(), Instant::now());
