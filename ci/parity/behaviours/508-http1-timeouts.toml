@@ -449,7 +449,7 @@ runtimes = ["tcp_session_that_drains"]
 [[behaviour]]
 name = "During a worker upgrade the new worker serves new connections while the old one drains its TCP sessions"
 tests = ["sozu_e2e::tests::drain_tests::test_upgrade_drains_the_old_worker_tcp_session"]
-one_runtime = "It takes two processes, which are the last step of the second runtime."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "A drain_timeout_seconds set at runtime on an HTTP listener applies to its WebSocket sessions"
