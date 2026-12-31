@@ -1668,7 +1668,9 @@ impl World {
         );
         let patience = Duration::from_secs(self.config.request_timeout.into());
         let parting = Parting {
-            choked: before.waits_for_room || after.waits_for_room,
+            // The client may have made room in the turn that let it go, after the last
+            // write and before the close: the worker never heard of it.
+            choked: before.waits_for_room || after.waits_for_room || after.left_without_room,
             deaf: client.work.age() + TICK >= patience,
             stopping: self.stopping.is_some(),
         };
