@@ -345,10 +345,9 @@ under a fresh `upstream_token` and records `upstream_token -> FlowId`
 client via the front socket — restoring the pre-NAT client address that
 `UdpFlow::client` (`flow.rs`) preserved at admission.
 
-The socket is registered edge-triggered and nothing re-drives a session that
-stopped early (`UdpListenerSession::ready` is a constant `false`), so
-`ingest_upstream` drains to `WouldBlock`, and a hard `recv` error does not end
-the drain. A backend or middlebox ICMP error (port unreachable, say) stays
+The socket is registered edge-triggered, so `ingest_upstream` drains to
+`WouldBlock`, or to the budget of the pass (§12, item 9), and a hard `recv` error
+does not end the drain. A backend or middlebox ICMP error (port unreachable, say) stays
 pending on a connected UDP socket until a `send` or a `recv` consumes it. With
 nothing to read, epoll reports it as an error alone, and
 `UdpListenerSession::update_readiness` reads it all the same: left there, it is
@@ -812,6 +811,19 @@ model.
    (`crates/testing/sim/tests/udp_simulation.rs`, the moonpool-driven `sozu-sim` crate) and the
    property tests (`prop_flow_invariants`, `manager.rs`) drive the core hard
    enough to trip any regression.
+9. **Bounded pass = the rest of the worker goes on.** Nothing slows down whoever
+   sends datagrams, so a drain that runs to `WouldBlock` has no end while they
+   come faster than the worker forwards them, and the worker then serves no HTTP
+   request, runs no timer and reads no order. One pass reads at most
+   `DATAGRAMS_PER_PASS` datagrams from a socket (`udp.rs`). What it leaves there
+   raises no edge, so the session notes the socket (`Unread`) and yields
+   (`UdpListenerSession::yielded`): the worker polls its other sockets without
+   waiting, then runs it again (`UdpListenerSession::read_on`), as it does an HTTP
+   session that yielded (`Worker::resume_yielded_sessions`). The datagrams that
+   come faster than that are dropped by the kernel, once the receive buffer of
+   the socket is full: they are in no counter of Sōzu (`nstat UdpRcvbufErrors`).
+   A listener whose ingress a handoff pauses forgets what it had left to read
+   (`UdpProxy::pause_ingress`): the worker that takes the socket over reads it.
 
 ---
 
@@ -829,6 +841,7 @@ or not (`doc/hot_path_zero_copy.md` §3.10).
 | client datagram, known flow | one `recvfrom(2)` (`ingest_client`), one `send(2)` on the flow's connected socket (`on_send_to_backend`) | one owned copy of the payload into `Transmit::payload` (`UdpManager::forward_on_existing_flow`), plus the PPv2 prefix on the datagrams that carry one |
 | backend reply | one `recv(2)` (`ingest_upstream`), one `sendto(2)` on the listener socket (`on_send_to_client`) | one owned copy into `Transmit::payload` (`UdpManager::on_backend_datagram`) |
 | end of a readiness burst | one more `recvfrom` / `recv` that answers `EAGAIN` | none |
+| burst longer than `DATAGRAMS_PER_PASS` | one `epoll_wait` that does not wait, for each pass | none |
 | new flow | `udp_connect` (`crates/proto/src/socket.rs`): `socket(2)` with `SOCK_NONBLOCK \| SOCK_CLOEXEC`, `bind(2)`, `connect(2)`; then `epoll_ctl(EPOLL_CTL_ADD)` (`on_open_upstream`). Four calls on a Linux release build, measured (nine before: two `fcntl(2)` set `O_NONBLOCK`, and an `fcntl`, a `getsockname(2)` and a `getpeername(2)` fed post-condition checks). Those three queries now run only with `debug_assertions`; other platforms keep the `set_nonblocking` pair. UDP health probes pay the same `udp_connect` | the flow's slab slot and its shell-side map entries |
 | closed flow | `epoll_ctl(EPOLL_CTL_DEL)` and `close(2)` (`on_close_flow`) | none |
 | send buffer full | the datagram joins a bounded `WriteQueue` and the socket is re-registered for WRITABLE (`epoll_ctl(EPOLL_CTL_MOD)`) | the queued copy |

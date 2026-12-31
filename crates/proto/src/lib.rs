@@ -213,13 +213,13 @@ pub trait ProxySession {
     }
     /// Whether the last [`Self::ready`] pass stopped at its iteration budget
     /// while still forwarding bytes, with work left that no socket event will
-    /// announce again. Reading it clears it.
+    /// announce again. The worker asks after each `ready` pass.
     ///
     /// `Worker::ready` and `Worker::timeout` queue such a session, and
     /// `Worker::resume_yielded_sessions` runs its `ready` pass again after the
     /// next poll, so a fast transfer neither holds the single-threaded worker
-    /// nor stalls (sozu-proxy/sozu#1906). Only the mux-backed HTTP and HTTPS
-    /// sessions yield.
+    /// nor stalls (sozu-proxy/sozu#1906). The mux-backed HTTP and HTTPS sessions
+    /// yield, and the UDP listeners.
     fn yielded(&mut self) -> bool {
         false
     }
