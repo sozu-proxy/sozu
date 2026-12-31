@@ -1705,6 +1705,12 @@ impl World {
         } else {
             ResponseStatus::Failure
         };
+        if matches!(order.kind, Kind::Change | Kind::Lease) && status == ResponseStatus::Failure {
+            let silent = tally.asked - tally.ok - tally.errors;
+            let says = format!("{silent} of {} workers did not answer in time", tally.asked);
+            let message = &response.message;
+            assert_eq!(message.ends_with(&says), !tally.is_complete, "{message}");
+        }
         let workers = self.machine.workers.borrow();
         let entries = &self.history.entries[order.entries.clone()];
         // What the workers that did not refuse answered in time.
