@@ -301,6 +301,7 @@ The whole matrix costs about four hours of machines, so CI runs it once per chan
 `main`: a merge queue tests each pull request on top of `main` and merges it if the run passes. The
 `plan` job of `.github/workflows/ci.yml` chooses the size of a run, and `.github/scripts/ci_plan.sh` holds the rules.
 `grpc-e2e.yml` and `protocol-services.yml` run in full on a pull request and in the queue, and the benchmarks in neither.
+A change confined to the site, `www/`, is the exception: `plan` answers `site` in the three workflows.
 
 | Event | Run | Left out |
 |---|---|---|
@@ -309,6 +310,10 @@ The whole matrix costs about four hours of machines, so CI runs it once per chan
 | Push to `main` that the queue tested | `none`: the Docker image, and the jobs a pull request has beside its cell and `lint` | the nine cells, `lint`, seven `proc-observer` cells, `fuzz`, the release builds, `Parity (tests)` |
 | Push to `main` that the queue did not test | `full` | nothing |
 | Tag | `full` | the Docker image, which `release.yml` builds |
+| Any of the first three, when every changed file is under `www/` | `site`: `Site (www)`, `Test hygiene`, `Doc citations`, `Parity (source)`, and the Docker image on the push | everything else |
+
+`Site (www)` is in every run: it takes seconds, and fails when a key or a command that the site names leaves the code.
+`www/test/router-cases.txt` does not count as the site, because `crates/lib/tests/www_router_cases.rs` reads it.
 
 A pull request can therefore be green and fail in the queue, on another crypto provider or another toolchain for
 example, or on a `Dockerfile` that does not build. The queue then takes it out, and the failed job is in the run of

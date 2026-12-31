@@ -17,8 +17,34 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 jobs:
+  # `plan` of `ci.yml`: a change confined to the site, `www/`, runs none of the
+  # tests of this workflow.
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tests: ${{ steps.plan.outputs.tests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # The commit under test and its parents: for a pull request, a merge
+          # whose first parent is `main`.
+          fetch-depth: 2
+
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.before }}
+        run: .github/scripts/ci_plan.sh >> "$GITHUB_OUTPUT"
+
   grpc-e2e:
     name: HTTPS H2 and TCP
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'site' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 20
     steps:
@@ -47,8 +73,8 @@ jobs:
   # The same job as `parity-tests` in `ci.yml`, which says what it is for.
   parity-tests:
     name: Parity (tests)
-    needs: [grpc-e2e]
-    if: ${{ !cancelled() }}
+    needs: [plan, grpc-e2e]
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'site' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -76,7 +102,7 @@ jobs:
   merge-gate:
     name: Merge gate (gRPC E2E)
     if: ${{ always() }}
-    needs: [grpc-e2e, parity-tests]
+    needs: [plan, grpc-e2e, parity-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -87,4 +113,5 @@ jobs:
       - name: Require every job of this workflow
         env:
           NEEDS: ${{ toJSON(needs) }}
+          MAY_SKIP: ${{ needs.plan.outputs.tests == 'site' && 'grpc-e2e parity-tests' || '' }}
         run: .github/scripts/merge_gate.sh .github/workflows/grpc-e2e.yml

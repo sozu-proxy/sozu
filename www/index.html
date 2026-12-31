@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <title>Le jardin de Sōzu</title>
+    <!-- The beta must stay out of search engines. Remove this line for sozu.io only. -->
+    <meta name="robots" content="noindex" />
+    <meta
+      name="description"
+      content="Sōzu, a hot-reconfigurable HTTP reverse proxy written in Rust. Write a request and follow it through a garden: every place shows what Sōzu does."
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#062028" />
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="preload" href="fonts/shizuku-500.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="css/style.css" />
+    <script type="importmap">
+      { "imports": { "three": "./lib/three.module.min.js", "three/addons/": "./lib/addons/" } }
+    </script>
+    <script type="module" src="js/main.js"></script>
+  </head>
+  <body>
+    <canvas id="garden" tabindex="-1" aria-hidden="true"></canvas>
+    <div id="labels" aria-hidden="true"></div>
+    <nav id="signs"></nav>
+    <header id="top"></header>
+    <section id="panel" aria-live="polite"></section>
+    <main id="welcome"><h1>Sōzu</h1></main>
+    <noscript
+      ><p>
+        Le jardin de Sōzu a besoin de JavaScript. This garden needs JavaScript.
+        <a href="https://github.com/sozu-proxy/sozu">github.com/sozu-proxy/sozu</a>
+      </p></noscript
+    >
+  </body>
+</html>

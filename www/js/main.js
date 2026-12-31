@@ -1,0 +1,394 @@
+// The garden: puts the picture, the walk, the places and the page together.
+import { Garden, V, clamp, ease, lerp, setFog } from './kit.js';
+import { h, rich } from './dom.js';
+import { LINES, PLACES, buildLand } from './places/land.js';
+import { Gate } from './places/gate.js';
+import { Rules } from './places/rules.js';
+import { Sound } from './sound.js';
+import { Ui, flatPage } from './ui.js';
+import { View } from './view.js';
+import { Paths, Visitor } from './walk.js';
+import { language, pickLanguage, switchLanguage, t } from './text.js';
+
+const $ = id => document.getElementById(id);
+const query = new URLSearchParams(location.search);
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/** From the sky, for the map: higher on a phone, where the panel takes half. */
+const sky = tall => {
+  const direction = V(0, -146, -55.2).normalize();
+  return { position: V(0, 0, lerp(-9, -15, tall)).addScaledVector(direction, -lerp(156, 192, tall)), direction, fov: 50 };
+};
+
+let inventory = [];
+/** What Sōzu does in a place. From the hill, one sees everything. */
+const features = id => (id === 'hill' ? inventory : inventory.filter(f => f.p === id));
+
+/** The state that the places share, and what they can ask for. */
+const world = {
+  request: { method: 'GET', hostname: 'example.com', path: '/api/orders', headers: [] },
+  sound: new Sound(),
+  place: PLACES[0],
+  places: {},
+  features,
+  still,
+  map: false,
+  moving: false,
+  busy: false, // a place moves the camera: the signs would be in the way
+
+  setRequest(request) {
+    world.request = request;
+    ui.top();
+  },
+  setSound(on) {
+    world.sound.set(on);
+    ui.top();
+  },
+  switchLanguage() {
+    switchLanguage();
+    if (!ui) return void openFlat();
+    ui.render();
+    welcome();
+    for (const place of Object.values(world.places)) place.say?.();
+  },
+  showMap(on) {
+    world.map = on;
+    if (on) world.sound.play('rise');
+    ui.top();
+    ui.panel();
+  },
+  /** Walk to a place, or stand there at once where motion is reduced. */
+  visit(place, done) {
+    world.map = false;
+    ui.folded = false;
+    const arrive = () => {
+      world.moving = false;
+      ui.panel();
+      world.places[place.id]?.enter?.();
+      if (world.places[place.id]) world.sound.play('drop');
+      done?.();
+    };
+    ui.top();
+    if (world.place && world.place !== place) world.places[world.place.id]?.leave?.();
+    const here = world.place === place && !world.moving;
+    world.place = place;
+    history.replaceState(null, '', `#${place.id}`);
+    const stop = stopOf(place);
+    if (still) visitor.stand(stop);
+    if (still || here) {
+      if (here && !still) visitor.go(stop);
+      return arrive();
+    }
+    world.moving = true;
+    ui.panel();
+    visitor.go(stop, arrive);
+  },
+};
+
+let ui = null;
+let view = null;
+let garden = null;
+let visitor = null;
+let paths = null;
+
+const stopOf = place => (view.tall > 0.5 && place.tall) || place.stop;
+
+/* ---------- the loop ---------- */
+
+const pose = { sky: 0, own: 0, hero: 1, left: 0, bottom: 0, last: null };
+let drawLand = null;
+let hero = null;
+const heroAt = V(0, 0, 0);
+let clock = 0;
+let before = 0;
+
+/** Between two poses. */
+function mix(a, b, u) {
+  if (u <= 0.001) return a;
+  if (u >= 0.999) return b;
+  return {
+    position: a.position.clone().lerp(b.position, u),
+    direction: a.direction.clone().lerp(b.direction, u).normalize(),
+    fov: lerp(a.fov ?? 50, b.fov ?? 50, u),
+  };
+}
+
+function update(dt) {
+  clock += dt;
+  const wasWalking = visitor.speed > 0.05;
+  visitor.update(dt);
+  const place = world.place && world.places[world.place.id];
+  for (const p of Object.values(world.places)) p.update(clock, dt);
+
+  // Walking freely, the visitor leaves a place, then comes into another.
+  if (wasWalking && !world.moving) {
+    const near = PLACES.find(p => Math.hypot(stopOf(p).at[0] - visitor.at.x, stopOf(p).at[1] - visitor.at.z) < 3.4) ?? null;
+    if (near !== world.place) {
+      place?.leave?.();
+      world.place = near;
+      if (near) history.replaceState(null, '', `#${near.id}`);
+      ui.panel();
+      world.places[near?.id]?.enter?.();
+    }
+  }
+
+  // The camera is the eyes of the visitor, unless a place or the map takes it.
+  const own = !world.moving && place?.pose?.();
+  if (own) pose.last = own;
+  world.busy = !!own;
+  pose.own = still ? +!!own : ease(pose.own, own ? 1 : 0, dt, 0.4);
+  pose.sky = still ? +world.map : ease(pose.sky, world.map ? 1 : 0, dt, 0.45);
+  pose.left = ease(pose.left, ui.covered.left, dt, 0.2);
+  pose.bottom = ease(pose.bottom, ui.covered.bottom, dt, 0.2);
+  let eye = { position: visitor.at, direction: visitor.direction, fov: 50 };
+  if (pose.last) eye = mix(eye, pose.last, pose.own);
+  eye = mix(eye, sky(view.tall), pose.sky);
+  setFog(lerp(0.62, 0.16, pose.sky));
+  garden.sand.uniforms.amp.value = garden.sand.uniforms.pulse.value = 1 - 0.7 * pose.sky;
+  view.aim(eye, pose);
+
+  // The request goes ahead of the visitor, unless a place leads it.
+  const led = place?.lead?.();
+  if (!led) {
+    const d = visitor.direction.setY(0).normalize();
+    const target = V(
+      visitor.at.x + d.x * 7 - d.z * 0.9,
+      visitor.at.y - 1.35 + 0.12 * Math.sin(clock * 1.7),
+      visitor.at.z + d.z * 7 + d.x * 0.9,
+    );
+    if (heroAt.distanceTo(target) > 30) heroAt.copy(target);
+    heroAt.lerp(target, 1 - Math.exp(-dt / 0.28));
+  } else heroAt.copy(led);
+  // Where a place shows something else, it steps aside.
+  pose.hero = ease(pose.hero, own && !led ? 0 : 1, dt, 0.2);
+  const life = led ? (place.life ?? 1) : 1;
+  hero.go(heroAt, clock, pose.hero * (1 - pose.sky) * life, led ? 0.16 : 0.13);
+
+  drawLand(clock, () => true);
+  garden.tick(clock, view.camera);
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((now - before) / 1000, 0.1);
+  if (document.body.classList.contains('entered')) view.watch((now - before) / 1000);
+  before = now;
+  update(dt);
+  view.draw(garden, clock);
+  ui.drawSigns(view);
+  ui.drawLabels(garden, view);
+  measure();
+}
+
+/** `?mesure` writes what a picture costs. */
+const gauge = query.has('mesure') && h('div', { id: 'measure' });
+function measure() {
+  if (!gauge) return;
+  const { calls, triangles } = view.renderer.info.render;
+  gauge.textContent = `${Math.round(view.fps ?? 0)} i/s  ${calls} calls  ${Math.round(triangles / 1000)}k tri  q${view.level}`;
+}
+
+/* ---------- hands and keys ---------- */
+
+function listen(canvas) {
+  let held = null;
+  canvas.addEventListener('pointerdown', e => {
+    if (held) return;
+    canvas.setPointerCapture(e.pointerId);
+    held = { id: e.pointerId, x: e.clientX, y: e.clientY, far: 0, at: performance.now() };
+    canvas.classList.add('held');
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (held?.id !== e.pointerId) return;
+    const [dx, dy] = [e.clientX - held.x, e.clientY - held.y];
+    held.far += Math.abs(dx) + Math.abs(dy);
+    [held.x, held.y] = [e.clientX, e.clientY];
+    if (held.far > 8 && !world.map) visitor.turn(dx * 0.0042, dy * 0.0036);
+  });
+  const release = e => {
+    if (held?.id !== e.pointerId) return;
+    canvas.classList.remove('held');
+    if (e.type === 'pointerup' && held.far <= 8 && performance.now() - held.at < 600) walkTo(e.clientX, e.clientY);
+    held = null;
+  };
+  canvas.addEventListener('pointerup', release);
+  canvas.addEventListener('pointercancel', release);
+
+  const down = new Set();
+  const typing = () => document.activeElement?.matches('input, select, textarea') || document.querySelector('dialog[open]');
+  const steer = () => {
+    const has = (...codes) => codes.some(c => down.has(c));
+    visitor.keys.ahead = has('ArrowUp', 'KeyW') - has('ArrowDown', 'KeyS');
+    visitor.keys.side = has('KeyD') - has('KeyA');
+    visitor.keys.turn = has('ArrowRight') - has('ArrowLeft');
+    if ((visitor.keys.ahead || visitor.keys.side) && world.moving) {
+      world.moving = false;
+      world.place = null;
+      ui.panel();
+    }
+  };
+  addEventListener('keydown', e => {
+    if (e.ctrlKey || e.metaKey || e.altKey || typing() || !document.body.classList.contains('entered')) return;
+    if (e.key === 'm' || e.key === 'M') return void world.showMap(!world.map);
+    if (e.key === 'Escape' && world.map) return void world.showMap(false);
+    if (!/^(Arrow(Up|Down|Left|Right)|Key[WASD])$/.test(e.code) || world.map) return;
+    if (e.code.startsWith('Arrow') && document.activeElement?.closest('#panel')) return; // the panel scrolls
+    e.preventDefault();
+    down.add(e.code);
+    steer();
+  });
+  addEventListener('keyup', e => {
+    down.delete(e.code);
+    steer();
+  });
+  addEventListener('blur', () => {
+    down.clear();
+    steer();
+  });
+}
+
+/** Walk to the path that was touched. */
+function walkTo(x, y) {
+  const { camera, width, height } = view;
+  const far = V((x / width) * 2 - 1, 1 - (y / height) * 2, 0.5)
+    .applyMatrix4(camera.projectionMatrixInverse)
+    .applyMatrix4(camera.matrixWorld);
+  const ray = far.sub(camera.position);
+  if (ray.y >= -0.01) return;
+  const spot = camera.position.clone().addScaledVector(ray, -camera.position.y / ray.y);
+  if (world.map) {
+    const near = p => Math.hypot(p.map[0] - spot.x, p.map[1] - spot.z);
+    const place = PLACES.reduce((a, b) => (near(a) < near(b) ? a : b));
+    if (near(place) < 12) world.visit(place);
+    return;
+  }
+  const point = paths.nearest(spot.x, spot.z, 5);
+  if (!point) return;
+  const place = PLACES.find(p => Math.hypot(stopOf(p).at[0] - point.x, stopOf(p).at[1] - point.z) < 2.6);
+  if (place) return world.visit(place);
+  if (world.place) world.places[world.place.id]?.leave?.();
+  world.place = null;
+  const stop = { at: [point.x, point.z], y: 2.4 };
+  if (still) {
+    visitor.at.set(point.x, 2.4, point.z);
+    return void ui.panel();
+  }
+  world.moving = true;
+  ui.panel();
+  visitor.go(stop, () => {
+    world.moving = false;
+    ui.panel();
+  });
+}
+
+/* ---------- the start ---------- */
+
+function welcome() {
+  if (document.body.classList.contains('entered')) return;
+  const enter = sound => {
+    document.body.classList.add('entered');
+    $('welcome').replaceChildren();
+    if (sound) world.setSound(true);
+    const place = PLACES.find(p => p.id === location.hash.slice(1)) ?? PLACES[0];
+    world.visit(place);
+  };
+  $('welcome').replaceChildren(
+    h('h1', {}, 'Sōzu'),
+    h('p', {}, ...rich(t('welcome'))),
+    h(
+      'div',
+      { class: 'row' },
+      h('button', { class: 'go', type: 'button', onclick: () => enter(true) }, t('enterWithSound')),
+      h('button', { class: 'line', type: 'button', onclick: () => enter(false) }, t('enter')),
+    ),
+    h(
+      'div',
+      {},
+      h(
+        'button',
+        {
+          type: 'button',
+          lang: language() === 'fr' ? 'en' : 'fr',
+          style: 'margin-left:-14px;min-height:44px',
+          onclick: () => world.switchLanguage(),
+        },
+        t('language'),
+      ),
+    ),
+  );
+}
+
+const openFlat = () => {
+  flatPage(features);
+  $('welcome').remove();
+};
+
+async function start() {
+  pickLanguage();
+  const loaded = fetch('data/inventory.json')
+    .then(r => r.json())
+    .then(list => (inventory = list))
+    .catch(() => {}); // The garden works without its descriptions.
+  try {
+    if (query.has('flat')) throw new Error('asked');
+    view = new View($('garden'), { quality: query.has('q') ? +query.get('q') : undefined });
+  } catch {
+    await loaded;
+    return openFlat();
+  }
+  // The words of the garden are drawn with these fonts.
+  await Promise.all(['400 20px Shizuku', '500 20px Shizuku', '500 20px Kode'].map(f => document.fonts.load(f, 'aō'))).catch(
+    () => {},
+  );
+
+  garden = new Garden();
+  paths = new Paths(LINES);
+  visitor = new Visitor(
+    paths,
+    PLACES.flatMap(p => [p.stop, p.tall])
+      .filter(Boolean)
+      .map(s => ({ x: s.at[0], z: s.at[1] })),
+  );
+  visitor.still = still;
+  drawLand = buildLand(garden);
+  ui = new Ui(world);
+  world.places.gate = new Gate(garden.zone('gate'), world, ui);
+  world.places.rules = new Rules(garden.zone('rules'), world, ui);
+  hero = garden.hero();
+  document.body.append(...(gauge ? [gauge] : []));
+
+  const resize = () => view.size(innerWidth, innerHeight);
+  addEventListener('resize', resize);
+  resize();
+  const first = PLACES.find(p => p.id === location.hash.slice(1)) ?? PLACES[0];
+  visitor.stand(first === PLACES[0] ? { at: [-1.2, 43], y: 3.2, look: [-1.1, 2.4, 26] } : stopOf(first));
+  world.place = first;
+  ui.render();
+  welcome();
+  listen($('garden'));
+  addEventListener('hashchange', () => {
+    const place = PLACES.find(p => p.id === location.hash.slice(1));
+    if (place && place !== world.place) world.visit(place);
+  });
+  requestAnimationFrame(now => {
+    before = now;
+    requestAnimationFrame(frame);
+  });
+  loaded.then(() => ui.panel());
+}
+
+// The tests drive the garden one step at a time.
+globalThis.garden = {
+  world,
+  step: (dt, n = 1) => {
+    for (let i = 0; i < n; i++) update(dt);
+  },
+  get view() {
+    return view;
+  },
+  get visitor() {
+    return visitor;
+  },
+  clamp,
+};
+start();
