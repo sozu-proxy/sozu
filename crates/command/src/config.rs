@@ -6699,7 +6699,9 @@ impl ConfigBuilder {
                     }
                 }
                 ClusterConfig::Tcp(ref mut tcp) => {
-                    //FIXME: verify that different TCP clusters do not request the same address
+                    // Two clusters may ask for one address. The file loads: the
+                    // state keeps the first one (`ConfigState::add_tcp_frontend`),
+                    // and `sozu config check` names the other.
                     for frontend in tcp.frontends.iter_mut() {
                         match self.known_addresses.get(&frontend.address) {
                             Some(protocol @ (ListenerProtocol::Http | ListenerProtocol::Https)) => {
