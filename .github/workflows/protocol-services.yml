@@ -20,8 +20,34 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 jobs:
+  # `plan` of `ci.yml`: a change confined to the site, `www/`, runs none of the
+  # tests of this workflow.
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tests: ${{ steps.plan.outputs.tests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # The commit under test and its parents: for a pull request, a merge
+          # whose first parent is `main`.
+          fetch-depth: 2
+
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.before }}
+        run: .github/scripts/ci_plan.sh >> "$GITHUB_OUTPUT"
+
   protocol-service:
     name: ${{ matrix.service }} through Sōzu
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'site' }}
     # MongoDB's TCMalloc guard rejects Ubuntu 7.0.0 kernel release strings
     # (SERVER-136848). Keep its host on Ubuntu 22.04's compatible 6.8 kernel.
     runs-on: ${{ matrix.service == 'mongodb' && 'ubuntu-22.04' || 'ubuntu-latest' }}
@@ -152,8 +178,8 @@ jobs:
   # The same job as `parity-tests` in `ci.yml`, which says what it is for.
   parity-tests:
     name: Parity (tests)
-    needs: [protocol-service]
-    if: ${{ !cancelled() }}
+    needs: [plan, protocol-service]
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'site' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -181,7 +207,7 @@ jobs:
   merge-gate:
     name: Merge gate (protocol services)
     if: ${{ always() }}
-    needs: [protocol-service, parity-tests]
+    needs: [plan, protocol-service, parity-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -192,4 +218,5 @@ jobs:
       - name: Require every job of this workflow
         env:
           NEEDS: ${{ toJSON(needs) }}
+          MAY_SKIP: ${{ needs.plan.outputs.tests == 'site' && 'protocol-service parity-tests' || '' }}
         run: .github/scripts/merge_gate.sh .github/workflows/protocol-services.yml

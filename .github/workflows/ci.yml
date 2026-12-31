@@ -96,11 +96,14 @@ jobs:
   # │   `benchmarks.yml`.                                           │
   # │                                                               │
   # │   `short`  a pull request: the `msrv-full` cell, `lint` and   │
-  # │            the jobs without a condition.                      │
+  # │            the jobs that name only `site`.                    │
   # │   `full`   a merge group, a tag, and a push to `main` that no │
   # │            merge group tested.                                │
   # │   `none`   a push to `main` that the queue tested: the image  │
-  # │            and the jobs without a condition.                  │
+  # │            and the jobs that name only `site`.                │
+  # │   `site`   a change confined to `www/`, whatever the event:   │
+  # │            `site`, `test-hygiene`, `doc-citations` and        │
+  # │            `parity-source`, and the image on a push.          │
   # │                                                               │
   # │   .github/scripts/ci_plan.sh decides. The conditions name the │
   # │   answers that leave a job out, and start with `!cancelled()`:│
@@ -117,11 +120,32 @@ jobs:
       tests: ${{ steps.plan.outputs.tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # The commit under test and its parents: for a pull request, a merge
+          # whose first parent is `main`.
+          fetch-depth: 2
 
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.before }}
         run: .github/scripts/ci_plan.sh >> "$GITHUB_OUTPUT"
+
+  # ┌──────────────────────────────────────────────────────────────┐
+  # │ Group A′ — the site, `www/`                                   │
+  # │   Plain files and no build. It runs on every event: the site  │
+  # │   names keys, commands and metrics, and one that leaves the   │
+  # │   code has to leave the site too.                             │
+  # └──────────────────────────────────────────────────────────────┘
+  site:
+    name: Site (www)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Test the site
+        run: node --test www/test/*.test.mjs
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group B — per-cell pipeline                                   │
@@ -133,7 +157,7 @@ jobs:
   pipeline:
     name: ${{ matrix.cell }}
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' }}
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'site' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && matrix.runner || 'clever-sozu' }}
     timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental }}
@@ -377,7 +401,7 @@ jobs:
   pipeline-full:
     name: ${{ matrix.cell }}
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'short' }}
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'short' && needs.plan.outputs.tests != 'site' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && matrix.runner || 'clever-sozu' }}
     timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental }}
@@ -471,7 +495,7 @@ jobs:
   lint:
     name: Lint and documentation
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' }}
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'site' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 30
     env:
@@ -604,6 +628,8 @@ jobs:
   # provider, toolchain or feature set, so they wait for the merge queue.
   proc-observer-e2e:
     name: proc-observer-${{ matrix.cell }}
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'site' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental }}
@@ -847,7 +873,7 @@ jobs:
   proc-observer-full:
     name: proc-observer-${{ matrix.cell }}
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'short' }}
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'short' && needs.plan.outputs.tests != 'site' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental }}
@@ -915,6 +941,8 @@ jobs:
   # are not in these numbers.
   vendored-crates:
     name: In-tree crates (client, connectors, poule, kawa)
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'site' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 20
     env:
@@ -1070,6 +1098,8 @@ jobs:
   # `kawa` has a handful of dependencies.
   kawa-aarch64:
     name: kawa on aarch64 (NEON)
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'site' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
@@ -1104,7 +1134,7 @@ jobs:
   fuzz:
     name: Fuzz (nightly)
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'short' }}
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'short' && needs.plan.outputs.tests != 'site' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 30
     env:
@@ -1194,6 +1224,8 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   cargo-audit:
     name: cargo audit
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'site' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 10
     steps:
@@ -1383,6 +1415,8 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   udp-simulation:
     name: UDP simulation (moonpool)
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'site' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 30
     # A harness runs the campaign its source declares, unless a line here says
@@ -1464,6 +1498,8 @@ jobs:
   # lints this connector.
   connectors:
     name: Connectors (tests)
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'site' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 30
     steps:
@@ -1551,7 +1587,7 @@ jobs:
     # `--short` holds a pull request to the jobs it has. `msrv-full` is one of
     # them, so a test that was moved, dropped or ignored shows there already,
     # unless it needs ring, OpenSSL or FIPS.
-    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' }}
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'site' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -1585,7 +1621,7 @@ jobs:
   build-sozu:
     name: Build sozu (${{ matrix.provider }})
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'short' }}
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'short' && needs.plan.outputs.tests != 'site' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     strategy:
       fail-fast: false
@@ -1653,6 +1689,8 @@ jobs:
   # connector and exporter commands of this build.
   systemd-hardening:
     name: systemd hardening drop-in
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'site' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -1695,7 +1733,12 @@ jobs:
     # image it publishes with the full profile; `build-sozu` links with it on
     # glibc in the queue. Registry authentication and the `:${SHA}` push are
     # restricted to publication-triggering pushes on `main`.
-    if: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'pull_request' }}
+    # A change confined to the site leaves the image as it is, so the queue does
+    # not build it. The push does: each commit of `main` has its image.
+    needs: [plan]
+    if: >-
+      ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/') && github.event_name != 'pull_request'
+      && (github.event_name == 'push' || needs.plan.outputs.tests != 'site') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -1725,6 +1768,7 @@ jobs:
     if: ${{ always() }}
     needs:
       - plan
+      - site
       - pipeline
       - pipeline-full
       - lint
@@ -1753,11 +1797,17 @@ jobs:
       - name: Require every job of this workflow
         env:
           NEEDS: ${{ toJSON(needs) }}
-          # A merge group may never skip a test, whatever `plan` answered.
+          # A merge group may skip a test only if it changes nothing but the
+          # site, whatever else `plan` answered.
           MAY_SKIP: >-
             ${{ github.event_name == 'pull_request' && 'pipeline-full proc-observer-full fuzz build-sozu dockerhub' || '' }}
             ${{ github.event_name == 'push' && needs.plan.outputs.tests == 'none'
             && 'pipeline pipeline-full lint proc-observer-full fuzz parity-tests build-sozu' || '' }}
             ${{ startsWith(github.ref, 'refs/tags/') && 'dockerhub' || '' }}
+            ${{ needs.plan.outputs.tests == 'site'
+            && 'pipeline pipeline-full lint proc-observer-e2e proc-observer-full vendored-crates kawa-aarch64 fuzz' || '' }}
+            ${{ needs.plan.outputs.tests == 'site'
+            && 'cargo-audit udp-simulation connectors parity-tests build-sozu systemd-hardening' || '' }}
+            ${{ needs.plan.outputs.tests == 'site' && github.event_name != 'push' && 'dockerhub' || '' }}
         run: .github/scripts/merge_gate.sh .github/workflows/ci.yml
 ...

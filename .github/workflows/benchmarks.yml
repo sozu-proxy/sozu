@@ -8,6 +8,8 @@ name: Benchmarks
 on:
   push:
     branches: [main]
+    # The site changes nothing here. GitHub reads no path for a tag.
+    paths-ignore: ['www/**']
     tags: ['**']
 
 # One run at a time on `main`, and the next one measures the latest commit: a
