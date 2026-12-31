@@ -22,8 +22,8 @@ Three public bodies of work shape the doctrine and are cited throughout:
   `moonpool-sim` runs `async` workloads on a virtual clock with a seeded RNG;
   `moonpool-walk` takes a random walk over a plain state machine. Both are
   dependencies of the **`crates/testing/sim/` (`sozu-sim`)** crate, where the
-  simulations of Sōzu live, and of `crates/runtime-moonpool/`, which stands on it:
-  they step the **synchronous** cores of the other crates, so `crates/lib/` stays
+  simulations of Sōzu live, and of `crates/runtime-moonpool/` and
+  `crates/testing/differential/`, which stand on it: they step the **synchronous** cores of the other crates, so `crates/lib/` stays
   async-free. See §5.
   <https://crates.io/crates/moonpool-sim>, <https://crates.io/crates/moonpool-walk>
 
@@ -78,7 +78,7 @@ catching.
 | **Integration / e2e** | `crates/testing/e2e/src/tests/*` (registered in `crates/testing/e2e/src/tests/mod.rs`), mocks in `crates/testing/e2e/src/mock/*` | spawns real workers + mock clients/backends; `h2spec` for one conformance test | `cargo test -p sozu-e2e` | yes |
 | **Real gRPC e2e** | `crates/testing/e2e/src/tests/grpc_tests.rs` + `crates/testing/e2e/proto/lifecycle_grpc.proto` | Tonic client/server; HTTPS frontend negotiates ALPN `h2` to an h2c cluster, or raw TCP carries h2c unchanged; real Tonic deadline and cancellation release their stream resources | dedicated `gRPC E2E` workflow; `grpc-e2e` feature | yes |
 | **Fuzz** | `crates/testing/fuzz/fuzz_targets/*` (out-of-workspace `sozu-fuzz` crate) | nightly toolchain + `cargo-fuzz` | `fuzz` CI job (nightly toolchain, 300 s/target in every full run, see §3); `#[ignore]`-style runtime skip when prereqs absent | no: in the merge queue (300 s/target); daily 900 s sweep in `simulation-sweep.yml` |
-| **Deterministic simulation** | `crates/testing/sim/tests/*.rs` (`sozu-sim`), one file per harness; §5 lists them, and `crates/runtime-moonpool/tests/` | nothing beyond `protoc`, a C compiler + toolchain; both crates are outside `default-members`, so name them with `-p` | `cargo test -p sozu-sim -p sozu-runtime-moonpool`: every harness on every PR (`udp-simulation` CI job, seeds `0..n`) and every night (`simulation-sweeps` matrix of `simulation-sweep.yml`, from a fresh seed base) | yes |
+| **Deterministic simulation** | `crates/testing/sim/tests/*.rs` (`sozu-sim`), one file per harness; §5 lists them, `crates/runtime-moonpool/tests/` and `crates/testing/differential/tests/` | nothing beyond `protoc`, a C compiler + toolchain; the three crates are outside `default-members`, so name them with `-p` | `cargo test -p sozu-sim -p sozu-runtime-moonpool -p sozu-differential`: every harness on every PR (`udp-simulation` CI job, seeds `0..n`) and every night (`simulation-sweeps` matrix of `simulation-sweep.yml`, from a fresh seed base) | yes |
 | **Regression guards** | `crates/lib/tests/log_layout.rs`, and `crates/lib/tests/sans_io.rs`: no other file of `crates/lib/src/` may read the clock or name `mio` (§5) | nothing | run in `cargo test -p sozu-lib`; `log_layout.rs` also echoes as `cargo:warning=` from `crates/lib/build.rs` | yes |
 
 Notes:
@@ -291,7 +291,7 @@ cargo build --all-features --locked
 cargo +nightly fmt --all -- --check        # nightly REQUIRED (rustfmt.toml uses `ignore = [...]`)
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
 cargo clippy --all-targets --locked -- -D warnings
-cargo clippy -p sozu-sim -p sozu-runtime-moonpool --all-targets --locked -- -D warnings  # outside default-members
+cargo clippy -p sozu-sim -p sozu-runtime-moonpool -p sozu-differential --all-targets --locked -- -D warnings  # outside default-members
 cargo test --workspace --exclude kawa --locked  # unit + simulation + regression guards + e2e
 ```
 
@@ -695,6 +695,38 @@ A worker leaves its timers and its metrics to its thread: give each one a thread
 
 ```bash
 cargo test -p sozu-runtime-moonpool
+```
+
+### The same traffic on mio and on Moonpool
+
+A worker on Moonpool is worth something if it does what the one of production does.
+`crates/testing/differential/` (`sozu-differential`) plays each scenario twice: through
+`Server`, on real sockets and in real time, then through `MoonpoolWorker`, on a network
+that delays and cuts, in virtual time. The clients and the backends are written once, over
+the traits of `moonpool-core`, and run on tokio in the first case. Then it compares
+
+- what each client and each backend received, message by message, and how each connection
+  ended;
+- every counter and every gauge of the worker, but those of the process and of the buffers.
+
+No model says what a worker has to answer, so a bug that both runs show alike passes, unless
+a peer waits for nothing, receives a wrong byte, the answer to another request, or no HTTP
+at all: each of these fails a run by itself. The harnesses of `sozu-sim` are for the rest.
+
+**A scenario leaves nothing to chance.** Two right workers can differ when who is faster
+decides, and such a difference would teach us to look away. `Scenario` lists the cases, and
+draws none of them. When a seed differs, ask first whether the scenario allowed it.
+
+A run on mio waits for real deadlines, so a sweep plays six scenarios at a time. Its
+scenarios bear a machine with four times as much to do as it has processors.
+
+`http1_on_both` also checks that a seed tells one story: another process plays the same
+seeds on Moonpool, and each worker gets the same events at the same times.
+
+```bash
+cargo test -p sozu-differential
+SOZU_HTTP1_ON_BOTH_SIM_SEED=0x40 cargo test -p sozu-differential \
+  --test http1_on_both seed_sweep -- --nocapture  # both records; RUST_LOG=debug for the logs
 ```
 
 ### Worked example: the UDP simulation

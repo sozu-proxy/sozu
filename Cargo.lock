@@ -5604,6 +5604,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sozu-differential"
+version = "2.3.8"
+dependencies = [
+ "futures",
+ "moonpool-core",
+ "moonpool-sim",
+ "moonpool-walk",
+ "socket2",
+ "sozu-command-lib",
+ "sozu-lib",
+ "sozu-runtime-moonpool",
+ "sozu-sim",
+ "tokio",
+]
+
+[[package]]
 name = "sozu-e2e"
 version = "2.3.8"
 dependencies = [

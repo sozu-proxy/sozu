@@ -157,6 +157,12 @@ impl Reader {
         }
     }
 
+    /// The bytes behind the last part, when they are no HTTP: the connection switched to
+    /// another protocol.
+    pub fn into_rest(self) -> Vec<u8> {
+        self.bytes
+    }
+
     /// The other side closed its stream. The answer says whether every message it
     /// started is whole: a body that nothing else delimits ends here.
     pub fn close(&mut self) -> bool {

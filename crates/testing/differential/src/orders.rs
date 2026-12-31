@@ -1,0 +1,133 @@
+//! The configuration of the worker, the same on both runtimes.
+
+use std::{env, net::SocketAddr};
+
+use sozu_command_lib::{
+    config::{ConfigBuilder, FileConfig, ListenerBuilder},
+    logging::{LOGGER, setup_default_logging},
+    proto::command::{
+        ActivateListener, AddBackend, Cluster, InitialState, ListenerType, LoadBalancingParams,
+        PathRule, ProxyProtocolConfig, RequestHttpFrontend, RequestTcpFrontend, RulePosition,
+        ServerConfig, request::RequestType,
+    },
+    state::ConfigState,
+};
+
+use crate::{
+    play::{Places, SERVED, refused},
+    scenario::{Proxied, Scenario, Traffic},
+};
+
+/// The one of TCP.
+const TCP: &str = "tcp";
+
+/// The configuration that a worker has without a file.
+pub fn server_config() -> ServerConfig {
+    let config = ConfigBuilder::new(FileConfig::default(), "").into_config();
+    ServerConfig::from(&config.expect("the defaults are valid"))
+}
+
+/// What the worker is told before it starts. `inherits` says that it is given its
+/// listening socket.
+pub fn initial_state(scenario: &Scenario, places: &Places, inherits: bool) -> InitialState {
+    let mut state = ConfigState::new();
+    for order in orders(scenario, places, inherits) {
+        state.dispatch(&order.into()).expect("a valid order");
+    }
+    state.produce_initial_state()
+}
+
+fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestType> {
+    let front = places.front;
+    let timeouts = scenario.timeouts;
+    let listener = |mut builder: ListenerBuilder| {
+        builder
+            .with_front_timeout(Some(timeouts.front))
+            .with_back_timeout(Some(timeouts.back))
+            .with_request_timeout(Some(timeouts.request));
+        builder
+    };
+    let activate = |proxy: ListenerType| {
+        RequestType::ActivateListener(ActivateListener {
+            address: front.into(),
+            proxy: proxy.into(),
+            from_scm: inherits,
+            ..Default::default()
+        })
+    };
+    match &scenario.traffic {
+        Traffic::Http(clients) => {
+            let its = listener(ListenerBuilder::new_http(front.into())).to_http(None);
+            let mut orders = vec![
+                RequestType::AddHttpListener(its.expect("a valid listener")),
+                activate(ListenerType::Http),
+            ];
+            // Each cluster has the name of its host.
+            let mut clusters = vec![(SERVED.to_owned(), places.backend)];
+            clusters.extend((0..clients.len()).map(|client| (refused(client), places.nobody)));
+            for (cluster, address) in clusters {
+                orders.push(RequestType::AddCluster(Cluster {
+                    cluster_id: cluster.clone(),
+                    ..Default::default()
+                }));
+                orders.push(RequestType::AddHttpFrontend(RequestHttpFrontend {
+                    cluster_id: Some(cluster.clone()),
+                    address: front.into(),
+                    hostname: cluster.clone(),
+                    path: PathRule::prefix("/".to_owned()),
+                    position: RulePosition::Tree.into(),
+                    ..Default::default()
+                }));
+                orders.push(backend(&cluster, address));
+            }
+            orders
+        }
+        Traffic::Tcp(proxied, _) => {
+            let mut its = listener(ListenerBuilder::new_tcp(front.into()));
+            let from_client = matches!(proxied, Proxied::FromClient | Proxied::Through);
+            let its = its.with_expect_proxy(from_client).to_tcp(None);
+            let proxy_protocol = match proxied {
+                Proxied::Nowhere => None,
+                Proxied::FromClient => Some(ProxyProtocolConfig::ExpectHeader),
+                Proxied::ToBackend => Some(ProxyProtocolConfig::SendHeader),
+                Proxied::Through => Some(ProxyProtocolConfig::RelayHeader),
+            };
+            vec![
+                RequestType::AddTcpListener(its.expect("a valid listener")),
+                activate(ListenerType::Tcp),
+                RequestType::AddCluster(Cluster {
+                    cluster_id: TCP.to_owned(),
+                    proxy_protocol: proxy_protocol.map(Into::into),
+                    ..Default::default()
+                }),
+                RequestType::AddTcpFrontend(RequestTcpFrontend {
+                    cluster_id: TCP.to_owned(),
+                    address: front.into(),
+                    ..Default::default()
+                }),
+                backend(TCP, places.backend),
+            ]
+        }
+    }
+}
+
+fn backend(cluster: &str, address: SocketAddr) -> RequestType {
+    RequestType::AddBackend(AddBackend {
+        cluster_id: cluster.to_owned(),
+        backend_id: "only".to_owned(),
+        address: address.into(),
+        load_balancing_parameters: Some(LoadBalancingParams::default()),
+        ..Default::default()
+    })
+}
+
+/// What the worker of this thread logs: nothing, or what `RUST_LOG` says. A request that
+/// fails is a line, and half of the scenarios have one.
+pub fn set_logs(tag: &str) {
+    match env::var_os("RUST_LOG") {
+        // The second worker of the process finds the logger of the first: each thread
+        // still has its own directives.
+        Some(_) => drop(setup_default_logging(false, "off", tag)),
+        None => LOGGER.with(|logger| logger.borrow_mut().set_directives(Vec::new())),
+    }
+}

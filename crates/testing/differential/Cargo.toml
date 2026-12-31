@@ -1,0 +1,33 @@
+[package]
+name = "sozu-differential"
+description = "Plays the same traffic through a Sōzu worker on mio and on Moonpool, and compares"
+repository = "https://github.com/sozu-proxy/sozu"
+homepage = "https://sozu.io"
+version = "2.3.8"
+license = "AGPL-3.0"
+authors = [
+  "Eloi Demolis <eloi.demolis@clever-cloud.com>",
+  "Emmanuel Bosquet <emmanuel.bosquet@clever-cloud.com>",
+  "Florentin Dubois <florentin.dubois@clever-cloud.com>",
+]
+categories = ["network-programming", "development-tools::testing"]
+edition = "2024"
+rust-version = "1.98.0"
+# A test tool: never published, never linked by the `sozu` binary.
+publish = false
+
+[dependencies]
+futures = { workspace = true }
+# The clients and the backends are written once, over its traits. Beside the worker on mio
+# they run on tokio.
+moonpool-core = { workspace = true, features = ["tokio-providers"] }
+moonpool-sim = { workspace = true }
+# The generator of random numbers that a seed starts.
+moonpool-walk = { workspace = true }
+socket2 = { workspace = true }
+sozu-command-lib = { workspace = true }
+sozu-lib = { workspace = true, features = ["crypto-aws-lc-rs"] }
+sozu-runtime-moonpool = { workspace = true }
+# The HTTP/1.1 of the peers (`sozu_sim::peer`), which shares no code with Sōzu's.
+sozu-sim = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "time"] }
