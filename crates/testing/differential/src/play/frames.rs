@@ -12,7 +12,7 @@ use sozu_sim::{
 };
 
 use super::{
-    Mouth, Side,
+    Mouth, Side, World,
     http::words,
     written::{BETWEEN_PIECES, Failure, Listens},
 };
@@ -181,7 +181,7 @@ impl<P: LocalProviders> Listens<'_, P> {
             | Act::HearsAReset(_)
             | Act::HearsGoAway(..) => {
                 let event = self.hear_event(mouth, stream).await?;
-                return act.check(&event).map(|()| {
+                return act.check(&event, self.ear.world).map(|()| {
                     Some(match event {
                         Event::Part(_, Part::Head(head)) => format!("{stream}: {}", words(&head)),
                         Event::Part(_, _) => format!("{stream}: the end"),
@@ -274,10 +274,10 @@ const WINDOW: u32 = 65_535;
 
 impl Act {
     /// Whether `event` is what this one waits for.
-    fn check(&self, event: &Event) -> Result<(), Failure> {
+    fn check<P: LocalProviders>(&self, event: &Event, world: &World<P>) -> Result<(), Failure> {
         let is_it = match (self, event) {
             (Act::HearsHead(expected), Event::Part(_, Part::Head(head))) => {
-                return expected.check(&lines(head));
+                return expected.check(&world.plain_head(&lines(head)));
             }
             (Act::HearsTheEnd(its), Event::Part(_, Part::End(trailers))) => {
                 let mine = its.iter().map(|(name, value)| (*name, *value));

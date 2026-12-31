@@ -127,7 +127,8 @@ pub fn all() -> Vec<Conversation> {
                 client(0).hears(go_away(SETTINGS_TIMEOUT)),
                 client(0).hears_a_close(),
             ],
-        ),
+        )
+        .waits_for_a_deadline(),
         http2(
             "preface_that_stalls",
             vec![
@@ -165,7 +166,8 @@ pub fn all() -> Vec<Conversation> {
             .concat(),
         )
         .served_in_http2()
-        .where_zombies_last(3),
+        .where_zombies_last(3)
+        .ends_with_counts(&[("zombies", 1)]),
     ]
     .into_iter()
     .chain(answers_last())
@@ -417,7 +419,8 @@ fn silent_peers() -> Vec<Conversation> {
                 ],
             ]
             .concat(),
-        ),
+        )
+        .waits_for_a_deadline(),
         http2(
             "backend_that_acknowledges_nothing_but_talks",
             [

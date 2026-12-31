@@ -5,13 +5,13 @@
 
 use sozu_command_lib::proto::command::{
     AddBackend, EventKind, HealthCheckConfig, LoadBalancingParams, ObserveMode, OnError,
-    RemoveBackend, SetHealthCheck, request::RequestType,
+    SetHealthCheck, request::RequestType,
 };
 use sozu_differential::{
     Conversation,
     conversation::{
-        Step, Who, backend, client, http, nobody_comes_for, order, order_about_the_backend,
-        soft_stop, tells, wait,
+        Step, Who, backend, backend_is_removed, client, http, nobody_comes_for, order,
+        order_about_the_backend, soft_stop, tells, wait,
     },
 };
 
@@ -103,18 +103,18 @@ const NOBODY_LEFT: EventKind = EventKind::NoAvailableBackends;
 const RECOVERED: EventKind = EventKind::ClusterRecovered;
 
 pub fn all() -> Vec<Conversation> {
+    let probes = probes().into_iter();
+    let probes = probes.map(Conversation::waits_for_a_deadline);
+    without_a_check().into_iter().chain(probes).collect()
+}
+
+fn without_a_check() -> Vec<Conversation> {
     vec![
         http(
             "backend_that_is_removed_and_comes_back",
             [
                 exchange(client(0), backend(0)),
-                vec![order_about_the_backend(|address| {
-                    RequestType::RemoveBackend(RemoveBackend {
-                        cluster_id: "served".to_owned(),
-                        backend_id: "only".to_owned(),
-                        address,
-                    })
-                })],
+                vec![backend_is_removed()],
                 is_not_served(client(1)),
                 vec![order_about_the_backend(|address| {
                     RequestType::AddBackend(AddBackend {
@@ -162,6 +162,12 @@ pub fn all() -> Vec<Conversation> {
                 })
                 .concat(),
         ),
+    ]
+}
+
+/// The next probe comes once its interval is over.
+fn probes() -> Vec<Conversation> {
+    vec![
         http(
             "cluster_that_serves_with_all_its_backends_out",
             [

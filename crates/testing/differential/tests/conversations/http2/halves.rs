@@ -116,6 +116,7 @@ pub fn all() -> Vec<Conversation> {
             ]
             .concat(),
         )
+        .waits_for_a_deadline()
         .served_in_http2(),
         // The same, where nothing but the client ends the connection.
         http2(

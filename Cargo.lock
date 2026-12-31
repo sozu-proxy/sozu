@@ -5696,12 +5696,15 @@ dependencies = [
  "moonpool-core",
  "moonpool-sim",
  "moonpool-walk",
+ "prost",
  "rustls",
+ "rusty_ulid",
  "socket2",
  "sozu-command-lib",
  "sozu-lib",
  "sozu-runtime-moonpool",
  "sozu-sim",
+ "tempfile",
  "tokio",
 ]
 

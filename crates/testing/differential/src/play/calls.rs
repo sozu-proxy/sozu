@@ -402,6 +402,7 @@ async fn hear_answers<P: LocalProviders>(
             world
                 .heads
                 .change(|its| *its.entry((number, n)).or_default() += 1);
+            world.hear_the_id(&who, (number, n), &head);
             if head.status() < 200 {
                 return;
             }
@@ -526,6 +527,7 @@ async fn hear_calls<P: LocalProviders>(
             whose = format!("connections of {client}");
             let who = serves(client, n);
             world.say(&who, words(&head));
+            world.hear_the_id(&who, (client, n), &head);
             names.insert(stream, who);
             coming.insert(stream, (client, n, Tally::new(tag(client, n))));
             line.change(|its| its.live.insert(stream));

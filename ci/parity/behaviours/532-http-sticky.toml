@@ -6,41 +6,48 @@ name = "A response to a client without a sticky cookie sets one that names the c
 tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::reset_clears_the_sticky_session_answer_of_the_previous_request",
 ]
+core = true
 
 [[behaviour]]
 name = "A sticky-session cookie set for one request is not sent again on the next response of the same connection"
 tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::reset_clears_the_sticky_session_answer_of_the_previous_request",
 ]
+core = true
 
 [[behaviour]]
 name = "A sticky cookie chooses the backend only on a frontend with sticky sessions"
 tests = [
   "sozu_lib::protocol::mux::router::backend_selector_tests::a_cookie_pins_only_a_frontend_that_sticks",
 ]
+core = true
 
 [[behaviour]]
 name = "The sticky cookie of a response brings the client back to the backend that answered, whether or not that backend has a sticky id"
 tests = []
 gap = "The initial state wrote the backend id in the cookie of a backend without a sticky id, and compared the cookie of a request with sticky ids alone: such a client got any backend. `the_cookie_of_a_response_brings_the_client_back_to_its_backend` and `test_sticky_sessions_without_a_sticky_id` came with the fix, and the simulation `backend_selection_sim` asks for it since."
+core = true
 
 [[behaviour]]
 name = "A sticky cookie that names a live backend wins over the affinity key"
 tests = [
   "sozu_lib::protocol::mux::router::backend_selector_tests::a_sticky_cookie_wins_over_the_affinity_key",
 ]
+core = true
 
 [[behaviour]]
 name = "Requests with the same affinity key go to the same backend"
 tests = [
   "sozu_lib::protocol::mux::router::backend_selector_tests::a_keyed_request_stays_on_one_backend_under_hrw",
 ]
+core = true
 
 [[behaviour]]
 name = "A cluster can choose the backend from a request header, or from the source IP when it is missing or empty"
 tests = [
   "sozu_lib::protocol::mux::router::affinity_key_tests::a_configured_header_keys_the_request_and_the_source_ip_is_the_fallback",
 ]
+core = true
 
 [[behaviour]]
 name = "A cluster can choose the backend from a cookie matched by its exact name, the sticky-session cookie included"
@@ -48,20 +55,24 @@ tests = [
   "sozu_lib::protocol::mux::router::affinity_key_tests::a_configured_cookie_keys_the_request",
   "sozu_lib::protocol::mux::router::affinity_key_tests::an_affinity_cookie_named_like_the_sticky_cookie_reads_its_captured_value",
 ]
+core = true
 
 [[behaviour]]
 name = "Only clusters that balance by hash or are sharded read an affinity key from the request"
 tests = [
   "sozu_lib::protocol::mux::router::affinity_key_tests::only_hrw_maglev_and_sharded_clusters_derive_a_key",
 ]
+core = true
 
 [[behaviour]]
 name = "Reading the affinity key of a request allocates nothing"
 tests = [
   "sozu_lib::protocol::mux::router::affinity_key_tests::deriving_an_affinity_key_allocates_nothing",
 ]
+core = true
 
 [[behaviour]]
 name = "A request whose only cookie is the sticky one reaches an HTTP/1.1 backend with an empty Cookie header"
 tests = []
 gap = "No test of the initial state. Such a request has no Cookie header any more, since the fix that came with `a_lone_session_cookie_leaves_no_cookie_line`."
+core = true

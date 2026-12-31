@@ -4,6 +4,7 @@ mod calls;
 mod changes;
 mod frames;
 mod http;
+mod logs;
 mod probes;
 mod talk;
 mod wire;
@@ -34,7 +35,7 @@ use sozu_lib::metrics::names;
 
 use crate::{
     changes::{BACKENDS, FRONTS},
-    record::{self, Counters, Log, Record, plain},
+    record::{self, Counters, Log, Record, is_id, plain},
     scenario::{Scenario, Traffic},
 };
 
@@ -136,6 +137,10 @@ pub struct World<P: LocalProviders> {
     talks: RefCell<BTreeMap<usize, Rc<Shared<talk::Progress>>>>,
     /// How many heads of an answer came, by client and exchange.
     heads: Shared<BTreeMap<(usize, usize), usize>>,
+    /// The id that the worker gave to each request.
+    ids: RefCell<BTreeMap<(usize, usize), String>>,
+    /// The ids that came in a conversation, in this order.
+    named: RefCell<Vec<String>>,
     calls: Shared<calls::Progress>,
 }
 
@@ -228,7 +233,7 @@ pub async fn play<P: LocalProviders, W: Worker>(
                 worker
             }
             Traffic::Written(conversation) => {
-                let left = written::play(world, conversation, &listener, start()).await;
+                let left = written::play(world, conversation, &listener, &sites[0], start()).await;
                 return match left {
                     Some(worker) => stop(world, worker).await,
                     // Nobody answers for a worker that stopped.
@@ -308,6 +313,7 @@ pub async fn play<P: LocalProviders, W: Worker>(
     connections.for_each(|(_, lines)| lines.sort());
     Record {
         seen,
+        logs: Vec::new(),
         counters,
         failures,
     }
@@ -381,12 +387,35 @@ impl<P: LocalProviders> World<P> {
             said: Bytes::default(),
             talks: RefCell::default(),
             heads: Shared::default(),
+            ids: RefCell::default(),
+            named: RefCell::default(),
             calls: Shared::default(),
         }
     }
 
     fn say(&self, who: &str, line: impl AsRef<str>) {
-        self.log.say(who, plain(line.as_ref(), &self.places));
+        self.log.say(who, self.plain(line.as_ref()));
+    }
+
+    /// `text` without what no two runs share.
+    fn plain(&self, text: &str) -> String {
+        let mut text = text.to_owned();
+        for (number, id) in self.named.borrow().iter().enumerate() {
+            text = text.replace(id, &format!("ID-{number}"));
+        }
+        plain(&text, &self.places)
+    }
+
+    /// The same for a head of a conversation, where an id has its number from the first head
+    /// that has it. So a request and its answer show whether they have the same.
+    fn plain_head(&self, head: &str) -> String {
+        for word in head.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let mut named = self.named.borrow_mut();
+            if is_id(word) && named.iter().all(|its| its != word) {
+                named.push(word.to_owned());
+            }
+        }
+        self.plain(head)
     }
 
     /// Say what a right worker never does to its peers.

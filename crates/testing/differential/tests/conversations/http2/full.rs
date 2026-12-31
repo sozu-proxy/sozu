@@ -158,6 +158,7 @@ pub fn all() -> Vec<Conversation> {
                 .concat(),
             )]),
         )
+        .waits_for_a_deadline()
         .served_in_http2(),
         http2(
             "client_ends_inside_the_answer_of_a_worker_that_stops",

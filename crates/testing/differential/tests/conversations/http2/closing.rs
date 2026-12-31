@@ -53,6 +53,7 @@ fn clients() -> Vec<Conversation> {
             ]
             .concat(),
         )
+        .waits_for_a_deadline()
         .served_in_http2(),
         // It has the whole answer first.
         https2(
@@ -183,6 +184,7 @@ fn stops() -> Vec<Conversation> {
             ]
             .concat(),
         )
+        .waits_for_a_deadline()
         .served_in_http2(),
         https2(
             "answer_in_http2_once_the_worker_stops",
@@ -206,6 +208,7 @@ fn stops() -> Vec<Conversation> {
             ]
             .concat(),
         )
+        .waits_for_a_deadline()
         .served_in_http2(),
         // Five seconds is the deadline that holds without a setting.
         http2(
@@ -222,6 +225,7 @@ fn stops() -> Vec<Conversation> {
             ]
             .concat(),
         )
+        .waits_for_a_deadline()
         .served_in_http2(),
         // The same without the stop of the worker.
         http2(
@@ -262,6 +266,7 @@ fn stops() -> Vec<Conversation> {
             ]
             .concat(),
         )
+        .waits_for_a_deadline()
         .served_in_http2(),
         // The head takes a few frames more than what the client has said by then.
         http2(
@@ -292,6 +297,7 @@ fn stops() -> Vec<Conversation> {
                 ),
             ],
         )
+        .waits_for_a_deadline()
         .served_in_http2(),
         // Its stream is not one that the worker looked at.
         http2(
@@ -315,7 +321,8 @@ fn stops() -> Vec<Conversation> {
                     client(0).hears_a_close(),
                 ]),
             ],
-        ),
+        )
+        .waits_for_a_deadline(),
         // The deadline of the drain starts with the stop, not with the GOAWAY of the client.
         http2(
             "client_that_went_away_when_the_worker_stops",
@@ -335,6 +342,7 @@ fn stops() -> Vec<Conversation> {
             ]
             .concat(),
         )
+        .waits_for_a_deadline()
         .served_in_http2(),
         // Without a deadline, the worker waits for the backend.
         http2(

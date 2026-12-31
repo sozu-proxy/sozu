@@ -7,24 +7,28 @@ tests = [
   "sozu_lib::protocol::mux::router::request_target_rewrite_tests::a_target_without_an_authority_rewrite_is_forwarded_as_sent",
   "sozu_lib::protocol::mux::router::request_target_rewrite_tests::an_authority_rewrite_keeps_a_target_that_is_not_in_absolute_form",
 ]
+core = true
 
 [[behaviour]]
 name = "When the host is rewritten, an absolute-form target is forwarded in origin form"
 tests = [
   "sozu_lib::protocol::mux::router::request_target_rewrite_tests::an_authority_rewrite_forwards_an_absolute_form_target_in_origin_form",
 ]
+core = true
 
 [[behaviour]]
 name = "A path rewrite replaces the whole request target, absolute form included"
 tests = [
   "sozu_lib::protocol::mux::router::request_target_rewrite_tests::a_path_rewrite_still_replaces_an_absolute_form_target",
 ]
+core = true
 
 [[behaviour]]
 name = "The host:port target of CONNECT is never rewritten as a path"
 tests = [
   "sozu_lib::protocol::mux::router::request_target_rewrite_tests::a_connect_target_is_never_rewritten_as_a_path",
 ]
+core = true
 
 [[behaviour]]
 name = "A rewritten path that is empty or only a query gets its leading slash"
@@ -32,6 +36,7 @@ tests = [
   "sozu_lib::protocol::mux::router::tests::a_rewritten_path_that_leaves_its_template_is_refused_before_redirect_or_forward",
   "sozu_lib::protocol::mux::router::tests::an_empty_or_query_only_rewritten_path_is_given_its_slash",
 ]
+core = true
 
 [[behaviour]]
 name = "A rewritten path that is not absolute, or has a dot segment or a forbidden byte, is refused with 400 before any redirect, authentication or forwarding"
@@ -39,18 +44,21 @@ tests = [
   "sozu_lib::protocol::mux::router::tests::a_rewritten_path_must_be_absolute_with_no_dot_segment_and_no_forbidden_byte",
   "sozu_lib::protocol::mux::router::tests::a_rewritten_path_that_leaves_its_template_is_refused_before_redirect_or_forward",
 ]
+core = true
 
 [[behaviour]]
 name = "A rewritten host that is not a valid host is refused with 400 before any redirect, authentication or forwarding"
 tests = [
   "sozu_lib::protocol::mux::router::tests::a_rewritten_host_that_is_not_a_host_is_refused_before_redirect_or_forward",
 ]
+core = true
 
 [[behaviour]]
 name = "A redirect keeps the host as the client spelled it, trailing dot included, unless the frontend rewrites it"
 tests = [
   "sozu_lib::protocol::mux::router::tests::a_redirect_location_keeps_the_request_spelling_of_the_absolute_form",
 ]
+core = true
 
 [[behaviour]]
 name = "A frontend set to close silently sends no response byte, with or without a cluster, and an HTTP/2 client gets a CANCEL reset"
@@ -61,18 +69,26 @@ tests = [
   "sozu_lib::protocol::mux::answers::tests::a_silent_close_writes_nothing_and_logs_444_silent_close",
   "sozu_lib::protocol::mux::router::tests::a_silent_close_frontend_refuses_without_an_answer_bound_or_clusterless",
 ]
+runtimes = [
+  "request_closed_without_a_word",
+  "request_closed_without_a_word_nor_a_cluster",
+  "next_request_closed_without_a_word_over_tls",
+  "stream_closed_without_a_word",
+]
 
 [[behaviour]]
 name = "A frontend set to answer a status answers it before authentication and rewriting, with or without a cluster"
 tests = [
   "sozu_lib::protocol::mux::router::tests::an_answer_frontend_answers_its_status_bound_or_clusterless",
 ]
+core = true
 
 [[behaviour]]
 name = "A header an operator adds to requests is sent once, even when the backend connection is retried"
 tests = [
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::a_retried_dial_inserts_an_operator_request_header_once",
 ]
+runtimes = ["added_field_of_a_request_that_is_sent_again"]
 
 [[behaviour]]
 name = "A response header the configuration deletes is not forwarded, whatever its case"
@@ -81,6 +97,7 @@ tests = [
   "sozu_lib::protocol::mux::shared::tests::test_response_edit_delete_skips_elided_blocks",
   "sozu_lib::protocol::mux::shared::tests::test_response_edit_delete_then_set_replaces",
 ]
+core = true
 
 [[behaviour]]
 name = "A response header the configuration sets is sent once, in place of the backend's own if there is one"
@@ -89,6 +106,7 @@ tests = [
   "sozu_lib::protocol::mux::shared::tests::test_response_edit_set_inserts_when_absent",
   "sozu_lib::protocol::mux::shared::tests::test_response_edit_set_replaces_existing_header",
 ]
+core = true
 
 [[behaviour]]
 name = "A default response header such as Strict-Transport-Security is added only when the backend sent none"
@@ -96,6 +114,7 @@ tests = [
   "sozu_lib::protocol::mux::shared::tests::test_response_edit_set_if_absent_inserts_when_absent",
   "sozu_lib::protocol::mux::shared::tests::test_response_edit_set_if_absent_skips_when_present",
 ]
+core = true
 
 [[behaviour]]
 name = "Added response headers keep their order and stay inside the response head"
@@ -103,6 +122,7 @@ tests = [
   "sozu_lib::protocol::mux::shared::tests::test_response_edit_offsets_with_elided_headers",
   "sozu_lib::protocol::mux::shared::tests::test_response_edit_set_if_absent_inserts_when_absent",
 ]
+core = true
 
 [[behaviour]]
 name = "A request without credentials to a required_auth or deny frontend is answered 401 and never reaches the backend"
@@ -111,6 +131,7 @@ tests = [
   "sozu_e2e::tests::h1_upgrade_offered_protocol_tests::test_protected_paths_still_refuse_an_unauthenticated_request",
   "sozu_e2e::tests::redirect_rewrite_auth_tests::test_redirect_unauthorized_h1_emits_401",
 ]
+runtimes = ["upload_without_the_password"]
 
 [[behaviour]]
 name = "A Basic Authorization header is read whatever the case of its scheme"
@@ -118,6 +139,7 @@ tests = [
   "sozu_lib::protocol::mux::auth::tests::decode_is_case_insensitive_on_scheme",
   "sozu_lib::protocol::mux::auth::tests::decode_round_trips_admin_secret",
 ]
+core = true
 
 [[behaviour]]
 name = "Basic credentials with whitespace around them authenticate over HTTP/2 as over HTTP/1.1"
@@ -125,6 +147,7 @@ tests = [
   "sozu_e2e::tests::header_value_whitespace_tests::test_h2_padded_header_value_selects_the_same_frontend_as_h1",
   "sozu_lib::protocol::mux::pkawa::tests::a_padded_authorization_value_authenticates_as_on_http1",
 ]
+core = true
 
 [[behaviour]]
 name = "An Authorization header with another scheme, invalid base64 or no colon is refused"
@@ -133,6 +156,7 @@ tests = [
   "sozu_lib::protocol::mux::auth::tests::decode_rejects_missing_colon",
   "sozu_lib::protocol::mux::auth::tests::decode_rejects_non_basic_scheme",
 ]
+core = true
 
 [[behaviour]]
 name = "Credentials larger than the configured limit are refused"
@@ -140,10 +164,12 @@ tests = [
   "sozu_lib::protocol::mux::auth::tests::decode_rejects_oversized_encoded_payload_before_decode",
   "sozu_lib::protocol::mux::auth::tests::decode_rejects_oversized_payload",
 ]
+core = true
 
 [[behaviour]]
 name = "A credential size limit of zero in the configuration keeps the current limit"
 tests = ["sozu_lib::protocol::mux::auth::tests::set_max_decoded_credential_bytes_zero_is_noop"]
+core = true
 
 [[behaviour]]
 name = "A user whose stored credential is an unsalted hash is authorized with the right password"
@@ -153,6 +179,7 @@ tests = [
   "sozu_lib::protocol::mux::auth::tests::check_authorized_hashes_full_pass_match",
   "sozu_lib::protocol::mux::auth::tests::check_authorized_hashes_mixed_list",
 ]
+core = true
 
 [[behaviour]]
 name = "A user whose stored credential is a salted hash is authorized with the right password"
@@ -163,6 +190,7 @@ tests = [
   "sozu_lib::protocol::mux::auth::tests::check_authorized_hashes_mixed_list",
   "sozu_lib::protocol::mux::auth::tests::check_authorized_hashes_salt_changes_the_stored_value",
 ]
+core = true
 
 [[behaviour]]
 name = "A wrong password or a wrong username is refused"
@@ -174,12 +202,14 @@ tests = [
   "sozu_lib::protocol::mux::auth::tests::check_authorized_hashes_mixed_list",
   "sozu_lib::protocol::mux::auth::tests::check_authorized_hashes_rejects_wrong_password",
 ]
+core = true
 
 [[behaviour]]
 name = "Two stored credentials with the same password and different salts have different hashes"
 tests = [
   "sozu_lib::protocol::mux::auth::tests::check_authorized_hashes_salt_changes_the_stored_value",
 ]
+core = true
 
 [[behaviour]]
 name = "A frontend with no stored credential, or only malformed ones, authorizes nobody"
@@ -187,6 +217,7 @@ tests = [
   "sozu_lib::protocol::mux::auth::tests::check_authorized_hashes_rejects_when_list_empty",
   "sozu_lib::protocol::mux::auth::tests::check_authorized_hashes_skips_unparseable_entries",
 ]
+core = true
 
 [[behaviour]]
 name = "A username or a stored credential too long to be compared whole never authorizes"
@@ -194,21 +225,25 @@ tests = [
   "sozu_lib::protocol::mux::auth::tests::check_authorized_hashes_rejects_overlong_candidate",
   "sozu_lib::protocol::mux::auth::tests::check_authorized_hashes_skips_overlong_stored_entry",
 ]
+core = true
 
 [[behaviour]]
 name = "A non-zero basic_auth_max_credential_bytes changes the largest credential accepted"
 tests = []
 gap = "No test of the initial state. `basic_auth_credential_limit::the_largest_credentials_are_those_of_the_configuration` proves it since."
+core = true
 
 [[behaviour]]
 name = "A redirect Location leaves out the port when it is the default one of its scheme, 80 for http and 443 for https"
 tests = []
 gap = "No test of the initial state. `router::tests::a_redirect_goes_to_the_scheme_asked_for_and_names_no_default_port` proves it since."
+core = true
 
 [[behaviour]]
 name = "A redirect whose redirect_scheme is use-http points to an http Location"
 tests = []
 gap = "No test of the initial state. `router::tests::a_redirect_goes_to_the_scheme_asked_for_and_names_no_default_port` proves it since."
+core = true
 
 [[behaviour]]
 name = "A request header an operator adds reaches the backend, over HTTP/1.1 and HTTP/2"
@@ -216,23 +251,28 @@ tests = [
   "sozu_e2e::tests::redirect_rewrite_auth_tests::test_request_header_inject_h1_h1",
   "sozu_e2e::tests::redirect_rewrite_auth_tests::test_request_header_inject_h2_h2",
 ]
+core = true
 
 [[behaviour]]
 name = "A request header the configuration deletes is not forwarded to the backend"
 tests = ["sozu_e2e::tests::redirect_rewrite_auth_tests::test_request_header_delete_h1_h1"]
+core = true
 
 [[behaviour]]
 name = "An operator's Host header replaces the one of the request, so an HTTP/1.1 backend receives a single Host line"
 tests = ["sozu_e2e::tests::redirect_rewrite_auth_tests::test_request_header_host_h1_h1"]
+core = true
 
 [[behaviour]]
 name = "A response header an operator adds reaches an HTTP/1.1 client"
 tests = ["sozu_e2e::tests::redirect_rewrite_auth_tests::test_response_header_inject_h1_h1"]
+core = true
 
 [[behaviour]]
 name = "A response to which an operator adds a header is still delivered to an HTTP/2 client with status 200"
 tests = ["sozu_e2e::tests::redirect_rewrite_auth_tests::test_response_header_inject_h2_h1"]
 gap = "This test never reads the added header: it only checks the status."
+core = true
 
 [[behaviour]]
 name = "A frontend with the PERMANENT redirect policy answers 301 to HTTP/1.1 and HTTP/2 clients although no backend can be reached"
@@ -240,22 +280,26 @@ tests = [
   "sozu_e2e::tests::redirect_rewrite_auth_tests::test_redirect_permanent_h1_skips_backend",
   "sozu_e2e::tests::redirect_rewrite_auth_tests::test_redirect_permanent_h2_skips_backend",
 ]
+runtimes = ["redirect_and_the_next_client", "redirect_beside_a_stream"]
 
 [[behaviour]]
 name = "A frontend without a cluster can redirect: it answers 301, not 401"
 tests = [
   "sozu_e2e::tests::redirect_rewrite_auth_tests::test_clusterless_permanent_redirect_emits_301",
 ]
+core = true
 
 [[behaviour]]
 name = "A redirect whose redirect_scheme is use-same keeps the scheme of the request, with the rewritten host, in its Location"
 tests = [
   "sozu_e2e::tests::redirect_rewrite_auth_tests::test_clusterless_permanent_redirect_emits_301",
 ]
+core = true
 
 [[behaviour]]
 name = "A cluster with https_redirect answers a cleartext request 301, with an https Location that keeps its host, path and query"
 tests = ["sozu_e2e::tests::tests::test_https_redirect"]
+core = true
 
 [[behaviour]]
 name = "The 401 of a frontend that requires authentication carries a WWW-Authenticate header with a Basic realm"
@@ -263,6 +307,7 @@ tests = [
   "sozu_e2e::tests::redirect_rewrite_auth_tests::test_basic_auth_h1_h1",
   "sozu_e2e::tests::redirect_rewrite_auth_tests::test_salted_basic_auth_h1_h1",
 ]
+runtimes = ["upload_without_the_password"]
 
 [[behaviour]]
 name = "A request that a frontend closes silently never reaches a backend"
@@ -271,9 +316,11 @@ tests = [
   "sozu_e2e::tests::redirect_rewrite_auth_tests::test_silent_close_h2_resets_only_the_stream",
   "sozu_e2e::tests::redirect_rewrite_auth_tests::test_silent_close_https_h1_keep_alive_writes_nothing",
 ]
+runtimes = ["request_closed_without_a_word", "stream_closed_without_a_word"]
 
 [[behaviour]]
 name = "A silent close resets only its own HTTP/2 stream: no GOAWAY is sent and the other streams are answered"
 tests = [
   "sozu_e2e::tests::redirect_rewrite_auth_tests::test_silent_close_h2_resets_only_the_stream",
 ]
+runtimes = ["stream_closed_without_a_word"]

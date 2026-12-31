@@ -15,7 +15,10 @@ use sozu_sim::{
     tls::{Offer, TlsClient},
 };
 
-use crate::scenario::{Goodbye, Proxied, Timeouts, Tls};
+use crate::{
+    orders::remove_backend,
+    scenario::{Goodbye, Proxied, Timeouts, Tls},
+};
 
 /// What some clients, some backends and the main process do, in this order. A step starts
 /// once the one before is over, so nothing depends on who is faster.
@@ -35,14 +38,32 @@ pub struct Conversation {
     /// Whether the backends do.
     pub(crate) is_served_in_http2: bool,
     pub(crate) timeouts: Timeouts,
+    /// Whether a step only comes once a deadline of the worker is over.
+    pub(crate) waits_for_a_deadline: bool,
     /// What changes in the configuration of the worker.
     pub(crate) change: fn(&mut RequestType),
     pub(crate) refused: Refused,
+    /// The backends that `served` has beside its first one, which come behind it.
+    pub(crate) others: Vec<Other>,
     /// What the worker has that no order gives.
     pub(crate) has: fn(&mut ServerConfig),
     /// How often the worker looks for sessions where nothing happens, in seconds.
     pub(crate) looks_for_zombies: Option<u32>,
+    /// What each line of the access log has, or that nobody looks.
+    pub(crate) logs: Option<Vec<&'static str>>,
+    /// What the worker counted once nobody is left.
+    pub(crate) counts: Vec<(&'static str, i64)>,
     pub(crate) steps: Vec<Step>,
+}
+
+/// One more backend of the host `served`. A cluster gives each of its backends a turn, and the
+/// next one the turn of a backend that refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Other {
+    /// It serves, at an address of its own.
+    Serves,
+    /// It refuses a connection, since nobody listens there.
+    Refuses,
 }
 
 /// What the backend of the host `refused-0` does with a connection.
@@ -78,10 +99,14 @@ pub fn http(name: &'static str, steps: Vec<Step>) -> Conversation {
             back: 30,
             request: 10,
         },
+        waits_for_a_deadline: false,
         change: |_| {},
         refused: Refused::AtOnce,
         has: |_| {},
         looks_for_zombies: None,
+        others: Vec::new(),
+        logs: None,
+        counts: Vec::new(),
         steps,
     }
 }
@@ -128,6 +153,14 @@ impl Conversation {
             back,
             request,
         };
+        self.waits_for_a_deadline = true;
+        self
+    }
+
+    /// With a step that only comes once a deadline of the worker is over. On Moonpool every step
+    /// of the others has to follow at once, or the worker missed an event.
+    pub fn waits_for_a_deadline(mut self) -> Self {
+        self.waits_for_a_deadline = true;
         self
     }
 
@@ -152,12 +185,32 @@ impl Conversation {
     /// With a worker that closes a session where nothing happened for so many seconds.
     pub fn where_zombies_last(mut self, seconds: u32) -> Self {
         self.looks_for_zombies = Some(seconds);
+        self.waits_for_a_deadline = true;
         self
     }
 
     /// With a backend for the host `refused-0` that never accepts a connection.
     pub fn where_a_host_never_accepts(mut self) -> Self {
         self.refused = Refused::Never;
+        self
+    }
+
+    /// With these backends for the host `served` too.
+    pub fn beside(mut self, others: &[Other]) -> Self {
+        self.others = others.to_vec();
+        self
+    }
+
+    /// With an access log that has as many lines as `parts`, and each of them in one line.
+    pub fn is_logged(mut self, parts: &[&'static str]) -> Self {
+        self.logs = Some(parts.to_vec());
+        self
+    }
+
+    /// With these counters and gauges, once nobody is left. One that a cluster has starts with
+    /// the name of the cluster, and one that is not there is 0.
+    pub fn ends_with_counts(mut self, counts: &[(&'static str, i64)]) -> Self {
+        self.counts = counts.to_vec();
         self
     }
 
@@ -182,7 +235,11 @@ impl Step {
             Step::Peer(_, does) => is_it(does),
             Step::Both(some, others) => any(some) || any(others),
             Step::Stop(_, meanwhile) => any(meanwhile),
-            Step::Wait(_) | Step::Order(..) | Step::Tells(_) | Step::NobodyComesFor(_) => false,
+            Step::Wait(_)
+            | Step::Order(..)
+            | Step::Counts(_)
+            | Step::Tells(_)
+            | Step::NobodyComesFor(_) => false,
         }
     }
 }
@@ -212,6 +269,8 @@ pub enum Step {
     Both(Vec<Step>, Vec<Step>),
     /// The main process gives an order, about this place.
     Order(Place, fn(SocketAddress) -> RequestType, Reply),
+    /// The worker counts so many of these, or will.
+    Counts(Vec<(&'static str, i64)>),
     /// The worker says that these happened to its backends, in this order, and nothing else
     /// since the last time. Behind the last step of a conversation that has this one, it has
     /// nothing more to say.
@@ -705,6 +764,17 @@ pub fn order_that_tells(
     is_it: fn(&ContentType) -> bool,
 ) -> Step {
     Step::Order(Place::Front, order, Reply::With(is_it))
+}
+
+/// The first backend of `served` goes, and its connections stay.
+pub fn backend_is_removed() -> Step {
+    order_about_the_backend(remove_backend)
+}
+
+/// The worker counts so many of these. To ask it is to wake it, so this comes behind what it
+/// has to do by itself.
+pub fn counts(counters: &[(&'static str, i64)]) -> Step {
+    Step::Counts(counters.to_vec())
 }
 
 /// The worker refuses the order.

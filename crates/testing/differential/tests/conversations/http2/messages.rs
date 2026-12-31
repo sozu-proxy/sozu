@@ -207,6 +207,7 @@ fn windows() -> Vec<Conversation> {
             .concat(),
         )
         .served_in_http2()
+        .ends_with_counts(&[("http.infinite_loop.error", 0)])
     };
     vec![
         large("large_bodies_in_http2", http2),

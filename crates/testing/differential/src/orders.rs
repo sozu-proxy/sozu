@@ -1,18 +1,17 @@
 //! The configuration of the worker, the same on both runtimes.
 
-use std::{env, net::SocketAddr};
+use std::net::SocketAddr;
 
 use sozu_command_lib::{
     config::{BUFFERS_PER_SESSION, ConfigBuilder, FileConfig, ListenerBuilder},
-    logging::{LOGGER, setup_default_logging},
     proto::command::{
         ActivateListener, AddBackend, AddCertificate, BackendTlsConfig, BackendTlsVerification,
         CloseSessions, Cluster, DeactivateListener, HealthCheckConfig, HealthCheckMethod,
         HealthCheckMode, InitialState, ListenerType, LoadBalancingParams, PathRule,
         ProxyProtocolConfig, QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, RemoveBackend,
         RemoveListener, ReplaceHttpFrontend, RequestHttpFrontend, RequestTcpFrontend, RulePosition,
-        ServerConfig, SetHealthCheck, UpdateHttpListenerConfig, UpdateTcpListenerConfig,
-        request::RequestType,
+        ServerConfig, SetHealthCheck, SocketAddress, UpdateHttpListenerConfig,
+        UpdateTcpListenerConfig, request::RequestType,
     },
     state::ConfigState,
 };
@@ -20,10 +19,13 @@ use sozu_command_lib::{
 use crate::{
     certificates::{self, Certificate},
     changes::{Changes, Check, Order, Rule, Secrecy, fails_closed, speaks_http},
-    conversation::{Front, Refused},
+    conversation::{Front, Other, Refused},
     play::{Places, SERVED, Sites, refused},
     scenario::{Proxied, Scenario, Timeouts, Traffic},
 };
+
+/// The first backend of a cluster.
+const ONLY: &str = "only";
 
 /// The one of TCP.
 const TCP: &str = "tcp";
@@ -195,6 +197,14 @@ fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestTy
                 Front::Http | Front::Https => http(1),
                 Front::Tcp(proxied) => tcp(proxied, None),
             };
+            let others = conversation.others.iter().zip(["other-1", "other-2"]);
+            orders.extend(others.map(|(other, id)| {
+                let address = match other {
+                    Other::Serves => places.sites.backends[0],
+                    Other::Refuses => places.nobody,
+                };
+                named_backend(SERVED, id, address)
+            }));
             if scenario.traffic.has_http2() {
                 speak_http2(&mut orders, conversation.is_served_in_http2);
             }
@@ -379,22 +389,24 @@ fn speak_http2(orders: &mut [RequestType], backends_do: bool) {
 }
 
 fn backend(cluster: &str, address: SocketAddr) -> RequestType {
+    named_backend(cluster, ONLY, address)
+}
+
+/// Take away the first backend of `served`, which is at `address`.
+pub fn remove_backend(address: SocketAddress) -> RequestType {
+    RequestType::RemoveBackend(RemoveBackend {
+        cluster_id: SERVED.to_owned(),
+        backend_id: ONLY.to_owned(),
+        address,
+    })
+}
+
+fn named_backend(cluster: &str, id: &str, address: SocketAddr) -> RequestType {
     RequestType::AddBackend(AddBackend {
         cluster_id: cluster.to_owned(),
-        backend_id: "only".to_owned(),
+        backend_id: id.to_owned(),
         address: address.into(),
         load_balancing_parameters: Some(LoadBalancingParams::default()),
         ..Default::default()
     })
-}
-
-/// What the worker of this thread logs: nothing, or what `RUST_LOG` says. A request that
-/// fails is a line, and half of the scenarios have one.
-pub fn set_logs(tag: &str) {
-    match env::var_os("RUST_LOG") {
-        // The second worker of the process finds the logger of the first: each thread
-        // still has its own directives.
-        Some(_) => drop(setup_default_logging(false, "off", tag)),
-        None => LOGGER.with(|logger| logger.borrow_mut().set_directives(Vec::new())),
-    }
 }

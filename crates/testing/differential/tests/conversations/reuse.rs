@@ -30,7 +30,8 @@ fn kept() -> Vec<Conversation> {
         http(
             "both_connections_are_kept",
             [twice(), twice(), twice()].concat(),
-        ),
+        )
+        .ends_with_counts(&[("backend.pool.hit", 2), ("backend.pool.miss", 1)]),
         http(
             "answer_without_a_body_keeps_its_connection",
             [
@@ -208,7 +209,8 @@ fn not_kept() -> Vec<Conversation> {
                 next(),
             ]
             .concat(),
-        ),
+        )
+        .ends_with_counts(&[("served backend.unsolicited_data", 1)]),
         http(
             "idle_backend_that_speaks",
             [
@@ -220,7 +222,8 @@ fn not_kept() -> Vec<Conversation> {
                 next(),
             ]
             .concat(),
-        ),
+        )
+        .ends_with_counts(&[("served backend.unsolicited_data", 1)]),
         http(
             "idle_backend_that_ends",
             [
@@ -258,7 +261,9 @@ fn sent_again() -> Vec<Conversation> {
                 answers(backend(1), client(0)),
             ]
             .concat(),
-        ),
+        )
+        .is_logged(&["GET served / 200", "GET served / 200"])
+        .ends_with_counts(&[("served backend.retry.stale_upstream", 1)]),
         http(
             "kept_connection_that_ends_as_the_request_leaves",
             [

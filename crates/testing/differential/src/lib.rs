@@ -22,6 +22,7 @@ mod campaign;
 mod certificates;
 mod changes;
 pub mod conversation;
+mod logs;
 pub mod mio;
 pub mod moonpool;
 mod orders;
