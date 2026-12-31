@@ -43,7 +43,7 @@ pub struct Doors {
     pub open: Open,
     pub street: Rc<RefCell<Street>>,
     /// The number of its process.
-    worker: u32,
+    pub worker: u32,
 }
 
 /// A listening socket of a worker.
@@ -121,6 +121,9 @@ impl Doors {
         let mut street = self.street.borrow_mut();
         match order {
             RequestType::SoftStop(_) => street.is_told_to_leave(self.worker),
+            RequestType::RemoveCluster(cluster) => {
+                street.is_told_to_forget(self.worker, cluster);
+            }
             RequestType::RemoveListener(listener) => {
                 street.is_told_to_remove(self.worker, listener.address.into(), state);
             }

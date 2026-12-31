@@ -7,8 +7,9 @@ use sozu::command::server::WorkerId;
 use sozu_command_lib::{
     channel::Channel,
     proto::command::{
-        HardStop, MetricDetail, QueryClustersHashes, Request, RunState, SetMetricDetail, SoftStop,
-        Status, SubscribeEvents, UpgradeMain, WorkerRequest, request::RequestType,
+        HardStop, MetricDetail, QueryClustersHashes, QueryMetricsOptions, Request, RunState,
+        SetMetricDetail, SoftStop, Status, SubscribeEvents, UpgradeMain, WorkerRequest,
+        request::RequestType,
     },
 };
 
@@ -18,6 +19,7 @@ use crate::{
     files::{self, CONFIGURATION, OTHER_STATE, RELOAD, SAVED_STATE, draw_change, is_about_crowd},
     history::{Answer, Reception},
     machine::{Event, Fault, shuffle},
+    metrics,
     objects::{label, listener_of, touched},
     worker::{Draining, Outcome, Worker, write},
     world::{Client, Task, Waiting, World, changes_listeners, parts_of},
@@ -459,9 +461,15 @@ impl World {
 
     pub fn client_asks(&mut self) {
         let mut rng = self.machine.rng.borrow_mut().fork();
-        let question = match rng.below(3) {
+        let question = match rng.below(4) {
             0 => RequestType::QueryClustersHashes(QueryClustersHashes {}),
             1 => RequestType::Status(Status {}),
+            2 => RequestType::QueryMetrics(QueryMetricsOptions {
+                metric_names: metrics::names(),
+                no_clusters: rng.chance(1, 4),
+                workers: rng.chance(1, 4),
+                ..QueryMetricsOptions::default()
+            }),
             _ => RequestType::SetMetricDetail(SetMetricDetail {
                 client_id: "top".to_owned(),
                 detail: Some(MetricDetail::DetailBackend.into()),

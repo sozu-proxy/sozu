@@ -29,6 +29,7 @@ use crate::{
     SERVED_BY_HEIR,
     files::{DOORS, HOSTNAMES},
     machine::Event,
+    metrics::Figures,
     worker::bound_sockets,
 };
 
@@ -84,6 +85,8 @@ fn answer_of(
 struct Question {
     number: usize,
     host: &'static str,
+    /// The cluster that it is for, unless this one was removed since.
+    cluster: Option<String>,
     /// What the worker that read it is to answer.
     due: Option<Answer>,
     /// A server has sent its page.
@@ -160,6 +163,8 @@ pub struct Street {
     losses: Vec<Loss>,
     /// The workers that were told to leave.
     leaving: BTreeSet<u32>,
+    /// What each worker has counted, but for what is still under way.
+    counted: BTreeMap<u32, Figures>,
     log: Rc<RefCell<Vec<Event>>>,
 }
 
@@ -175,6 +180,7 @@ impl Street {
             questions: 0,
             losses: Vec::new(),
             leaving: BTreeSet::new(),
+            counted: BTreeMap::new(),
             log: Rc::clone(log),
         }))
     }
@@ -305,13 +311,13 @@ impl Street {
     fn gives_up(&mut self, rng: &mut Rng) {
         let waiting = self.visitors.iter_mut();
         let mut waiting: Vec<_> = waiting
-            .filter(|(_, visitor)| visitor.question.is_some())
+            .filter(|(_, visitor)| visitor.question.is_some() && !visitor.has_given_up)
             .collect();
         if waiting.is_empty() {
             return;
         }
         let (id, visitor) = waiting.swap_remove(rng.below(waiting.len() as u64) as usize);
-        let question = visitor.question.take().expect("a question").number;
+        let question = visitor.question.as_ref().expect("a question").number;
         visitor.has_given_up = true;
         self.outside.reset(*id);
         self.note(Event::GivenUp { question });
@@ -325,6 +331,7 @@ impl Street {
     pub fn is_accepted(&mut self, id: ConnectionId, worker: u32) {
         let visitor = self.visitors.get_mut(&id).expect("a visitor");
         assert_eq!(visitor.worker.replace(worker), None, "it has one already");
+        self.counted.entry(worker).or_default().accepts();
     }
 
     /// The process `worker` is told to leave. It gives no session any more, not even to those
@@ -349,6 +356,17 @@ impl Street {
             if visitor.address == address {
                 visitor.fronts.get_or_insert_with(|| Rc::clone(&fronts));
             }
+        }
+    }
+
+    /// The process `worker` is told to remove `cluster`. It forgets what it counted for it, and
+    /// counts nothing for it at the end of the requests that are under way.
+    pub fn is_told_to_forget(&mut self, worker: u32, cluster: &str) {
+        self.counted.entry(worker).or_default().forget(cluster);
+        let theirs = self.visitors.values_mut();
+        let theirs = theirs.filter(|visitor| visitor.worker == Some(worker));
+        for question in theirs.filter_map(|visitor| visitor.question.as_mut()) {
+            question.cluster.take_if(|its| its == cluster);
         }
     }
 
@@ -387,7 +405,14 @@ impl Street {
                     Some(fronts) => fronts.iter().find(is_for),
                     None => state.http_fronts.values().find(is_for),
                 };
-                question.due = Some(answer_of(state, front, &visitor.known));
+                let due = answer_of(state, front, &visitor.known);
+                let is_routed = !matches!(due, Answer::Refusal(401 | 404));
+                question.cluster = front
+                    .filter(|_| is_routed)
+                    .and_then(|front| front.cluster_id.as_deref())
+                    .map(str::to_owned);
+                question.due = Some(due);
+                self.counted.entry(worker).or_default().reads();
             }
             question.is_last |= self.leaving.contains(&worker) && !question.is_served;
         }
@@ -438,11 +463,27 @@ impl Street {
         used.map(|(id, server)| (*id, server.address)).collect()
     }
 
+    /// The rule: what the process `worker`, on its `network`, says when it is asked for the
+    /// metrics.
+    pub fn figures(&self, worker: u32, network: &SimNetwork) -> Figures {
+        let mut figures = self.counted.get(&worker).cloned().unwrap_or_default();
+        let theirs = self.visitors_of(network);
+        let has_session = |id: &&ConnectionId| !self.outside.connection(**id).is_outside();
+        figures.has_clients(theirs.iter().filter(has_session).count());
+        let questions = theirs
+            .iter()
+            .filter_map(|id| self.visitors[id].question.as_ref());
+        figures.waits(questions.filter(|question| question.due.is_some()).count());
+        figures.uses(self.used_by(network).len());
+        figures
+    }
+
     /// The visitors who wait for an answer: the worker that has each, and what to say of it.
     pub fn waiting(&self) -> Vec<(Option<u32>, String)> {
         let visitors = self.visitors.iter();
         let waiting = visitors.filter_map(|(id, visitor)| {
-            let question = visitor.question.as_ref()?;
+            let question = visitor.question.as_ref();
+            let question = question.filter(|_| !visitor.has_given_up)?;
             let connection = self.outside.connection(*id);
             Some((visitor.worker, format!("{question:?} on {connection:?}")))
         });
@@ -507,7 +548,13 @@ impl Street {
     fn visitors_move(&mut self, now: Instant) {
         self.visitors.retain(|id, visitor| {
             if visitor.has_given_up {
-                return self.outside.connection(*id).held;
+                let is_held = self.outside.connection(*id).held;
+                if !is_held && let Some(question) = visitor.question.take_if(|q| q.due.is_some()) {
+                    let worker = visitor.worker.expect("the one that read it");
+                    let counted = self.counted.entry(worker).or_default();
+                    counted.answers(question.cluster.as_deref(), None);
+                }
+                return is_held;
             }
             visitor.reader.push(&self.outside.receive(*id, usize::MAX));
             let mut is_whole = false;
@@ -541,6 +588,9 @@ impl Street {
             if is_whole {
                 let question = visitor.question.take().expect("a question");
                 visitor.known.extend(question.is_answered());
+                let worker = visitor.worker.expect("the one that answers");
+                let counted = self.counted.entry(worker).or_default();
+                counted.answers(question.cluster.as_deref(), question.status);
                 sometimes!(visitor.worker > Some(visitor.last_launch), SERVED_BY_HEIR);
                 self.log.borrow_mut().push(Event::Heard {
                     question: question.number,
@@ -575,6 +625,7 @@ impl Question {
         Question {
             number,
             host,
+            cluster: None,
             due,
             is_served: false,
             is_last: false,

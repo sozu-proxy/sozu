@@ -1,0 +1,161 @@
+//! What the workers count of their visitors, and what a client that asks for the metrics is
+//! told of it.
+//!
+//! A worker counts from its start on. The rule counts the same things on the side of the
+//! visitors (`traffic.rs`), and a worker is held to that when it answers. A client gets the
+//! sum, or what each worker says.
+
+use std::collections::BTreeMap;
+
+use sozu_command_lib::proto::command::{
+    AggregatedMetrics, ClusterMetrics, FilteredMetrics, WorkerMetrics, filtered_metrics::Inner,
+};
+
+const ACCEPTED: &str = "listener.accepted.total";
+const REQUESTS: &str = "http.requests";
+const ACTIVE_REQUESTS: &str = "http.active_requests";
+const CLIENTS: &str = "client.connections";
+const SERVERS: &str = "backend.connections";
+/// The time that each request took.
+const REQUEST_TIME: &str = "request_time";
+/// It comes with a histogram, which is what the main process can add up.
+const HISTOGRAM: &str = "request_time_histogram";
+/// The answers without a cluster. They are counted for the proxy.
+const REFUSALS: [u16; 3] = [401, 404, 408];
+
+fn refusals(status: u16) -> String {
+    format!("http.status.{status}")
+}
+
+/// The metrics that a client asks for.
+pub fn names() -> Vec<String> {
+    let names = [
+        ACCEPTED,
+        REQUESTS,
+        ACTIVE_REQUESTS,
+        CLIENTS,
+        SERVERS,
+        REQUEST_TIME,
+    ];
+    let names = names.into_iter().map(str::to_owned);
+    names.chain(REFUSALS.map(refusals)).collect()
+}
+
+type Values = BTreeMap<String, u64>;
+
+/// Some metrics: those of the proxy, and those of each cluster. A worker may leave out what is
+/// zero, so it is never there. A histogram is worth the number of its samples.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Figures {
+    proxy: Values,
+    clusters: BTreeMap<String, Values>,
+}
+
+impl Figures {
+    fn of(
+        proxy: &BTreeMap<String, FilteredMetrics>,
+        clusters: &BTreeMap<String, ClusterMetrics>,
+    ) -> Figures {
+        let mut figures = Figures::default();
+        for (name, metric) in proxy {
+            figures.count(None, name, value_of(metric));
+        }
+        for (cluster, metrics) in clusters {
+            for (name, metric) in &metrics.cluster {
+                figures.count(Some(cluster), name, value_of(metric));
+            }
+        }
+        figures
+    }
+
+    /// What a worker says.
+    pub fn of_worker(metrics: &WorkerMetrics) -> Figures {
+        Figures::of(&metrics.proxy, &metrics.clusters)
+    }
+
+    /// What a client is told of all of them.
+    pub fn of_all(metrics: &AggregatedMetrics) -> Figures {
+        Figures::of(&metrics.proxying, &metrics.clusters)
+    }
+
+    /// Somebody came.
+    pub fn accepts(&mut self) {
+        self.count(None, ACCEPTED, 1);
+    }
+
+    /// A request was read.
+    pub fn reads(&mut self) {
+        self.count(None, REQUESTS, 1);
+    }
+
+    /// A request for `cluster` is over, with this `status` if there was an answer.
+    pub fn answers(&mut self, cluster: Option<&str>, status: Option<u16>) {
+        self.count(None, HISTOGRAM, 1);
+        if cluster.is_some() {
+            self.count(cluster, HISTOGRAM, 1);
+        } else if let Some(status) = status.filter(|status| REFUSALS.contains(status)) {
+            self.count(None, &refusals(status), 1);
+        }
+    }
+
+    /// These requests have no answer yet.
+    pub fn waits(&mut self, requests: usize) {
+        self.count(None, ACTIVE_REQUESTS, requests as u64);
+    }
+
+    pub fn has_clients(&mut self, clients: usize) {
+        self.count(None, CLIENTS, clients as u64);
+    }
+
+    /// The connections to the servers.
+    pub fn uses(&mut self, connections: usize) {
+        self.count(None, SERVERS, connections as u64);
+    }
+
+    pub fn forget(&mut self, cluster: &str) {
+        self.clusters.remove(cluster);
+    }
+
+    pub fn forget_clusters(&mut self) {
+        self.clusters.clear();
+    }
+
+    /// Whether a request was read.
+    pub fn has_requests(&self) -> bool {
+        self.proxy.contains_key(REQUESTS)
+    }
+
+    /// Count `value` more under `name`, for `cluster` or for the proxy.
+    fn count(&mut self, cluster: Option<&str>, name: &str, value: u64) {
+        if value > 0 {
+            let values = match cluster {
+                Some(cluster) => self.clusters.entry(cluster.to_owned()).or_default(),
+                None => &mut self.proxy,
+            };
+            *values.entry(name.to_owned()).or_default() += value;
+        }
+    }
+
+    /// Count what `other` counts too.
+    pub fn add(&mut self, other: &Figures) {
+        for (name, value) in &other.proxy {
+            self.count(None, name, *value);
+        }
+        for (cluster, values) in &other.clusters {
+            for (name, value) in values {
+                self.count(Some(cluster), name, *value);
+            }
+        }
+    }
+}
+
+fn value_of(metric: &FilteredMetrics) -> u64 {
+    match metric.inner.as_ref().expect("a value") {
+        Inner::Gauge(value) => *value,
+        Inner::Count(value) => u64::try_from(*value).expect("a counter"),
+        Inner::Histogram(histogram) => histogram.count,
+        // The histogram says it as well.
+        Inner::Percentiles(_) => 0,
+        other => panic!("nobody asked for {other:?}"),
+    }
+}

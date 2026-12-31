@@ -22,10 +22,10 @@ use sozu::command::{server::WorkerId, system::WorkerLaunch};
 use sozu_command_lib::{
     channel::{Channel, ChannelStream},
     proto::command::{
-        ClusterHashes, Event, EventKind, ListenerHandoff, ListenerType, MetricDetail,
-        MetricDetailTransition, Request, ResponseContent, ResponseStatus, ServerConfig,
-        WorkerMetricDetailStatus, WorkerRequest, WorkerResponse, request::RequestType,
-        response_content::ContentType,
+        ClusterHashes, Event, EventKind, FilteredMetrics, ListenerHandoff, ListenerType,
+        MetricDetail, MetricDetailTransition, QueryMetricsOptions, Request, ResponseContent,
+        ResponseStatus, ServerConfig, WorkerMetricDetailStatus, WorkerRequest, WorkerResponse,
+        filtered_metrics::Inner, request::RequestType, response_content::ContentType,
     },
     ready::Ready,
     response::Backend,
@@ -36,7 +36,8 @@ use sozu_proto::metrics::LEASE_TTL_DEFAULT;
 use sozu_runtime_moonpool::net::ConnectionId;
 
 use crate::{
-    FINISHED, TAKEN_BACK,
+    COUNTED, FINISHED, TAKEN_BACK,
+    metrics::Figures,
     network::Doors,
     objects::{
         Listener, active_listeners, assert_same, hashes, label, listened_at, listener_of,
@@ -839,6 +840,9 @@ impl Worker {
     pub fn obey(&mut self, order: &WorkerRequest, is_repeated: bool, now: Instant) -> Outcome {
         let request = order.content.request_type.as_ref().expect("an order");
         self.live(now, Some(0));
+        if let RequestType::QueryMetrics(options) = request {
+            return self.count(order, options, now);
+        }
         self.owe(request);
         let answer = self.ask(order, now).expect("an answer at once");
         let who = format!("worker {} behind {}", self.id, label(request));
@@ -867,6 +871,32 @@ impl Worker {
             }
             _ => false,
         }
+    }
+
+    /// Have the one of production say what it counted, as `order` asks at the time `now`, and
+    /// hold it to what its visitors went through.
+    fn count(
+        &mut self,
+        order: &WorkerRequest,
+        options: &QueryMetricsOptions,
+        now: Instant,
+    ) -> Outcome {
+        let real = self.real.as_ref().expect("a worker at work");
+        let expected = real.figures(options);
+        let answer = self.ask(order, now).expect("an answer at once");
+        let answer = answer.expect("a worker counts").expect("what it counted");
+        let Some(ContentType::WorkerMetrics(mut metrics)) = answer.content_type else {
+            panic!("worker {} answers something else", self.id);
+        };
+        let counted = Figures::of_worker(&metrics);
+        assert_eq!(counted, expected, "what worker {} counted", self.id);
+        sometimes!(self.draining.is_some() && expected.has_requests(), COUNTED);
+        // It says which order this is about: no other one is the same.
+        let one = FilteredMetrics {
+            inner: Some(Inner::Count(1)),
+        };
+        metrics.proxy.insert(order.id.to_owned(), one);
+        Ok(Some(ContentType::WorkerMetrics(metrics).into()))
     }
 
     /// What the clock of the one of production says.

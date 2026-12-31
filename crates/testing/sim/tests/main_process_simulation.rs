@@ -55,6 +55,12 @@
 //!     tells each of them that it is the last answer. It keeps nothing for a visitor who left
 //!     without waiting. It tells that a server is out of use once nobody uses it, and not
 //!     before.
+//! 15. A worker counts what its visitors went through since it started: who came and who is
+//!     there, what it was asked, what it has yet to answer, what it answered for each
+//!     cluster since this one was last removed, and its connections to the servers. It goes on
+//!     as long as it has visitors, also when it was told to leave. A client that asks for the
+//!     metrics gets the sum of what the workers say, or what each of them says, and is told
+//!     how many of them said nothing.
 //!
 //! # How it is driven
 //!
@@ -108,6 +114,8 @@ mod files;
 mod history;
 #[path = "main_process_simulation/machine.rs"]
 mod machine;
+#[path = "main_process_simulation/metrics.rs"]
+mod metrics;
 #[path = "main_process_simulation/network.rs"]
 mod network;
 #[path = "main_process_simulation/objects.rs"]
@@ -172,6 +180,7 @@ const STOPPED_ALREADY: &str = "a worker leaves without an answer to a second ord
 const HEARD_FROM_BOTH: &str = "a client listens to a main process, then to the next one";
 const SERVED_BY_HEIR: &str = "a visitor waits for the worker that replaces the one it came to";
 const FINISHED: &str = "a worker serves its visitors before it leaves";
+const COUNTED: &str = "a worker that leaves says what it counted";
 
 /// More turns than the main process ever needs before it sleeps.
 const PATIENCE: usize = 200;
@@ -363,6 +372,7 @@ impl Model for World {
             STOPPED_ALREADY,
             SERVED_BY_HEIR,
             FINISHED,
+            COUNTED,
         ]
     }
 }
