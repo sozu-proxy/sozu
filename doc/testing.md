@@ -312,7 +312,8 @@ A change confined to the site, `www/`, is the exception: `plan` answers `site` i
 | Tag | `full` | the Docker image, which `release.yml` builds |
 | Any of the first three, when every changed file is under `www/` | `site`: `Site (www)`, `Test hygiene`, `Doc citations`, `Parity (source)`, and the Docker image on the push | everything else |
 
-`Site (www)` is in every run: it takes seconds, and fails when a key or a command that the site names leaves the code.
+`Site (www)` is in every run: it takes a minute or two, and fails when a key or a command that the site names leaves the
+code, or when `www/wasm`, which compiles files of `kawa` and of `sozu-lib` for the page, no longer builds.
 `www/test/router-cases.txt` does not count as the site, because `crates/lib/tests/www_router_cases.rs` reads it.
 
 A pull request can therefore be green and fail in the queue, on another crypto provider or another toolchain for
