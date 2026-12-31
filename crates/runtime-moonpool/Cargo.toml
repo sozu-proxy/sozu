@@ -1,0 +1,32 @@
+[package]
+name = "sozu-runtime-moonpool"
+description = "Runs a Sōzu worker on Moonpool, over a simulated network and a virtual clock"
+repository = "https://github.com/sozu-proxy/sozu"
+homepage = "https://sozu.io"
+version = "2.3.8"
+license = "AGPL-3.0"
+authors = [
+  "Eloi Demolis <eloi.demolis@clever-cloud.com>",
+  "Emmanuel Bosquet <emmanuel.bosquet@clever-cloud.com>",
+  "Florentin Dubois <florentin.dubois@clever-cloud.com>",
+]
+categories = ["network-programming", "development-tools::testing"]
+edition = "2024"
+rust-version = "1.98.0"
+# A test tool: never published, never linked by the `sozu` binary.
+publish = false
+
+[dependencies]
+# `AsyncRead` and `AsyncWrite`, which the streams of Moonpool implement.
+futures = { workspace = true }
+# The traits that a runtime of Moonpool gives: network, time, tasks, randomness.
+# Without its default features, which bring tokio.
+moonpool-core = { workspace = true }
+sozu-command-lib = { workspace = true }
+# The worker. Its TLS provider is the one of the workspace, as in `sozu-sim`.
+sozu-lib = { workspace = true, features = ["crypto-aws-lc-rs"] }
+# The sockets and the epoll that the worker sees (`sozu_sim::net`).
+sozu-sim = { workspace = true }
+
+[dev-dependencies]
+moonpool-sim = { workspace = true }

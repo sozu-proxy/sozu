@@ -103,7 +103,8 @@ The Cargo workspace keeps every crate under `crates/` (Rust 2024 edition, MSRV 1
 - `crates/kawa/`: `kawa`, the zero-copy representation of HTTP messages, with the HTTP/1.1 parser, that `sozu-lib` parses and forwards with.
 - `crates/poule/`: `poule`, the buffer pool `sozu-lib` wraps.
 - `crates/testing/e2e/`: the `sozu-e2e` integration harness spawns real workers plus mock clients and backends to exercise the H1, H2, TLS, PROXY-protocol, command-channel hardening, and listener/upgrade hot-reconfig paths.
-- `crates/testing/sim/`: the `sozu-sim` test-only crate (`publish = false`) hosts the deterministic simulations, driven by moonpool. No other crate depends on it, so moonpool enters neither `lib` nor `bin`. `doc/testing.md` lists what they cover.
+- `crates/testing/sim/`: the `sozu-sim` test-only crate (`publish = false`) hosts the deterministic simulations, driven by moonpool. Only `sozu-runtime-moonpool` depends on it, so moonpool enters neither `lib` nor `bin`. `doc/testing.md` lists what they cover.
+- `crates/runtime-moonpool/`: `sozu-runtime-moonpool`, a second runtime for a worker, for tests only (`publish = false`): moonpool stands where mio does in production.
 
 The `crates/testing/fuzz/` crate (seven targets, `fuzz_frame_parser` and `fuzz_kawa_h1` among them) lives outside the Cargo workspace and is built from the repository root with `cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz <target>`.
 

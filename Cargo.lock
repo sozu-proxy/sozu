@@ -5760,6 +5760,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sozu-runtime-moonpool"
+version = "2.3.8"
+dependencies = [
+ "futures",
+ "moonpool-core",
+ "moonpool-sim",
+ "sozu-command-lib",
+ "sozu-lib",
+ "sozu-sim",
+]
+
+[[package]]
 name = "sozu-sim"
 version = "2.3.8"
 dependencies = [

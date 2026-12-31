@@ -6,6 +6,7 @@ members = [
   "crates/client",
   "crates/kawa",
   "crates/poule",
+  "crates/runtime-moonpool",
   "crates/connectors/pki",
   "crates/connectors/prometheus",
   "crates/connectors/pulsar",
@@ -37,8 +38,10 @@ members = [
 # command takes `--exclude kawa`, or it builds and tests a `sozu` with the
 # tolerant parser, and `kawa` is tested with `-p kawa`.
 #
-# `sozu-sim` is NOT here: nothing links it, its harnesses run thousands of
+# `sozu-sim` is NOT here: nothing that ships links it, its harnesses run thousands of
 # seeds, and they have a CI job of their own. Run them with `-p sozu-sim`.
+# `sozu-runtime-moonpool` is NOT here for the same reasons: it runs a worker inside a
+# simulation, and no Moonpool crate may enter what `-p sozu` builds.
 default-members = [
   "crates/lib",
   "crates/command",
@@ -86,6 +89,7 @@ memchr = "^2.8.4"
 mime = "^0.3.18"
 mio = "^1.2.6"
 mongodb = { version = "^3.11.0", default-features = false }
+moonpool-core = { version = "^0.9.0", default-features = false }
 moonpool-sim = "^0.9.0"
 moonpool-walk = "^0.9.0"
 mysql_async = { version = "^0.37.1", default-features = false }
@@ -148,6 +152,8 @@ sozu-prometheus-connector = { version = "^2.3.8", path = "crates/connectors/prom
 sozu-pulsar-connector = { version = "^2.3.8", path = "crates/connectors/pulsar" }
 sozu-command-lib = { version = "^2.3.8", path = "crates/command" }
 sozu-lib = { version = "^2.3.8", path = "crates/lib", default-features = false }
+# The network of `sozu-runtime-moonpool`. Never published, as its two users.
+sozu-sim = { path = "crates/testing/sim" }
 subtle = "^2.6.1"
 tempfile = "^3.27.0"
 termion = "^4.0.6"
