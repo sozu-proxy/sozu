@@ -52,13 +52,13 @@ use crate::{
     health_check::HealthChecker,
     http, https,
     load_balancing::ShuffleSharding,
-    metrics::METRICS,
+    metrics::{METRICS, MetricSocket},
     pool::Pool,
     protected_health_check::ProtectedWorker,
     socket::register,
     system_roots, tcp,
     timer::Timer,
-    turn::{self, AfterRun, SessionQueue, SharedSession},
+    turn::{self, AfterRun, AfterTurn, SessionQueue, SharedSession},
     udp,
 };
 
@@ -628,9 +628,14 @@ impl Server {
         .map_err(ServerError::RegisterChannel)?;
 
         METRICS.with(|metrics| {
-            if let Some(sock) = (*metrics.borrow_mut()).socket_mut() {
-                register(poll.registry(), sock, Token(2), Interest::WRITABLE)
-                    .expect("should register the metrics socket");
+            if let Some(statsd) = (*metrics.borrow_mut()).socket_mut::<MetricSocket>() {
+                register(
+                    poll.registry(),
+                    &mut statsd.socket,
+                    Token(2),
+                    Interest::WRITABLE,
+                )
+                .expect("should register the metrics socket");
             }
         });
 
@@ -903,10 +908,7 @@ impl Server {
     /// The server runs in a loop until a shutdown is ordered
     pub fn run(&mut self) {
         let mut events = Events::with_capacity(1024); // TODO: make event capacity configurable?
-        self.last_sessions_len = self.sessions.borrow().slab.len();
-
-        self.last_zombie_check = clock::now();
-        self.loop_start = clock::now();
+        self.start();
 
         loop {
             self.check_for_poll_errors();
@@ -921,225 +923,251 @@ impl Server {
                     continue;
                 }
             }
-            // Before anything can open a socket, see
-            // `Server::ready_if_same_socket`.
-            self.sessions.borrow_mut().slab.begin_turn();
 
-            // Taken before this turn's events are dispatched, so a session
-            // that yields while serving them waits for the next poll instead
-            // of running another budget before any other descriptor is read.
-            let yielded = std::mem::take(&mut self.yielded_sessions);
-
-            let after_epoll = clock::now();
-            time!(
-                names::event_loop::EPOLL_TIME,
-                (after_epoll - self.loop_start).as_millis()
-            );
-            self.loop_start = after_epoll;
-
-            // Before `send_queue`, so an expiry event leaves on this turn.
-            tick_metric_detail_leases(after_epoll);
-
-            self.send_queue();
-
-            for event in events.iter() {
-                match Token(event.token().0) {
-                    // this is the command channel
-                    Token(0) => {
-                        // An error is a close too: the main process resets
-                        // the channel when it closes its end with our
-                        // answer still unread. The channel is registered
-                        // edge-triggered, so no later event would come and
-                        // nothing could drive the worker any more.
-                        if event.is_error() {
-                            error!(
-                                "error on command channel, the main process can no longer reach this worker"
-                            );
-                            return;
-                        }
-                        if event.is_read_closed() || event.is_write_closed() {
-                            error!("command channel was closed");
-                            return;
-                        }
-                        let ready = Ready::from(event);
-                        self.channel.handle_events(ready);
-
-                        // loop here because iterations has borrow issues
-                        loop {
-                            QUEUE.with(|queue| {
-                                if !(*queue.borrow()).is_empty() {
-                                    self.channel.interest.insert(Ready::WRITABLE);
-                                }
-                            });
-
-                            //trace!("WORKER[{}] channel readiness={:?}, interest={:?}, queue={} elements",
-                            //  line!(), self.channel.readiness, self.channel.interest, self.queue.len());
-                            if self.channel.readiness() == Ready::EMPTY {
-                                break;
-                            }
-
-                            // exit the big loop on a HardStop, or on a frame
-                            // that ends the reading of orders
-                            if self.read_channel_messages_and_notify() {
-                                return;
-                            }
-
-                            QUEUE.with(|queue| {
-                                if !(*queue.borrow()).is_empty() {
-                                    self.channel.interest.insert(Ready::WRITABLE);
-                                }
-                            });
-
-                            self.send_queue();
-                        }
-                    }
-                    // timer tick
-                    Token(1) => {
-                        while let Some(t) = TIMER.with(|timer| timer.borrow_mut().poll()) {
-                            self.timeout(t);
-                        }
-                    }
-                    // metrics socket is writable
-                    Token(2) => METRICS.with(|metrics| {
-                        (*metrics.borrow_mut()).writable();
-                    }),
-                    // ListenToken: 1 listener <=> 1 token
-                    // ProtocolToken (HTTP/HTTPS/TCP): 1 connection <=> 1 token
-                    token if self.health_checker.owns_token(token) => {
-                        self.health_checker.ready(token);
-                    }
-                    token if self.udp.borrow().health_owns_token(token) => {
-                        self.udp.borrow_mut().health_ready(token);
-                    }
-                    token => self.ready_if_same_socket(token, Ready::from(event)),
-                }
-            }
-            self.run_starved_sessions();
-            self.resume_yielded_sessions(yielded);
-
-            if let Some(t) = self.should_poll_at.as_ref()
-                && *t <= clock::now()
-            {
-                while let Some(t) = TIMER.with(|timer| timer.borrow_mut().poll()) {
-                    //info!("polled for timeout: {:?}", t);
-                    self.timeout(t);
-                }
-            }
-            self.handle_remaining_readiness();
-            self.create_sessions();
-
-            self.should_poll_at = TIMER.with(|timer| timer.borrow().next_poll_date());
-
-            self.zombie_check();
-            // The clock is read only for a worker that has a health check.
-            if !self.health_checker.is_idle(&self.backends) {
-                self.health_checker
-                    .poll(&self.backends, self.poll.registry(), clock::now());
-            }
-            // Drive the UDP endpoint health prober (TCP-probe + hysteresis +
-            // fail-open). Non-blocking; no-op when no UDP cluster has health
-            // configured.
-            self.udp.borrow_mut().health_poll();
-
-            // Frontend session gauges. `client.connections` keeps the
-            // per-event signal from `SessionManager::incr/decr`; the rest
-            // follow the once-per-iteration batching contract this run loop
-            // uses for `process.uptime_seconds` / `server.live`.
-            //
-            // Both percentages chart the session slots, listener slots left
-            // out (`SessionManager::session_slots`): a listener is not a
-            // connection, so a worker holding thousands of listeners and no
-            // connection reads close to 0. `slab.usage_percent` charts them
-            // against the capacity sized for connections
-            // (`SessionManager::session_capacity`);
-            // `slab.accept_threshold_percent` against the `at_capacity()`
-            // accept gate (`10 + 2 * max_connections`, see
-            // `SessionManager::accept_slab_threshold`). The capacity sized for
-            // connections can be larger than that gate
-            // (`slab_entries_per_connection` > 2), so the two gauges are kept
-            // independent on purpose.
-            {
-                let sessions = self.sessions.borrow();
-                let nb_connections = sessions.nb_connections;
-                let max_connections = sessions.max_connections;
-                let slab_len = sessions.slab.len();
-                let slab_capacity = sessions.slab.capacity();
-                let listener_slots = sessions.listener_slots();
-                let session_slots = sessions.session_slots();
-                let session_capacity = sessions.session_capacity();
-                let accept_threshold = sessions.accept_slab_threshold();
-
-                gauge!(names::client::CONNECTIONS, nb_connections);
-                gauge!(names::client::CONNECTIONS_MAX, max_connections);
-                if let Some(percent) = (nb_connections * 100).checked_div(max_connections) {
-                    gauge!(names::client::CONNECTIONS_PERCENT, percent);
-                }
-
-                gauge!(names::slab::ENTRIES, slab_len);
-                gauge!(names::slab::LISTENER_ENTRIES, listener_slots);
-                gauge!(names::slab::CAPACITY, slab_capacity);
-                if let Some(percent) = (session_slots * 100).checked_div(session_capacity) {
-                    gauge!(names::slab::USAGE_PERCENT, percent);
-                }
-                if let Some(percent) = (session_slots * 100).checked_div(accept_threshold) {
-                    gauge!(names::slab::ACCEPT_THRESHOLD_PERCENT, percent);
-                }
-            }
-            // Buffer pool gauges. `buffer.in_use` replaces the older
-            // `buffer.number` (renamed in `crates/lib/src/pool.rs` for naming
-            // consistency with the surrounding `buffer.*` keys).
-            // `buffer.usage_percent` is computed against the configured
-            // `buffer.capacity` so dashboards can chart pool pressure.
-            {
-                let pool = self.pool.borrow();
-                let used = pool.inner.used();
-                let capacity = pool.inner.capacity();
-                gauge!(names::buffer::IN_USE, used);
-                gauge!(names::buffer::CAPACITY, capacity);
-                if let Some(percent) = (used * 100).checked_div(capacity) {
-                    gauge!(names::buffer::USAGE_PERCENT, percent);
-                }
-            }
-            // 1Hz tick for `accept_queue.saturated_seconds`. Increments once
-            // per `ACCEPT_SATURATION_TICK` while `SessionManager::can_accept`
-            // is `false`. Distinguishes "queue spent N seconds at max" from
-            // "queue briefly hit max" — the binary `accept_queue.backpressure`
-            // gauge collapses that duration. Sampled here rather than via a
-            // dedicated mio timer because the run loop ticks at least once
-            // per `poll_timeout` (1s by default), which is granular enough.
-            let now = clock::now();
-            if now.duration_since(self.last_saturation_tick) >= ACCEPT_SATURATION_TICK {
-                if !self.sessions.borrow().can_accept {
-                    incr!(names::accept_queue::SATURATED_SECONDS);
-                }
-                self.last_saturation_tick = now;
-            }
-            // Process / runtime gauges sampled once per loop iteration. Same
-            // batch as `client.connections` so dashboards see them update in
-            // lock-step.
-            gauge!(
-                names::process::UPTIME_SECONDS,
-                (clock::now() - self.started_at).as_secs() as usize
-            );
-            // `server.live` flips to 0 once a graceful shutdown is requested,
-            // matching Envoy's `server.live` semantics. L4 health checks
-            // (HAProxy / cloud LBs) can poll this gauge to drain a worker
-            // before the OS-level termination signal lands.
-            gauge!(
-                names::server::LIVE,
-                if self.shutting_down.is_some() { 0 } else { 1 }
-            );
-            METRICS.with(|metrics| {
-                (*metrics.borrow_mut()).send_data();
-            });
-
-            if self.shutting_down.is_some() && self.shut_down_sessions() {
-                return;
-            }
-            if !self.closing_sessions.is_empty() {
-                self.drive_closing_sessions();
+            let events = events.iter();
+            let events = events.map(|event| (Token(event.token().0), Ready::from(event)));
+            match self.turn(events) {
+                AfterTurn::Wait => {}
+                AfterTurn::Stop => return,
             }
         }
+    }
+
+    /// Start the clocks of the loop. To be called once, before the first
+    /// [`Self::reset_loop_time_and_get_timeout`].
+    fn start(&mut self) {
+        self.last_sessions_len = self.sessions.borrow().slab.len();
+
+        self.last_zombie_check = clock::now();
+        self.loop_start = clock::now();
+    }
+
+    /// Serve what happened during the wait, then do the rest of the work of one
+    /// iteration of the loop: the sessions that have work left, the deadlines that
+    /// elapsed, the connections that wait, the health checks, the metrics.
+    ///
+    /// `events` has what the sockets reported since the last turn, by the token of their
+    /// registration. The runtime that waited makes it, and gives an empty one when the
+    /// wait only ran out.
+    fn turn(&mut self, events: impl IntoIterator<Item = (Token, Ready)>) -> AfterTurn {
+        // Before anything can open a socket, see
+        // `Server::ready_if_same_socket`.
+        self.sessions.borrow_mut().slab.begin_turn();
+
+        // Taken before this turn's events are dispatched, so a session
+        // that yields while serving them waits for the next poll instead
+        // of running another budget before any other descriptor is read.
+        let yielded = std::mem::take(&mut self.yielded_sessions);
+
+        let after_epoll = clock::now();
+        time!(
+            names::event_loop::EPOLL_TIME,
+            (after_epoll - self.loop_start).as_millis()
+        );
+        self.loop_start = after_epoll;
+
+        // Before `send_queue`, so an expiry event leaves on this turn.
+        tick_metric_detail_leases(after_epoll);
+
+        self.send_queue();
+
+        for (token, ready) in events {
+            match token {
+                // this is the command channel
+                Token(0) => {
+                    // An error is a close too: the main process resets
+                    // the channel when it closes its end with our
+                    // answer still unread. The channel is registered
+                    // edge-triggered, so no later event would come and
+                    // nothing could drive the worker any more.
+                    if ready.is_error() {
+                        error!(
+                            "error on command channel, the main process can no longer reach this worker"
+                        );
+                        return AfterTurn::Stop;
+                    }
+                    if ready.is_hup() {
+                        error!("command channel was closed");
+                        return AfterTurn::Stop;
+                    }
+                    self.channel.handle_events(ready);
+
+                    // loop here because iterations has borrow issues
+                    loop {
+                        QUEUE.with(|queue| {
+                            if !(*queue.borrow()).is_empty() {
+                                self.channel.interest.insert(Ready::WRITABLE);
+                            }
+                        });
+
+                        //trace!("WORKER[{}] channel readiness={:?}, interest={:?}, queue={} elements",
+                        //  line!(), self.channel.readiness, self.channel.interest, self.queue.len());
+                        if self.channel.readiness() == Ready::EMPTY {
+                            break;
+                        }
+
+                        // exit the big loop on a HardStop, or on a frame
+                        // that ends the reading of orders
+                        if self.read_channel_messages_and_notify() {
+                            return AfterTurn::Stop;
+                        }
+
+                        QUEUE.with(|queue| {
+                            if !(*queue.borrow()).is_empty() {
+                                self.channel.interest.insert(Ready::WRITABLE);
+                            }
+                        });
+
+                        self.send_queue();
+                    }
+                }
+                // timer tick
+                Token(1) => {
+                    while let Some(t) = TIMER.with(|timer| timer.borrow_mut().poll()) {
+                        self.timeout(t);
+                    }
+                }
+                // metrics socket is writable
+                Token(2) => METRICS.with(|metrics| {
+                    (*metrics.borrow_mut()).writable();
+                }),
+                // ListenToken: 1 listener <=> 1 token
+                // ProtocolToken (HTTP/HTTPS/TCP): 1 connection <=> 1 token
+                token if self.health_checker.owns_token(token) => {
+                    self.health_checker.ready(token);
+                }
+                token if self.udp.borrow().health_owns_token(token) => {
+                    self.udp.borrow_mut().health_ready(token);
+                }
+                token => self.ready_if_same_socket(token, ready),
+            }
+        }
+        self.run_starved_sessions();
+        self.resume_yielded_sessions(yielded);
+
+        if let Some(t) = self.should_poll_at.as_ref()
+            && *t <= clock::now()
+        {
+            while let Some(t) = TIMER.with(|timer| timer.borrow_mut().poll()) {
+                //info!("polled for timeout: {:?}", t);
+                self.timeout(t);
+            }
+        }
+        self.handle_remaining_readiness();
+        self.create_sessions();
+
+        self.should_poll_at = TIMER.with(|timer| timer.borrow().next_poll_date());
+
+        self.zombie_check();
+        // The clock is read only for a worker that has a health check.
+        if !self.health_checker.is_idle(&self.backends) {
+            self.health_checker
+                .poll(&self.backends, self.poll.registry(), clock::now());
+        }
+        // Drive the UDP endpoint health prober (TCP-probe + hysteresis +
+        // fail-open). Non-blocking; no-op when no UDP cluster has health
+        // configured.
+        self.udp.borrow_mut().health_poll();
+
+        // Frontend session gauges. `client.connections` keeps the
+        // per-event signal from `SessionManager::incr/decr`; the rest
+        // follow the once-per-iteration batching contract this run loop
+        // uses for `process.uptime_seconds` / `server.live`.
+        //
+        // Both percentages chart the session slots, listener slots left
+        // out (`SessionManager::session_slots`): a listener is not a
+        // connection, so a worker holding thousands of listeners and no
+        // connection reads close to 0. `slab.usage_percent` charts them
+        // against the capacity sized for connections
+        // (`SessionManager::session_capacity`);
+        // `slab.accept_threshold_percent` against the `at_capacity()`
+        // accept gate (`10 + 2 * max_connections`, see
+        // `SessionManager::accept_slab_threshold`). The capacity sized for
+        // connections can be larger than that gate
+        // (`slab_entries_per_connection` > 2), so the two gauges are kept
+        // independent on purpose.
+        {
+            let sessions = self.sessions.borrow();
+            let nb_connections = sessions.nb_connections;
+            let max_connections = sessions.max_connections;
+            let slab_len = sessions.slab.len();
+            let slab_capacity = sessions.slab.capacity();
+            let listener_slots = sessions.listener_slots();
+            let session_slots = sessions.session_slots();
+            let session_capacity = sessions.session_capacity();
+            let accept_threshold = sessions.accept_slab_threshold();
+
+            gauge!(names::client::CONNECTIONS, nb_connections);
+            gauge!(names::client::CONNECTIONS_MAX, max_connections);
+            if let Some(percent) = (nb_connections * 100).checked_div(max_connections) {
+                gauge!(names::client::CONNECTIONS_PERCENT, percent);
+            }
+
+            gauge!(names::slab::ENTRIES, slab_len);
+            gauge!(names::slab::LISTENER_ENTRIES, listener_slots);
+            gauge!(names::slab::CAPACITY, slab_capacity);
+            if let Some(percent) = (session_slots * 100).checked_div(session_capacity) {
+                gauge!(names::slab::USAGE_PERCENT, percent);
+            }
+            if let Some(percent) = (session_slots * 100).checked_div(accept_threshold) {
+                gauge!(names::slab::ACCEPT_THRESHOLD_PERCENT, percent);
+            }
+        }
+        // Buffer pool gauges. `buffer.in_use` replaces the older
+        // `buffer.number` (renamed in `crates/lib/src/pool.rs` for naming
+        // consistency with the surrounding `buffer.*` keys).
+        // `buffer.usage_percent` is computed against the configured
+        // `buffer.capacity` so dashboards can chart pool pressure.
+        {
+            let pool = self.pool.borrow();
+            let used = pool.inner.used();
+            let capacity = pool.inner.capacity();
+            gauge!(names::buffer::IN_USE, used);
+            gauge!(names::buffer::CAPACITY, capacity);
+            if let Some(percent) = (used * 100).checked_div(capacity) {
+                gauge!(names::buffer::USAGE_PERCENT, percent);
+            }
+        }
+        // 1Hz tick for `accept_queue.saturated_seconds`. Increments once
+        // per `ACCEPT_SATURATION_TICK` while `SessionManager::can_accept`
+        // is `false`. Distinguishes "queue spent N seconds at max" from
+        // "queue briefly hit max" — the binary `accept_queue.backpressure`
+        // gauge collapses that duration. Sampled here rather than via a
+        // dedicated mio timer because the run loop ticks at least once
+        // per `poll_timeout` (1s by default), which is granular enough.
+        let now = clock::now();
+        if now.duration_since(self.last_saturation_tick) >= ACCEPT_SATURATION_TICK {
+            if !self.sessions.borrow().can_accept {
+                incr!(names::accept_queue::SATURATED_SECONDS);
+            }
+            self.last_saturation_tick = now;
+        }
+        // Process / runtime gauges sampled once per loop iteration. Same
+        // batch as `client.connections` so dashboards see them update in
+        // lock-step.
+        gauge!(
+            names::process::UPTIME_SECONDS,
+            (clock::now() - self.started_at).as_secs() as usize
+        );
+        // `server.live` flips to 0 once a graceful shutdown is requested,
+        // matching Envoy's `server.live` semantics. L4 health checks
+        // (HAProxy / cloud LBs) can poll this gauge to drain a worker
+        // before the OS-level termination signal lands.
+        gauge!(
+            names::server::LIVE,
+            if self.shutting_down.is_some() { 0 } else { 1 }
+        );
+        METRICS.with(|metrics| {
+            (*metrics.borrow_mut()).send_data();
+        });
+
+        if self.shutting_down.is_some() && self.shut_down_sessions() {
+            return AfterTurn::Stop;
+        }
+        if !self.closing_sessions.is_empty() {
+            self.drive_closing_sessions();
+        }
+        AfterTurn::Wait
     }
 
     fn check_for_poll_errors(&mut self) {
@@ -1155,6 +1183,9 @@ impl Server {
         }
     }
 
+    /// End an iteration of the loop, and say how long to wait for the next event at
+    /// most. `None` waits for as long as it takes. To be called before every wait, even
+    /// after one that failed.
     fn reset_loop_time_and_get_timeout(&mut self) -> Option<Duration> {
         let now = clock::now();
         time!(
@@ -5898,10 +5929,7 @@ mod event_owner_tests {
                 Ready::READABLE | Ready::WRITABLE | Ready::HUP,
             ),
         ];
-        sessions.borrow_mut().slab.begin_turn();
-        for (token, events) in batch {
-            server.ready_if_same_socket(token, events);
-        }
+        assert_eq!(server.turn(batch), AfterTurn::Wait);
 
         assert_eq!(
             dialing.borrow().backend,
@@ -6373,6 +6401,9 @@ mod yielded_sessions_tests {
         yielded: bool,
         ready_calls: Rc<Cell<u32>>,
         readiness_updates: Rc<Cell<u32>>,
+        /// The frontend token of each `ready` call, in order, over every session that
+        /// shares it.
+        runs: Rc<RefCell<Vec<Token>>>,
     }
 
     impl ProxySession for YieldingSession {
@@ -6381,6 +6412,7 @@ mod yielded_sessions_tests {
         }
         fn ready(&mut self, _session: Rc<RefCell<dyn ProxySession>>) -> SessionIsToBeClosed {
             self.ready_calls.set(self.ready_calls.get() + 1);
+            self.runs.borrow_mut().push(self.frontend);
             self.yielded = self.yields.get() > 0;
             if self.yielded {
                 self.yields.set(self.yields.get() - 1);
@@ -6418,6 +6450,14 @@ mod yielded_sessions_tests {
         server: &Server,
         yields: u32,
     ) -> (Token, Rc<RefCell<dyn ProxySession>>, Counters) {
+        insert_logged(server, yields, &Rc::default())
+    }
+
+    fn insert_logged(
+        server: &Server,
+        yields: u32,
+        runs: &Rc<RefCell<Vec<Token>>>,
+    ) -> (Token, Rc<RefCell<dyn ProxySession>>, Counters) {
         let ready_calls = Rc::new(Cell::new(0));
         let readiness_updates = Rc::new(Cell::new(0));
         let mut sessions = server.sessions.borrow_mut();
@@ -6429,6 +6469,7 @@ mod yielded_sessions_tests {
             yielded: false,
             ready_calls: ready_calls.clone(),
             readiness_updates: readiness_updates.clone(),
+            runs: runs.clone(),
         }));
         entry.insert(session.clone());
         sessions.incr();
@@ -6521,6 +6562,31 @@ mod yielded_sessions_tests {
         );
         assert!(server.yielded_sessions.is_empty());
         assert!(server.sessions.borrow().slab.contains(token.0));
+    }
+
+    /// A turn runs the sessions that yielded in the turn before, and only once every
+    /// socket had its event. One that yields while it serves an event of this turn
+    /// waits for the next one: it would run another budget before the worker looks at
+    /// its sockets again.
+    ///
+    /// To SEE THIS RED: in `Server::turn`, take `yielded_sessions` after the events are
+    /// served, or resume them before.
+    #[test]
+    fn a_turn_resumes_who_yielded_before_it_behind_its_events() {
+        let (mut server, _listen_token, _address) =
+            super::accept_ready_tests::server_with_tcp_listener();
+        let runs = Rc::default();
+        let (early, ..) = insert_logged(&server, 1, &runs);
+        let (late, ..) = insert_logged(&server, 1, &runs);
+
+        assert_eq!(server.turn([(early, Ready::READABLE)]), AfterTurn::Wait);
+        assert_eq!(server.turn([(late, Ready::READABLE)]), AfterTurn::Wait);
+        assert_eq!(*runs.borrow(), [early, late, early]);
+
+        assert_eq!(server.turn([]), AfterTurn::Wait);
+        assert_eq!(*runs.borrow(), [early, late, early, late]);
+        assert_eq!(server.turn([]), AfterTurn::Wait);
+        assert_eq!(runs.borrow().len(), 4, "nobody has work left");
     }
 }
 /// The listener slab slot is reserved for a listener's whole `AddListener` ->
@@ -8701,7 +8767,7 @@ mod command_channel_read_tests {
 
     use sozu_command::{
         channel::delimiter_size,
-        proto::command::{SoftStop, Status},
+        proto::command::{HardStop, SoftStop, Status},
     };
 
     use super::listener_lifecycle_tests::bare_server_with_command_channel;
@@ -8752,6 +8818,39 @@ mod command_channel_read_tests {
                 server.shutting_down.to_owned()
             })
             .collect()
+    }
+
+    /// The loop leaves when a stop is over, and when the main process can not reach the
+    /// worker any more: no event would ever come for it. It goes on in every other case,
+    /// also when the channel only has room for an answer.
+    ///
+    /// To SEE THIS RED: in `Server::turn`, answer `AfterTurn::Wait` in one of these
+    /// cases.
+    #[test]
+    fn a_turn_ends_the_loop_with_a_stop_or_with_the_channel() {
+        let hard_stop = || order("hard", RequestType::HardStop(HardStop {}));
+        let status = || order("status", RequestType::Status(Status {}));
+        let cases = [
+            ("nothing", vec![], Ready::EMPTY, AfterTurn::Wait),
+            ("room to write", vec![], Ready::WRITABLE, AfterTurn::Wait),
+            ("an order", status(), Ready::READABLE, AfterTurn::Wait),
+            ("a hard stop", hard_stop(), Ready::READABLE, AfterTurn::Stop),
+            (
+                "a soft stop",
+                soft_stop("soft"),
+                Ready::READABLE,
+                AfterTurn::Stop,
+            ),
+            ("the other end closed", vec![], Ready::HUP, AfterTurn::Stop),
+            ("a reset", vec![], Ready::ERROR, AfterTurn::Stop),
+        ];
+        for (case, bytes, ready, after) in cases {
+            let (mut server, mut main) = bare_server_with_command_channel(1000, 10000);
+            server.start();
+            assert_eq!(server.turn([]), AfterTurn::Wait, "{case}: before it");
+            main.sock.write_all(&bytes).expect("the socket has room");
+            assert_eq!(server.turn([(Token(0), ready)]), after, "{case}");
+        }
     }
 
     /// To SEE THIS RED: in `Server::read_channel_messages_and_notify`, remove

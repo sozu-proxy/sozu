@@ -2,16 +2,13 @@ use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     fmt,
     io::{ErrorKind, Write},
-    net::SocketAddr,
     str,
     time::{Duration, Instant},
 };
 
-use mio::net::UdpSocket;
-
 use super::{
-    MetricValue, StoredMetricValue, Subscriber,
-    writer::{MetricSocket, MetricsWriter},
+    MetricValue, StatsdSocket, StoredMetricValue, Subscriber,
+    writer::{Collector, MetricsWriter},
 };
 use crate::clock;
 
@@ -91,13 +88,11 @@ fn is_due(metric: &StoredMetricValue, now: Instant, interval: Option<Duration>) 
 }
 
 impl NetworkDrain {
-    pub fn new(prefix: String, socket: UdpSocket, addr: SocketAddr) -> Self {
-        socket.connect(addr).unwrap();
-
+    pub fn new(prefix: String, socket: Box<dyn StatsdSocket>) -> Self {
         NetworkDrain {
             queue: VecDeque::new(),
             prefix,
-            remote: MetricsWriter::new(MetricSocket { addr, socket }),
+            remote: MetricsWriter::new(Collector(socket)),
             is_writable: true,
             proxy_metrics: HashMap::new(),
             cluster_metrics: HashMap::new(),
@@ -876,13 +871,22 @@ mod tests {
     use mio::net::UdpSocket;
 
     use super::{MetricLine, NetworkDrain, StoredMetricValue};
-    use crate::metrics::MetricValue;
+    use crate::metrics::{MetricSocket, MetricValue};
+
+    fn loopback_socket() -> UdpSocket {
+        UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind loopback UDP for test")
+    }
+
+    fn drain_to(socket: UdpSocket, collector: SocketAddr) -> NetworkDrain {
+        let socket = MetricSocket::connect_to(socket, collector);
+        NetworkDrain::new("test".to_string(), Box::new(socket))
+    }
 
     fn loopback_drain() -> NetworkDrain {
-        let socket = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
-            .expect("bind loopback UDP for test");
+        let socket = loopback_socket();
         let local = socket.local_addr().expect("local_addr");
-        NetworkDrain::new("test".to_string(), socket, local)
+        drain_to(socket, local)
     }
 
     fn seed_cluster(drain: &mut NetworkDrain, cluster: &str, key: &str, count: i64) {
@@ -927,13 +931,8 @@ mod tests {
             let lines = std::str::from_utf8(&datagram[..length]).expect("text");
             lines.trim().to_owned()
         };
-        let socket = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
-            .expect("bind loopback UDP for test");
-        let mut drain = NetworkDrain::new(
-            "test".to_string(),
-            socket,
-            collector.local_addr().expect("local_addr"),
-        );
+        let address = collector.local_addr().expect("local_addr");
+        let mut drain = drain_to(loopback_socket(), address);
         assert!(!drain.has_pending());
 
         // Written two seconds ago, then changed: due.
@@ -978,10 +977,8 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("a read timeout");
         let sent = |tagged: bool, cluster: &str, backend: &str| {
-            let socket = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
-                .expect("bind loopback UDP for test");
             let address = collector.local_addr().expect("local_addr");
-            let mut drain = NetworkDrain::new("test".to_string(), socket, address);
+            let mut drain = drain_to(loopback_socket(), address);
             drain.use_tagged_metrics = tagged;
             for value in [
                 MetricValue::Gauge(1),

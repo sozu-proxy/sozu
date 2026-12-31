@@ -30,6 +30,7 @@ const OUT_OF_SCOPE_FILES: &[&str] = &[
     "src/metrics/mod.rs",
     "src/metrics/local_drain.rs",
     "src/metrics/network_drain.rs",
+    "src/statsd.rs",
 ];
 
 /// Macro names that count as a tag-bearing prefix. Any of these appearing

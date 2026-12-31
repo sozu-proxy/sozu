@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
+    io,
     net::SocketAddr,
     ops::Deref,
     rc::{Rc, Weak},
@@ -9,7 +10,7 @@ use std::{
 
 use mio::{
     Registry,
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
 };
 use rand::{
     Rng, SeedableRng,
@@ -34,8 +35,9 @@ use crate::{
     },
     retry::{self, RetryPolicy},
     server::{self, push_event},
-    socket::{ServerBindError, register, server_bind},
+    socket::{ServerBindError, register, reregister, server_bind, udp_bind, udp_connect},
     transport::Network,
+    udp::{UdpNetwork, UdpProbeNetwork},
 };
 
 #[derive(thiserror::Error, Debug)]
@@ -565,6 +567,71 @@ impl Network for Registry {
 
     fn accept(&self, listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
         listener.accept()
+    }
+}
+
+/// The datagrams of the UDP proxy and of its health probes, on the sockets of the kernel.
+impl UdpProbeNetwork for Registry {
+    type Datagram = UdpSocket;
+
+    fn connect_datagram(&self, address: SocketAddr) -> io::Result<UdpSocket> {
+        udp_connect(address).map_err(io::Error::other)
+    }
+
+    fn register_datagram(&self, socket: &mut UdpSocket, token: Token) -> io::Result<()> {
+        register(self, socket, token, Interest::READABLE)
+    }
+
+    fn deregister_datagram(&self, socket: &mut UdpSocket) -> io::Result<()> {
+        self.deregister(socket)
+    }
+
+    fn send(&self, socket: &UdpSocket, payload: &[u8]) -> io::Result<usize> {
+        socket.send(payload)
+    }
+
+    fn recv(&self, socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<usize> {
+        socket.recv(buffer)
+    }
+}
+
+impl UdpNetwork for Registry {
+    fn bind_datagram(
+        &self,
+        address: SocketAddr,
+        interface: Option<&str>,
+    ) -> Result<UdpSocket, ServerBindError> {
+        udp_bind(address, interface)
+    }
+
+    fn datagram_address(&self, socket: &UdpSocket) -> io::Result<SocketAddr> {
+        socket.local_addr()
+    }
+
+    fn reregister_datagram(
+        &self,
+        socket: &mut UdpSocket,
+        token: Token,
+        interest: Interest,
+    ) -> io::Result<()> {
+        reregister(self, socket, token, interest)
+    }
+
+    fn send_to(
+        &self,
+        socket: &UdpSocket,
+        payload: &[u8],
+        address: SocketAddr,
+    ) -> io::Result<usize> {
+        socket.send_to(payload, address)
+    }
+
+    fn recv_from(&self, socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        socket.recv_from(buffer)
+    }
+
+    fn try_clone(&self) -> io::Result<Registry> {
+        Registry::try_clone(self)
     }
 }
 

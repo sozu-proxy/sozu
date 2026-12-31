@@ -35,6 +35,16 @@ pub enum AfterRun {
     Close,
 }
 
+/// What a worker wants of its event loop once it served what happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum AfterTurn {
+    /// To wait for the next event.
+    Wait,
+    /// To leave: a stop is over, or the main process can no longer reach this worker.
+    Stop,
+}
+
 /// Run a session on the readiness it has.
 pub fn run(session: &SharedSession) -> AfterRun {
     if session.borrow_mut().ready(session.clone()) {

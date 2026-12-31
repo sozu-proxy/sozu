@@ -8,6 +8,12 @@
 
 - **BREAKING (library API).** The listening sockets of the HTTP, HTTPS and TCP listeners belong to their proxy, and no longer to the listener that every session keeps. `HttpListener::activate`, `HttpsListener::activate` and `TcpListener::activate` are gone: call `activate_listener` on the proxy. On `HttpProxy` and `TcpProxy` it takes `&mut self`, as it did on `HttpsProxy`. `ProxyConfiguration` has an associated type `Stream`, which `accept` returns and `create_session` takes: it is `mio::net::TcpStream` for the proxies of a worker. A socket that could not be registered when its listener was activated is closed when the worker stops, even if a session of that listener lives on. Before, it stayed open until the last of them ended.
 
+<!-- changelog-slot:statsd-socket-behind-a-trait -->
+
+### Changed
+
+- **BREAKING (library API).** In `sozu_lib::metrics`, the statsd lines leave on any `StatsdSocket`, a new trait with one method, and no longer on a `mio::net::UdpSocket` alone. `Aggregator::set_up_remote` takes such a socket, already connected to the collector, in place of a `UdpSocket` and an address. `Aggregator::socket` and `Aggregator::socket_mut` name the type they look for: `socket_mut::<MetricSocket>()` finds the one that `metrics::setup` makes. `metrics::setup`, `metrics::udp_bind` and `MetricSocket` do not change, and neither does what a collector receives.
+
 <!-- changelog-slot:own-token-and-interest -->
 
 ### Changed

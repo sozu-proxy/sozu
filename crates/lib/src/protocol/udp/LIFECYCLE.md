@@ -23,7 +23,7 @@ a listener means "a new connection", the proxy calls `accept()` then
 lifetime.
 
 UDP is **connectionless** and therefore **one-listener-many-flows**. A single
-bound `mio::net::UdpSocket` (`UdpListener`, `udp.rs`) serves every client.
+bound socket (`UdpListener`, `udp.rs`) serves every client.
 A readable event means "datagrams are waiting", **not** "a new connection"
 (the module doc of `udp.rs`). There is no accept loop and no `create_session()`
 call: a `Protocol::UDP` listener falls through `Server::ready`'s generic arm
@@ -48,7 +48,12 @@ holds protocol state and an impure shell that holds the syscalls.
 | Half | Module | Owns |
 |------|--------|------|
 | **Pure core** | `crates/lib/src/protocol/udp/` | flow table, admission, cap/shedding, flow-key extraction, LB *request*, timer *scheduling*, teardown state machine, PPv2 header build |
-| **I/O shell** | `crates/lib/src/udp.rs` (+ `crates/lib/src/udp/health.rs`) | every syscall, buffer pool, per-flow connected upstream sockets, the actual `TIMER` wheel, the `BackendMap`, health checks, metrics, slab/token bookkeeping |
+| **I/O shell** | `crates/lib/src/udp.rs` (+ `crates/lib/src/udp/health.rs`) | every socket, through a `UdpNetwork`, buffer pool, per-flow connected upstream sockets, the actual `TIMER` wheel, the `BackendMap`, health checks, metrics, slab/token bookkeeping |
+
+The shell opens, watches, reads and writes its sockets through a `UdpNetwork`
+(`udp.rs`), and names no socket of the kernel but as a default. The network of a
+worker is its `mio::Registry` (`crates/lib/src/backends.rs`); the `network_tests` of
+`udp.rs` bring one held in memory, to fill a socket and to see what is watched.
 
 The core performs **no I/O**: no socket, no `Instant::now()`/`SystemTime`, no
 `rand`, no `Arc<Mutex>` (the module doc of `mod.rs`). Time is injected as `now: Instant` on

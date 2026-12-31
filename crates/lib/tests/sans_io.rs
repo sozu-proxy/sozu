@@ -39,19 +39,17 @@ const READ_THE_CLOCK: [&str; 17] = [
 ];
 
 /// The files that name mio, the runtime.
-const NAME_MIO: [&str; 14] = [
+const NAME_MIO: [&str; 12] = [
     "backends.rs",
     "http.rs",
     "https.rs",
     "lib.rs",
-    "metrics/mod.rs",
-    "metrics/network_drain.rs",
-    "metrics/writer.rs",
     "protocol/mux/connection.rs",
     "protocol/mux/mod.rs",
     "protocol/pipe.rs",
     "server.rs",
     "socket.rs",
+    "statsd.rs",
     "tcp.rs",
     "udp.rs",
 ];
