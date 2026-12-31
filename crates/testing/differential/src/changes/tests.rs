@@ -214,7 +214,7 @@ fn left_out(order: &RequestType) -> Option<&'static str> {
         | QueryProtectedHealthCheckSupport(_)
         | ProtectedHealthCheckOrder(_) => Some("no probe of this traffic holds a secret"),
         AddUdpListener(_) | UpdateUdpListener(_) | AddUdpFrontend(_) | RemoveUdpFrontend(_) => {
-            Some("Moonpool has no UDP")
+            Some("`udp_on_both` gives them")
         }
         AddUnixBackend(_) => Some("Moonpool has no Unix socket"),
         ReturnListenSockets(_) | ListenerHandoff(_) => {

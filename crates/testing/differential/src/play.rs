@@ -2,11 +2,15 @@
 
 mod calls;
 mod changes;
+mod flows;
 mod frames;
 mod http;
 mod logs;
+mod losses;
+mod orders;
 mod probes;
 mod talk;
+mod udp;
 mod wire;
 mod written;
 
@@ -39,8 +43,11 @@ use crate::{
     scenario::{Scenario, Traffic},
 };
 
+pub(crate) use flows::proxy_header as proxy_datagram;
 pub(crate) use http::{SERVED, refused};
+pub(crate) use losses::play as play_losses;
 pub use talk::proxy_header;
+pub use udp::{Datagrams, Udp};
 use wire::{Ear, Ending, Mouth};
 
 pub type Stream<P> = <<P as LocalProviders>::Network as LocalNetworkProvider>::TcpStream;
@@ -85,6 +92,8 @@ pub struct Places {
     /// Where the clients come from. Moonpool shows a worker another address of the same
     /// /24 for each connection.
     pub clients: Ipv4Addr,
+    /// The network of the clients that send datagrams, in a run that has some.
+    pub senders: Option<Ipv4Addr>,
     pub sites: Sites,
 }
 
@@ -110,9 +119,10 @@ impl Places {
     /// Whose address this is.
     pub(crate) fn name(&self, address: Ipv4Addr) -> Option<&'static str> {
         let is = |place: SocketAddr| place.ip() == address;
-        if is(self.front) {
+        let is_on = |network: Ipv4Addr| network.octets()[..3] == address.octets()[..3];
+        if is(self.front) || is(self.sites.fronts[0]) {
             Some("FRONT")
-        } else if address.octets()[..3] == self.clients.octets()[..3] {
+        } else if is_on(self.clients) || self.senders.is_some_and(is_on) {
             Some("CLIENT")
         } else {
             None
@@ -205,6 +215,7 @@ async fn metrics(worker: &mut impl Worker) -> Counters {
 /// Play `scenario`. The backends accept on `listener`, or on the ones of the [`Sites`].
 pub async fn play<P: LocalProviders, W: Worker>(
     world: &World<P>,
+    udp: &impl Udp,
     scenario: &Scenario,
     listener: Listener<P>,
     sites: [Listener<P>; BACKENDS],
@@ -233,7 +244,7 @@ pub async fn play<P: LocalProviders, W: Worker>(
                 worker
             }
             Traffic::Written(conversation) => {
-                let left = written::play(world, conversation, &listener, &sites[0], start()).await;
+                let left = written::play(world, udp, conversation, &listener, &sites, start).await;
                 return match left {
                     Some(worker) => stop(world, worker).await,
                     // Nobody answers for a worker that stopped.
@@ -243,14 +254,20 @@ pub async fn play<P: LocalProviders, W: Worker>(
             Traffic::Changed(changes) => {
                 return changes::play(world, scenario, changes, &sites, start).await;
             }
+            Traffic::Flows(flows) => {
+                return flows::play(world, udp, scenario, flows, &listener, start).await;
+            }
+            Traffic::Losses(_) => unreachable!("only `play_losses` can lose something"),
         };
         let counters = stop(world, worker).await;
         over.change(|over| *over = true);
         counters
     };
     let mut counters = match &scenario.traffic {
-        Traffic::Written(_) | Traffic::Changed(_) => clients.await,
-        _ => {
+        Traffic::Written(_) | Traffic::Changed(_) | Traffic::Flows(_) | Traffic::Losses(_) => {
+            clients.await
+        }
+        Traffic::Http(_) | Traffic::Http2(_) | Traffic::Tcp(..) => {
             let serve = accept(world, scenario, &listener, &over);
             future::join(clients, serve).await.0
         }
@@ -306,17 +323,7 @@ pub async fn play<P: LocalProviders, W: Worker>(
         // The worker counts what it read and wrote until then.
         counters.retain(|name, _| !name.contains("bytes_"));
     }
-    let (mut seen, failures) = world.log.take();
-    // Those of one client may end in any order.
-    let connections = seen.iter_mut();
-    let connections = connections.filter(|(who, _)| who.starts_with("connections of "));
-    connections.for_each(|(_, lines)| lines.sort());
-    Record {
-        seen,
-        logs: Vec::new(),
-        counters,
-        failures,
-    }
+    world.leaves(counters)
 }
 
 /// Whether the worker counts no client any more.
@@ -355,7 +362,10 @@ async fn accept<P: LocalProviders>(
                         Traffic::Tcp(proxied, relays) => {
                             talk::backend(world, *proxied, relays, stream).await;
                         }
-                        Traffic::Written(_) | Traffic::Changed(_) => {
+                        Traffic::Written(_)
+                        | Traffic::Changed(_)
+                        | Traffic::Flows(_)
+                        | Traffic::Losses(_) => {
                             unreachable!("their steps accept")
                         }
                     }
@@ -429,6 +439,21 @@ impl<P: LocalProviders> World<P> {
         self.say(who, line);
         if let Some(at) = body.wrong {
             self.fail(who, format!("the byte {at} of it is wrong"));
+        }
+    }
+
+    /// What is left to compare, once everybody left.
+    fn leaves(&self, counters: Counters) -> Record {
+        let (mut seen, failures) = self.log.take();
+        // Those of one client may end in any order.
+        let connections = seen.iter_mut();
+        let connections = connections.filter(|(who, _)| who.starts_with("connections of "));
+        connections.for_each(|(_, lines)| lines.sort());
+        Record {
+            seen,
+            logs: Vec::new(),
+            counters,
+            failures,
         }
     }
 

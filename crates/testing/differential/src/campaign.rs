@@ -63,14 +63,43 @@ impl Campaign {
             let verdict = judge(&both);
             return verdict.unwrap_or_else(|why| panic!("{}{why}", self.replay(seed)));
         }
+        self.play_all(|seed| compare(&(self.draw)(seed)));
+    }
+
+    /// Play every seed of the sweep on Moonpool alone, for what nobody could compare: real
+    /// sockets do not say what a network lost. The peers say what no right worker does.
+    ///
+    /// # Panics
+    ///
+    /// When the worker fails its peers on a seed: with what it did, and the command that
+    /// plays that seed again.
+    pub fn sweep_alone(&self) {
+        if let Some(seed) = env_u64(&self.variable("SEED")) {
+            let scenario = (self.draw)(seed);
+            println!("{scenario:#?}");
+            let record = moonpool::run(&scenario).0;
+            println!("== on Moonpool ==\n{record}");
+            let failures = record.failures.join("\n");
+            return assert!(failures.is_empty(), "{}{failures}", self.replay(seed));
+        }
+        self.play_all(|seed| {
+            let record = record("on Moonpool", || moonpool::run(&(self.draw)(seed)).0)?;
+            match record.failures.is_empty() {
+                true => Ok(()),
+                false => Err(record.failures.join("\n")),
+            }
+        });
+    }
+
+    /// `play` every seed of the sweep, and report those that fail.
+    fn play_all(&self, play: impl Fn(u64) -> Result<(), String> + Sync) {
         let count = env_usize(&self.variable("SEEDS")).unwrap_or(self.seeds);
         assert!(count > 0, "a sweep of no seed proves nothing");
         let seeds = campaign_seeds(seed_base(), count);
         println!("== {}: {count} seeds from {:#x} ==", self.test, seeds[0]);
         let width = (self.draw)(seeds[0]).at_once();
         report(at_once(width, &seeds, |seed| {
-            let compared = compare(&(self.draw)(*seed));
-            compared.map_err(|why| format!("{}{why}", self.replay(*seed)))
+            play(*seed).map_err(|why| format!("{}{why}", self.replay(*seed)))
         }));
     }
 
@@ -282,6 +311,6 @@ mod tests {
             assert!(nightly.contains(&line), "no `{line}` in the workflow");
             found += 1;
         }
-        assert_eq!(found, 7);
+        assert_eq!(found, 9);
     }
 }

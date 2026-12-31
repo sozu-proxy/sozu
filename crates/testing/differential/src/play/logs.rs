@@ -55,7 +55,9 @@ impl<P: LocalProviders> World<P> {
         let wrong = match &scenario.traffic {
             Traffic::Http(_) | Traffic::Http2(_) => self.miscounted(logs),
             Traffic::Written(conversation) => unexpected(conversation, &record),
-            Traffic::Tcp(..) | Traffic::Changed(_) => Vec::new(),
+            Traffic::Tcp(..) | Traffic::Changed(_) | Traffic::Flows(_) | Traffic::Losses(_) => {
+                Vec::new()
+            }
         };
         record.failures.extend(wrong);
         let nobody = LEFT_OF_NOBODY.map(|name| (name, 0));

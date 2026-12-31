@@ -1,17 +1,18 @@
 //! The configuration of the worker, the same on both runtimes.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use sozu_command_lib::{
     config::{BUFFERS_PER_SESSION, ConfigBuilder, FileConfig, ListenerBuilder},
     proto::command::{
         ActivateListener, AddBackend, AddCertificate, BackendTlsConfig, BackendTlsVerification,
         CloseSessions, Cluster, DeactivateListener, HealthCheckConfig, HealthCheckMethod,
-        HealthCheckMode, InitialState, ListenerType, LoadBalancingParams, PathRule,
-        ProxyProtocolConfig, QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, RemoveBackend,
-        RemoveListener, ReplaceHttpFrontend, RequestHttpFrontend, RequestTcpFrontend, RulePosition,
-        ServerConfig, SetHealthCheck, SocketAddress, UpdateHttpListenerConfig,
-        UpdateTcpListenerConfig, request::RequestType,
+        HealthCheckMode, InitialState, ListenerType, LoadBalancingAlgorithms, LoadBalancingParams,
+        PathRule, ProxyProtocolConfig, QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet,
+        RemoveBackend, RemoveListener, ReplaceHttpFrontend, RequestHttpFrontend,
+        RequestTcpFrontend, RequestUdpFrontend, RulePosition, ServerConfig, SetHealthCheck,
+        SocketAddress, UdpAffinityKey, UdpClusterConfig, UpdateHttpListenerConfig,
+        UpdateTcpListenerConfig, UpdateUdpListenerConfig, request::RequestType,
     },
     state::ConfigState,
 };
@@ -20,6 +21,7 @@ use crate::{
     certificates::{self, Certificate},
     changes::{Changes, Check, Order, Rule, Secrecy, fails_closed, speaks_http},
     conversation::{Front, Other, Refused},
+    flows::{self, Contract, Header, Policy},
     play::{Places, SERVED, Sites, refused},
     scenario::{Proxied, Scenario, Timeouts, Traffic},
 };
@@ -30,8 +32,14 @@ const ONLY: &str = "only";
 /// The one of TCP.
 const TCP: &str = "tcp";
 
+/// The one that a conversation over datagrams has.
+const UDP: &str = "datagrams";
+
 /// What a probe asks for, before the number of its check.
 pub const PROBED: &str = "/health/";
+
+/// Where a listener of datagrams says that it is, once it was told.
+pub const ELSEWHERE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 53);
 
 /// The name of every backend that is probed over TLS.
 pub const PROBED_NAME: &str = "app.internal";
@@ -41,10 +49,11 @@ pub fn server_config(scenario: &Scenario) -> ServerConfig {
     let file = FileConfig {
         zombie_check_interval: match &scenario.traffic {
             Traffic::Written(its) => its.looks_for_zombies,
-            Traffic::Http(_) | Traffic::Http2(_) | Traffic::Tcp(..) | Traffic::Changed(_) => None,
+            _ => None,
         },
         subnet_ipv4_prefix: match &scenario.traffic {
             Traffic::Changed(_) => Some(24),
+            Traffic::Flows(_) | Traffic::Losses(_) => Some(flows::PREFIX),
             _ => None,
         },
         ..FileConfig::default()
@@ -53,6 +62,9 @@ pub fn server_config(scenario: &Scenario) -> ServerConfig {
     let mut config = ServerConfig::from(&config.expect("the defaults are valid"));
     if let Traffic::Written(conversation) = &scenario.traffic {
         (conversation.has)(&mut config);
+    }
+    if let Traffic::Flows(_) = &scenario.traffic {
+        config.max_connections = flows::CONNECTIONS;
     }
     if let Traffic::Changed(Changes {
         room: Some(room), ..
@@ -181,6 +193,29 @@ fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestTy
             backend(TCP, places.backend),
         ]
     };
+    let udp = || {
+        let front = places.sites.fronts[0];
+        let its = listener(ListenerBuilder::new_udp(front.into())).to_udp(None);
+        vec![
+            RequestType::AddUdpListener(its.expect("a valid listener")),
+            RequestType::ActivateListener(ActivateListener {
+                address: front.into(),
+                proxy: ListenerType::Udp.into(),
+                ..Default::default()
+            }),
+            RequestType::AddCluster(Cluster {
+                cluster_id: UDP.to_owned(),
+                udp: Some(UdpClusterConfig::default()),
+                ..Default::default()
+            }),
+            RequestType::AddUdpFrontend(RequestUdpFrontend {
+                cluster_id: UDP.to_owned(),
+                address: front.into(),
+                ..Default::default()
+            }),
+            backend(UDP, places.sites.backends[0]),
+        ]
+    };
     match &scenario.traffic {
         Traffic::Http(clients) => http(clients.len()),
         Traffic::Http2(calls) => {
@@ -196,6 +231,7 @@ fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestTy
             let mut orders = match conversation.front {
                 Front::Http | Front::Https => http(1),
                 Front::Tcp(proxied) => tcp(proxied, None),
+                Front::Udp => udp(),
             };
             let others = conversation.others.iter().zip(["other-1", "other-2"]);
             orders.extend(others.map(|(other, id)| {
@@ -215,6 +251,18 @@ fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestTy
             let (known, ..) = changes.begin(scenario.seed);
             let request = |order| request(order, changes, &places.sites, scenario.timeouts);
             known.into_iter().map(request).collect()
+        }
+        Traffic::Flows(flows) => {
+            let (known, ..) = flows.begin(scenario.seed);
+            let request = |order| flow_request(order, &places.sites, scenario.timeouts);
+            // Somebody is served over HTTP beside.
+            let mut orders = http(0);
+            orders.extend(known.into_iter().map(request));
+            orders
+        }
+        Traffic::Losses(losses) => {
+            let request = |order| flow_request(order, &places.sites, scenario.timeouts);
+            losses.orders().into_iter().map(request).collect()
         }
     }
 }
@@ -342,6 +390,99 @@ pub fn request(order: Order, changes: &Changes, sites: &Sites, timeouts: Timeout
             config: health_check(check, sites),
         }),
         Order::RemoveCheck(number) => RequestType::RemoveHealthCheck(cluster(number)),
+    }
+}
+
+/// How `order` is written for a worker that carries datagrams.
+pub fn flow_request(order: flows::Order, sites: &Sites, timeouts: Timeouts) -> RequestType {
+    use flows::Order;
+
+    let front = |number: usize| sites.fronts[number].into();
+    let cluster = |number: usize| format!("cluster-{number}");
+    let name = |backend: usize| format!("backend-{backend}");
+    let line = |number: usize, its: usize| RequestUdpFrontend {
+        cluster_id: cluster(its),
+        address: front(number),
+        ..Default::default()
+    };
+    match order {
+        Order::AddListener(number, most) => {
+            let mut builder = ListenerBuilder::new_udp(front(number));
+            builder
+                .with_front_timeout(Some(timeouts.front))
+                .with_back_timeout(Some(timeouts.back));
+            let mut listener = builder.to_udp(None).expect("a valid listener");
+            listener.max_flows = most.map_or(flows::PLENTY, |most| most as u32);
+            RequestType::AddUdpListener(listener)
+        }
+        Order::RemoveListener(number) => RequestType::RemoveListener(RemoveListener {
+            address: front(number),
+            proxy: ListenerType::Udp.into(),
+            ..Default::default()
+        }),
+        Order::Activate(number) => RequestType::ActivateListener(ActivateListener {
+            address: front(number),
+            proxy: ListenerType::Udp.into(),
+            from_scm: false,
+            ..Default::default()
+        }),
+        Order::Deactivate(number) => RequestType::DeactivateListener(DeactivateListener {
+            address: front(number),
+            proxy: ListenerType::Udp.into(),
+            to_scm: false,
+            ..Default::default()
+        }),
+        Order::Patch(number, patch) => RequestType::UpdateUdpListener(UpdateUdpListenerConfig {
+            address: front(number),
+            public_address: patch.is_elsewhere.then(|| ELSEWHERE.into()),
+            max_rx_datagram_size: patch.largest.map(|size| size as u32),
+            max_flows: patch.most.map(|most| most as u32),
+            ..Default::default()
+        }),
+        Order::AddCluster(number, contract) => RequestType::AddCluster(Cluster {
+            cluster_id: cluster(number),
+            load_balancing: match contract.policy {
+                Policy::RoundRobin => LoadBalancingAlgorithms::RoundRobin,
+                Policy::LeastLoaded => LoadBalancingAlgorithms::LeastLoaded,
+                Policy::Hrw => LoadBalancingAlgorithms::Hrw,
+                Policy::Maglev => LoadBalancingAlgorithms::Maglev,
+            }
+            .into(),
+            max_connections_per_ip: contract.per_source,
+            max_connections_per_subnet: contract.per_network,
+            udp: Some(udp_config(contract)),
+            ..Default::default()
+        }),
+        Order::RemoveCluster(number) => RequestType::RemoveCluster(cluster(number)),
+        Order::AddLine(number, cluster) => RequestType::AddUdpFrontend(line(number, cluster)),
+        Order::RemoveLine(number, cluster) => RequestType::RemoveUdpFrontend(line(number, cluster)),
+        Order::AddBackend(number, backend) => RequestType::AddBackend(AddBackend {
+            cluster_id: cluster(number),
+            backend_id: name(backend),
+            address: sites.backends[backend].into(),
+            load_balancing_parameters: Some(LoadBalancingParams::default()),
+            ..Default::default()
+        }),
+        Order::RemoveBackend(number, backend) => RequestType::RemoveBackend(RemoveBackend {
+            cluster_id: cluster(number),
+            backend_id: name(backend),
+            address: sites.backends[backend].into(),
+        }),
+    }
+}
+
+fn udp_config(contract: Contract) -> UdpClusterConfig {
+    let affinity = match contract.by_port {
+        true => UdpAffinityKey::SourceIpPort,
+        false => UdpAffinityKey::SourceIp,
+    };
+    UdpClusterConfig {
+        affinity_key: Some(affinity.into()),
+        responses: Some(contract.replies),
+        requests: Some(contract.requests),
+        send_proxy_protocol: Some(contract.header != Header::None),
+        proxy_protocol_every_datagram: Some(contract.header == Header::Every),
+        health: None,
     }
 }
 
