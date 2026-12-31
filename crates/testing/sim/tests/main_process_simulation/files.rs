@@ -51,7 +51,7 @@ const LISTENERS: [(ListenerType, u8); 5] = [
 ];
 
 /// Those where visitors come.
-pub const DOORS: [SocketAddr; 3] = [address(1), address(2), TUNNELS];
+pub const DOORS: [SocketAddr; 4] = [address(1), address(2), TUNNELS, SECURED];
 /// The TCP listener. A worker brings what its visitors say to a server, and reads none of it.
 pub const TUNNELS: SocketAddr = address(3);
 /// How many seconds it lets its sessions go on once the worker was told to leave.

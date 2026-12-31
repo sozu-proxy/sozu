@@ -5,9 +5,11 @@
 //! question and the server, so nobody takes the answer of somebody else for its own. What a
 //! worker is to answer is what its configuration says when it reads the question
 //! ([`answer_of`]). At a TCP listener it reads nothing: it brings all that a visitor says to
-//! one server ([`Tunnel`]).
+//! one server ([`Tunnel`]). At the HTTPS listener, both agree on a server first
+//! ([`Handshake`]).
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
@@ -22,6 +24,7 @@ use sozu_command_lib::{
 };
 use sozu_runtime_moonpool::net::{ConnectionId, Phase, SimListener, SimNetwork};
 use sozu_sim::{
+    certificates::Present,
     http1::Kind,
     peer::{
         Part,
@@ -30,10 +33,11 @@ use sozu_sim::{
 };
 
 use crate::{
-    CUT_OFF, OUTLIVES, SERVED_BY_HEIR,
-    files::{DOORS, HOSTNAMES, TUNNELS},
+    CUT_IN_HANDSHAKE, CUT_OFF, MISDIRECTED, OUTLIVES, SERVED_BY_HEIR,
+    files::{DOORS, HOSTNAMES, SECURED, TUNNELS},
     machine::Event,
     metrics::Figures,
+    secured::Handshake,
     worker::bound_sockets,
 };
 
@@ -95,6 +99,15 @@ fn servers_of(
     asked.map(|server| server.address).collect()
 }
 
+/// The frontends of the listener at `address` of a worker whose configuration is `state`.
+fn fronts_at(state: &ConfigState, address: SocketAddr) -> impl Iterator<Item = &HttpFrontend> {
+    let fronts = state
+        .http_fronts
+        .values()
+        .chain(state.https_fronts.values());
+    fronts.filter(move |front| front.address == address)
+}
+
 /// How long the TCP listener of a worker whose configuration is `state` lets its sessions go on
 /// once the worker was told to leave, if it does.
 fn drain_of(state: &ConfigState) -> Option<Duration> {
@@ -140,6 +153,12 @@ struct Tunnel {
     drain: Option<Option<Duration>>,
 }
 
+/// What a listener had when its worker removed it. That stays the rule for who is there.
+struct Remains {
+    fronts: Vec<HttpFrontend>,
+    certificates: Option<Present>,
+}
+
 struct Visitor {
     address: SocketAddr,
     /// The last process that had been launched when it came.
@@ -148,12 +167,15 @@ struct Visitor {
     worker: Option<u32>,
     /// That one was told to leave, or to remove the listener, before it gave it a session.
     is_turned_away: bool,
-    /// What its listener had when it was removed. That stays the rule for who is there.
-    fronts: Option<Rc<[HttpFrontend]>>,
+    /// Its listener is no more.
+    remains: Option<Rc<Remains>>,
+    /// What it says and hears goes through TLS, if it came to the HTTPS listener.
+    tls: Option<Handshake>,
     /// Its session, if it came to the TCP listener and has one.
     tunnel: Option<Tunnel>,
     /// The worker has to end that session, or to give it none: there is no server for it, or
-    /// the time of those who are there when the worker leaves is over.
+    /// the time of those who are there when the worker leaves is over. There is none for a
+    /// handshake.
     is_sent_away: bool,
     reader: Reader,
     /// How many bytes it sent.
@@ -211,6 +233,8 @@ pub struct Street {
     losses: Vec<Loss>,
     /// The workers that were told to leave, and since when.
     leaving: BTreeMap<u32, Instant>,
+    /// The certificates that the HTTPS listener of each worker has, if it has this listener.
+    shown: BTreeMap<u32, Present>,
     /// What each worker has counted, but for what is still under way.
     counted: BTreeMap<u32, Figures>,
     log: Rc<RefCell<Vec<Event>>>,
@@ -228,6 +252,7 @@ impl Street {
             questions: 0,
             losses: Vec::new(),
             leaving: BTreeMap::new(),
+            shown: BTreeMap::new(),
             counted: BTreeMap::new(),
             log: Rc::clone(log),
         }))
@@ -302,7 +327,8 @@ impl Street {
         let id = match rng.pick(&idle) {
             Some(id) if is_full || rng.chance(1, 2) => {
                 if rng.chance(1, 4) {
-                    self.outside.end(*id);
+                    let visitor = self.visitors.get_mut(id).expect("a visitor");
+                    visitor.leaves(&self.outside, *id);
                     return None;
                 }
                 *id
@@ -311,8 +337,6 @@ impl Street {
             _ => {
                 // Most of them know where a socket is.
                 let open: Vec<SocketAddr> = self.open_doors().into_iter().collect();
-                let open: Vec<SocketAddr> =
-                    open.into_iter().filter(|it| DOORS.contains(it)).collect();
                 let known = rng.pick(&open).filter(|_| rng.chance(3, 4));
                 let address = *known.or_else(|| rng.pick(&DOORS)).expect("not empty");
                 let port = 1_024 + rng.below(60_000) as u16;
@@ -320,12 +344,14 @@ impl Street {
                 let Ok(id) = self.outside.connect(peer, address) else {
                     return Some(address);
                 };
+                let name = rng.pick(&HOSTNAMES).filter(|_| address == SECURED);
                 let visitor = Visitor {
                     address,
                     last_launch,
                     worker: None,
                     is_turned_away: false,
-                    fronts: None,
+                    remains: None,
+                    tls: name.map(|name| Handshake::new(name, rng.chance(1, 4))),
                     tunnel: None,
                     is_sent_away: false,
                     reader: Reader::new(Kind::Response),
@@ -347,9 +373,11 @@ impl Street {
         let host = *rng.pick(&HOSTNAMES).expect("not empty");
         let pace = if rng.chance(1, 4) { "slow" } else { "fast" };
         let start = format!("GET /{number}/{pace} HTTP/1.1");
-        let request = head(&start, &[("host", host.to_owned())]);
-        assert_eq!(self.outside.send(id, &request), request.len());
-        visitor.sent += request.len();
+        visitor.says(
+            &self.outside,
+            id,
+            &head(&start, &[("host", host.to_owned())]),
+        );
         let odds = if visitor.address == TUNNELS { 2 } else { 1 };
         visitor.stays = rng.chance(odds, 3);
         visitor.question = Some(Question::new(number, host, None));
@@ -357,6 +385,7 @@ impl Street {
             question: number,
             address: visitor.address,
             host,
+            name: visitor.tls.as_ref().map(|tls| tls.name),
             is_regular: visitor.answered.is_some(),
         };
         self.note(asked);
@@ -397,20 +426,33 @@ impl Street {
         self.turns_away(worker, |_| true);
     }
 
+    /// The process `worker` is told what certificates its HTTPS listener has from now on, if it
+    /// has this listener.
+    pub fn is_told_what_to_show(&mut self, worker: u32, present: Option<Present>) {
+        match present {
+            Some(present) => self.shown.insert(worker, present),
+            None => self.shown.remove(&worker),
+        };
+    }
+
+    /// Those that it has.
+    pub fn shown_by(&self, worker: u32) -> Option<Present> {
+        self.shown.get(&worker).cloned()
+    }
+
     /// The process `worker`, whose configuration is `state`, is told to remove its listener at
     /// `address`. Those that it accepted there and that have no session yet go with it. The
-    /// others keep the frontends of then.
+    /// others keep the frontends and the certificates of then.
     pub fn is_told_to_remove(&mut self, worker: u32, address: SocketAddr, state: &ConfigState) {
         self.turns_away(worker, |visitor| visitor.address == address);
-        let fronts = state.http_fronts.values();
-        let fronts: Rc<[_]> = fronts
-            .filter(|front| front.address == address)
-            .cloned()
-            .collect();
+        let remains = Rc::new(Remains {
+            fronts: fronts_at(state, address).cloned().collect(),
+            certificates: self.shown_by(worker).filter(|_| address == SECURED),
+        });
         let theirs = self.visitors.values_mut();
         for visitor in theirs.filter(|visitor| visitor.worker == Some(worker)) {
             if visitor.address == address {
-                visitor.fronts.get_or_insert_with(|| Rc::clone(&fronts));
+                visitor.remains.get_or_insert_with(|| Rc::clone(&remains));
                 if let Some(tunnel) = &mut visitor.tunnel {
                     tunnel.drain.get_or_insert_with(|| drain_of(state));
                 }
@@ -470,20 +512,41 @@ impl Street {
                 continue;
             }
             let has_read = connection.read == visitor.sent;
+            let remains = visitor.remains.as_ref();
+            if has_read
+                && !visitor.has_given_up
+                && let Some(tls) = &mut visitor.tls
+            {
+                let present = match remains {
+                    Some(remains) => remains.certificates.as_ref(),
+                    None => self.shown.get(&worker),
+                };
+                tls.is_read(present.expect("an HTTPS listener"));
+            }
+            if visitor.tls.as_ref().is_some_and(|tls| !tls.is_over()) {
+                visitor.is_sent_away = told.is_some();
+                visitor.is_done |= visitor.is_sent_away;
+                sometimes!(visitor.is_sent_away, CUT_IN_HANDSHAKE);
+                continue;
+            }
             let Some(question) = &mut visitor.question else {
                 continue;
             };
             if question.due.is_none() && has_read {
                 // They all have the same path, so there is one at most.
-                let is_for = |front: &&HttpFrontend| {
-                    front.address == visitor.address && front.hostname == question.host
+                let is_for = |front: &&HttpFrontend| front.hostname == question.host;
+                let front = match remains {
+                    Some(remains) => remains.fronts.iter().find(is_for),
+                    None => fronts_at(state, visitor.address).find(is_for),
                 };
-                let front = match &visitor.fronts {
-                    Some(fronts) => fronts.iter().find(is_for),
-                    None => state.http_fronts.values().find(is_for),
+                let is_for_another = |tls: &Handshake| !tls.is_for(question.host);
+                let due = if visitor.tls.as_ref().is_some_and(is_for_another) {
+                    sometimes!(true, MISDIRECTED);
+                    Answer::Refusal(421)
+                } else {
+                    answer_of(state, front, &visitor.known)
                 };
-                let due = answer_of(state, front, &visitor.known);
-                let is_routed = !matches!(due, Answer::Refusal(401 | 404));
+                let is_routed = !matches!(due, Answer::Refusal(401 | 404 | 421));
                 question.cluster = front
                     .filter(|_| is_routed)
                     .and_then(|front| front.cluster_id.as_deref())
@@ -587,14 +650,14 @@ impl Street {
     /// The machine closes the sockets that nobody has, and those who waited there leave.
     pub fn settles(&mut self, now: Instant) {
         self.close_doors();
-        self.visitors_move(now);
+        self.visitors_move(now, false);
     }
 
-    /// Everybody around the workers does what it has to at the time `now`. In `haste`, the
-    /// servers that take their time answer as well.
+    /// Everybody around the workers does what it has to at the time `now`. In `haste`, those who
+    /// take their time do as well.
     pub fn moves(&mut self, now: Instant, haste: bool) {
         self.servers_move(now, haste);
-        self.visitors_move(now);
+        self.visitors_move(now, haste);
     }
 
     fn servers_move(&mut self, now: Instant, haste: bool) {
@@ -634,7 +697,7 @@ impl Street {
         }
     }
 
-    fn visitors_move(&mut self, now: Instant) {
+    fn visitors_move(&mut self, now: Instant, haste: bool) {
         self.visitors.retain(|id, visitor| {
             if visitor.has_given_up {
                 let is_held = self.outside.connection(*id).held;
@@ -649,7 +712,12 @@ impl Street {
                 }
                 return is_held;
             }
-            visitor.reader.push(&self.outside.receive(*id, usize::MAX));
+            let mut bytes = self.outside.receive(*id, usize::MAX);
+            if let Some(tls) = &mut visitor.tls {
+                bytes = tls.hear(&bytes, now);
+                tls.goes_on(now, haste);
+            }
+            visitor.reader.push(&bytes);
             let mut is_whole = false;
             while let Some(part) = visitor.reader.next(|_| false).expect("HTTP/1.1") {
                 let question = visitor.question.get_or_insert_with(|| {
@@ -699,16 +767,23 @@ impl Street {
                 });
                 visitor.answered = Some(now);
                 if !visitor.stays {
-                    self.outside.end(*id);
+                    visitor.leaves(&self.outside, *id);
                 }
             }
+            visitor.says(&self.outside, *id, &[]);
             let question = visitor.question.take_if(|_| is_over);
-            // A session of the TCP listener may keep quiet for a while.
-            let is_cut = is_over
-                && visitor.address == TUNNELS
-                && visitor.stays
-                && !self.outside.connection(*id).peer_ended
-                && visitor.answered.is_some_and(|since| now - since < QUIET);
+            // A session of the TCP listener may keep quiet for a while. One of TLS ends with a
+            // word (`close_notify`), so that nobody takes what came for all there was.
+            let is_cut = match &mut visitor.tls {
+                Some(tls) => !tls.is_told_the_end(),
+                None => {
+                    let is_quiet = |since| now - since >= QUIET;
+                    visitor.address == TUNNELS
+                        && visitor.stays
+                        && !visitor.answered.is_none_or(is_quiet)
+                }
+            };
+            let is_cut = is_cut && is_over && !self.outside.connection(*id).peer_ended;
             if question.is_some() || is_cut {
                 let number = question.as_ref().map(|question| question.number);
                 self.log.borrow_mut().push(Event::Lost {
@@ -722,7 +797,7 @@ impl Street {
                     worker: visitor.worker,
                     is_turned_away: visitor.is_turned_away,
                     is_sent_away: visitor.is_sent_away,
-                    is_read: visitor.address == TUNNELS || question.is_some_and(is_read),
+                    is_read: visitor.address == TUNNELS || question.is_none_or(is_read),
                     is_regular: visitor.answered.is_some(),
                 });
             }
@@ -732,6 +807,29 @@ impl Street {
 }
 
 impl Visitor {
+    /// It says `bytes`, and what its handshake wants it to say.
+    fn says(&mut self, network: &SimNetwork, id: ConnectionId, bytes: &[u8]) {
+        let bytes = match &mut self.tls {
+            Some(tls) => Cow::Owned(tls.say(bytes)),
+            None => Cow::Borrowed(bytes),
+        };
+        if !bytes.is_empty() {
+            let taken = network.send(id, &bytes);
+            let is_over = || network.connection(id).ending.is_some();
+            assert!(taken == bytes.len() || is_over(), "room for all of it");
+            self.sent += taken;
+        }
+    }
+
+    /// It has nothing to ask any more.
+    fn leaves(&mut self, network: &SimNetwork, id: ConnectionId) {
+        if let Some(tls) = &mut self.tls {
+            tls.end();
+        }
+        self.says(network, id, &[]);
+        network.end(id);
+    }
+
     /// The worker of a visitor who came to the TCP listener ended a turn with the configuration
     /// `state`, `since` a while after it was told to leave, if it was. Returns whether the
     /// session begins.

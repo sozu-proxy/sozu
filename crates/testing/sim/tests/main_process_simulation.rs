@@ -69,6 +69,11 @@
 //!     visitor leaves, or keeps quiet for too long. When the worker is told to leave, it goes
 //!     on for as long as the listener says, and for no time at all if it says nothing. Whoever
 //!     comes in the meantime is served by another worker.
+//! 17. A visitor of the HTTPS listener names a server, and is shown the certificate that the
+//!     worker has for it then, or the default one. From the end of the handshake on, the worker
+//!     answers for the names of the certificate that it has for it at that moment, and refuses
+//!     the others. It says when nothing comes any more, so that nobody takes a page that was
+//!     cut for a whole one. One that is told to leave drops the handshakes that are not over.
 //!
 //! # How it is driven
 //!
@@ -89,7 +94,8 @@
 //! the visitors that wait on it. A visitor (`traffic.rs`) speaks HTTP/1.1: it comes to a
 //! listener that a client was told of, asks for a page, waits for it or not, and asks again
 //! on the same connection or leaves. A server answers at once, or late. One listener is of
-//! TCP: what a visitor says there goes to a server as it is.
+//! TCP: what a visitor says there goes to a server as it is. Another one is of HTTPS
+//! (`secured.rs`), with certificates that the clients add, replace and remove.
 //!
 //! The walk decides what the clients ask, when a worker works, and what goes wrong
 //! (`actors.rs`): a worker refuses an order, does it and does not say so, answers
@@ -101,7 +107,7 @@
 //!
 //! A message arrives whole or not at all: `command_channel_walk.rs` cuts them. What only
 //! the kernel can say (`fork`, `exec`, the signals) is up to `crates/bin/tests/`. Left
-//! out: the traffic over TLS, HTTP/2 and UDP, and the health checks with protected values.
+//! out: the traffic over HTTP/2 and UDP, and the health checks with protected values.
 
 use std::{
     convert::Infallible,
@@ -130,6 +136,8 @@ mod network;
 mod objects;
 #[path = "main_process_simulation/real.rs"]
 mod real;
+#[path = "main_process_simulation/secured.rs"]
+mod secured;
 #[path = "main_process_simulation/traffic.rs"]
 mod traffic;
 #[path = "main_process_simulation/trail.rs"]
@@ -193,6 +201,8 @@ const FINISHED: &str = "a worker serves its visitors before it leaves";
 const OUTLIVES: &str = "a TCP session goes on while its worker leaves";
 const CUT_OFF: &str = "a TCP session is cut once the time of its listener is over";
 const COUNTED: &str = "a worker that leaves says what it counted";
+const MISDIRECTED: &str = "a visitor asks for a server that its certificate does not name";
+const CUT_IN_HANDSHAKE: &str = "a worker leaves in the middle of the handshake of a visitor";
 
 /// More turns than the main process ever needs before it sleeps.
 const PATIENCE: usize = 200;
@@ -393,6 +403,8 @@ impl Model for World {
             OUTLIVES,
             CUT_OFF,
             COUNTED,
+            MISDIRECTED,
+            CUT_IN_HANDSHAKE,
         ]
     }
 }

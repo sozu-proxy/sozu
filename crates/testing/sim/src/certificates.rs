@@ -103,18 +103,26 @@ pub fn fingerprint(leaf: usize) -> String {
     KNOWN[leaf].1.to_string()
 }
 
-/// Which one of [`LEAVES`] a state, or an order, names by this `fingerprint`.
+/// Which one of [`LEAVES`] a state names by this `fingerprint`.
 pub fn leaf_of(fingerprint: &Fingerprint) -> usize {
     let leaf = KNOWN.iter().position(|(_, known)| known == fingerprint);
     leaf.expect("a certificate that was ordered")
 }
+
+/// The same for an order.
+pub fn leaf_called(fingerprint: &str) -> usize {
+    leaf_of(&fingerprint.parse().expect("a fingerprint"))
+}
+
+/// What a client receives when no certificate is for it.
+pub const DEFAULT: &str = "the default certificate";
 
 /// Which certificate a client received.
 pub fn label(der: &CertificateDer<'_>) -> &'static str {
     match KNOWN.iter().position(|(known, _)| known == der) {
         Some(leaf) if leaf < LEAVES.len() => LEAVES[leaf].label,
         Some(_) => "the issuer",
-        None => "the default certificate",
+        None => DEFAULT,
     }
 }
 
@@ -148,6 +156,18 @@ impl Offer {
             names,
             expired_at,
             chain: rng.chance(1, 4),
+        }
+    }
+
+    /// What an order brings, or what a state holds: a `certificate`, and the date that was given
+    /// with it.
+    pub fn of(certificate: &CertificateAndKey, expired_at: Option<i64>) -> Self {
+        let fingerprint = certificate.fingerprint().expect("a certificate");
+        Offer {
+            leaf: leaf_of(&fingerprint),
+            names: certificate.names.clone(),
+            expired_at,
+            chain: !certificate.certificate_chain.is_empty(),
         }
     }
 
@@ -266,16 +286,12 @@ pub struct Present(pub Vec<Held>);
 impl Present {
     /// Those that `state` holds for the listener at `address`, in its order.
     pub fn recorded(state: &ConfigState, address: SocketAddr) -> Self {
-        let mut held = Vec::new();
-        for (fingerprint, certificate, metadata) in state.ordered_certificate_entries(address) {
-            held.push(Held::from(&Offer {
-                leaf: leaf_of(&fingerprint),
-                names: certificate.names.clone(),
-                expired_at: metadata.expired_at,
-                chain: !certificate.certificate_chain.is_empty(),
-            }));
-        }
-        Present(held)
+        let entries = state.ordered_certificate_entries(address).into_iter();
+        let held = entries.map(|(_, certificate, given)| {
+            let offer = Offer::of(certificate, given.expired_at);
+            Held::from(&offer)
+        });
+        Present(held.collect())
     }
 
     pub fn carrying(&self, name: &str) -> impl Iterator<Item = &Held> {

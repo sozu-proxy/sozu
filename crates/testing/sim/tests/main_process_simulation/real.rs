@@ -148,6 +148,7 @@ impl Real {
             sent.expect("room for the sockets of a message");
         }
 
+        network.starts_with(state);
         let its_network = network.clone();
         let has_client_left = Rc::new(Cell::new(false));
         let mut its = GivenThread::new(|| {

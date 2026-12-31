@@ -9,12 +9,12 @@ use sozu_command_lib::{
     certificate::Fingerprint,
     listener_key::ListenerKey,
     proto::command::{
-        AddBackend, CertificateAndKey, ListenerType, RemoveBackend, ReplaceHttpFrontend,
-        SocketAddress, request::RequestType,
+        AddBackend, ListenerType, RemoveBackend, ReplaceHttpFrontend, SocketAddress,
+        request::RequestType,
     },
     state::ConfigState,
 };
-use sozu_sim::certificates::{LEAVES, leaf_of};
+use sozu_sim::certificates::{LEAVES, Offer, leaf_called, leaf_of};
 
 /// A listener: its type and its address.
 pub type Listener = (i32, ListenerKey);
@@ -134,14 +134,23 @@ fn names(request: &RequestType) -> Vec<String> {
         | RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
             frontend: front, ..
         }) => vec![format!("Https frontend {front}")],
-        RequestType::AddCertificate(add) => vec![certificate(add.address, &add.certificate)],
-        RequestType::RemoveCertificate(remove) => {
-            vec![certificate_of(remove.address, &remove.fingerprint)]
+        RequestType::AddCertificate(add) => {
+            let leaf = Offer::of(&add.certificate, None).leaf;
+            vec![certificate(add.address, leaf)]
         }
-        RequestType::ReplaceCertificate(replace) => vec![
-            certificate_of(replace.address, &replace.old_fingerprint),
-            certificate(replace.address, &replace.new_certificate),
-        ],
+        RequestType::RemoveCertificate(remove) => {
+            vec![certificate(
+                remove.address,
+                leaf_called(&remove.fingerprint),
+            )]
+        }
+        RequestType::ReplaceCertificate(replace) => {
+            let old = leaf_called(&replace.old_fingerprint);
+            let new = Offer::of(&replace.new_certificate, None).leaf;
+            [old, new]
+                .map(|leaf| certificate(replace.address, leaf))
+                .into()
+        }
         RequestType::AddTcpFrontend(front) | RequestType::RemoveTcpFrontend(front) => {
             vec![format!(
                 "Tcp frontend {} {:?}",
@@ -156,19 +165,9 @@ fn names(request: &RequestType) -> Vec<String> {
     }
 }
 
-/// The name of the certificate that an order calls by its `fingerprint`.
-fn certificate_of(address: SocketAddress, fingerprint: &str) -> String {
-    let fingerprint = fingerprint.parse().expect("a fingerprint");
-    name_of(address.into(), &fingerprint)
-}
-
-fn certificate(address: SocketAddress, certificate: &CertificateAndKey) -> String {
-    let fingerprint = certificate.fingerprint().expect("a certificate");
-    name_of(address.into(), &fingerprint)
-}
-
-fn name_of(address: SocketAddr, fingerprint: &Fingerprint) -> String {
-    let label = LEAVES[leaf_of(fingerprint)].label;
+/// The name of a certificate, one of [`LEAVES`], at the `address` of a listener.
+fn certificate(address: SocketAddress, leaf: usize) -> String {
+    let (label, address) = (LEAVES[leaf].label, SocketAddr::from(address));
     format!("certificate {label} at {address}")
 }
 
@@ -407,7 +406,7 @@ pub fn rules(state: &ConfigState) -> Vec<(SocketAddr, String)> {
     let places: BTreeSet<SocketAddr> = state.certificates.keys().copied().collect();
     let certificates = places.into_iter().flat_map(|address| {
         let entries = state.ordered_certificate_entries(address).into_iter();
-        entries.map(move |(fingerprint, ..)| (address, name_of(address, &fingerprint)))
+        entries.map(move |(leaf, ..)| (address, certificate(address.into(), leaf_of(&leaf))))
     });
     fronts
         .map(|front| (front.address, front.hostname.to_owned()))
