@@ -4,6 +4,8 @@ use rustls::pki_types::{CertificateDer, pem::PemObject};
 use sozu_command_lib::proto::command::CertificateAndKey;
 use sozu_sim::tls::{self, TlsServer};
 
+use crate::orders::PROBED_NAME;
+
 /// One that the worker is given.
 #[derive(Clone, Copy, Debug)]
 pub struct Certificate {
@@ -25,6 +27,19 @@ pub const OTHER: Certificate = Certificate {
     name: tls::HOST,
     certificate: tls::CERTIFICATE,
     key: tls::KEY,
+};
+
+/// The one that a backend shows to a probe, whose signatures all have one length.
+pub(crate) const PROBED: Certificate = Certificate {
+    name: PROBED_NAME,
+    certificate: include_str!("../../e2e/assets/health_tls/app.pem"),
+    key: include_str!("../../e2e/assets/health_tls/key.pem"),
+};
+
+/// One that somebody else signed, for the same name.
+pub(crate) const STRANGER: Certificate = Certificate {
+    certificate: include_str!("../../e2e/assets/health_tls/stranger.pem"),
+    ..PROBED
 };
 
 impl Certificate {

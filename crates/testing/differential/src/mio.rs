@@ -1,6 +1,7 @@
 //! A worker as in production, `Server` on mio, with its peers on tokio.
 
 use std::{
+    mem,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdListener, TcpStream as StdStream},
     os::{
         fd::{AsRawFd, IntoRawFd},
@@ -16,7 +17,8 @@ use socket2::{Domain, SockRef, Socket, Type};
 use sozu_command_lib::{
     channel::Channel,
     proto::command::{
-        ListenerType, ResponseStatus, WorkerRequest, WorkerResponse, request::RequestType,
+        Event, ListenerType, ResponseStatus, WorkerRequest, WorkerResponse, request::RequestType,
+        response_content::ContentType,
     },
     ready::Ready,
     scm_socket::{Listeners, ScmSocket},
@@ -31,7 +33,6 @@ use crate::{
 };
 
 const WORKER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
-const BACKENDS_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
 /// Where Linux connects from, to any address of the loopback.
 const CLIENTS: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
@@ -50,14 +51,15 @@ pub fn run(scenario: &Scenario) -> Record {
     runtime.block_on(async {
         let providers = TokioProviders::new();
         let network = Providers::network(&providers).clone();
-        let listener = async || {
-            let any_port = SocketAddr::new(BACKENDS_IP, 0).to_string();
+        let listener = async |machine: u8| {
+            let any_port = SocketAddr::new(backend_ip(machine), 0).to_string();
             let listener = LocalNetworkProvider::bind(&network, &any_port).await;
             listener.expect("a free port")
         };
-        let backends = listener().await;
+        let backends = listener(0).await;
         let backend = LocalTcpListener::local_addr(&backends).expect("an address");
-        let sites: [_; BACKENDS] = [listener().await, listener().await, listener().await];
+        let sites: [_; BACKENDS] = [listener(0).await, listener(1).await, listener(2).await];
+        let beside = beside();
 
         // The worker inherits its socket, so nobody can take its port meanwhile.
         let front = StdListener::bind((WORKER, 0)).expect("a free port");
@@ -72,11 +74,7 @@ pub fn run(scenario: &Scenario) -> Record {
             socket.bind(&any_port.into()).expect("a free port");
             socket
         };
-        let at = |socket: &Socket| {
-            let address = socket.local_addr().expect("an address").as_socket();
-            address.expect("an address")
-        };
-        let nobody = take(BACKENDS_IP);
+        let nobody = take(backend_ip(0));
         let nobody_at = at(&nobody);
         let ports: [_; FRONTS] = std::array::from_fn(|_| take(WORKER));
         let _who_fills_its_queue = scenario.has_a_backend_that_never_accepts().then(|| {
@@ -95,12 +93,42 @@ pub fn run(scenario: &Scenario) -> Record {
                     let at = LocalTcpListener::local_addr(its).expect("an address");
                     at.parse().expect("an address")
                 }),
+                beside: at(&beside[0]).port(),
             },
         };
-        let worker = Worker::start(scenario, &places, front);
-        let world = World::new(providers, places, Rc::new(reset), PATIENCE);
-        play(&world, scenario, backends, sites, worker).await
+        let world = World::new(providers, places, Rc::new(reset), PATIENCE, false);
+        let start = || Worker::start(scenario, &places, front);
+        play(&world, scenario, backends, sites, start).await
     })
+}
+
+/// The address of a machine that serves.
+fn backend_ip(machine: u8) -> IpAddr {
+    Ipv4Addr::new(127, 0, 0, 3 + machine).into()
+}
+
+fn at(socket: &Socket) -> SocketAddr {
+    let address = socket.local_addr().expect("an address").as_socket();
+    address.expect("an address")
+}
+
+/// Take a port that is free on every machine of the backends, for as long as these live. A
+/// listener may come there too.
+fn beside() -> [Socket; BACKENDS] {
+    let take = |machine: u8, port: u16| {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).expect("a socket");
+        // Nobody listens on this one, so another that says the same may.
+        socket.set_reuse_address(true).expect("a socket of its own");
+        let place = SocketAddr::new(backend_ip(machine), port);
+        socket.bind(&place.into()).map(|()| socket)
+    };
+    loop {
+        let first = take(0, 0).expect("a free port");
+        let port = at(&first).port();
+        if let (Ok(second), Ok(third)) = (take(1, port), take(2, port)) {
+            return [first, second, third];
+        }
+    }
 }
 
 /// Close a connection so that its peer hears a reset.
@@ -115,6 +143,7 @@ struct Worker {
     channel: Channel<WorkerRequest, WorkerResponse>,
     thread: JoinHandle<()>,
     asked: usize,
+    news: Vec<Event>,
     _scm: ScmSocket,
 }
 
@@ -150,7 +179,29 @@ impl Worker {
             channel,
             thread,
             asked: 0,
+            news: Vec::new(),
             _scm: scm,
+        }
+    }
+
+    /// Move what waits in the channel. `false` when the worker is not there any more.
+    fn exchange(&mut self) -> bool {
+        self.channel
+            .handle_events(Ready::READABLE | Ready::WRITABLE);
+        self.channel.run().is_ok()
+    }
+
+    /// The end of an order among what came, and the events before it go to the news.
+    fn next_answer(&mut self) -> Option<WorkerResponse> {
+        loop {
+            let answer = self.channel.read_message().ok()?;
+            if answer.status() != ResponseStatus::Processing {
+                return Some(answer);
+            }
+            let content = answer.content.and_then(|content| content.content_type);
+            if let Some(ContentType::Event(event)) = content {
+                self.news.push(event);
+            }
         }
     }
 }
@@ -163,17 +214,21 @@ impl play::Worker for Worker {
         self.channel.write_message(&request).expect("a worker");
         // The peers go on meanwhile: a worker that stops waits for them.
         loop {
-            self.channel
-                .handle_events(Ready::READABLE | Ready::WRITABLE);
-            let moved = self.channel.run();
-            while let Ok(answer) = self.channel.read_message() {
-                if answer.id == id && answer.status() != ResponseStatus::Processing {
+            let is_there = self.exchange();
+            while let Some(answer) = self.next_answer() {
+                if answer.id == id {
                     return answer;
                 }
             }
-            moved.expect("a worker that answers");
+            assert!(is_there, "a worker answers");
             tokio::time::sleep(A_WHILE).await;
         }
+    }
+
+    fn news(&mut self) -> Vec<Event> {
+        self.exchange();
+        while self.next_answer().is_some() {}
+        mem::take(&mut self.news)
     }
 
     async fn gone(self) {

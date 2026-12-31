@@ -451,6 +451,31 @@ impl Scenario {
         }
     }
 
+    /// The same with fewer orders, where clusters check their backends and find some of them
+    /// ill.
+    pub fn checked(seed: u64) -> Self {
+        // A worker takes seconds to know, and on mio nobody makes them shorter.
+        let patience = 600;
+        Scenario {
+            seed,
+            timeouts: Timeouts {
+                front: patience,
+                back: patience,
+                request: patience,
+            },
+            traffic: Traffic::Changed(Changes::draw_with_checks(&mut Rng::new(seed))),
+        }
+    }
+
+    /// How many scenarios of this kind play at the same time on real sockets. Most of them
+    /// wait for a peer that pauses, or for a probe.
+    pub(crate) fn at_once(&self) -> usize {
+        match &self.traffic {
+            Traffic::Changed(changes) if changes.checks => 100,
+            _ => 6,
+        }
+    }
+
     fn clients(&self) -> &[Client] {
         match &self.traffic {
             Traffic::Http(clients) => clients,

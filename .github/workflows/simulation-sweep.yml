@@ -144,6 +144,7 @@ jobs:
           - {package: sozu-differential, harness: http2_on_both, knob: HTTP2_ON_BOTH, seeds: 2400, steps: 0}
           - {package: sozu-differential, harness: tcp_on_both, knob: TCP_ON_BOTH, seeds: 2400, steps: 0}
           - {package: sozu-differential, harness: orders_on_both, knob: ORDERS_ON_BOTH, seeds: 1200, steps: 0}
+          - {package: sozu-differential, harness: health_on_both, knob: HEALTH_ON_BOTH, seeds: 1200, steps: 0}
           # A seed is a network here, and each conversation is played over all of them.
           - {package: sozu-differential, harness: conversations, knob: CONVERSATION, seeds: 100, steps: 0}
     # Every value goes through an env var, the safe pattern for the inputs.

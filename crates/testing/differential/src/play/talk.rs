@@ -10,7 +10,10 @@ use moonpool_core::LocalProviders;
 use sozu_sim::opening;
 
 use super::{Ear, Mouth, SERVED, Shared, Side, Stream, Tally, World, speech, wire};
-use crate::scenario::{Asks, End, Header, Proxied, Relay, Source, Talk};
+use crate::{
+    certificates,
+    scenario::{Asks, End, Header, Proxied, Relay, Source, Talk},
+};
 
 /// How many bytes each side received, `None` before it is there: the `101` can still be on
 /// its way to the client.
@@ -148,7 +151,9 @@ pub async fn backend<P: LocalProviders>(
         }
         let mut asked_for = None;
         if let Some(Asks::InTls(tls)) = &relays[0].asks {
-            let greeted = ear.serve(&mut mouth, tls.goodbye, rest).await;
+            let greeted = ear
+                .serve(&mut mouth, certificates::SERVED, tls.goodbye, rest)
+                .await;
             let heard = match greeted {
                 Ok(name) => {
                     asked_for = Some(name);

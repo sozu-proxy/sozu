@@ -21,13 +21,13 @@ use moonpool_sim::{
     ChaosConfiguration, LatencyDistribution, NetworkConfiguration, SimProviders, SimWorld,
 };
 use moonpool_walk::Rng;
-use sozu_command_lib::proto::command::{Status, WorkerResponse, request::RequestType};
+use sozu_command_lib::proto::command::{Event, Status, WorkerResponse, request::RequestType};
 use sozu_runtime_moonpool::{MainProcess, MoonpoolNetwork, MoonpoolWorker, Story};
 
 use crate::{
     Places, Record, Scenario, World,
     orders::{initial_state, server_config, set_logs},
-    play::{self, Sites, play},
+    play::{self, Shared, Sites, play},
     scenario::{LEAST_ROOM, Traffic},
 };
 
@@ -70,7 +70,11 @@ fn run_here(scenario: &Scenario) -> (Record, Story) {
         clients: CLIENTS,
         sites: Sites {
             fronts: std::array::from_fn(|number| SocketAddr::new(WORKER, 81 + number as u16)),
-            backends: std::array::from_fn(|number| SocketAddr::new(PEERS, 9001 + number as u16)),
+            backends: std::array::from_fn(|number| {
+                let its = Ipv4Addr::new(192, 0, 2, 11 + number as u8);
+                SocketAddr::new(its.into(), 9001 + number as u16)
+            }),
+            beside: 9000,
         },
     };
     let peers = SimProviders::new(world.downgrade(), PEERS);
@@ -96,7 +100,9 @@ fn run_here(scenario: &Scenario) -> (Record, Story) {
         Traffic::Changed(_) => A_MOMENT,
         _ => PATIENCE,
     };
-    let peers = World::new(peers, places, reset, patience);
+    let peers = World::new(peers, places, reset, patience, true);
+    // A probe leaves as the worker starts, and has to find who listens.
+    let starts = Shared::<bool>::default();
     let plays = async {
         let network = Providers::network(&peers.providers).clone();
         let listener = async |at: SocketAddr| {
@@ -121,9 +127,17 @@ fn run_here(scenario: &Scenario) -> (Record, Story) {
             false => None,
         };
         let time = Providers::time(&peers.providers).clone();
-        play(&peers, scenario, backends, sites, Main { process, time }).await
+        let start = || {
+            starts.change(|its| *its = true);
+            Main { process, time }
+        };
+        play(&peers, scenario, backends, sites, start).await
     };
-    drive(&world, future::join(plays, worker.run()))
+    let works = async {
+        starts.until(|its| *its).await;
+        worker.run().await
+    };
+    drive(&world, future::join(plays, works))
 }
 
 /// How many bytes wait on their way at most.
@@ -218,6 +232,10 @@ struct Main {
 impl play::Worker for Main {
     async fn ask(&mut self, order: RequestType) -> WorkerResponse {
         self.process.ask(order).await.expect("an answer")
+    }
+
+    fn news(&mut self) -> Vec<Event> {
+        self.process.news()
     }
 
     async fn gone(mut self) {

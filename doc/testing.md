@@ -743,17 +743,18 @@ the traits of `moonpool-core`, and run on tokio in the first case. Then it compa
 - every counter and every gauge of the worker, but those of the process, of the buffers and
   of the seconds that go by.
 
-But for `orders_on_both`, no model says what a worker has to answer, so a bug that both runs
-show alike passes, unless a peer waits for nothing, receives a wrong byte, the answer to
-another request, or no HTTP at all: each of these fails a run by itself. The harnesses of
-`sozu-sim` are for the rest.
+But for `orders_on_both` and `health_on_both`, no model says what a worker has to answer, so a
+bug that both runs show alike passes, unless a peer waits for nothing, receives a wrong byte,
+the answer to another request, or no HTTP at all: each of these fails a run by itself. The
+harnesses of `sozu-sim` are for the rest.
 
 **A scenario leaves nothing to chance.** Two right workers can differ when who is faster
 decides, and such a difference would teach us to look away. `Scenario` lists the cases, and
 draws none of them. When a seed differs, ask first whether the scenario allowed it.
 
 A run on mio waits for real deadlines, so a sweep plays six scenarios at a time. Its
-scenarios bear a machine with four times as much to do as it has processors.
+scenarios bear a machine with four times as much to do as it has processors. The ones of
+`health_on_both` mostly wait for the next probe, so it plays a hundred.
 
 `https1_on_both` is the traffic of `http1_on_both` over TLS, up to who says goodbye
 (`close_notify`) and when. Its clients are `rustls`, as the ones of `sozu_sim::tls`, and
@@ -783,7 +784,15 @@ does say what has to come of each act (`crates/testing/differential/src/changes/
 and the comparison is with it as much as between the two runs. After each order the worker
 has to hold the state that its main process holds, by the hash of each cluster.
 
-Each of the five also checks that a seed tells one story: another process plays the same
+`health_on_both` is the traffic of `orders_on_both` with health checks. Clusters get a check,
+another one, or none, and the backends answer probes with a right or a wrong status, half an
+answer, nothing, a close or a reset, or listen no more. The model says which backends the
+worker has to take out and which it has to bring back, within how long, and that it says
+nothing else. A client is never served by a backend that is out, unless they all are and the
+cluster still serves then. On Moonpool the time of each probe is checked as well: none leaves
+before its interval is over, or ends after its deadline, and none comes once its check is gone.
+
+Each of the six also checks that a seed tells one story: another process plays the same
 seeds on Moonpool, from the last to the first, and each worker gets the same events at the same
 times. The keys of TLS are drawn from the system, and nothing that the worker sees depends on
 them. A harness that waits for two things at once does so with `select_biased!`:
