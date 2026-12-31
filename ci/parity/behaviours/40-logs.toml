@@ -8,11 +8,13 @@ tests = [
   "sozu_command_lib::logging::logs::tests::*",
   "sozu_e2e::tests::access_log_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "The longest module name that a line matches decides whether it is logged, whatever the order of the filters"
 tests = []
 gap = "In the initial state, the last filter that matched decided, so `sozu_lib=debug,error` kept only the errors. `the_longest_module_name_decides_whatever_the_order` came with the fix."
+core = true
 
 [[behaviour]]
 name = "Lines reach their file or socket whole, before the process ends"
@@ -21,10 +23,12 @@ tests = [
   "sozu_command_lib::writer::tests::*",
   "logger_flush::*",
 ]
+core = true
 
 [[behaviour]]
 name = "An access log line allocates nothing"
 tests = ["access_log_allocations::*"]
+core = true
 
 [[behaviour]]
 name = "A log line of the proxy carries its session context, in one layout"
@@ -33,6 +37,7 @@ tests = [
   "sozu_lib::backend_header_time_tests::*",
   "sozu_e2e::tests::h2_log_context_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "Error logs bound and redact what comes from a client or an operator"
@@ -42,3 +47,4 @@ tests = [
   "sozu_lib::https::tests::*log*",
   "sozu_lib::protocol::mux::router::tests::routing_runtime_logs_*",
 ]
+core = true

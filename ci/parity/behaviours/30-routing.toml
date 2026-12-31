@@ -19,6 +19,7 @@ tests = [
   "sozu_lib::router::tests::match_router",
   "sozu_e2e::tests::router_hostname_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "Host names compare without case, and in both relative and absolute (dotted) spelling"
@@ -39,11 +40,13 @@ tests = [
   "sozu_lib::https::absolute_form_twin_tests::*",
   "sozu_e2e::tests::router_absolute_form_host_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "A label that is not ASCII matches its ASCII spelling at every position, beside a regex too"
 tests = []
 gap = "The initial state did not beside a regex, in a `PRE` or `POST` rule. `a_unicode_label_beside_a_regex_segment_is_punycoded_at_every_position` came with the fix, and the simulation `router_walk` after it."
+core = true
 
 [[behaviour]]
 name = "A host with an empty first label reaches no wildcard and no regex"
@@ -51,6 +54,7 @@ tests = [
   "sozu_lib::router::tests::a_host_with_an_empty_leftmost_label_*",
   "sozu_e2e::tests::router_empty_label_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "A regex is anchored on the whole label or path, in every branch of an alternation"
@@ -63,6 +67,7 @@ tests = [
   "sozu_lib::router::tests::a_literal_hostname_label_*",
   "sozu_lib::router::tests::convert_regex",
 ]
+core = true
 
 [[behaviour]]
 name = "`PRE`, tree and `POST` rules apply in that order, and each keeps its own reading of `*`"
@@ -74,6 +79,7 @@ tests = [
   "sozu_lib::router::tests::*pre_or_post*",
   "sozu_e2e::tests::frontend_position_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "Paths match by prefix, equality or regex, with or without the query string, longest first"
@@ -83,6 +89,7 @@ tests = [
   "sozu_lib::router::tests::*equals*",
   "sozu_e2e::tests::router_path_rule_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "A method, then header predicates, narrow a rule and outrank the rule without them"
@@ -91,16 +98,19 @@ tests = [
   "sozu_lib::router::tests::*predicate*",
   "sozu_e2e::tests::header_routing_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "An explicit priority ranks the rules of `PRE`, of `POST` or of one host name of the tree before anything else"
 tests = []
 gap = "The initial state had no priority. `a_priority_beats_the_order_of_addition`, `a_priority_beats_predicates_a_longer_prefix_and_an_exact_method`, `a_priority_beats_the_spelling_of_the_hostname`, `a_priority_does_not_cross_positions_nor_the_hostnames_of_the_trie` and `rules_of_one_priority_keep_their_historical_precedence` came with it, and the simulation `router_walk` plays it since."
+core = true
 
 [[behaviour]]
 name = "One order replaces a frontend in its place, and no request reaches the next matching rule in between"
 tests = []
 gap = "The initial state had only a removal and an add. `test_an_http_replacement_never_opens_a_protected_path`, `test_an_https_replacement_never_opens_a_protected_path`, `test_an_http_replacement_is_replayed_in_its_place`, `test_an_https_replacement_is_replayed_in_its_place`, `a_replaced_rule_keeps_its_place` and `a_replacement_that_is_not_committed_leaves_the_rule_in_place` came with it, and the simulation `router_walk` plays it since."
+core = true
 
 [[behaviour]]
 name = "A path that another decoding would send to a protected rule is refused, never misrouted"
@@ -108,6 +118,7 @@ tests = [
   "sozu_lib::router::canonical_path::tests::*",
   "sozu_e2e::tests::path_canonicalization_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "Rewrites reuse the captured host and path, and never build an invalid target"
@@ -117,11 +128,13 @@ tests = [
   "sozu_e2e::tests::rewrite_*",
   "sozu_e2e::tests::redirect_rewrite_auth_tests::*rewrite*",
 ]
+core = true
 
 [[behaviour]]
 name = "On the tree, a rewrite can name the label that `*` takes, for `*` alone and for `*` beside a regex"
 tests = []
 gap = "The initial state refused such a template. `a_star_label_is_a_host_capture_on_the_trie_only` came with the fix, and the simulation `router_walk` after it."
+core = true
 
 [[behaviour]]
 name = "Adding or removing a rule touches that rule only, and a refused rule is never stored"
@@ -133,16 +146,19 @@ tests = [
   "sozu_e2e::tests::frontend_removal_tests::*",
   "sozu_e2e::tests::remove_cluster_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "After any series of orders, a request gets the answer that the rules left in place give"
 tests = []
 gap = "Each test of the initial state plays a few orders. The simulation `router_walk` plays random series of them since, with refusals, restarts and upgrades."
+core = true
 
 [[behaviour]]
 name = "The tree refuses a malformed host name whatever it holds"
 tests = []
 gap = "The initial state took `./x/.example.com` once it held `/x/.example.com`. `an_empty_label_before_a_regex_segment_names_nothing` came with the fix, and the simulation `router_walk` after it."
+core = true
 
 [[behaviour]]
 name = "A tree lookup allocates nothing but its result"
@@ -150,6 +166,7 @@ tests = [
   "sozu_lib::router::tests::a_tree_lookup_allocates_nothing_*",
   "sozu_lib::router::canonical_path::tests::a_lookup_allocates_*",
 ]
+core = true
 
 [[behaviour]]
 name = "HSTS follows the frontend, else the listener, and a patch reaches the routes that inherit it"
@@ -158,6 +175,7 @@ tests = [
   "sozu_lib::https::listener_sibling_tests::*hsts*",
   "sozu_e2e::tests::hsts_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "Routing errors and warnings never repeat what an operator or a client wrote"
@@ -165,3 +183,4 @@ tests = [
   "sozu_lib::router::tests::*redact*",
   "sozu_lib::router::tests::route_miss_error_*",
 ]
+core = true

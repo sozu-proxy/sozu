@@ -7,6 +7,7 @@ tests = [
   "transport_deadline::test_*deadline*",
   "transport_deadline::test_waiting_for_sozu_does_not_block_the_tokio_executor",
 ]
+core = true
 
 [[behaviour]]
 name = "A connection whose answer may still come is thrown away, never reused"
@@ -15,6 +16,7 @@ tests = [
   "transport_deadline::test_timed_out_connection_*",
   "transport_deadline::test_unpooled_timeout_*",
 ]
+core = true
 
 [[behaviour]]
 name = "A connection in step is reused, and a burst of answers is read whole"
@@ -22,41 +24,50 @@ tests = [
   "transport_deadline::test_successful_requests_*",
   "transport_deadline::test_response_burst_*",
 ]
+core = true
 
 [[behaviour]]
 name = "The last answer reaches its caller when the connection ends behind it, and a connection ended or in error serves no other request"
 tests = []
 gap = "No test of the initial state. `connection_lifecycle::test_an_answer_*`, `test_a_connection_*` and `test_an_unknown_status_*` prove it since."
+core = true
 
 [[behaviour]]
 name = "A message that answers no request is never given as the answer to the next one"
 tests = []
 gap = "No test of the initial state. `connection_lifecycle::test_a_message_that_answers_no_request_*` and `test_unpooled_client_does_not_use_*` prove it since."
+core = true
 
 [[behaviour]]
 name = "The client waits for Sōzu to listen, to answer and to read, and never spins"
 tests = []
 gap = "No test of the initial state. `connection_lifecycle::test_connect_*` and `test_waiting_for_sozu_does_not_spin` prove it since."
+core = true
 
 [[behaviour]]
 name = "A batch reaches Sōzu as one file, which does not outlive its answer"
 tests = []
 gap = "No test of the initial state. `connection_lifecycle::test_a_batch_*` proves it since."
+core = true
 
 [[behaviour]]
 name = "The client keeps its invariants under any answer, cut, caller and clock (simulation)"
 tests = []
 gap = "No test of the initial state. `client_sim::*` proves it since."
+core = true
 
 [[behaviour]]
 name = "A refusal reaches the caller with the answer of Sōzu"
 tests = ["failure_response::*"]
+core = true
 
 [[behaviour]]
 name = "A 2.3 configuration goes through the client unchanged"
 tests = ["config_2_3::*"]
+core = true
 
 [[behaviour]]
 name = "A `command_socket` written relative to the configuration file is found"
 tests = []
 gap = "The initial state resolved it against the file itself, not its directory, so the connection was refused. `a_relative_command_socket_starts_at_the_directory_of_the_configuration` came with the fix."
+core = true

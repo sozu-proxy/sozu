@@ -10,6 +10,7 @@ tests = [
   "sozu_lib::pool::tests::test_pool_check*",
   "doc:poule::*",
 ]
+core = true
 
 [[behaviour]]
 name = "The pool grows up to its maximum, and a value is reset or dropped as its type asks"
@@ -21,39 +22,47 @@ tests = [
   "sozu_lib::pool::tests::test_pool_auto_grow",
   "buffer::*",
 ]
+core = true
 
 [[behaviour]]
 name = "A pool that the system refuses to grow does with the buffers it has"
 tests = []
 gap = "The initial state panics, and the worker stops. `a_pool_that_cannot_grow_does_with_the_buffers_it_has` came with the fix."
+core = true
 
 [[behaviour]]
 name = "A pool that preallocates nothing lends up to its maximum"
 tests = []
 gap = "The initial state never lends from such a pool, so a worker with `min_buffers = 0` closes every connection. `a_pool_that_preallocates_nothing_lends_up_to_its_maximum` came with the fix."
+core = true
 
 [[behaviour]]
 name = "A growth that is refused, or a value that cannot be built, changes nothing"
 tests = []
 gap = "The initial state has no test of it. `test_refused_growth_changes_nothing`, `test_failed_init_changes_nothing` and `a_growth_without_memory_changes_nothing` came with `Slots`."
+core = true
 
 [[behaviour]]
 name = "Any thread can give a value back, even in the middle of a loan or of another return"
 tests = ["doc:poule::*"]
 gap = "The only test of the initial state gives one value back, alone. `test_returns_from_other_threads` and `poule::slots::tests::a_slot_*` cover the returns that meet a loan or another return."
+core = true
 
 [[behaviour]]
 name = "A value that is still checked out outlives its pool"
 tests = []
 gap = "The initial state has no test of it. `test_value_outlives_pool` came with `Slots`."
+core = true
 
 [[behaviour]]
 name = "A write past the arena hits a guard page"
 tests = ["poule::mmap::tests::guard_page"]
+core = true
 
 [[behaviour]]
 name = "A buffer given back keeps none of the bytes of its last session"
 tests = ["sozu_lib::pool::tests::a_returned_buffer_*"]
+core = true
 
 [[behaviour]]
 name = "Bytes are read, written, consumed and shifted without losing one"
@@ -68,11 +77,13 @@ tests = [
   "sozu_lib::pool::tests::test_write_*",
   "sozu_command_lib::buffer::fixed::tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "An empty buffer has room"
 tests = []
 gap = "The initial state loses it once a full buffer is read through `Read`, which Sōzu never does. `a_buffer_that_was_full_has_room_once_it_is_read` came with the fix."
+core = true
 
 [[behaviour]]
 name = "A slice is replaced, inserted or deleted in place, or refused when it does not fit"
@@ -83,8 +94,10 @@ tests = [
   "sozu_lib::pool::tests::test_replace_*",
   "sozu_lib::pool::tests::test_slice_*",
 ]
+core = true
 
 [[behaviour]]
 name = "Growing to a size smaller than the current one changes nothing"
 tests = []
 gap = "The initial state lowered the capacity below what was lent, and Sōzu never asks for it. `test_growing_to_less_changes_nothing` came with the fix."
+core = true

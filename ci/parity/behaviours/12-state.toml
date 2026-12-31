@@ -17,6 +17,7 @@ tests = [
   "sozu_command_lib::state::tests::a_refused_udp_frontend_*",
   "sozu_command_lib::state::tests::listeners_on_one_address_*",
 ]
+core = true
 
 [[behaviour]]
 name = "A request the state cannot honour is refused and changes nothing"
@@ -31,10 +32,12 @@ tests = [
   "frontend_validate_before_commit_e2e::*",
   "listener_validate_before_commit_e2e::*",
 ]
+core = true
 
 [[behaviour]]
 name = "A listener patch changes the fields it names and preserves the others"
 tests = ["sozu_command_lib::state::tests::update_*"]
+core = true
 
 [[behaviour]]
 name = "A saved state replays to the same state"
@@ -51,16 +54,19 @@ tests = [
   "sozu_command_lib::state::tests::https_listener_requests_carry_client_auth_*",
   "mutable_commands_simulation::*",
 ]
+core = true
 
 [[behaviour]]
 name = "A cluster that lost its last backend or frontend hashes like one that never had any"
 tests = []
 gap = "The initial state kept an empty list, and `sozu cluster list` then marked the cluster as desynchronized once a worker had been replaced. `a_cluster_that_lost_its_objects_is_one_that_never_had_any` came with the fix, and the simulation `main_process_simulation` after it."
+core = true
 
 [[behaviour]]
 name = "The hash of a cluster covers its UDP frontends too"
 tests = []
 gap = "The initial state left them out, so `sozu cluster list` did not show that a worker had other ones. `the_hash_of_a_cluster_covers_its_udp_frontends` came with the fix, and the simulation `main_process_simulation` compares the hashes since."
+core = true
 
 [[behaviour]]
 name = "Rules are replayed in the order they were added, regex host names included"
@@ -74,16 +80,19 @@ tests = [
   "sozu_command_lib::state::tests::the_arrival_numbers_*",
   "sozu_e2e::tests::state_replay_*",
 ]
+core = true
 
 [[behaviour]]
 name = "A frontend whose removal every worker refuses, or none answers, keeps its place among the rules"
 tests = []
 gap = "The initial state put it back behind the others, as its documentation said under `Still open`. `a_frontend_whose_removal_is_taken_back_keeps_its_place` came with the fix, and the simulations `router_walk` and `main_process_simulation` cover it since."
+core = true
 
 [[behaviour]]
 name = "For a replay as for the router, all the spellings of an internationalized host name are one host name"
 tests = []
 gap = "The initial state replayed each spelling apart, as its documentation said. `the_spellings_of_one_hostname_*` came with the fix, and the simulation `router_walk` after it."
+core = true
 
 [[behaviour]]
 name = "The diff between two states is the smallest set of orders that leads from one to the other"
@@ -96,6 +105,7 @@ tests = [
   "sozu_command_lib::state::tests::rollback_keys_*",
   "sozu_command_lib::state::tests::activation_rollback_*",
 ]
+core = true
 
 [[behaviour]]
 name = "Certificates keep their order, expiration and names through replacement, diff and replay"
@@ -104,11 +114,13 @@ tests = [
   "sozu_command_lib::state::tests::*legacy*metadata*",
   "sozu_command_lib::state::tests::replacing_with_an_existing_*",
 ]
+core = true
 
 [[behaviour]]
 name = "A certificate replaced without changing when it expires keeps its place, as it does for the workers"
 tests = []
 gap = "The initial state moved it behind the certificates that expire with it. `replacing_with_the_same_effective_expiration_*` and `diff_reaches_an_override_that_changes_no_expiration` came with the fix, and the simulation `certificate_walk` after it."
+core = true
 
 [[behaviour]]
 name = "A runtime order is accepted and never saved nor replayed"
@@ -118,14 +130,17 @@ tests = [
   "sozu_command_lib::state::tests::dispatch_passes_through_*",
   "sozu_command_lib::state::tests::request_census_*",
 ]
+core = true
 
 [[behaviour]]
 name = "State files of older versions still load, with defaults for what they do not know"
 tests = ["state_compat_v1_1_1::*"]
+core = true
 
 [[behaviour]]
 name = "Loading a state keeps the entries that apply and reports the ones that do not"
 tests = ["load_state_rollback_e2e::*", "sozu::command::requests::load_state_rollback_tests::*"]
+core = true
 
 [[behaviour]]
 name = "State errors and debug output name objects without their secret or client-controlled parts"
@@ -133,3 +148,4 @@ tests = [
   "sozu_command_lib::state::tests::*redact*",
   "sozu_command_lib::state::tests::*error*",
 ]
+core = true
