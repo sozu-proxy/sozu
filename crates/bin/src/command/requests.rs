@@ -56,6 +56,7 @@ use tempfile::NamedTempFile;
 #[cfg(test)]
 use crate::command::rollback::compute_rollback;
 use crate::command::{
+    protected::changes_listeners,
     rollback::{Origin, PerEntryGatherer, RollbackTicket, Unwind, should_rollback_fanout},
     saved_state::next_saved_order,
     server::{
@@ -6069,7 +6070,18 @@ fn failure_of(mut answers: Vec<String>, gatherer: &DefaultGatherer, timed_out: b
 /// acknowledged. Undo each one, in the same order, on the workers that got it from
 /// that state, and on those that had not answered it: the undo reaches these behind the
 /// order, on the same channel.
-fn undo_on_carriers(server: &mut Server, undone: Vec<Unwind>) {
+///
+/// A worker that hands its listening sockets over in several messages gives up if its
+/// listeners change meanwhile. The clients are asked to come back later with such an order
+/// (`refuse_while_busy`, `crates/bin/src/command/protected.rs`), and what this worker has
+/// to undo waits for the end ([`undo_what_waited`]).
+fn undo_on_carriers(server: &mut Server, mut undone: Vec<Unwind>) {
+    for unwound in &mut undone {
+        if (unwound.inverse.request.request_type.as_ref()).is_some_and(changes_listeners) {
+            let held = unwound.split_off(|worker| server.hands_listeners_over(worker));
+            server.held_undos.extend(held);
+        }
+    }
     let is_nowhere = |unwound: &Unwind| unwound.carriers.is_empty() && unwound.silent.is_empty();
     if undone.iter().all(is_nowhere) {
         return;
@@ -6087,6 +6099,13 @@ fn undo_on_carriers(server: &mut Server, undone: Vec<Unwind>) {
         let workers = [unwound.carriers, unwound.silent].concat();
         server.scatter_on_workers(unwound.inverse.request, task, index, &workers);
     }
+}
+
+/// Send what [`undo_on_carriers`] held back to the workers that have handed their
+/// listening sockets over, or that keep them. The others go on waiting.
+pub(super) fn undo_what_waited(server: &mut Server) {
+    let held = std::mem::take(&mut server.held_undos);
+    undo_on_carriers(server, held);
 }
 
 /// Waits for the workers that undo some orders ([`undo_on_carriers`]). No client

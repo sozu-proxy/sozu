@@ -248,6 +248,26 @@ pub(crate) struct Unwind {
 }
 
 impl Unwind {
+    /// Take out what this undo has for the workers that `waits` names. `None` when it has
+    /// nothing for them.
+    pub(super) fn split_off(&mut self, waits: impl Fn(WorkerId) -> bool) -> Option<Self> {
+        let take = |workers: &mut Vec<WorkerId>| -> Vec<WorkerId> {
+            workers.extract_if(.., |worker| waits(*worker)).collect()
+        };
+        let (carriers, silent) = (take(&mut self.carriers), take(&mut self.silent));
+        (!carriers.is_empty() || !silent.is_empty()).then(|| Self {
+            inverse: self.inverse.to_owned(),
+            deferred: self.deferred,
+            carriers,
+            silent,
+        })
+    }
+
+    /// The workers that this undo is for.
+    pub(super) fn workers(&self) -> impl Iterator<Item = WorkerId> + '_ {
+        self.carriers.iter().chain(&self.silent).copied()
+    }
+
     /// What a log line says about an inverse that waited for a newer order.
     pub(super) fn note(&self) -> &'static str {
         if self.deferred {
@@ -1250,6 +1270,32 @@ mod tests {
         );
     }
 
+    /// An undo that some of its workers wait for goes on for the others. Each worker keeps
+    /// the place it had: one that never answered the order may refuse to undo it.
+    ///
+    /// TO SEE THIS RED: in [`Unwind::split_off`], put the carriers with the workers that
+    /// said nothing.
+    #[test]
+    fn an_undo_is_split_between_its_workers() {
+        let mut undo = Unwind {
+            inverse: undo_add("a.example.com").into(),
+            deferred: true,
+            carriers: vec![1, 2, 3],
+            silent: vec![4, 5],
+        };
+        let whole = format!("{undo:?}");
+        assert!(undo.split_off(|_| false).is_none());
+        assert_eq!(format!("{undo:?}"), whole);
+
+        let held = undo.split_off(|worker| [2, 5].contains(&worker));
+        let held = held.expect("two workers wait");
+        assert_eq!((held.carriers, held.silent), (vec![2], vec![5]));
+        assert_eq!(held.inverse, undo.inverse);
+        assert!(held.deferred);
+        assert_eq!((&undo.carriers, &undo.silent), (&vec![1, 3], &vec![4]));
+        assert!(undo.workers().eq([1, 3, 4]));
+    }
+
     /// An order that was kept supersedes what is older on its object.
     ///
     /// TO SEE THIS RED: delete the `Verdict::Revert if superseded =>
@@ -1408,12 +1454,15 @@ pub(super) mod order_tests {
         collections::BTreeMap,
         fs::File,
         io::Write,
+        net::TcpListener,
+        os::fd::AsRawFd,
         path::{Path, PathBuf},
         rc::Rc,
         time::Duration,
     };
 
     use mio::{Token, net::UnixStream};
+    use nix::{sys::wait::WaitStatus, unistd::Pid};
     use serde_json::Value;
     use sozu_command_lib::{
         channel::Channel,
@@ -1424,12 +1473,13 @@ pub(super) mod order_tests {
             HttpListenerConfig, ListenerType, MetricDetail, MetricDetailStatus, PathRule,
             RedirectPolicy, RemoveListener, ReplaceHttpFrontend, RequestHttpFrontend,
             RequestTcpFrontend, RequestUdpFrontend, Response, ResponseContent, ResponseStatus,
-            RulePosition, RunState, SetMetricDetail, SocketAddress, UpdateHttpListenerConfig,
-            WorkerMetricDetailStatus, WorkerRequest, WorkerResponse, request::RequestType,
-            response_content::ContentType,
+            RulePosition, RunState, SetMetricDetail, SocketAddress, SoftStop, Status,
+            UpdateHttpListenerConfig, WorkerMetricDetailStatus, WorkerRequest, WorkerResponse,
+            request::RequestType, response_content::ContentType,
         },
         ready::Ready,
         response::HttpFrontend,
+        scm_socket::{Listeners, ScmSocket},
         state::ConfigState,
     };
     use sozu_lib::metrics::names;
@@ -1439,12 +1489,13 @@ pub(super) mod order_tests {
         requests::{
             begin_stop, load_state, load_static_config, set_metric_detail_request, worker_request,
         },
-        server::{CommandHub, PausedCommandHub, tests::read_gauge},
+        server::{CommandHub, HubError, PausedCommandHub, tests::read_gauge},
         sessions::extract_messages,
         system::{
             System,
-            tests::{Scripted, scripted_hub},
+            tests::{Scripted, WORKER_PID, scripted_hub},
         },
+        tasks::TaskSnapshotError,
         upgrade::upgrade_worker,
     };
 
@@ -3951,6 +4002,341 @@ pub(super) mod order_tests {
             let context = format!("{replayed} {is_new} {has_cluster} {is_back}");
             assert_eq!(state.count_frontends(), 0, "{context}");
             assert_eq!(main.hub.live_task_count(), 0, "{context}");
+        }
+    }
+
+    fn add_listener(port: u16) -> RequestType {
+        RequestType::AddHttpListener(HttpListenerConfig {
+            address: SocketAddress::new_v4(127, 0, 0, 1, port),
+            ..HttpListenerConfig::default()
+        })
+    }
+
+    fn activate(port: u16) -> RequestType {
+        RequestType::ActivateListener(ActivateListener {
+            address: SocketAddress::new_v4(127, 0, 0, 1, port),
+            proxy: ListenerType::Http.into(),
+            from_scm: false,
+            interface: None,
+        })
+    }
+
+    fn deactivate(port: u16) -> RequestType {
+        RequestType::DeactivateListener(DeactivateListener {
+            address: SocketAddress::new_v4(127, 0, 0, 1, port),
+            proxy: ListenerType::Http.into(),
+            to_scm: false,
+            interface: None,
+        })
+    }
+
+    fn remove_listener(port: u16) -> RequestType {
+        RequestType::RemoveListener(RemoveListener {
+            address: SocketAddress::new_v4(127, 0, 0, 1, port),
+            proxy: ListenerType::Http.into(),
+            interface: None,
+        })
+    }
+
+    /// `main` accepts traffic on more listeners than one message can give the sockets of.
+    /// Returns the messages that a worker gives them in, and the socket that stands for
+    /// each of them there.
+    fn many_listeners(main: &mut Supervised) -> (Vec<Listeners>, TcpListener) {
+        let socket = TcpListener::bind("127.0.0.1:0").expect("a listening socket");
+        let mut listeners = Listeners::default();
+        for port in 10_000..10_201 {
+            for order in [add_listener(port), activate(port)] {
+                let accepted = main.hub.state.dispatch(&order.into());
+                accepted.expect("a new listener");
+            }
+            let address = SocketAddress::new_v4(127, 0, 0, 1, port);
+            listeners.http.push((address.into(), socket.as_raw_fd()));
+        }
+        let messages = listeners.into_batches().expect("messages");
+        assert_eq!(messages.len(), 2);
+        (messages, socket)
+    }
+
+    /// The client has the worker `id` replaced.
+    fn upgrade(main: &mut Supervised, id: WorkerId) {
+        let (server, client) = main.hub.get_client_mut(&main.client).expect("the client");
+        upgrade_worker(server, client, id);
+    }
+
+    fn is_handing_over(main: &Supervised) -> bool {
+        matches!(
+            main.hub.generate_upgrade_data(main.client),
+            Err(HubError::RestoreTask(
+                TaskSnapshotError::ListenerHandoffInFlight
+                    | TaskSnapshotError::WorkerReadinessInFlight
+                    | TaskSnapshotError::OldWorkerRestoreInFlight
+            ))
+        )
+    }
+
+    /// Two workers that said nothing of a new listener, of its activation and of a frontend
+    /// when the time of these orders is over. The client asked for the replacement of the
+    /// first one meanwhile, if `is_upgraded`. Returns what this client is told by then.
+    fn late_workers(is_upgraded: bool) -> (Supervised, Vec<Response>) {
+        let mut main = Supervised::with_workers(2);
+        many_listeners(&mut main);
+        main.order(add_listener(9_999));
+        main.order(activate(9_999));
+        main.order(add("a.example.com"));
+        main.wait(TIMEOUT / 2);
+        if is_upgraded {
+            upgrade(&mut main, 0);
+        }
+        main.wait(TIMEOUT / 2);
+        main.answers();
+        main.wait(TICK);
+        let answers = main.answers();
+        (main, answers)
+    }
+
+    /// How a worker that is asked for its listening sockets, in several messages, keeps
+    /// them.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Kept {
+        Refuses,
+        SaysNothing,
+        Dies,
+    }
+
+    /// A worker that hands its listening sockets over in several messages gives up when an
+    /// order changes a listener. The clients are asked to come back later with such an
+    /// order, and what the worker has to undo there waits for the end, even when nothing
+    /// comes of it. All the rest goes on: the client of the order hears the same at the
+    /// same time, the other worker undoes everything at once, and this one the frontend.
+    /// The undos keep their order, and the main process can be replaced right behind.
+    ///
+    /// TO SEE THIS RED: in `undo_on_carriers` (`crates/bin/src/command/requests.rs`), hold
+    /// nothing back, or an undo of any kind, or for every worker. Or never call
+    /// `undo_what_waited`.
+    #[test]
+    fn a_worker_undoes_the_change_of_a_listener_behind_its_handoff() {
+        let (_, usual) = late_workers(false);
+        assert_eq!(usual.len(), 3);
+        for kept in [Kept::Refuses, Kept::SaysNothing, Kept::Dies] {
+            let (mut main, answers) = late_workers(true);
+            assert_eq!(answers, usual, "{kept:?}");
+            let undo = [deactivate(9_999), remove_listener(9_999)].map(Request::from);
+            let frontend = Request::from(remove("a.example.com"));
+            let told = asked(&mut main, 1).split_off(3);
+            assert!(told.iter().eq(undo.iter().chain([&frontend])), "{told:?}");
+            let mut orders = main.received(0).split_off(3);
+            assert_eq!(orders.len(), 2, "{orders:?}");
+            assert_eq!(orders.pop().expect("the last one").content, frontend);
+            assert!(is_handing_over(&main));
+
+            match kept {
+                Kept::Refuses => main.answer_to(0, orders, ResponseStatus::Failure),
+                Kept::SaysNothing => main.wait(TIMEOUT / 2),
+                Kept::Dies => {
+                    let mut workers = main.hub.workers.iter();
+                    let (token, _) = workers.find(|(_, worker)| worker.id == 0).expect("it");
+                    let token = *token;
+                    main.hub.on_worker_channel_closed(&token, 0);
+                    main.wait(Duration::ZERO);
+                }
+            }
+            assert_eq!(main.last_answer().status, ResponseStatus::Failure as i32);
+            assert_eq!(main.hub.unsettled().held_undos, 0, "{kept:?}");
+            if kept == Kept::Dies {
+                assert_eq!(asked(&mut main, 0), []);
+                continue;
+            }
+            let mut main = main.upgraded();
+            let orders = main.received(0);
+            assert!(orders.iter().map(|order| &order.content).eq(&undo));
+            main.answer_to(0, orders, ResponseStatus::Ok);
+            assert_eq!(asked(&mut main, 0), []);
+        }
+    }
+
+    /// The worker launched in position `worker` gives `batch` of its listening sockets.
+    fn give(main: &Supervised, worker: usize, batch: &Listeners) {
+        let (_, scm) = &main.system.launched.borrow()[worker];
+        let scm = ScmSocket::new(scm.as_raw_fd()).expect("an SCM socket");
+        scm.send_listeners(batch).expect("the sockets leave");
+    }
+
+    /// The main process gives the worker launched in position `worker` its listening
+    /// sockets, then its first order.
+    fn first_orders(main: &mut Supervised, worker: usize) -> Vec<WorkerRequest> {
+        loop {
+            let (channel, _) = &mut main.system.launched.borrow_mut()[worker];
+            channel.handle_events(Ready::READABLE);
+            let orders = extract_messages(channel);
+            if !orders.is_empty() {
+                return orders;
+            }
+            assert!(main.hub.turn().is_continue());
+        }
+    }
+
+    /// A worker that started with an order in flight has it, and can be at any step of a
+    /// handoff of its listening sockets when nobody else accepted this order in time. It is
+    /// told to undo it once another worker listens in its place, or once it listens again
+    /// itself, and not before: a worker that is replaced stays paused until its replacement
+    /// is known to be gone. The one that takes over is told at once if it started with the
+    /// order too, and so is the late one.
+    ///
+    /// TO SEE THIS RED: in `UpgradeWorkerTask::holds_listener_set`
+    /// (`crates/bin/src/command/upgrade.rs`), answer `false` for a stage. Or in
+    /// `Unwind::split_off`, leave the carriers where they are.
+    #[test]
+    fn a_worker_undoes_the_change_of_a_listener_behind_every_step_of_its_handoff() {
+        const LATE: usize = 0;
+        const OLD: usize = 1;
+        const NEW: usize = 2;
+        /// Prepare, two messages and the end, commit, then the start of the new worker and
+        /// its first accept.
+        const STEPS: [usize; 7] = [OLD, OLD, OLD, OLD, OLD, NEW, NEW];
+        /// Behind the last step: the new worker refused one of its own, and has yet to exit.
+        const EXIT: usize = 7;
+        /// It never exits. The old worker stays paused, until someone asks again.
+        const NO_EXIT: usize = 8;
+        let undo = [Request::from(remove_listener(9_999))];
+        let end_order = |main: &mut Supervised, context: &str| {
+            main.wait(TIMEOUT / 2 + TICK);
+            assert_eq!(main.hub.state.http_listeners.len(), 201, "{context}");
+            assert_eq!(asked(main, LATE).split_off(1), undo);
+        };
+        let histories = (0..7).flat_map(|at| (at..=7).map(move |end| (at, end)));
+        let slow = [EXIT, NO_EXIT].map(|at| [(at, 5), (at, 6)]);
+        for (undone_at, refused_at) in histories.chain(slow.into_iter().flatten()) {
+            let context = format!("undone at step {undone_at}, refused at step {refused_at}");
+            let mut main = Supervised::with_workers(1);
+            let (messages, _socket) = many_listeners(&mut main);
+            let mut messages = messages.into_iter();
+            main.order(add_listener(9_999));
+            let launched = main.hub.launch_new_worker(None);
+            launched.expect("the system launches a worker");
+            main.answer(OLD, ResponseStatus::Ok);
+            main.wait(TIMEOUT / 2);
+            upgrade(&mut main, 1);
+            for (step, worker) in STEPS.into_iter().enumerate() {
+                let mut orders = if step == 5 {
+                    first_orders(&mut main, NEW)
+                } else {
+                    main.received(worker)
+                };
+                if step == undone_at {
+                    end_order(&mut main, &context);
+                    if step >= 5 {
+                        assert_eq!(asked(&mut main, NEW), undo, "{context}");
+                    }
+                }
+                assert_eq!(main.received(OLD), [], "{context}");
+                assert!(is_handing_over(&main), "{context}");
+                assert_eq!(orders.len(), 1, "{context}: {orders:?}");
+                if let Some(RequestType::ListenerHandoff(handoff)) = &orders[0].content.request_type
+                    && handoff.batch.is_some()
+                {
+                    give(&main, OLD, &messages.next().unwrap_or_default());
+                }
+                let exited = WaitStatus::Exited(Pid::from_raw(WORKER_PID), 0);
+                if step != refused_at {
+                    main.answer_to(worker, std::mem::take(&mut orders), ResponseStatus::Ok);
+                    continue;
+                }
+                if undone_at < EXIT {
+                    main.system.status.set(exited);
+                }
+                main.answer_to(worker, std::mem::take(&mut orders), ResponseStatus::Failure);
+                if undone_at >= EXIT {
+                    end_order(&mut main, &context);
+                    assert_eq!(main.received(OLD), [], "{context}");
+                    assert!(is_handing_over(&main), "{context}");
+                }
+                if undone_at == EXIT {
+                    main.system.status.set(exited);
+                    // The main process looks whether it has exited every 20 ms.
+                    main.wait(Duration::from_millis(20) + TICK);
+                } else if undone_at == NO_EXIT {
+                    main.wait(TIMEOUT);
+                }
+                break;
+            }
+            if (4..7).contains(&refused_at) && undone_at != NO_EXIT {
+                let resume = main.received(OLD);
+                assert_eq!(resume.len(), 1, "{context}: {resume:?}");
+                if undone_at % 2 == 0 {
+                    main.answer_to(OLD, resume, ResponseStatus::Ok);
+                } else {
+                    // It never says that it listens again, and has the order all the same.
+                    main.wait(TIMEOUT + TICK);
+                }
+            }
+            let mut told = asked(&mut main, OLD);
+            if refused_at == 7 {
+                let stop = told.remove(0);
+                assert_eq!(stop, RequestType::SoftStop(SoftStop {}).into(), "{context}");
+            }
+            assert_eq!(told, undo, "{context}");
+        }
+    }
+
+    /// A worker that owes sockets since an older upgrade is asked where it is before it is
+    /// told to prepare another handoff. The time of an order can be over in the turn in which
+    /// it answers: the undo then finds the new handoff already on its way to this worker, and
+    /// waits for it too.
+    ///
+    /// TO SEE THIS RED: in `Server::hands_listeners_over`
+    /// (`crates/bin/src/command/server/workers.rs`), do not look at the queued tasks.
+    #[test]
+    fn a_worker_undoes_the_change_of_a_listener_behind_a_handoff_of_the_same_turn() {
+        let mut main = Supervised::with_workers(1);
+        many_listeners(&mut main);
+        upgrade(&mut main, 0);
+        main.answer(0, ResponseStatus::Ok);
+        main.wait(TIMEOUT + TICK);
+        assert_eq!(main.last_answer().status, ResponseStatus::Failure as i32);
+        assert_eq!(main.received(0).len(), 1, "it gives no socket");
+
+        upgrade(&mut main, 0);
+        main.order(add_listener(9_999));
+        let orders = main.received(0);
+        let status = Request::from(RequestType::Status(Status {}));
+        assert_eq!(orders[0].content, status, "it is asked where it is");
+        let answer = WorkerResponse::ok(&orders[0].id);
+        main.hub.handle_worker_response(0, answer);
+        main.wait(TIMEOUT + TICK);
+        assert_eq!(main.hub.state.http_listeners.len(), 201, "it is undone");
+        let prepare = main.received(0);
+        assert_eq!(prepare.len(), 1, "{prepare:?}");
+        main.answer_to(0, prepare, ResponseStatus::Failure);
+        assert_eq!(asked(&mut main, 0), [remove_listener(9_999).into()]);
+    }
+
+    /// The last task of a handoff can end just before the main process reads that it is to
+    /// be replaced. What a worker has yet to undo is not lost: the main process stays, unless
+    /// this worker is gone.
+    ///
+    /// TO SEE THIS RED: in `CommandHub::generate_upgrade_data`
+    /// (`crates/bin/src/command/server.rs`), do not ask `Server::owes_an_undo`. Or do not look
+    /// there for the worker.
+    #[test]
+    fn a_main_process_is_not_replaced_while_a_worker_has_an_undo_to_come() {
+        let cases = [
+            (vec![0], vec![], false),
+            (vec![], vec![0], false),
+            (vec![1], vec![1], true),
+        ];
+        for (carriers, silent, is_replaced) in cases {
+            let mut main = Supervised::with_workers(1);
+            let undo = Unwind {
+                inverse: Request::from(remove_listener(9_999)).into(),
+                deferred: false,
+                carriers,
+                silent,
+            };
+            let context = format!("{undo:?}");
+            main.hub.held_undos.push(undo);
+            assert_eq!(is_handing_over(&main), !is_replaced, "{context}");
+            let handed_over = main.hub.generate_upgrade_data(main.client);
+            assert_eq!(handed_over.is_ok(), is_replaced, "{context}");
         }
     }
 

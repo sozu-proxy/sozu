@@ -46,6 +46,11 @@ tests = []
 gap = "The initial state left them unread until someone asked for another upgrade of the worker: the port of a listener that was removed stayed open, and nobody accepted its connections. `a_batch_that_comes_after_its_upgrade_was_given_up_is_closed` came with the fix, and the simulation `main_process_simulation` asks for it since."
 
 [[behaviour]]
+name = "An order that nobody acknowledged is undone without ending a handoff of listeners"
+tests = []
+gap = "No test of the initial state, which told no worker to undo an order. `an_order_that_is_undone_does_not_end_a_handoff_of_listening_sockets` passes there as it is, and proves it since. The simulation `main_process_simulation` asks for it too."
+
+[[behaviour]]
 name = "The main process is replaced with its clients, tasks, routes and pending bytes"
 tests = [
   "sozu::command::server::tests::hub_snapshot_*",

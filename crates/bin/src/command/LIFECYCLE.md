@@ -723,6 +723,14 @@ both and ends with what the main process has. Until it reads the revert it has t
   end of the main process cuts short: its workers have stopped by then, or stop with it.
 - A worker that has finished its stop, or that is gone, is sent nothing
   (`WorkerSession::takes_orders`). The one that takes its place starts from the state.
+- A worker that hands its listening sockets over in several messages (§4) gives up as soon
+  as an order changes one of its listeners. What it has to undo on them waits in
+  `Server::held_undos` until no stage of this handoff is left
+  (`Server::hands_listeners_over`), even if its recovery stays unresolved. It then goes
+  out behind the last order of the handoff: the `SoftStop` of this worker, or the resume
+  that has it listen again. Nothing else waits: neither the client, nor the other workers,
+  nor what this one has to undo elsewhere. A main upgrade is refused meanwhile, as it is
+  during the handoff (`Server::owes_an_undo`).
 - The client has its one answer when the order ends, and does not wait for the revert. A
   worker that does not answer the revert in one `worker_timeout` is in the log. The
   revert stays on its channel all the same. An undo that waits delays the `READY=1`
@@ -980,7 +988,9 @@ covers queued and active reversible handoff tasks and unresolved recovery.
 It releases after confirmed source resume or, if the source is gone, after
 confirmed replacement exit. On activation it releases when the replacement
 confirms it can serve and the source is stopping or already terminal. The original sockets
-therefore remain the only listener sockets for the handoff.
+therefore remain the only listener sockets for the handoff. An order that was accepted
+before the handoff can still be undone during it. The source is then told once it is over
+(`undo_on_carriers`, `requests.rs`, §3.2).
 
 If a replacement may have activated and ordinary fan-out would miss it, the
 supervisor refuses configuration changes, `CloseSessions` and

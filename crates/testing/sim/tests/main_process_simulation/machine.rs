@@ -227,6 +227,9 @@ pub struct Machine {
     pub faults: RefCell<Vec<Fault>>,
     /// How many times something went wrong: an order can fail for that reason only.
     pub troubles: Cell<usize>,
+    /// How many times the main process undid the activation of a listener. It no longer
+    /// wants its socket, which a worker may be about to hand over.
+    pub deactivations: Cell<usize>,
     /// Which main process runs: each one replaces the one before.
     pub generation: Cell<u32>,
     /// What goes wrong with the replacement of the main process.
@@ -327,6 +330,7 @@ impl Machine {
             replacement: Cell::default(),
             faults: RefCell::new(faults),
             troubles: Cell::default(),
+            deactivations: Cell::default(),
             generation: Cell::default(),
             mishap: Cell::default(),
             new_main: RefCell::default(),
