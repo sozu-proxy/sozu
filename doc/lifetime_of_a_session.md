@@ -200,6 +200,13 @@ the reactivated socket registered under a token the slab no longer knows, and
 `Worker::ready` silently drops an event whose token has no slab entry.
 `Worker::reserve_listen_token` (`crates/proto/src/server.rs`) holds this invariant.
 
+The flows of a UDP listener have slots there too, one for each upstream socket,
+from its opening to the end of the flow (`SessionManager::insert_flow_slot` and
+`SessionManager::remove_flow_slot`). They are charged to neither of the two
+either: `max_flows` bounds them, and anyone can open one with a single datagram
+from an address that nothing proves. Charged to the gate, they would close it to
+the clients of HTTP and TCP.
+
 In `Worker::notify_activate_listener` (`crates/proto/src/server.rs`), a repeated activation
 of a live HTTP, HTTPS, or TCP listener acknowledges the request and leaves the
 socket's backlog to normal readiness handling. A newly activated stream
@@ -398,8 +405,8 @@ count cannot be below.
 That reopening has a blind spot, because nothing else reopens the gate: a gate
 closed while no counted session is alive has no session left to close. The slab
 test of `check_limits` (`10 + 2 * max_connections` entries) counts every slab
-entry but the listener slots, UDP flows included, which take a slot without
-consulting it, and the buffer pool can run dry with no counted session left
+entry but the slots of listeners and of UDP flows, so also what is not a
+counted session, and the buffer pool can run dry with no counted session left
 to hand buffers back. Every turn,
 `Worker::handle_remaining_readiness` therefore calls
 `SessionManager::reopen_accept_gate`, whose first half

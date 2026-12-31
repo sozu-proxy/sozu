@@ -353,6 +353,18 @@
 
 - An HTTP/1.1 client that is slow to take a long interim head, such as a `103 Early Hints`, gets the response that its HTTP/2 backend sends right behind it, whatever its length. The two had to fit in one buffer together (`buffer_size`, 16,393 octets by default). When they did not, the client lost the response: its connection closed behind the interim head, or it got a 502.
 
+<!-- changelog-slot:udp-flows-and-accept-gate -->
+
+### Security
+
+- The flows of the UDP listeners no longer keep a worker from accepting HTTP, HTTPS and TCP connections. Each flow took one of the places that the worker keeps for connections, `10 + 2 * max_connections`, and once they were all taken it refused every new connection until flows ended. A flow takes one datagram, whose source address can be forged. Three UDP listeners with the default `max_flows` were enough, and so was one with a `max_flows` larger than that number, or fewer flows on a worker that already served connections. A flow now takes none of these places.
+
+  Releases 2.1.0 to 2.3.8 are affected. Without the upgrade, set `max_flows` on every UDP listener, so that their sum stays well below `2 * max_connections`.
+
+### Changed
+
+- `slab.usage_percent` and `slab.accept_threshold_percent` leave out the UDP flows, as they do the listeners. An alert on them no longer says that a worker is short of room because of its flows: read `udp.active_flows`, against the sum of `max_flows`. Flows and connections still share the file descriptors: [A full UDP flow table](doc/configure.md#a-full-udp-flow-table) says how many a worker needs.
+
 <!-- changelog-slot:served-client-that-leaves -->
 
 ### Fixed
