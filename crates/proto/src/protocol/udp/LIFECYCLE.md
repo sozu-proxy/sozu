@@ -753,8 +753,13 @@ model.
    `MetricEvent::DatagramDropped`; the paired `Output::Drop` is not counted.
 2. **Bounded flow table = bounded fds.** `max_flows` (`UdpManager::max_flows`, `manager.rs`;
    `effective_max_flows` `udp.rs`) defaults to ~70 % of the soft
-   `RLIMIT_NOFILE`, **clamped against shared-slab headroom** so a UDP listener
-   cannot starve HTTP/TCP. At the cap, a new flow takes the slot of a flow
+   `RLIMIT_NOFILE`, and to no more than `max_connections`. Its slots in the
+   shared slab are **not charged to the accept gate**
+   (`SessionManager::insert_flow_slot`, `crates/proto/src/admission/sessions.rs`):
+   anyone can open flows, from addresses that nothing proves, and they closed the
+   gate to the clients of HTTP and TCP when they were. What HTTP, TCP and UDP
+   still share is the file descriptors, which have to cover the `max_flows` of
+   every UDP listener and the connections. At the cap, a new flow takes the slot of a flow
    that is not yet a conversation (`MetricEvent::FlowDisplaced`), and is
    **shed** only when every flow is one (`MetricEvent::FlowShed`, both emitted
    by `UdpManager::on_client_datagram`); a conversation is protected, a

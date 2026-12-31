@@ -279,10 +279,15 @@ pub struct SessionManager {
     /// ([`Self::session_capacity`]): they are reserved on top of it. A load
     /// balancer that routes every add-on as its own TCP listener holds more of
     /// them than the whole accept budget of a worker.
-    ///
-    /// UDP flow slots alias their listener's session but are not listener
-    /// slots: they are inserted directly and count as session slots.
     listener_slots: usize,
+    /// Slab slots held by UDP flows, each from the opening of its upstream
+    /// socket to the end of the flow: taken by [`Self::insert_flow_slot`],
+    /// released by [`Self::remove_flow_slot`]. They alias the session of the
+    /// listener. `max_flows` bounds them, for each listener. They are not
+    /// charged to the accept gate either: anyone can open flows, with source
+    /// addresses that nothing proves, and would close it to the clients of
+    /// every other listener.
+    flow_slots: usize,
     /// Physical slab headroom reserved for listeners. It grows in powers of
     /// two and never shrinks, so add/remove churn reuses the same allocation.
     /// Keeping it separate also lets [`Self::insert_listener_slot`] preserve
@@ -395,6 +400,7 @@ impl SessionManager {
             can_accept: true,
             slab: SessionSlab::from(slab),
             listener_slots: 0,
+            flow_slots: 0,
             listener_capacity: 0,
             session_capacity,
             max_connections_per_ip,
@@ -884,30 +890,39 @@ impl SessionManager {
         self.cluster_subnet_tracks.is_empty() && self.connections_per_cluster_subnet.is_empty()
     }
 
-    /// The slab is at capacity once its session slots, listener slots left
-    /// out, reach the accept gate ([`Self::accept_slab_threshold`]).
+    /// The slab is at capacity once its session slots, those of listeners and
+    /// UDP flows left out, reach the accept gate
+    /// ([`Self::accept_slab_threshold`]).
     pub fn at_capacity(&self) -> bool {
         self.session_slots() >= self.accept_slab_threshold()
     }
 
-    /// The slab slots charged to the accept gate: every slot but the listener
-    /// slots, so the sessions and the channel, timer and metrics slots the
-    /// gate's `10` leaves room for.
+    /// The slab slots charged to the accept gate: every slot but those of the
+    /// listeners and of the UDP flows, so the sessions and the channel, timer
+    /// and metrics slots the gate's `10` leaves room for.
     pub fn session_slots(&self) -> usize {
-        // Every listener slot is a slab entry, so the subtraction cannot
-        // underflow; saturate anyway rather than wrap to a full gate.
+        // Every listener slot and every flow slot is a slab entry, so the
+        // subtraction cannot underflow; saturate anyway rather than wrap to a
+        // full gate.
+        let not_charged = self.listener_slots + self.flow_slots;
         debug_assert!(
-            self.listener_slots <= self.slab.len(),
-            "{} listener slots cannot exceed the {} slab entries",
+            not_charged <= self.slab.len(),
+            "{} listener slots and {} flow slots cannot exceed the {} slab entries",
             self.listener_slots,
+            self.flow_slots,
             self.slab.len()
         );
-        self.slab.len().saturating_sub(self.listener_slots)
+        self.slab.len().saturating_sub(not_charged)
     }
 
     /// The slab slots held by listeners, reported as `slab.listener_entries`.
     pub fn listener_slots(&self) -> usize {
         self.listener_slots
+    }
+
+    /// The slab slots held by UDP flows.
+    pub fn flow_slots(&self) -> usize {
+        self.flow_slots
     }
 
     /// The slab capacity sized for connections, listener slots left out:
@@ -927,12 +942,14 @@ impl SessionManager {
     /// `crates/command/src/config.rs`) and can be larger, so `slab.usage_percent`
     /// (against [`Self::session_capacity`]) and
     /// `slab.accept_threshold_percent` (against this gate) are emitted as
-    /// independent gauges. Listener slots are charged to neither.
+    /// independent gauges. The slots of listeners and of UDP flows are charged
+    /// to neither.
     pub fn accept_slab_threshold(&self) -> usize {
         let threshold = 10 + 2 * self.max_connections;
         // The gate must leave headroom above the connection cap so the system
         // slots (Channel, Metrics, Timer) are never starved by frontend
-        // connections alone. Listener slots are outside the gate.
+        // connections alone. The slots of listeners and of UDP flows are outside
+        // the gate.
         debug_assert!(
             threshold > self.max_connections,
             "accept gate must sit strictly above max_connections to reserve system slots"
@@ -1061,6 +1078,44 @@ impl SessionManager {
         removed
     }
 
+    /// Give a UDP flow a slab slot for its upstream socket, under the session of
+    /// `listener`, which reads that socket. Returns `None` when `listener` has no
+    /// session any more.
+    ///
+    /// It is not refused on connection load, no more than a listener slot
+    /// ([`Self::add_listener_slot`]): `max_flows` is what bounds the flows.
+    pub fn insert_flow_slot(&mut self, listener: Token) -> Option<Token> {
+        let session_slots_before = self.session_slots();
+        let session = Rc::clone(self.slab.get(listener.0)?);
+        let token = Token(self.slab.insert(session));
+        self.flow_slots += 1;
+        debug_assert_ne!(
+            token, listener,
+            "the socket of a flow has another token than its listener"
+        );
+        debug_assert_eq!(
+            self.session_slots(),
+            session_slots_before,
+            "a flow must not be charged to the accept gate"
+        );
+        Some(token)
+    }
+
+    /// Release the slab slot of a UDP flow whose upstream socket closed. Returns
+    /// whether the slot was there to release. The count saturates at zero, for
+    /// the same reason as in [`Self::remove_listener_slot`].
+    pub fn remove_flow_slot(&mut self, token: Token) -> bool {
+        let removed = self.slab.try_remove(token.0).is_some();
+        if removed {
+            self.flow_slots = self.flow_slots.saturating_sub(1);
+        }
+        debug_assert!(
+            !self.slab.contains(token.0),
+            "a released flow slot must be absent from the slab"
+        );
+        removed
+    }
+
     /// Check the number of connections against max_connections, and the slab capacity.
     /// Returns false if limits are reached.
     pub fn check_limits(&mut self) -> bool {
@@ -1085,12 +1140,13 @@ impl SessionManager {
         if self.at_capacity() {
             error!("not enough memory to accept another session, flushing the accept queue");
             error!(
-                "nb_connections: {}, max_connections: {}, session slots: {} of {} (listener slots, not charged: {})",
+                "nb_connections: {}, max_connections: {}, session slots: {} of {} (not charged: {} of listeners, {} of UDP flows)",
                 self.nb_connections,
                 self.max_connections,
                 self.session_slots(),
                 self.accept_slab_threshold(),
-                self.listener_slots
+                self.listener_slots,
+                self.flow_slots
             );
             gauge!(names::accept_queue::BACKPRESSURE, 1);
             self.can_accept = false;
@@ -1248,9 +1304,8 @@ impl SessionManager {
     /// [`Self::decr`] reopens the gate when a counted session closes, so a gate
     /// closed while no counted session is alive is never reopened by anything
     /// else. That is the state when the slab test of [`Self::check_limits`]
-    /// closes the gate on entries that are not counted sessions (UDP flows
-    /// take a slab slot without consulting `at_capacity`), and when the buffer
-    /// pool runs dry with no session left to hand buffers back. The run loop
+    /// closes the gate on entries that are not counted sessions, and when the
+    /// buffer pool runs dry with no session left to hand buffers back. The run loop
     /// calls this every turn, before it re-drives the listeners that were
     /// parked behind the gate.
     ///
@@ -1415,12 +1470,13 @@ impl SessionManager {
             }),
             "cluster_subnet_tracks retains an empty per-token or per-cluster entry"
         );
-        // 8. Every counted listener slot is a slab entry, so the session slots
-        //    the accept gate is charged with are never negative.
+        // 8. Every counted listener slot and flow slot is a slab entry, so the
+        //    session slots the accept gate is charged with are never negative.
         debug_assert!(
-            self.listener_slots <= self.slab.len(),
-            "{} listener slots exceed the {} slab entries",
+            self.listener_slots + self.flow_slots <= self.slab.len(),
+            "{} listener slots and {} flow slots exceed the {} slab entries",
             self.listener_slots,
+            self.flow_slots,
             self.slab.len()
         );
     }
