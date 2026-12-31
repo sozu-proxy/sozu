@@ -3055,7 +3055,7 @@ mod tests {
                 test_support::{connected_socket, test_context, wait_for_input},
             },
         },
-        socket::{SessionTcpStream, SocketHandler},
+        socket::{SessionTcpStream, SocketHandler, transport_over_socket},
     };
 
     // ── The `peer=` slot of the MUX-H1 log prefix ───────────────────────
@@ -3138,7 +3138,9 @@ mod tests {
     }
 
     /// Unwrap the H1 arm of a freshly built connection.
-    fn h1_of<Front: SocketHandler>(connection: Connection<Front>) -> H1Shell<Front> {
+    fn h1_of<Front: SocketHandler + transport::Transport>(
+        connection: Connection<Front>,
+    ) -> H1Shell<Front> {
         match connection {
             Connection::H1(connection) => connection,
             Connection::H2(_) => unreachable!("new_h1_* builds an H1 connection"),
@@ -3358,6 +3360,7 @@ mod tests {
         calls: Rc<Cell<usize>>,
     }
 
+    transport_over_socket!(PeerAddrCountingSocket);
     impl SocketHandler for PeerAddrCountingSocket {
         fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
             self.stream.socket_read(buf)
@@ -5582,6 +5585,7 @@ mod tests {
         closing: bool,
     }
 
+    transport_over_socket!(PendingCloseNotifySocket);
     impl SocketHandler for PendingCloseNotifySocket {
         fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
             self.stream.socket_read(buf)
@@ -5635,6 +5639,7 @@ mod tests {
         status: SocketResult,
     }
 
+    transport_over_socket!(StuckTlsSocket);
     impl SocketHandler for StuckTlsSocket {
         fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
             self.stream.socket_read(buf)

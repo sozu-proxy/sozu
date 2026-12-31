@@ -21,7 +21,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::Registry;
 use rustls::{
     CipherSuite, ProtocolVersion, RootCertStore, ServerConfig as RustlsServerConfig,
     ServerConnection, SupportedCipherSuite,
@@ -61,6 +60,7 @@ use crate::{
     clock,
     crypto::{PROVIDER_FEATURE, cipher_suite_by_name, default_provider, kx_group_by_name},
     listen_socket::ListenSockets,
+    network::MioNetwork,
     pool::Pool,
     protocol::{
         Pipe, SessionState,
@@ -338,7 +338,7 @@ fn certificate_summary_domain(key: &[u8]) -> String {
 
 /// The session of an HTTPS client, on the network `N`: the sockets of the kernel in a
 /// worker.
-pub struct HttpsSession<N: Network<Stream: HttpsStream> = Registry> {
+pub struct HttpsSession<N: Network<Stream: HttpsStream> = MioNetwork> {
     configured_backend_timeout: Duration,
     configured_connect_timeout: Duration,
     configured_frontend_timeout: Duration,
@@ -2336,7 +2336,7 @@ impl HttpsListener {
 
 /// The HTTPS listeners of a worker, their clusters and what a session shares with the
 /// others, on the network `N`: the sockets of the kernel for a worker.
-pub struct HttpsProxy<N: Network = Registry> {
+pub struct HttpsProxy<N: Network = MioNetwork> {
     listeners: HashMap<Token, Rc<RefCell<HttpsListener>>>,
     /// What the active listeners accept on. It is not in the listeners: a session keeps
     /// the one it came in on, and must not keep its socket open.
@@ -3533,9 +3533,8 @@ mod tests {
     use crate::socket::register;
     use crate::{
         router::{MethodRule, PathRule, Route, Router, pattern_trie::TrieNode},
-        socket::SocketHandler,
+        socket::{MioStream, SocketHandler},
     };
-    use mio::net::TcpStream as MioTcpStream;
 
     /// A handshake whose last `recv` proved the socket empty hands over no
     /// READABLE: the upgraded mux must not `recv` for an EAGAIN (#1609).
@@ -5342,7 +5341,7 @@ mod tests {
         stream
             .set_nonblocking(true)
             .expect("mio requires a nonblocking stream");
-        let stream = MioTcpStream::from_std(stream);
+        let stream = MioStream::from_std(stream);
 
         let mut session = HttpsSession::new(
             Duration::from_secs(30),
@@ -5459,7 +5458,7 @@ mod tests {
         stream
             .set_nonblocking(true)
             .expect("mio requires a nonblocking stream");
-        let stream = MioTcpStream::from_std(stream);
+        let stream = MioStream::from_std(stream);
 
         let mut session = HttpsSession::new(
             Duration::from_secs(30),
@@ -5615,7 +5614,7 @@ mod tests {
             proxy,
             public_address,
             rustls_details,
-            MioTcpStream::from_std(stream),
+            MioStream::from_std(stream),
             client_address,
             Token(0),
             Duration::from_secs(0),
@@ -5872,7 +5871,7 @@ mod tests {
             };
             let mut poll = Poll::new().expect("the test needs a poll");
             let both = Interest::READABLE | Interest::WRITABLE;
-            register(poll.registry(), &mut handshake.stream, Token(0), both)
+            register(poll.registry(), &mut handshake.stream.0, Token(0), both)
                 .expect("the poll must watch the client");
             let shared: SharedSession = Rc::new(RefCell::new(session));
             let mut run = |is_awaited| {
@@ -6174,7 +6173,7 @@ mod tests {
                 proxy.clone(),
                 public_address,
                 rustls_details,
-                MioTcpStream::from_std(stream),
+                MioStream::from_std(stream),
                 client_address,
                 Token(token),
                 Duration::from_secs(0),

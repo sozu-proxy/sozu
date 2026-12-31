@@ -3,8 +3,9 @@
 //!
 //! [`SplicePipe`] owns a pair of kernel pipes that carry data between a
 //! frontend socket and a backend socket without round-tripping payload
-//! through user space. Its `Drop` impl hands a pair that is proven empty
-//! back to a small per-worker pool, which the next [`SplicePipe::new`]
+//! through user space. [`KernelSplice`] is what it calls: its
+//! [`release`](SpliceCalls::release) hands a pair that is proven empty
+//! back to a small per-worker pool, which the next [`splice_pipe`]
 //! takes from before creating pipes, and closes all four fds otherwise.
 //!
 //! The pipe capacity matches the default Linux pipe buffer size
@@ -16,11 +17,15 @@
 use std::{
     cell::RefCell,
     io::{Error, ErrorKind},
-    os::unix::io::AsRawFd,
+    os::fd::{AsRawFd, RawFd},
     ptr,
 };
 
-use crate::{metrics::names, socket::SocketResult};
+use crate::{
+    metrics::names,
+    socket::SocketResult,
+    transport::{SpliceCalls, SplicePipe},
+};
 
 /// Default kernel-pipe capacity (64 KiB), matching the Linux default
 /// for an unprivileged pipe and the historical `splice(2)` chunk size.
@@ -53,7 +58,7 @@ pub fn set_pipe_capacity(bytes: usize) {
 /// Resolve the active capacity request: operator override when present,
 /// otherwise the built-in [`DEFAULT_SPLICE_PIPE_CAPACITY`]. The kernel
 /// can still adjust the realised value at `fcntl(F_SETPIPE_SZ)` time;
-/// see [`SplicePipe::new`].
+/// see [`splice_pipe`].
 fn requested_pipe_capacity() -> usize {
     PIPE_CAPACITY_OVERRIDE
         .get()
@@ -62,7 +67,7 @@ fn requested_pipe_capacity() -> usize {
 }
 
 /// Upper bound on the idle [`SplicePipe`]s a worker keeps for reuse (four
-/// pipe fds each). [`SplicePipe::new`] takes from the pool before creating,
+/// pipe fds each). [`splice_pipe`] takes from the pool before creating,
 /// so the pool never makes a worker hold more pipe fds than it already held
 /// at its peak of concurrent spliced sessions; the bound only caps what it
 /// retains after that peak.
@@ -70,7 +75,7 @@ const SPLICE_PIPE_POOL_CAPACITY: usize = 32;
 
 thread_local! {
     /// Idle pipe pairs of this worker, each proven empty by
-    /// [`SplicePipe::is_empty`] when it was returned. A worker runs its
+    /// [`is_empty`] when it was returned. A worker runs its
     /// event loop on one thread, so this pool is per worker. Its fds are
     /// `O_CLOEXEC`, so an upgrade's `exec` does not carry them into the new
     /// worker, and they close with the worker (or with the thread-local on
@@ -78,84 +83,49 @@ thread_local! {
     static SPLICE_PIPE_POOL: RefCell<Vec<SplicePipe>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A pair of kernel pipes used to carry zero-copy traffic between a
-/// frontend socket and a backend socket.
-///
-/// `in_pipe` carries data from the frontend toward the backend.
-/// `out_pipe` carries data from the backend toward the frontend.
-///
-/// Each pipe is `[read_end, write_end]`. `*_pipe_pending` tracks how
-/// many bytes have been spliced into the pipe but not yet drained to
-/// the destination socket — this is the "in flight in kernel" signal
-/// that `Pipe::check_connections` consumes to keep half-closed sessions
-/// alive while the kernel still owns the data.
-///
-/// `capacity` is the nominal kernel-pipe size in bytes after applying
-/// the operator-requested capacity via `fcntl(F_SETPIPE_SZ)`. It may
-/// differ from the request: the kernel rounds up to a page boundary
-/// and clamps at `/proc/sys/fs/pipe-max-size` for unprivileged
-/// processes. `splice_in` uses this value as the per-call `len`, so a
-/// larger pipe means fewer syscalls under bulk-transfer load.
-///
-/// IMPORTANT: this is the *nominal* buffer size (what `F_GETPIPE_SZ`
-/// reports), NOT a hard cap on bytes in flight. `splice(2)` moves
-/// skb-backed segments by reference, so a single pipe ring slot can hold
-/// a GRO super-packet far larger than a page; the pipe's actual
-/// byte-occupancy (and thus `*_pipe_pending`) routinely *exceeds*
-/// `capacity` on loopback bulk transfers. Treat it as a soft backpressure
-/// threshold — never assert `pending <= capacity`.
-pub struct SplicePipe {
-    pub in_pipe: [libc::c_int; 2],
-    pub out_pipe: [libc::c_int; 2],
-    pub in_pipe_pending: usize,
-    pub out_pipe_pending: usize,
-    pub capacity: usize,
-}
-
-impl SplicePipe {
-    /// Take an idle pair from this worker's pool, or, when the pool is
-    /// empty, allocate two `pipe2(O_NONBLOCK | O_CLOEXEC)` pairs and apply
-    /// the operator-requested capacity (or the built-in 64 KiB default) to
-    /// both via `fcntl(F_SETPIPE_SZ)`. The realised size — possibly
-    /// page-rounded or kernel-clamped — is read back via
-    /// `fcntl(F_GETPIPE_SZ)` and stored in `capacity`. A pooled pair keeps
-    /// the capacity it was created with, which is the same: the override is
-    /// set once per worker before any session. Returns `None` if either
-    /// pipe allocation fails (typically RLIMIT_NOFILE pressure); the caller
-    /// falls back to the buffered path.
-    pub fn new() -> Option<Self> {
-        let pooled = SPLICE_PIPE_POOL
-            .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut pool| pool.pop()))
-            .ok()
-            .flatten();
-        if pooled.is_some() {
-            return pooled;
-        }
-        let in_pipe = create_pipe()?;
-        let out_pipe = match create_pipe() {
-            Some(p) => p,
-            None => {
-                // SAFETY: `in_pipe` was just successfully created by
-                // `create_pipe`; both fds are owned by this stack frame
-                // and not yet handed to anyone else. Closing them here
-                // before returning `None` prevents the leak.
-                unsafe {
-                    libc::close(in_pipe[0]);
-                    libc::close(in_pipe[1]);
-                }
-                return None;
-            }
-        };
-        let requested = requested_pipe_capacity();
-        let capacity = apply_pipe_capacity(in_pipe[0], out_pipe[0], requested);
-        Some(SplicePipe {
-            in_pipe,
-            out_pipe,
-            in_pipe_pending: 0,
-            out_pipe_pending: 0,
-            capacity,
-        })
+/// Take an idle pair from this worker's pool, or, when the pool is
+/// empty, allocate two `pipe2(O_NONBLOCK | O_CLOEXEC)` pairs and apply
+/// the operator-requested capacity (or the built-in 64 KiB default) to
+/// both via `fcntl(F_SETPIPE_SZ)`. The realised size — possibly
+/// page-rounded or kernel-clamped — is read back via
+/// `fcntl(F_GETPIPE_SZ)` and stored in `capacity`. A pooled pair keeps
+/// the capacity it was created with, which is the same: the override is
+/// set once per worker before any session. Returns `None` if either
+/// pipe allocation fails (typically RLIMIT_NOFILE pressure); the caller
+/// falls back to the buffered path.
+pub fn splice_pipe() -> Option<SplicePipe> {
+    let pooled = SPLICE_PIPE_POOL
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut pool| pool.pop()))
+        .ok()
+        .flatten();
+    if pooled.is_some() {
+        return pooled;
     }
+    let in_pipe = create_pipe()?;
+    let out_pipe = match create_pipe() {
+        Some(p) => p,
+        None => {
+            // SAFETY: `in_pipe` was just successfully created by
+            // `create_pipe`; both fds are owned by this stack frame
+            // and not yet handed to anyone else. Closing them here
+            // before returning `None` prevents the leak.
+            unsafe {
+                libc::close(in_pipe[0]);
+                libc::close(in_pipe[1]);
+            }
+            return None;
+        }
+    };
+    let requested = requested_pipe_capacity();
+    let capacity = apply_pipe_capacity(in_pipe[0], out_pipe[0], requested);
+    Some(SplicePipe {
+        in_pipe,
+        out_pipe,
+        in_pipe_pending: 0,
+        out_pipe_pending: 0,
+        capacity,
+        calls: &KernelSplice,
+    })
 }
 
 /// Resize both pipes via `fcntl(F_SETPIPE_SZ)` and return the realised
@@ -196,48 +166,68 @@ fn set_and_query_pipe_size(fd: libc::c_int, requested: usize) -> usize {
     }
 }
 
-impl SplicePipe {
-    /// Whether both pipes hold no byte, so that the pair can serve another
-    /// session without handing it a byte of this one. The pending counters
-    /// track every `splice(2)` in and out, and are checked first so that a
-    /// pair still carrying bytes costs no syscall; `FIONREAD` on each read
-    /// end then asks the kernel itself, so a counter that missed bytes can
-    /// never recycle them. Any `ioctl` failure answers "not empty".
-    fn is_empty(&self) -> bool {
-        self.in_pipe_pending == 0
-            && self.out_pipe_pending == 0
-            && pipe_is_empty(self.in_pipe[0])
-            && pipe_is_empty(self.out_pipe[0])
-    }
+/// Whether both pipes hold no byte, so that the pair can serve another
+/// session without handing it a byte of this one. The pending counters
+/// track every `splice(2)` in and out, and are checked first so that a
+/// pair still carrying bytes costs no syscall; `FIONREAD` on each read
+/// end then asks the kernel itself, so a counter that missed bytes can
+/// never recycle them. Any `ioctl` failure answers "not empty".
+fn is_empty(pipe: &SplicePipe) -> bool {
+    pipe.in_pipe_pending == 0
+        && pipe.out_pipe_pending == 0
+        && pipe_is_empty(pipe.in_pipe[0])
+        && pipe_is_empty(pipe.out_pipe[0])
 }
 
 /// Ask the kernel whether the pipe behind `read_end` holds no byte.
 fn pipe_is_empty(read_end: libc::c_int) -> bool {
     let mut queued: libc::c_int = 0;
-    // SAFETY: `read_end` is the read end of a pipe owned by the calling
+    // SAFETY: `read_end` is the read end of a pipe owned by a
     // `SplicePipe`; `FIONREAD` writes one `c_int` through the valid,
     // aligned pointer and retains nothing after `ioctl` returns.
     let ret = unsafe { libc::ioctl(read_end, libc::FIONREAD, &mut queued) };
     ret == 0 && queued == 0
 }
 
-impl Drop for SplicePipe {
-    fn drop(&mut self) {
+/// The calls of a [`SplicePipe`] that [`splice_pipe`] made.
+struct KernelSplice;
+
+impl SpliceCalls for KernelSplice {
+    fn splice_in(
+        &self,
+        from: &dyn AsRawFd,
+        pipe_write_end: RawFd,
+        len: usize,
+    ) -> (usize, SocketResult) {
+        splice_in(from, pipe_write_end, len)
+    }
+
+    fn splice_out(
+        &self,
+        pipe_read_end: RawFd,
+        to: &dyn AsRawFd,
+        len: usize,
+    ) -> (usize, SocketResult) {
+        splice_out(pipe_read_end, to, len)
+    }
+
+    fn release(&self, pipe: &mut SplicePipe) {
         // Recycle an empty pair into this worker's pool while it has room.
         // Room is checked first so that a full pool costs no `FIONREAD`. The
         // pooled value is built inside the closure and takes over the four
-        // fds, so this instance then returns without closing them. When the
+        // fds, so this call then returns without closing them. When the
         // thread-local is being destroyed, `try_with` fails without running
         // the closure and the fds are closed below.
         let pooled = SPLICE_PIPE_POOL
             .try_with(|pool| match pool.try_borrow_mut() {
-                Ok(mut pool) if pool.len() < SPLICE_PIPE_POOL_CAPACITY && self.is_empty() => {
+                Ok(mut pool) if pool.len() < SPLICE_PIPE_POOL_CAPACITY && is_empty(pipe) => {
                     pool.push(SplicePipe {
-                        in_pipe: self.in_pipe,
-                        out_pipe: self.out_pipe,
+                        in_pipe: pipe.in_pipe,
+                        out_pipe: pipe.out_pipe,
                         in_pipe_pending: 0,
                         out_pipe_pending: 0,
-                        capacity: self.capacity,
+                        capacity: pipe.capacity,
+                        calls: &KernelSplice,
                     });
                     true
                 }
@@ -248,15 +238,15 @@ impl Drop for SplicePipe {
             return;
         }
         // SAFETY: All four fds were created by `create_pipe` in
-        // `SplicePipe::new`, are exclusively owned by this struct, and
-        // are about to go out of scope. The worker event loop is
+        // `splice_pipe`, are exclusively owned by `pipe`, and are
+        // about to go out of scope. The worker event loop is
         // single-threaded, so no `splice(2)` call is in flight against
-        // these fds when Drop runs.
+        // these fds when this runs.
         unsafe {
-            libc::close(self.in_pipe[0]);
-            libc::close(self.in_pipe[1]);
-            libc::close(self.out_pipe[0]);
-            libc::close(self.out_pipe[1]);
+            libc::close(pipe.in_pipe[0]);
+            libc::close(pipe.in_pipe[1]);
+            libc::close(pipe.out_pipe[0]);
+            libc::close(pipe.out_pipe[1]);
         }
     }
 }
@@ -435,7 +425,7 @@ mod tests {
     fn a_splice_through_a_reset_socket_counts_the_reset() {
         use crate::socket::tests::{proxy_count, reset_stream};
 
-        let pipe = SplicePipe::new().expect("create splice pipe");
+        let pipe = splice_pipe().expect("create splice pipe");
         let from = reset_stream();
         let before = proxy_count(names::tcp::READ_RESET);
         assert_eq!(
@@ -487,7 +477,7 @@ mod tests {
         };
         let unconnected = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
             .expect("create a TCP socket");
-        let pipe = SplicePipe::new().expect("create splice pipe");
+        let pipe = splice_pipe().expect("create splice pipe");
 
         let before = counts();
         assert_eq!(
@@ -515,12 +505,12 @@ mod tests {
     /// starts with an empty pool.
     #[test]
     fn an_empty_splice_pipe_is_reused() {
-        let pipe = SplicePipe::new().expect("create splice pipe");
+        let pipe = splice_pipe().expect("create splice pipe");
         let fds = (pipe.in_pipe, pipe.out_pipe);
         drop(pipe);
         assert_eq!(pooled_count(), 1, "an empty pair must return to the pool");
 
-        let reused = SplicePipe::new().expect("take splice pipe");
+        let reused = splice_pipe().expect("take splice pipe");
         assert_eq!((reused.in_pipe, reused.out_pipe), fds);
         assert_eq!(pooled_count(), 0);
     }
@@ -536,7 +526,7 @@ mod tests {
         let leaked = b"session A";
         for backend_to_frontend in [false, true] {
             for counted in [true, false] {
-                let mut pipe = SplicePipe::new().expect("create splice pipe");
+                let mut pipe = splice_pipe().expect("create splice pipe");
                 let write_end = if backend_to_frontend {
                     pipe.out_pipe[1]
                 } else {
@@ -562,7 +552,7 @@ mod tests {
                      (backend_to_frontend={backend_to_frontend}, counted={counted})"
                 );
 
-                let next = SplicePipe::new().expect("create splice pipe");
+                let next = splice_pipe().expect("create splice pipe");
                 assert_eq!(
                     (queued(next.in_pipe[0]), queued(next.out_pipe[0])),
                     (0, 0),
@@ -578,7 +568,7 @@ mod tests {
     #[test]
     fn the_splice_pipe_pool_is_bounded() {
         let pipes: Vec<SplicePipe> = (0..=SPLICE_PIPE_POOL_CAPACITY)
-            .map(|_| SplicePipe::new().expect("create splice pipe"))
+            .map(|_| splice_pipe().expect("create splice pipe"))
             .collect();
         drop(pipes);
         assert_eq!(pooled_count(), SPLICE_PIPE_POOL_CAPACITY);

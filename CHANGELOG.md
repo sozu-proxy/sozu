@@ -8,11 +8,23 @@
 
 - `sozu upgrade` waits for each worker as long as `--timeout` or `ctl_command_timeout` says, when that is more than 60 seconds, and without a limit with `0`. A shorter value does not shorten this wait. It waited 60 seconds in every case: a worker with a longer drain was reported as failed, and the command exited with an error, though its upgrade went on.
 
+<!-- changelog-slot:kernel-types-of-our-own -->
+
+### Changed
+
+- **BREAKING (library API).** What a worker of production has from the kernel is in types of `sozu-lib`, so that the rest of the library names neither mio nor a system call. Sōzu behaves as before.
+  - The network of a worker is `sozu_lib::network::MioNetwork`, and no longer a `mio::Registry`. Give `MioNetwork::of(&poll)` where a proxy or a health checker took a registry. `testing::ServerParts::registry` is one too.
+  - Its connections are `sozu_lib::socket::MioStream`, and no longer `mio::net::TcpStream`: `MioStream::from(stream)` makes one, and it dereferences to the stream. `ProxyConfiguration::create_session`, `HttpSession::new`, `HttpsSession::new`, `SessionTcpStream::stream` and `FrontRustls::stream` have it. `backends::connect_backend` still returns a stream of mio.
+  - `Connection::socket`, `Connection::socket_mut`, `Mux::front_socket`, `Pipe::front_socket` and `Pipe::front_socket_mut` are gone. Use `socket_handler` and `socket_handler_mut` on a `Connection`, that of `Mux::frontend` included, and `front_socket_handler` and `front_socket_handler_mut` on a `Pipe`: they give the connection, and the methods of a socket on it.
+  - `L7Proxy` and `SessionState` have no default type parameter: write `L7Proxy<SessionTcpStream>` and `SessionState<SessionTcpStream>`.
+  - A type that implements `SocketHandler` is no longer a `Transport` for that reason alone. Implement `Transport`, which is all that a session asks for.
+  - The TLS connection of a client is a `MioTlsStream` once its handshake is over, which dereferences to the `FrontRustls` it was.
+
 <!-- changelog-slot:listening-sockets-in-the-proxy -->
 
 ### Changed
 
-- **BREAKING (library API).** The listening sockets of the HTTP, HTTPS and TCP listeners belong to their proxy, and no longer to the listener that every session keeps. `HttpListener::activate`, `HttpsListener::activate` and `TcpListener::activate` are gone: call `activate_listener` on the proxy. On `HttpProxy` and `TcpProxy` it takes `&mut self`, as it did on `HttpsProxy`. `ProxyConfiguration` has an associated type `Stream`, which `accept` returns and `create_session` takes: it is `mio::net::TcpStream` for the proxies of a worker. A socket that could not be registered when its listener was activated is closed when the worker stops, even if a session of that listener lives on. Before, it stayed open until the last of them ended.
+- **BREAKING (library API).** The listening sockets of the HTTP, HTTPS and TCP listeners belong to their proxy, and no longer to the listener that every session keeps. `HttpListener::activate`, `HttpsListener::activate` and `TcpListener::activate` are gone: call `activate_listener` on the proxy. On `HttpProxy` and `TcpProxy` it takes `&mut self`, as it did on `HttpsProxy`. `ProxyConfiguration` has an associated type `Stream`, which `accept` returns and `create_session` takes: it is `sozu_lib::socket::MioStream` for the proxies of a worker. A socket that could not be registered when its listener was activated is closed when the worker stops, even if a session of that listener lives on. Before, it stayed open until the last of them ended.
 
 <!-- changelog-slot:statsd-socket-behind-a-trait -->
 

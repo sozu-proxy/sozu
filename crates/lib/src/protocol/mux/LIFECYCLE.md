@@ -1661,7 +1661,7 @@ re-validates every delivery and puts an early one back — §7.6.
   armed (`Mux::client_stopped_reading`). Each expiry used to arm the next one
   instead, for as long as the client left its connection open.
   - What the client took is what the kernel took for it,
-    `SocketHandler::bytes_sent` (`crates/lib/src/socket.rs`); `Mux::reschedule`
+    `SocketHandler::bytes_sent` (`crates/lib/src/socket/kernel.rs`); `Mux::reschedule`
     notes it in `MuxTimeouts::frontend_mark` with each new deadline. The bytes a
     write accepts would not tell: rustls accepts up to 64 KiB that the kernel
     has refused.
@@ -2879,7 +2879,7 @@ error was indicated by the underlying connection", so a backend that resets its
 connection, or that is lost without an EOF, truncates it as it does any other
 body: `ConnectionH1::cut_response`, with the same `warn!` and metric. A reset
 reads as `SocketResult::Closed`, as an EOF does, and
-`SocketHandler::was_reset` (`crates/lib/src/socket.rs`) tells them apart. The
+`SocketHandler::was_reset` (`crates/lib/src/socket/kernel.rs`) tells them apart. The
 kernel gives what came before a reset first, and reports it once, to a read or
 to a write. A backend lost to another socket error, such as `ETIMEDOUT`, which
 `ConnectionH1::handle_read` does not turn into an end of message, reaches the

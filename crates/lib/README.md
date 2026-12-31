@@ -25,9 +25,10 @@ to force that connection to close if too many of those are lingering.
 - `crates/lib/src/protocol/proxy_protocol/`: HAProxy PROXY protocol v2 ingest plus the legacy v1 header model (v1 is not accepted on the wire).
 - `crates/lib/src/protocol/{pipe,rustls}.rs`: byte-stream pipe (post-upgrade), TLS handshake / ALPN driver.
 - `crates/lib/src/{http,https,tcp}.rs`: front-door dispatch for the three transport stacks.
-- `crates/lib/src/server.rs`: the single-threaded mio event loop shared by every proxy in a worker.
+- `crates/lib/src/server.rs`: the worker, `Worker<R>`: one turn over the events of its proxies, whatever waited for them.
 - `crates/lib/src/admission/`: which connections that loop serves and which sessions it closes to serve others (connection cap, buffer pool, eviction, per-source limits), decided without a socket or a clock.
-- `crates/lib/src/socket.rs`: edge-triggered socket abstractions (`FrontRustls`, `FrontPlain`, vectored writes).
+- `crates/lib/src/socket.rs`: the rules of a read and of a write, plain or over TLS (`FrontRustls`), on anything that reads and writes.
+- What production runs that on, and the only files that name mio or call the kernel (`crates/lib/tests/sans_io.rs` checks it): `crates/lib/src/server/kernel.rs` (the event loop, `Server`), `crates/lib/src/network.rs` (`MioNetwork`), `crates/lib/src/socket/kernel.rs` (`MioStream`), `crates/lib/src/splice.rs` and `crates/lib/src/statsd.rs`.
 - `crates/lib/src/{metrics,pool,tls}.rs`: metrics emission, buffer pool, certificate resolver.
 
 See `examples/http.rs` for a small example of starting an HTTP proxy with one cluster without the supervisor.

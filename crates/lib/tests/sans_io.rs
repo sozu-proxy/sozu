@@ -38,20 +38,16 @@ const READ_THE_CLOCK: [&str; 17] = [
     "udp.rs",
 ];
 
-/// The files that name mio, the runtime.
-const NAME_MIO: [&str; 12] = [
-    "backends.rs",
-    "http.rs",
-    "https.rs",
-    "lib.rs",
-    "protocol/mux/connection.rs",
-    "protocol/mux/mod.rs",
-    "protocol/pipe.rs",
-    "server.rs",
-    "socket.rs",
+/// The files that name mio, the runtime of production, or what calls the kernel. They
+/// are what another runtime replaces.
+const NAME_THE_KERNEL: [&str; 7] = [
+    "network.rs",
+    "server/kernel.rs",
+    "socket/kernel.rs",
+    "socket/stats.rs",
+    "splice.rs",
     "statsd.rs",
-    "tcp.rs",
-    "udp.rs",
+    "testing.rs",
 ];
 
 /// What reads the clock, as [`production_code`] writes it: the one of `sozu_lib`,
@@ -68,7 +64,7 @@ const CLOCK: [&str; 5] = [
 /// What takes the clock of a thread over, for a simulation or a test.
 const GIVEN_CLOCK: [&str; 1] = [" GivenClock "];
 
-const MIO: [&str; 1] = [" mio "];
+const KERNEL: [&str; 4] = [" mio ", " socket2 ", " libc ", " nix "];
 
 #[test]
 fn no_other_file_reads_the_clock() {
@@ -101,9 +97,10 @@ fn no_production_code_takes_the_clock_over() {
 #[test]
 fn no_other_file_names_mio() {
     check(
-        &NAME_MIO,
-        &MIO,
-        "take bytes, events and addresses from the caller instead of a mio type",
+        &NAME_THE_KERNEL,
+        &KERNEL,
+        "take bytes, events and addresses from the caller instead of a type of mio or a \
+         call of the kernel",
     );
 }
 
@@ -261,6 +258,6 @@ fn only_production_code_is_scanned() {
     ] {
         assert!(!reads(source), "counted: {source}");
     }
-    assert!(code("use mio::net::TcpStream;").contains(MIO[0]));
-    assert!(!code("fn mio_free() {} // mio").contains(MIO[0]));
+    assert!(code("use mio::net::TcpStream;").contains(KERNEL[0]));
+    assert!(!code("fn mio_free() {} // mio").contains(KERNEL[0]));
 }

@@ -1,11 +1,9 @@
 //! The connection under a protocol state machine, without the runtime around it.
 //!
-//! [`SocketHandler`] hands out the `TcpStream` that the event loop registers. A
-//! state machine that asks for one can only run on a socket of the kernel.
-//! [`Transport`] is what such a state machine needs: the bytes, how a read or a
-//! write ended, and a few questions about the connection. Every
-//! [`SocketHandler`] is one, so production code changes nothing but the bound it
-//! writes. A connection held in memory can be one too, and then it decides when a
+//! [`Transport`] is what a protocol state machine needs: the bytes, how a read or a
+//! write ended, and a few questions about the connection. A socket of the kernel is
+//! one, through the [`SocketHandler`](crate::socket::SocketHandler) that hands out its
+//! `TcpStream`. A connection held in memory can be one too, and then it decides when a
 //! read is short, when a write is refused and when the peer goes away.
 //!
 //! The two traits share their method names, so that code can move from one to the
@@ -16,6 +14,8 @@
 //! reports the events of the connections it watches. [`HttpStream`] and
 //! [`HttpsStream`] say what the sessions of these protocols make of one.
 
+#[cfg(all(target_os = "linux", feature = "splice"))]
+use std::os::fd::{AsRawFd, RawFd};
 use std::{
     fmt,
     io::{self, ErrorKind, IoSlice, Read, Write},
@@ -24,13 +24,12 @@ use std::{
 };
 
 use rusty_ulid::Ulid;
-use socket2::SockRef;
 
 use crate::{
     Interest, Token,
     socket::{
-        FrontRustls, ServerBindError, SocketHandler, SocketResult, TransportProtocol,
-        plain_socket_read, plain_socket_write, plain_socket_write_vectored, stats::socket_rtt,
+        FrontRustls, ServerBindError, SocketResult, TransportProtocol, plain_socket_read,
+        plain_socket_write, plain_socket_write_vectored,
     },
 };
 
@@ -60,8 +59,7 @@ use crate::{
 ///
 /// # Example
 ///
-/// What is written to this connection comes back. It is no [`SocketHandler`], and
-/// it names no socket.
+/// What is written to this connection comes back. It names no socket.
 ///
 /// ```
 /// use std::{
@@ -261,109 +259,91 @@ pub trait Transport {
     /// frontend has none moves them through its buffers. Its backend must have one
     /// when its frontend does.
     #[cfg(all(target_os = "linux", feature = "splice"))]
-    fn descriptor(&self) -> Option<&dyn std::os::fd::AsRawFd> {
+    fn descriptor(&self) -> Option<&dyn AsRawFd> {
+        None
+    }
+
+    /// Two empty pipes for the tunnel of this client, `None` when nothing moves bytes
+    /// through one, or when none can be had: the tunnel copies them then. To be asked of
+    /// a connection that has a [`Self::descriptor`].
+    #[cfg(all(target_os = "linux", feature = "splice"))]
+    fn splice_pipe(&self) -> Option<SplicePipe> {
         None
     }
 }
 
-impl<S: SocketHandler> Transport for S {
-    fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
-        SocketHandler::socket_read(self, buf)
-    }
+/// A pair of kernel pipes used to carry zero-copy traffic between a
+/// frontend socket and a backend socket.
+///
+/// `in_pipe` carries data from the frontend toward the backend.
+/// `out_pipe` carries data from the backend toward the frontend.
+///
+/// Each pipe is `[read_end, write_end]`. `*_pipe_pending` tracks how
+/// many bytes have been spliced into the pipe but not yet drained to
+/// the destination socket — this is the "in flight in kernel" signal
+/// that `Pipe::check_connections` consumes to keep half-closed sessions
+/// alive while the kernel still owns the data.
+///
+/// `capacity` is the nominal kernel-pipe size in bytes after applying
+/// the operator-requested capacity via `fcntl(F_SETPIPE_SZ)`. It may
+/// differ from the request: the kernel rounds up to a page boundary
+/// and clamps at `/proc/sys/fs/pipe-max-size` for unprivileged
+/// processes. `splice_in` uses this value as the per-call `len`, so a
+/// larger pipe means fewer syscalls under bulk-transfer load.
+///
+/// IMPORTANT: this is the *nominal* buffer size (what `F_GETPIPE_SZ`
+/// reports), NOT a hard cap on bytes in flight. `splice(2)` moves
+/// skb-backed segments by reference, so a single pipe ring slot can hold
+/// a GRO super-packet far larger than a page; the pipe's actual
+/// byte-occupancy (and thus `*_pipe_pending`) routinely *exceeds*
+/// `capacity` on loopback bulk transfers. Treat it as a soft backpressure
+/// threshold — never assert `pending <= capacity`.
+#[cfg(all(target_os = "linux", feature = "splice"))]
+pub struct SplicePipe {
+    pub in_pipe: [RawFd; 2],
+    pub out_pipe: [RawFd; 2],
+    pub in_pipe_pending: usize,
+    pub out_pipe_pending: usize,
+    pub capacity: usize,
+    /// What moves the bytes of these pipes, and takes them back.
+    pub calls: &'static dyn SpliceCalls,
+}
 
-    fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
-        SocketHandler::socket_write(self, buf)
+#[cfg(all(target_os = "linux", feature = "splice"))]
+impl Drop for SplicePipe {
+    fn drop(&mut self) {
+        self.calls.release(self);
     }
+}
 
-    fn socket_write_vectored(&mut self, bufs: &[IoSlice]) -> (usize, SocketResult) {
-        SocketHandler::socket_write_vectored(self, bufs)
-    }
+/// What a runtime does with a [`SplicePipe`] that it made.
+#[cfg(all(target_os = "linux", feature = "splice"))]
+pub trait SpliceCalls {
+    /// Move up to `len` bytes from the connection `from` to the pipe that
+    /// `pipe_write_end` leads to. The answer reads as the one of
+    /// [`Transport::socket_read`], and the bytes are to be added to the pending ones of
+    /// that pipe.
+    fn splice_in(
+        &self,
+        from: &dyn AsRawFd,
+        pipe_write_end: RawFd,
+        len: usize,
+    ) -> (usize, SocketResult);
 
-    fn socket_wants_write(&self) -> bool {
-        SocketHandler::socket_wants_write(self)
-    }
+    /// Move up to `len` bytes, no more than there are, from the pipe behind
+    /// `pipe_read_end` to the connection `to`. The answer reads as the one of
+    /// [`Transport::socket_write`], and the bytes are to be taken off the pending ones of
+    /// that pipe.
+    fn splice_out(
+        &self,
+        pipe_read_end: RawFd,
+        to: &dyn AsRawFd,
+        len: usize,
+    ) -> (usize, SocketResult);
 
-    fn bytes_sent(&self) -> Option<usize> {
-        SocketHandler::bytes_sent(self)
-    }
-
-    fn forget_empty_socket(&mut self) {
-        SocketHandler::forget_empty_socket(self)
-    }
-
-    fn discard_pending(&mut self) {
-        SocketHandler::discard_pending(self)
-    }
-
-    fn was_reset(&self) -> bool {
-        SocketHandler::was_reset(self)
-    }
-
-    fn socket_close(&mut self) {
-        SocketHandler::socket_close(self)
-    }
-
-    fn socket_write_then_close(&mut self, buf: &[u8]) -> (usize, SocketResult) {
-        SocketHandler::socket_write_then_close(self, buf)
-    }
-
-    fn protocol(&self) -> TransportProtocol {
-        SocketHandler::protocol(self)
-    }
-
-    fn peer_addr(&self) -> Option<SocketAddr> {
-        SocketHandler::peer_addr(self)
-    }
-
-    fn local_addr(&self) -> Option<SocketAddr> {
-        self.socket_ref().local_addr().ok()
-    }
-
-    fn raw_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.socket_mut().read(buf)
-    }
-
-    fn raw_write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.socket_mut().write(buf)
-    }
-
-    fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.socket_ref().peek(buf)
-    }
-
-    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        self.socket_ref().shutdown(how)
-    }
-
-    fn connect_outcome(&self) -> io::Result<bool> {
-        // The kernel leaves the reason of a failed connect in `SO_ERROR`. An empty
-        // one proves nothing alone: the connect may still be in progress, and only
-        // then the socket has no peer.
-        if let Some(error) = self.socket_ref().take_error()? {
-            return Err(error);
-        }
-        // `socket2` rather than `TcpStream::peer_addr`, which refuses the AF_UNIX
-        // address of a backend reached through its `unix_path`
-        // (`connect_backend`, `crates/lib/src/backends.rs`).
-        match SockRef::from(self.socket_ref()).peer_addr() {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == ErrorKind::NotConnected => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
-        self.socket_ref().set_nodelay(nodelay)
-    }
-
-    fn rtt(&self) -> Option<Duration> {
-        socket_rtt(self.socket_ref())
-    }
-
-    #[cfg(all(target_os = "linux", feature = "splice"))]
-    fn descriptor(&self) -> Option<&dyn std::os::fd::AsRawFd> {
-        Some(self.socket_ref())
-    }
+    /// Take the two pipes of `pipe` back, to close them or to give them to another
+    /// tunnel. It is dropped right after.
+    fn release(&self, pipe: &mut SplicePipe);
 }
 
 /// A connection that an HTTP session can run over, to its client or to a backend.
@@ -373,7 +353,7 @@ impl<S: SocketHandler> Transport for S {
 /// them takes it as [`Self::Named`], because its connections write log lines of their
 /// own, and only a session has the context they show.
 ///
-/// The one of a worker is its `TcpStream`, which becomes a
+/// The one of a worker is a [`MioStream`](crate::socket::MioStream), which becomes a
 /// [`SessionTcpStream`](crate::socket::SessionTcpStream). A connection that logs
 /// nothing can stay what it is.
 pub trait HttpStream: Transport + fmt::Debug + Sized {
@@ -400,7 +380,7 @@ pub trait HttpsStream: HttpStream + Read + Write {
 /// The network, as a proxy sees it. It opens the connections to the backends, accepts
 /// those of the clients, and reports the events of every one it was asked to watch.
 ///
-/// The one of a worker is its `mio::Registry`, over the sockets of the kernel. A
+/// The one of a worker is a [`MioNetwork`](crate::network::MioNetwork), over the sockets of the kernel. A
 /// simulation brings its own, and then it decides how a connect ends and in which
 /// order events come.
 ///
@@ -672,7 +652,8 @@ impl HttpsStream for MemoryTransport {
     type Secured = FrontRustls<Self>;
 }
 
-/// A reduced version of the one over a socket ([`SocketHandler`]).
+/// A reduced version of the one over a socket (`transport_over_socket!`,
+/// `crates/lib/src/socket/kernel.rs`).
 #[cfg(test)]
 impl Transport for FrontRustls<MemoryTransport> {
     fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
@@ -773,7 +754,7 @@ impl Network for MemoryNetwork {
     }
 }
 
-/// What every [`SocketHandler`] answers through [`Transport`], on real sockets.
+/// What the connections of a worker answer through [`Transport`], on real sockets.
 /// The tests see a socket through the trait alone (`impl Transport`), as a state
 /// machine does: on a `TcpStream` itself, its own `peek` or `shutdown` would
 /// answer instead.
@@ -794,10 +775,12 @@ mod tests {
     };
     use crate::{
         backends::connect_backend,
-        socket::{FrontRustls, RecvMemory, rustls_read_tests::handshaken_pair},
+        socket::{
+            FrontRustls, MioStream, MioTlsStream, RecvMemory, rustls_read_tests::handshaken_pair,
+        },
     };
 
-    fn seen_as_a_transport(socket: impl crate::socket::SocketHandler) -> impl Transport {
+    fn seen_as_a_transport(socket: impl Transport) -> impl Transport {
         socket
     }
 
@@ -842,12 +825,12 @@ mod tests {
         matches!(outcome, Ok(false))
     }
 
-    /// To SEE THIS RED: in the implementation for `S: SocketHandler`, make `peek`
+    /// To SEE THIS RED: in `transport_over_socket!`, make `peek`
     /// answer `Ok(0)`, or `raw_write` answer `Ok(buf.len())` without writing.
     #[test]
     fn raw_calls_move_the_bytes_of_the_socket() {
         let (stream, mut peer) = accepted_pair();
-        let mut socket = seen_as_a_transport(stream);
+        let mut socket = seen_as_a_transport(MioStream(stream));
         let mut buf = [0; 8];
         assert!(would_block(&socket.raw_read(&mut buf)), "nothing arrived");
         assert!(would_block(&socket.peek(&mut buf)), "nothing arrived");
@@ -873,12 +856,12 @@ mod tests {
         assert_eq!(end.expect("the end of the stream is no error"), 0);
     }
 
-    /// To SEE THIS RED: in the implementation for `S: SocketHandler`, make
+    /// To SEE THIS RED: in `transport_over_socket!`, make
     /// `shutdown` answer `Ok(())` without closing anything.
     #[test]
     fn closing_the_write_side_ends_the_stream_behind_the_last_bytes() {
         let (stream, mut peer) = accepted_pair();
-        let mut socket = seen_as_a_transport(stream);
+        let mut socket = seen_as_a_transport(MioStream(stream));
 
         assert_eq!(socket.socket_write(b"last"), (4, SocketResult::Continue));
         socket.shutdown(Shutdown::Write).expect("a half close");
@@ -893,7 +876,7 @@ mod tests {
         assert_eq!(read.expect("the read side stays open"), 10);
     }
 
-    /// To SEE THIS RED: in the implementation for `S: SocketHandler`, use
+    /// To SEE THIS RED: in `transport_over_socket!`, use
     /// `TcpStream::peer_addr` in `connect_outcome`, which refuses the address of a
     /// Unix socket.
     #[test]
@@ -905,7 +888,7 @@ mod tests {
             std::os::unix::net::UnixListener::bind(&path).expect("bind a Unix listener");
         for unix_path in [None, path.to_str()] {
             let stream = connect_backend(address, unix_path).expect("start the connect");
-            let socket = seen_as_a_transport(stream);
+            let socket = seen_as_a_transport(MioStream(stream));
             let outcome = settled(|| socket.connect_outcome(), in_progress);
             assert!(matches!(outcome, Ok(true)), "{unix_path:?}: {outcome:?}");
         }
@@ -924,11 +907,11 @@ mod tests {
             assert!(queued.len() < 16, "the accept queue never filled");
         }
         let stream = TcpStream::connect(address).expect("start the connect");
-        let outcome = seen_as_a_transport(stream).connect_outcome();
+        let outcome = seen_as_a_transport(MioStream(stream)).connect_outcome();
         assert!(in_progress(&outcome), "{outcome:?}");
     }
 
-    /// To SEE THIS RED: in the implementation for `S: SocketHandler`, drop the read
+    /// To SEE THIS RED: in `transport_over_socket!`, drop the read
     /// of `SO_ERROR` from `connect_outcome`: the failure then reads as a connect
     /// in progress, which no later event ends.
     #[test]
@@ -940,7 +923,7 @@ mod tests {
         let Ok(stream) = TcpStream::connect(address) else {
             return;
         };
-        let socket = seen_as_a_transport(stream);
+        let socket = seen_as_a_transport(MioStream(stream));
         let outcome = settled(|| socket.connect_outcome(), in_progress);
         assert_eq!(
             outcome.map_err(|error| error.kind()),
@@ -980,7 +963,7 @@ mod tests {
         let (stream, client_socket) = accepted_pair();
         let (session, client) = handshaken_pair();
         let front = FrontRustls {
-            stream,
+            stream: stream.into(),
             session,
             peer_disconnected: false,
             peer_reset: false,
@@ -1002,7 +985,7 @@ mod tests {
     fn raw_calls_see_the_records_of_a_tls_connection() {
         let recorded: SocketAddr = "192.0.2.1:4321".parse().expect("an address");
         let (front, mut client, mut client_socket) = tls_front(recorded);
-        let mut front = seen_as_a_transport(front);
+        let mut front = seen_as_a_transport(MioTlsStream::from(front));
         assert_eq!(front.protocol(), TransportProtocol::Tls1_3);
         assert_eq!(front.peer_addr(), Some(recorded), "not the loopback one");
 
@@ -1038,7 +1021,7 @@ mod tests {
     /// `close_notify`, `socket_wants_write` tells that it is held, an empty write
     /// sends it, and `socket_write_then_close` sends it with the last bytes.
     ///
-    /// To SEE THIS RED: in the implementation for `S: SocketHandler`, leave out
+    /// To SEE THIS RED: in `transport_over_socket!`, leave out
     /// any of these three methods. The default body of `Transport` answers then,
     /// which is the one of a plain connection.
     #[test]

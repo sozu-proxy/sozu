@@ -671,10 +671,10 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backends::HealthState;
+    use crate::{backends::HealthState, network::MioNetwork};
 
     /// The prober of a worker.
-    type UdpHealthChecker = super::UdpHealthChecker<mio::Registry>;
+    type UdpHealthChecker = super::UdpHealthChecker<MioNetwork>;
 
     #[test]
     fn hysteresis_rise_fall() {
@@ -805,9 +805,13 @@ mod tests {
                 ..Default::default()
             });
             let mut checker = UdpHealthChecker::new();
-            checker.set_cluster(cluster, Some(settings), poll.registry());
+            checker.set_cluster(cluster, Some(settings), &MioNetwork::of(&poll).unwrap());
 
-            checker.initiate(&backend_map, poll.registry(), Instant::now());
+            checker.initiate(
+                &backend_map,
+                &MioNetwork::of(&poll).unwrap(),
+                Instant::now(),
+            );
 
             let probes = checker.in_flight.iter();
             let are_datagrams: Vec<bool> = probes
@@ -972,9 +976,13 @@ mod tests {
             probe_timeout_seconds: Some(5),
         });
         let mut checker = UdpHealthChecker::new();
-        checker.set_cluster(cluster, Some(settings), poll.registry());
+        checker.set_cluster(cluster, Some(settings), &MioNetwork::of(&poll).unwrap());
 
-        checker.initiate(&backend_map, poll.registry(), Instant::now());
+        checker.initiate(
+            &backend_map,
+            &MioNetwork::of(&poll).unwrap(),
+            Instant::now(),
+        );
         assert_eq!(
             checker.in_flight.len(),
             1,
@@ -996,7 +1004,7 @@ mod tests {
         // Make the cluster due again while the removed incarnation's probe
         // is still in flight.
         let next_cycle = Instant::now() + Duration::from_secs(10);
-        checker.initiate(&backend_map, poll.registry(), next_cycle);
+        checker.initiate(&backend_map, &MioNetwork::of(&poll).unwrap(), next_cycle);
         assert_eq!(
             checker.in_flight.len(),
             2,
@@ -1036,14 +1044,14 @@ mod tests {
             probe_timeout_seconds: Some(5_000),
             ..Default::default()
         });
-        checker.set_cluster(cluster, Some(settings), poll.registry());
+        checker.set_cluster(cluster, Some(settings), &MioNetwork::of(&poll).unwrap());
 
         // What a turn leaves in flight: the second at which each probe left. The
         // checker is never told that a socket is ready, so they end out of time.
         let start = Instant::now();
         let mut turn = |second| {
             let now = start + Duration::from_secs(second);
-            checker.poll(&backend_map, poll.registry(), now);
+            checker.poll(&backend_map, &MioNetwork::of(&poll).unwrap(), now);
             let left = checker.in_flight.iter().map(|probe| probe.started_at);
             left.map(|left| (left - start).as_secs())
                 .collect::<Vec<_>>()

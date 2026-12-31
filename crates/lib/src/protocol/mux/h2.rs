@@ -10751,7 +10751,7 @@ pub(super) mod tests {
                 test_support::{TestListener, connected_socket, test_context},
             },
         },
-        socket::{SessionTcpStream, SocketHandler},
+        socket::{MioStream, SessionTcpStream, SocketHandler, transport_over_socket},
     };
 
     // ── H2FloodDetector / H2FloodViolation ─────────────────────────────
@@ -12136,6 +12136,7 @@ pub(super) mod tests {
         }
     }
 
+    transport_over_socket!(BackpressuredTlsSocket);
     impl SocketHandler for BackpressuredTlsSocket {
         fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
             self.stream.socket_read(buf)
@@ -13498,6 +13499,7 @@ pub(super) mod tests {
         }
     }
 
+    transport_over_socket!(PacedSocket);
     impl SocketHandler for PacedSocket {
         fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
             let size = buf.len().min(self.inbound.len());
@@ -20234,6 +20236,7 @@ pub(super) mod tests {
         calls: Rc<std::cell::Cell<usize>>,
     }
 
+    transport_over_socket!(PeerAddrCountingSocket);
     impl SocketHandler for PeerAddrCountingSocket {
         fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
             self.stream.socket_read(buf)
@@ -26326,7 +26329,7 @@ pub(super) mod tests {
             .expect("the peer must not block the drive loop");
 
         let socket = FrontRustls {
-            stream: mio::net::TcpStream::from_std(front),
+            stream: MioStream::from_std(front),
             session: server,
             peer_disconnected: false,
             peer_reset: false,

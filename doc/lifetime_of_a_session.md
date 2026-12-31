@@ -30,7 +30,7 @@ one branch inside a function, it names the branch in words.
 ### 2.1 The mio event loop
 
 A Sōzu worker is a single OS thread that owns one `mio::Poll` (`Server::poll`
-in `crates/lib/src/server.rs`). On Linux this is `epoll(7)`; on the BSDs and macOS it
+in `crates/lib/src/server/kernel.rs`). On Linux this is `epoll(7)`; on the BSDs and macOS it
 is `kqueue(2)`. The worker registers every socket — listeners, frontend and
 backend sockets, the metrics socket, the command channel — with that one
 poller, then loops in `Server::run`:
@@ -272,7 +272,7 @@ promote a session from one protocol layer to the next.
 ### 3.1 Listeners, `SO_REUSEPORT` and `TCP_NODELAY`
 
 Listen sockets are created with `SO_REUSEPORT` (`server_bind`,
-`crates/lib/src/socket.rs`); several workers share each listener address and the
+`crates/lib/src/socket/kernel.rs`); several workers share each listener address and the
 kernel spreads accepts across them. Hot reconfiguration adds and removes
 listeners at runtime through the command channel (`Worker::notify_proxys`).
 
@@ -600,7 +600,7 @@ that this provider reports.
 
 A connection that breaks behind the handshake ends the same way, at once: a record
 that rustls cannot read, or a fatal alert of the client. The read fails with
-`SocketResult::Error` (`FrontRustls::socket_read`, `crates/lib/src/socket.rs`), on
+`SocketResult::Error` (`FrontRustls::socket_read`, `crates/lib/src/socket/kernel.rs`), on
 which the mux and `Pipe` close the session, and the close writes the alert.
 
 ### 4.4 Handshake telemetry
@@ -1086,7 +1086,7 @@ and an ERROR still closes at once.
    to: neither is ever charged to the address of the load balancer that sent
    the header (`crates/lib/src/protocol/proxy_protocol/LIFECYCLE.md` §2.2).
 3. **Relay.** On Linux with the `splice` feature, a `Protocol::TCP` pipe
-   takes a `SplicePipe` (`crates/lib/src/splice.rs`) when it is created: an idle pair
+   takes a `SplicePipe` (`splice_pipe`, `crates/lib/src/splice.rs`) when it is created: an idle pair
    from the worker's pool when there is one, at no system call, otherwise a new
    one, two `pipe2(2)` and four `fcntl(2)` (`F_SETPIPE_SZ` and `F_GETPIPE_SZ`
    on each pipe). The payload then moves socket → pipe → socket with `splice(2)` and
@@ -1195,7 +1195,7 @@ the code (only the new-flow cost was traced):
   listener socket; a pending ICMP error costs one more `recv`, which returns it
   (`ECONNREFUSED`) ahead of the replies already queued, and the drain goes on
   past it to `EAGAIN` (§6 of the UDP `LIFECYCLE.md`);
-- **per new flow:** `udp_connect` (`crates/lib/src/socket.rs`) issues `socket(2)`,
+- **per new flow:** `udp_connect` (`crates/lib/src/socket/kernel.rs`) issues `socket(2)`,
   born non-blocking and close-on-exec (`SOCK_NONBLOCK | SOCK_CLOEXEC`),
   `bind(2)` and `connect(2)`; the shell then registers the socket
   (`epoll_ctl(EPOLL_CTL_ADD)`) and takes the flow's slab slot. That is four
@@ -1469,9 +1469,11 @@ have arrived while their readable edge was suppressed.
 
 | Concern | Files |
 |---|---|
-| mio loop, soft/hard stop | `crates/lib/src/server.rs` |
+| mio loop | `crates/lib/src/server/kernel.rs` |
+| Turn of a worker, soft/hard stop | `crates/lib/src/server.rs` |
 | Slab, accept queue, `max_connections`, eviction, per-source counters | `crates/lib/src/admission/` |
-| `SO_REUSEPORT`, socket reads (short-read stop, TLS plaintext first), `udp_connect` | `crates/lib/src/socket.rs` |
+| Socket reads (short-read stop, TLS plaintext first) | `crates/lib/src/socket.rs` |
+| `SO_REUSEPORT`, `udp_connect`, the sockets of the kernel and their log lines | `crates/lib/src/socket/kernel.rs`, `crates/lib/src/network.rs` |
 | `HttpProxy`, H1 listener, upgrade transitions | `crates/lib/src/http.rs` |
 | `HttpsProxy`, TLS listener, ALPN dispatch, write-only shutdown | `crates/lib/src/https.rs`, `crates/lib/src/tls.rs` |
 | TLS handshake (rustls glue), handshake metrics | `crates/lib/src/protocol/rustls.rs` |

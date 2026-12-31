@@ -11,7 +11,6 @@
 
 use std::{cell::RefCell, io::Write, net::SocketAddr, rc::Rc};
 
-use mio::net::TcpStream;
 use rusty_ulid::Ulid;
 use sozu_command::{
     config::MAX_LOOP_ITERATIONS,
@@ -20,8 +19,8 @@ use sozu_command::{
 };
 
 use crate::metrics::names;
-// By its module, not by name: with `SocketHandler` in scope too, a method the
-// two traits share would be ambiguous on a concrete socket.
+// By its module, not by name: the tests have `SocketHandler` in scope too, and a method
+// the two traits share would be ambiguous on a concrete socket.
 use crate::transport;
 use crate::{
     L7ListenerHandler, L7Proxy, ListenerHandler, Protocol, Readiness, SessionMetrics,
@@ -33,13 +32,13 @@ use crate::{
         http::parser::Method,
         mux::{self, Mux, drain_tls_close_notify},
     },
-    socket::{SocketHandler, SocketResult, TransportProtocol},
+    socket::{MioStream, SocketResult, TransportProtocol},
     sozu_command::ready::Ready,
     timer::TimeoutContainer,
 };
 
 #[cfg(all(target_os = "linux", feature = "splice"))]
-use crate::splice::{self, SplicePipe};
+use crate::transport::SplicePipe;
 
 /// This macro is defined uniquely in this module to help the tracking of
 /// pipelining issues inside Sōzu. Colored output uses bold bright-white
@@ -168,7 +167,7 @@ pub enum UpgradeError {
 pub struct Pipe<
     Front: transport::Transport,
     L: ListenerHandler,
-    Back: transport::Transport = TcpStream,
+    Back: transport::Transport = MioStream,
 > {
     backend_buffer: Checkout,
     backend_id: Option<String>,
@@ -226,21 +225,11 @@ pub struct Pipe<
     tags_key: Option<String>,
     /// Kernel-pipe pair used for zero-copy `splice(2)` forwarding on
     /// `Protocol::TCP` listeners. Allocated lazily in `new()` and
-    /// `None` for WebSocket-after-upgrade paths, for a frontend without a
-    /// descriptor ([`transport::Transport::descriptor`]) or when allocation
+    /// `None` for WebSocket-after-upgrade paths, for a frontend that has none to
+    /// give ([`transport::Transport::splice_pipe`]) or when allocation
     /// failed (caller falls back to the buffered path).
     #[cfg(all(target_os = "linux", feature = "splice"))]
     splice_pipe: Option<SplicePipe>,
-}
-
-impl<Front: SocketHandler, L: ListenerHandler, Back: transport::Transport> Pipe<Front, L, Back> {
-    pub fn front_socket(&self) -> &TcpStream {
-        self.frontend.socket_ref()
-    }
-
-    pub fn front_socket_mut(&mut self) -> &mut TcpStream {
-        self.frontend.socket_mut()
-    }
 }
 
 impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport>
@@ -288,10 +277,9 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
 
         let backend_address = backend.as_ref().map(|backend| backend.borrow().address);
         #[cfg(all(target_os = "linux", feature = "splice"))]
-        let splice_pipe = if protocol == Protocol::TCP && frontend.descriptor().is_some() {
-            SplicePipe::new()
-        } else {
-            None
+        let splice_pipe = match protocol {
+            Protocol::TCP => frontend.splice_pipe(),
+            _ => None,
         };
         let mut session = Pipe {
             backend_buffer,
@@ -540,14 +528,19 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         self.tls_alpn = alpn;
     }
 
-    /// The frontend socket handler itself, for what only it knows how to
-    /// record: `FrontRustls::readiness_delivered` (`crates/lib/src/https.rs`).
+    /// The connection to the client itself, and the socket under it.
+    pub fn front_socket_handler(&self) -> &Front {
+        &self.frontend
+    }
+
+    /// [`Self::front_socket_handler`], for what only it knows how to record:
+    /// `FrontRustls::readiness_delivered` (`crates/lib/src/https.rs`).
     pub fn front_socket_handler_mut(&mut self) -> &mut Front {
         &mut self.frontend
     }
 
     /// The frontend connection, for a session that knows no more about it than a
-    /// pipe does. See [`Self::front_socket`] for the socket under it.
+    /// pipe does. See [`Self::front_socket_handler`] for the socket under it.
     pub fn front_transport(&self) -> &Front {
         &self.frontend
     }
@@ -1593,9 +1586,9 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
 
         let pending_before = self.splice_in_pending();
         let bin_before = metrics.bin;
-        let pipe_write_end = self.splice_pipe.as_ref().unwrap().in_pipe[1];
+        let pipe = self.splice_pipe.as_ref().unwrap();
         let (sz, res) = match self.frontend.descriptor() {
-            Some(f) => splice::splice_in(f, pipe_write_end, capacity),
+            Some(f) => pipe.calls.splice_in(f, pipe.in_pipe[1], capacity),
             None => return SessionResult::Continue,
         };
         // `splice_in` is asked for at most `capacity` bytes, so the kernel can
@@ -1732,9 +1725,9 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
                 return SessionResult::Continue;
             }
 
-            let pipe_read_end = self.splice_pipe.as_ref().unwrap().out_pipe[0];
+            let pipe = self.splice_pipe.as_ref().unwrap();
             let (current_sz, current_res) = match self.frontend.descriptor() {
-                Some(f) => splice::splice_out(pipe_read_end, f, pending),
+                Some(f) => pipe.calls.splice_out(pipe.out_pipe[0], f, pending),
                 None => break,
             };
             // `splice_out` was asked for `pending` bytes and can drain no more
@@ -1859,11 +1852,11 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
                 return SessionResult::Continue;
             }
 
-            let pipe_read_end = self.splice_pipe.as_ref().unwrap().in_pipe[0];
+            let pipe = self.splice_pipe.as_ref().unwrap();
             let backend = self.backend_socket.as_ref();
             let (current_sz, current_res) = match backend.and_then(transport::Transport::descriptor)
             {
-                Some(b) => splice::splice_out(pipe_read_end, b, pending),
+                Some(b) => pipe.calls.splice_out(pipe.in_pipe[0], b, pending),
                 None => break,
             };
             // Draining more than `pending` would underflow `in_pipe_pending`.
@@ -1951,10 +1944,10 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
 
         let pending_before = self.splice_out_pending();
         let backend_bin_before = metrics.backend_bin;
-        let pipe_write_end = self.splice_pipe.as_ref().unwrap().out_pipe[1];
+        let pipe = self.splice_pipe.as_ref().unwrap();
         let backend = self.backend_socket.as_ref();
         let (size, remaining) = match backend.and_then(transport::Transport::descriptor) {
-            Some(b) => splice::splice_in(b, pipe_write_end, capacity),
+            Some(b) => pipe.calls.splice_in(b, pipe.out_pipe[1], capacity),
             None => return SessionResult::Continue,
         };
         // `splice_in` is capped at `len = capacity`, so the kernel never reports
@@ -2329,7 +2322,11 @@ mod tests {
     };
 
     use super::*;
-    use crate::{pool::Pool, socket::FrontRustls, transport::MemoryTransport};
+    use crate::{
+        pool::Pool,
+        socket::{FrontRustls, SessionTcpStream, SocketHandler},
+        transport::MemoryTransport,
+    };
 
     struct TestListener {
         address: SocketAddr,
@@ -2379,14 +2376,14 @@ mod tests {
         let mut pipe = Pipe::new(
             backend_buffer,
             None,
-            Some(TcpStream::from_std(backend_socket)),
+            Some(MioStream::from_std(backend_socket)),
             None,
             None,
             None,
             None,
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            MioStream::from_std(frontend_socket),
             listener,
             Protocol::HTTP,
             Ulid::generate(),
@@ -2437,14 +2434,14 @@ mod tests {
         let mut pipe = Pipe::new(
             backend_buffer,
             None,
-            Some(TcpStream::from_std(backend_socket)),
+            Some(MioStream::from_std(backend_socket)),
             None,
             None,
             None,
             None,
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            MioStream::from_std(frontend_socket),
             listener,
             Protocol::HTTP,
             Ulid::generate(),
@@ -2760,14 +2757,14 @@ mod tests {
         let mut pipe = Pipe::new(
             backend_buffer,
             None,
-            Some(TcpStream::from_std(backend_socket)),
+            Some(MioStream::from_std(backend_socket)),
             None,
             None,
             None,
             None,
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            MioStream::from_std(frontend_socket),
             listener,
             Protocol::HTTP,
             Ulid::generate(),
@@ -2821,14 +2818,14 @@ mod tests {
         let mut pipe = Pipe::new(
             backend_buffer,
             None,
-            Some(TcpStream::from_std(backend_socket)),
+            Some(MioStream::from_std(backend_socket)),
             None,
             None,
             None,
             None,
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            MioStream::from_std(frontend_socket),
             listener,
             Protocol::TCP,
             Ulid::generate(),
@@ -2893,14 +2890,14 @@ mod tests {
         let mut pipe = Pipe::new(
             backend_buffer,
             None,
-            Some(TcpStream::from_std(backend_socket)),
+            Some(MioStream::from_std(backend_socket)),
             None,
             None,
             None,
             None,
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            MioStream::from_std(frontend_socket),
             listener,
             Protocol::TCP,
             Ulid::generate(),
@@ -3006,14 +3003,14 @@ mod tests {
         let mut pipe = Pipe::new(
             backend_buffer,
             None,
-            Some(TcpStream::from_std(backend_socket)),
+            Some(MioStream::from_std(backend_socket)),
             None,
             None,
             None,
             None,
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            MioStream::from_std(frontend_socket),
             listener,
             Protocol::HTTP,
             Ulid::generate(),
@@ -3131,14 +3128,14 @@ mod tests {
         let mut pipe = Pipe::new(
             backend_buffer,
             None,
-            Some(TcpStream::from_std(backend_socket)),
+            Some(MioStream::from_std(backend_socket)),
             None,
             None,
             None,
             None,
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            MioStream::from_std(frontend_socket),
             listener,
             Protocol::TCP,
             Ulid::generate(),
@@ -3196,14 +3193,14 @@ mod tests {
         let mut pipe = Pipe::new(
             backend_buffer,
             None,
-            Some(TcpStream::from_std(backend_socket)),
+            Some(MioStream::from_std(backend_socket)),
             None,
             None,
             None,
             None,
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            MioStream::from_std(frontend_socket),
             listener,
             Protocol::TCP,
             Ulid::generate(),
@@ -3265,14 +3262,14 @@ mod tests {
         let mut pipe = Pipe::new(
             backend_buffer,
             None,
-            Some(TcpStream::from_std(backend_socket)),
+            Some(MioStream::from_std(backend_socket)),
             None,
             None,
             None,
             None,
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            MioStream::from_std(frontend_socket),
             listener,
             Protocol::TCP,
             Ulid::generate(),
@@ -3456,7 +3453,7 @@ mod tests {
     fn splice_backend_readable_keeps_readable_event_when_pipe_slots_are_exhausted() {
         use std::os::unix::io::AsRawFd;
 
-        fn unread_bytes(socket: &TcpStream) -> usize {
+        fn unread_bytes(socket: &mio::net::TcpStream) -> usize {
             let mut n: libc::c_int = 0;
             let ret = unsafe { libc::ioctl(socket.as_raw_fd(), libc::FIONREAD, &mut n) };
             assert_eq!(ret, 0, "FIONREAD must succeed");
@@ -3475,14 +3472,14 @@ mod tests {
         let mut pipe = Pipe::new(
             backend_buffer,
             None,
-            Some(TcpStream::from_std(backend_socket)),
+            Some(MioStream::from_std(backend_socket)),
             None,
             None,
             None,
             None,
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            MioStream::from_std(frontend_socket),
             listener,
             Protocol::TCP,
             Ulid::generate(),
@@ -3550,7 +3547,8 @@ mod tests {
         // still occupied but `out_pipe_pending` is now below `capacity`.
         {
             let pipe_read_end = pipe.splice_pipe.as_ref().unwrap().out_pipe[0];
-            let (drained, res) = splice::splice_out(pipe_read_end, pipe.frontend.socket_ref(), 1);
+            let (drained, res) =
+                crate::splice::splice_out(pipe_read_end, pipe.frontend.socket_ref(), 1);
             assert_eq!((drained, res), (1, SocketResult::Continue));
             pipe.splice_pipe.as_mut().unwrap().out_pipe_pending -= drained;
         }
@@ -3669,14 +3667,14 @@ mod tests {
     fn exercise_splice_readable_pipe_full_recovery(force_growth_refusal: bool) -> bool {
         use std::{io::Read, os::unix::io::AsRawFd};
 
-        fn unread_bytes(socket: &TcpStream) -> usize {
+        fn unread_bytes(socket: &mio::net::TcpStream) -> usize {
             let mut n: libc::c_int = 0;
             let ret = unsafe { libc::ioctl(socket.as_raw_fd(), libc::FIONREAD, &mut n) };
             assert_eq!(ret, 0, "FIONREAD must succeed");
             n as usize
         }
 
-        fn discard_in_pipe(pipe: &mut Pipe<TcpStream, TestListener>) {
+        fn discard_in_pipe(pipe: &mut Pipe<MioStream, TestListener>) {
             let pending = pipe.splice_in_pending();
             let pipe_read_end = pipe.splice_pipe.as_ref().unwrap().in_pipe[0];
             let mut discarded = vec![0_u8; pending];
@@ -3804,14 +3802,14 @@ mod tests {
         let mut pipe = Pipe::new(
             backend_buffer,
             None,
-            Some(TcpStream::from_std(backend_socket)),
+            Some(MioStream::from_std(backend_socket)),
             None,
             None,
             None,
             None,
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            MioStream::from_std(frontend_socket),
             listener,
             Protocol::TCP,
             Ulid::generate(),
@@ -3864,7 +3862,7 @@ mod tests {
         {
             let pipe_read_end = pipe.splice_pipe.as_ref().unwrap().in_pipe[0];
             let backend = pipe.backend_socket.as_ref().unwrap();
-            let (drained, res) = splice::splice_out(pipe_read_end, backend, 1);
+            let (drained, res) = crate::splice::splice_out(pipe_read_end, backend, 1);
             assert_eq!((drained, res), (1, SocketResult::Continue));
             pipe.splice_pipe.as_mut().unwrap().in_pipe_pending -= drained;
         }
@@ -4078,7 +4076,8 @@ mod tests {
                 .local_addr()
                 .expect("throwaway listener local addr")
         };
-        let backend_socket = TcpStream::connect(refused).expect("a nonblocking connect starts");
+        let backend_socket =
+            mio::net::TcpStream::connect(refused).expect("a nonblocking connect starts");
         let (_frontend_peer, frontend_socket) = connected_pair();
 
         let mut pool = Pool::with_capacity(2, 2, 4096);
@@ -4104,7 +4103,7 @@ mod tests {
             None,
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            MioStream::from_std(frontend_socket),
             listener,
             Protocol::HTTP,
             Ulid::generate(),
@@ -4256,12 +4255,12 @@ mod tests {
         pool: &mut Pool,
         frontend_socket: StdTcpStream,
         backend_socket: StdTcpStream,
-    ) -> Pipe<TcpStream, TestListener> {
+    ) -> Pipe<MioStream, TestListener> {
         pipe_between(
             pool,
             Protocol::HTTP,
-            TcpStream::from_std(frontend_socket),
-            TcpStream::from_std(backend_socket),
+            MioStream::from_std(frontend_socket),
+            MioStream::from_std(backend_socket),
         )
     }
 
@@ -4326,8 +4325,8 @@ mod tests {
                 let mut pipe = pipe_between(
                     &mut pool,
                     protocol,
-                    TcpStream::from_std(frontend_socket),
-                    TcpStream::from_std(backend_socket),
+                    MioStream::from_std(frontend_socket),
+                    MioStream::from_std(backend_socket),
                 );
                 let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
 
@@ -4515,7 +4514,7 @@ mod tests {
 
         fn idle_pipe_after_fin(
             pool: &mut Pool,
-        ) -> (Pipe<TcpStream, TestListener>, [StdTcpStream; 2]) {
+        ) -> (Pipe<MioStream, TestListener>, [StdTcpStream; 2]) {
             let (frontend_peer, frontend_socket) = connected_pair();
             let (backend_peer, backend_socket) = connected_pair();
             frontend_peer
@@ -4657,7 +4656,7 @@ mod tests {
             let mut pipe = Pipe::new(
                 pool.checkout().expect("backend buffer"),
                 None,
-                Some(TcpStream::from_std(backend_socket)),
+                Some(MioStream::from_std(backend_socket)),
                 None,
                 None,
                 None,
@@ -4665,7 +4664,7 @@ mod tests {
                 pool.checkout().expect("frontend buffer"),
                 Token(0),
                 FrontRustls {
-                    stream: TcpStream::from_std(frontend_socket),
+                    stream: MioStream::from_std(frontend_socket),
                     session,
                     peer_disconnected: false,
                     peer_reset: false,
@@ -4784,7 +4783,7 @@ mod tests {
             use std::os::fd::AsRawFd;
 
             let writable = poll_revents(
-                self.pipe.front_socket().as_raw_fd(),
+                self.pipe.frontend.stream.as_raw_fd(),
                 libc::POLLOUT,
                 Duration::from_millis(20),
             ) & libc::POLLOUT
@@ -5130,14 +5129,14 @@ mod tests {
         let mut pipe = Pipe::new(
             backend_buffer,
             None,
-            Some(TcpStream::from_std(backend_socket)),
+            Some(MioStream::from_std(backend_socket)),
             None,
             None,
             None,
             None,
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_server),
+            MioStream::from_std(frontend_server),
             listener,
             Protocol::HTTP,
             Ulid::generate(),
@@ -5155,7 +5154,8 @@ mod tests {
             Rc::new(RefCell::new(crate::server::ListenSession {
                 protocol: Protocol::HTTPListen,
             }));
-        let proxy: Rc<RefCell<dyn crate::L7Proxy>> = Rc::new(RefCell::new(UnusedProxy));
+        let proxy: Rc<RefCell<dyn crate::L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(UnusedProxy));
         let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
 
         let capped_before = proxy_count(names::http::INFINITE_LOOP_ERROR);
@@ -5259,14 +5259,14 @@ mod tests {
         let mut pipe = Pipe::new(
             backend_buffer,
             Some("backend-ws".to_owned()),
-            Some(TcpStream::from_std(backend_socket)),
+            Some(MioStream::from_std(backend_socket)),
             Some(backend.clone()),
             None,
             None,
             Some("cluster-ws".into()),
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            MioStream::from_std(frontend_socket),
             listener,
             Protocol::HTTP,
             Ulid::generate(),
@@ -5278,12 +5278,9 @@ mod tests {
         // This pipe has no token to give back to its proxy; any `L7Proxy` will do.
         let parts = crate::testing::prebuild_server(4, 16_384, false)
             .expect("test server parts must build");
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(crate::http::HttpProxy::new(
-            parts.registry,
-            parts.sessions,
-            parts.pool,
-            parts.backends,
-        )));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(
+            crate::http::HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends),
+        ));
         let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
         SessionState::close(&mut pipe, proxy, &mut metrics);
 
@@ -5334,14 +5331,14 @@ mod tests {
         let mut pipe = Pipe::new(
             backend_buffer,
             Some("backend-ws-twice".to_owned()),
-            Some(TcpStream::from_std(backend_socket)),
+            Some(MioStream::from_std(backend_socket)),
             Some(backend.clone()),
             None,
             None,
             Some("cluster-ws".into()),
             frontend_buffer,
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            MioStream::from_std(frontend_socket),
             listener,
             Protocol::HTTP,
             Ulid::generate(),
@@ -5352,12 +5349,9 @@ mod tests {
 
         let parts = crate::testing::prebuild_server(4, 16_384, false)
             .expect("test server parts must build");
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(crate::http::HttpProxy::new(
-            parts.registry,
-            parts.sessions,
-            parts.pool,
-            parts.backends,
-        )));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(
+            crate::http::HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends),
+        ));
         let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
         SessionState::close(&mut pipe, proxy.clone(), &mut metrics);
         SessionState::close(&mut pipe, proxy, &mut metrics);

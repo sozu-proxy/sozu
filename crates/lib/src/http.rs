@@ -9,7 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::Registry;
 use rusty_ulid::Ulid;
 use sozu_command::{
     listener_key::ListenerKey,
@@ -36,6 +35,7 @@ use crate::{
     backends::BackendMap,
     clock,
     listen_socket::ListenSockets,
+    network::MioNetwork,
     pool::Pool,
     protocol::{
         Pipe, SessionState,
@@ -126,7 +126,7 @@ macro_rules! log_context {
 /// 1 session <=> 1 HTTP connection (client to sozu)
 ///
 /// It runs on the network `N`: the sockets of the kernel in a worker.
-pub struct HttpSession<N: Network<Stream: HttpStream> = Registry> {
+pub struct HttpSession<N: Network<Stream: HttpStream> = MioNetwork> {
     configured_backend_timeout: Duration,
     configured_connect_timeout: Duration,
     configured_frontend_timeout: Duration,
@@ -1073,7 +1073,7 @@ impl L7ListenerHandler for HttpListener {
 
 /// The HTTP listeners of a worker, their clusters and what a session shares with the
 /// others, on the network `N`: the sockets of the kernel for a worker.
-pub struct HttpProxy<N: Network = Registry> {
+pub struct HttpProxy<N: Network = MioNetwork> {
     backends: Rc<RefCell<BackendMap>>,
     clusters: HashMap<ClusterId, Cluster>,
     listeners: HashMap<Token, Rc<RefCell<HttpListener>>>,
@@ -2210,6 +2210,7 @@ mod tests {
     };
     use crate::{
         protocol::proxy_protocol::header::{Command, HeaderV2, ProxyProtocolHeader},
+        socket::MioStream,
         transport::{MemoryNetwork, MemoryTransport},
         turn::{self, AfterRun},
     };
@@ -3100,7 +3101,7 @@ mod tests {
             Rc::new(RefCell::new(proxy)),
             backends,
             address.into(),
-            front,
+            front.into(),
             address.into(),
             Token(0),
             Duration::ZERO,
@@ -4188,7 +4189,7 @@ mod tests {
         accepted
             .set_nonblocking(true)
             .expect("the front socket must go non-blocking");
-        let front = mio::net::TcpStream::from_std(accepted);
+        let front = MioStream::from_std(accepted);
         let front_fd = front.as_raw_fd();
 
         let session_token = sessions.borrow().slab.vacant_key();
@@ -4505,7 +4506,7 @@ mod tests {
         let slab_len_before = sessions.borrow().slab.len();
 
         let created = proxy.borrow_mut().create_session(
-            mio::net::TcpStream::from_std(accepted),
+            MioStream::from_std(accepted),
             peer,
             ListenToken(listener_token.0),
             Duration::ZERO,

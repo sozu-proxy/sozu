@@ -27,13 +27,12 @@ pub use crate::protocol::{
 };
 use crate::{
     L7Proxy, ProxySession, SessionIsToBeClosed, SessionMetrics, SessionResult, StateResult, Token,
-    socket::SessionTcpStream,
 };
 
 /// All States should satisfy this trait in order to receive and handle Session events
 ///
 /// `S` is a connection to a backend, see [`L7Proxy`].
-pub trait SessionState<S = SessionTcpStream> {
+pub trait SessionState<S> {
     /// if a session received an event or can still execute, the event loop will
     /// call this method. Its result indicates if it can still execute or if the
     /// session can be closed

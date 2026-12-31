@@ -22,7 +22,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::net::TcpStream;
 use rusty_ulid::Ulid;
 use sozu_command::{logging::ansi_palette, ready::Ready, state::ClusterId};
 
@@ -35,9 +34,7 @@ use super::{
     stream::Stream,
 };
 use crate::metrics::names;
-use crate::{
-    L7ListenerHandler, ListenerHandler, Readiness, Token, clock, socket::SocketHandler, transport,
-};
+use crate::{L7ListenerHandler, ListenerHandler, Readiness, Token, clock, transport};
 
 /// Module-level prefix used on every log line emitted from this module.
 /// Produces a bold bright-white `MUX-CONN` label (uniform across every
@@ -224,7 +221,14 @@ impl<Front: transport::Transport> Connection<Front> {
             Connection::H2(c) => memoized_rtt(&c.local_rtt, &c.socket),
         }
     }
-    /// The socket handler itself, for what only it knows how to record:
+    /// The connection to the peer itself, and the socket under it.
+    pub fn socket_handler(&self) -> &Front {
+        match self {
+            Connection::H1(c) => &c.socket,
+            Connection::H2(c) => &c.socket,
+        }
+    }
+    /// [`Self::socket_handler`], for what only it knows how to record:
     /// `FrontRustls::readiness_delivered` (`crates/lib/src/https.rs`).
     pub fn socket_handler_mut(&mut self) -> &mut Front {
         match self {
@@ -234,11 +238,12 @@ impl<Front: transport::Transport> Connection<Front> {
     }
     /// The peer address this connection snapshotted at construction —
     /// `ConnectionH1::peer_address` / `ConnectionH2::peer_address`, the single
-    /// [`SocketHandler::peer_addr`] read taken on its whole lifetime.
+    /// [`Transport::peer_addr`](crate::transport::Transport::peer_addr) read taken on
+    /// its whole lifetime.
     ///
     /// The one accessor `Mux`'s own log macros were missing. Without it the
-    /// only route from a [`Connection`] to a peer address was [`socket`], which
-    /// hands back a concrete `&mio::net::TcpStream` whose *inherent*
+    /// only route from a [`Connection`] to a peer address was the socket itself,
+    /// a `mio::net::TcpStream` whose *inherent*
     /// `peer_addr` wins method resolution over the trait — a live
     /// `getpeername(2)` that answers `ENOTCONN` once the peer resets and
     /// reports the transport source rather than a PROXY-advertised client. So
@@ -253,8 +258,6 @@ impl<Front: transport::Transport> Connection<Front> {
     /// `crates/lib/src/protocol/mux/h2.rs`, and the only reason that field is
     /// `pub(super)` rather than private — the visibility
     /// `ConnectionH1::peer_address` already carried.
-    ///
-    /// [`socket`]: Connection::socket
     pub fn peer_address(&self) -> Option<SocketAddr> {
         *forward!(&self, peer_address)
     }
@@ -845,21 +848,6 @@ impl<Front: transport::Transport> Connection<Front> {
             self.post_start_stream_client_bookkeeping(context);
         }
         started
-    }
-}
-
-impl<Front: SocketHandler> Connection<Front> {
-    pub fn socket(&self) -> &TcpStream {
-        match self {
-            Connection::H1(c) => c.socket.socket_ref(),
-            Connection::H2(c) => c.socket.socket_ref(),
-        }
-    }
-    pub fn socket_mut(&mut self) -> &mut TcpStream {
-        match self {
-            Connection::H1(c) => c.socket.socket_mut(),
-            Connection::H2(c) => c.socket.socket_mut(),
-        }
     }
 }
 

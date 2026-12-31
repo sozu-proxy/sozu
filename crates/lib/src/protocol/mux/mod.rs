@@ -29,7 +29,6 @@ use std::{
 use kawa::response::{
     holds_bytes_behind_interim_head, holds_protocol_switch, holds_whole_response,
 };
-use mio::net::TcpStream;
 use rand::rngs::StdRng;
 use rusty_ulid::Ulid;
 use sozu_command::{
@@ -176,7 +175,7 @@ use crate::{
     pool::{Checkout, Pool},
     protocol::{SessionState, http::editor::HttpContext},
     retry::RetryPolicy,
-    socket::{SessionTcpStream, SocketHandler, SocketResult},
+    socket::{MioStream, SessionTcpStream, SocketResult},
     timer::TimeoutContainer,
     transport,
 };
@@ -367,9 +366,9 @@ fn debug_assert_h1_owns_stream<Front: transport::Transport>(
 type GenericHttpStream = kawa::Kawa<Checkout>;
 type StreamId = u32;
 type GlobalStreamId = usize;
-pub type MuxClear<S = TcpStream> =
+pub type MuxClear<S = MioStream> =
     Mux<<S as transport::HttpStream>::Named, HttpListener, <S as transport::HttpStream>::Named>;
-pub type MuxTls<S = TcpStream> =
+pub type MuxTls<S = MioStream> =
     Mux<<S as transport::HttpsStream>::Secured, HttpsListener, <S as transport::HttpStream>::Named>;
 
 /// An opaque, session-scoped name for one entry of the worker's backend
@@ -2319,14 +2318,6 @@ fn consult_ip_gate(
         resume.max_connections_per_subnet(),
     );
     router::IpGateVerdict::Admitted
-}
-
-impl<Front: SocketHandler, L: ListenerHandler + L7ListenerHandler, Back: transport::Transport>
-    Mux<Front, L, Back>
-{
-    pub fn front_socket(&self) -> &TcpStream {
-        self.frontend.socket()
-    }
 }
 
 impl<
@@ -5897,6 +5888,7 @@ pub(crate) mod test_support {
         FrontendFromRequestError, L7ListenerHandler, ListenerHandler, Protocol,
         protocol::http::{answers::HttpAnswers, parser::Method},
         router::RouteResult,
+        socket::SocketHandler,
     };
 
     /// Implements exactly the nine required methods of `ListenerHandler` +
@@ -6000,7 +5992,7 @@ pub(crate) mod test_support {
     /// session.
     pub(crate) fn hold_a_switch<Front, L>(mux: &mut Mux<Front, L>) -> std::net::TcpStream
     where
-        Front: SocketHandler,
+        Front: transport::Transport,
         L: ListenerHandler + L7ListenerHandler,
     {
         let back_timeout = Duration::from_secs(30);
@@ -6059,6 +6051,23 @@ pub(crate) mod test_support {
         (client, peer)
     }
 
+    /// The socket of the kernel under a [`Connection`]. The connection itself does not know
+    /// that it runs over one.
+    pub(crate) trait SocketBeneath {
+        fn socket(&self) -> &mio::net::TcpStream;
+        fn socket_mut(&mut self) -> &mut mio::net::TcpStream;
+    }
+
+    impl<S: SocketHandler + transport::Transport> SocketBeneath for Connection<S> {
+        fn socket(&self) -> &mio::net::TcpStream {
+            self.socket_handler().socket_ref()
+        }
+
+        fn socket_mut(&mut self) -> &mut mio::net::TcpStream {
+            SocketHandler::socket_mut(self.socket_handler_mut())
+        }
+    }
+
     /// Block until `socket` has input or an EOF to report, bounded.
     ///
     /// A test that writes on one end of a loopback pair and then asks the
@@ -6106,7 +6115,9 @@ thread_local! {
 mod tests {
     use std::collections::HashMap;
 
-    use super::test_support::{TEST_STICKY_NAME, connected_socket, test_context};
+    use mio::net::TcpStream;
+
+    use super::test_support::{SocketBeneath, TEST_STICKY_NAME, connected_socket, test_context};
     use super::*;
     use crate::{
         pool::Pool,
@@ -6115,6 +6126,7 @@ mod tests {
             h2::{H2ConnectionConfig, H2State},
             h2_flood_detector::H2FloodConfig,
         },
+        socket::{SocketHandler, transport_over_socket},
         timer::TimeoutContainer,
     };
 
@@ -6446,7 +6458,8 @@ mod tests {
         });
 
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         let result = mux.ready(session, proxy, &mut metrics);
         assert!(
@@ -6544,7 +6557,8 @@ mod tests {
             mux.router.backends.insert(token, connection);
         }
 
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         mux.release_backend_connections_except(Some(Token(1)), &proxy);
 
         assert_eq!(
@@ -6609,9 +6623,10 @@ mod tests {
                 }));
             }
 
-            let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+            let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+                Rc::new(RefCell::new(RemoveOnlyProxy));
             let mut metrics = SessionMetrics::new(None);
-            match Pipe::<_, _, mio::net::TcpStream>::from_mux(mux, Protocol::HTTP, &proxy) {
+            match Pipe::<_, _, MioStream>::from_mux(mux, Protocol::HTTP, &proxy) {
                 Ok(mut pipe) => {
                     assert!(fits, "a request that does not fit was cut");
                     let session = Rc::new(RefCell::new(NoDialSession));
@@ -6702,7 +6717,8 @@ mod tests {
             backends: Rc::default(),
         };
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(NoRoutingProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(NoRoutingProxy));
         let mut metrics = SessionMetrics::new(None);
         let result = mux.ready(session, proxy, &mut metrics);
 
@@ -6965,7 +6981,8 @@ mod tests {
         mux.update_readiness(Token(0), Ready::READABLE);
 
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         LOOP_LIMIT_HITS.with(|hits| hits.set(0));
         let result = mux.ready(session, proxy, &mut metrics);
@@ -7168,7 +7185,8 @@ mod tests {
         mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
     ) -> (SessionResult, u32) {
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         LOOP_LIMIT_HITS.with(|hits| hits.set(0));
         let result = mux.ready(session, proxy, &mut metrics);
@@ -8241,6 +8259,7 @@ mod tests {
         buffered: bool,
     }
 
+    transport_over_socket!(BufferedTlsSocket);
     impl SocketHandler for BufferedTlsSocket {
         fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
             self.stream.socket_read(buf)
@@ -8356,7 +8375,8 @@ mod tests {
         mux.frontend.readiness_mut().event = Ready::READABLE | Ready::HUP;
 
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         let result = mux.ready(session, proxy, &mut metrics);
         let Connection::H1(h1) = &mux.frontend else {
@@ -8485,7 +8505,8 @@ mod tests {
         readiness.interest.remove(Ready::READABLE);
         readiness.event = event;
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         mux.ready(session, proxy, &mut metrics)
     }
@@ -8565,7 +8586,8 @@ mod tests {
         mux.frontend.readiness_mut().event = Ready::WRITABLE;
 
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         let result = mux.ready(session, proxy, &mut metrics);
         assert!(
@@ -9015,7 +9037,7 @@ mod tests {
     /// the teardown only borrows the proxy per backend, so no method runs.
     struct NoBackendProxy;
 
-    impl L7Proxy for NoBackendProxy {
+    impl L7Proxy<SessionTcpStream> for NoBackendProxy {
         fn kind(&self) -> sozu_command::proto::command::ListenerType {
             unreachable!("Mux::close without a backend never asks the proxy")
         }
@@ -9064,7 +9086,8 @@ mod tests {
         if !owes_a_log {
             mux.context.streams[0].metrics.reset();
         }
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(NoBackendProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(NoBackendProxy));
         let mut metrics = SessionMetrics::new(None);
         let before = tcp_info_reads();
         mux.close(proxy, &mut metrics);
@@ -9449,7 +9472,7 @@ mod tests {
         duration: Duration,
     ) -> (Connection<SessionTcpStream>, std::net::TcpStream)
     where
-        Front: SocketHandler,
+        Front: transport::Transport,
         L: ListenerHandler + L7ListenerHandler,
     {
         let (backend_socket, backend_peer) = connected_socket();
@@ -10843,6 +10866,7 @@ mod tests {
         }
     }
 
+    transport_over_socket!(MeteredSocket);
     impl SocketHandler for MeteredSocket {
         fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
             self.stream.socket_read(buf)
@@ -13286,7 +13310,8 @@ mod tests {
     /// One `Mux::ready` pass that neither dials nor routes.
     fn ready_pass(mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>) {
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         let result = mux.ready(session, proxy, &mut metrics);
         assert!(
@@ -15140,12 +15165,9 @@ mod tests {
             .registry
             .try_clone()
             .expect("the test registry must clone");
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(HttpProxy::new(
-            parts.registry,
-            parts.sessions,
-            parts.pool,
-            parts.backends,
-        )));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(
+            HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends),
+        ));
 
         let (socket, _back_peer) = connected_socket();
         let backend = Rc::new(RefCell::new(Backend::new(
@@ -15256,7 +15278,8 @@ mod tests {
             mux.context.backend_deltas
         );
 
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         mux.close(proxy, &mut SessionMetrics::new(None));
 
         assert_eq!(
@@ -15431,7 +15454,7 @@ mod tests {
     /// registering a backend names the regression.
     struct NoRoutingProxy;
 
-    impl L7Proxy for NoRoutingProxy {
+    impl L7Proxy<SessionTcpStream> for NoRoutingProxy {
         fn kind(&self) -> sozu_command::proto::command::ListenerType {
             unreachable!("pending_links routed a stream of an error-GOAWAY linger")
         }
@@ -15516,7 +15539,8 @@ mod tests {
         let (mut mux, _frontend_peer) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
         mux.frontend.readiness_mut().event = Ready::EMPTY;
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
 
         let mut close_one = |mux: &mut Mux<_, _>, token: Token| {
@@ -15624,7 +15648,8 @@ mod tests {
             mux.router.backends.insert(backend_token, connection);
 
             let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-            let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+            let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+                Rc::new(RefCell::new(RemoveOnlyProxy));
             let mut metrics = SessionMetrics::new(None);
             let _ = mux.ready(session, proxy, &mut metrics);
 
@@ -15735,7 +15760,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
 
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         let _ = mux.ready(session, proxy, &mut metrics);
 
@@ -15783,7 +15809,7 @@ mod tests {
         };
         crate::socket::register(
             poll.registry(),
-            &mut h1.socket.stream,
+            &mut h1.socket.stream.0,
             backend_token,
             crate::Interest::READABLE,
         )
@@ -15827,7 +15853,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
 
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         let _ = mux.ready(session.clone(), proxy.clone(), &mut metrics);
         let (forwarded, _) = drain_peer(&mut frontend_peer, b"hello");
@@ -15950,7 +15977,8 @@ mod tests {
         deliver_to_backend(&mut mux, backend_token, &mut backend_peer, RESPONSE);
 
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         let result = mux.ready(session, proxy.clone(), &mut metrics);
         let (forwarded, _) = drain_peer(&mut frontend_peer, b"hello");
@@ -16149,7 +16177,8 @@ mod tests {
             mux.frontend.readiness_mut().event = Ready::EMPTY;
 
             let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-            let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+            let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+                Rc::new(RefCell::new(RemoveOnlyProxy));
             let mut metrics = SessionMetrics::new(None);
             let mut received = Vec::new();
             if !interim.is_empty() {
@@ -16449,7 +16478,8 @@ mod tests {
         deliver_to_backend(&mut mux, backend_token, &mut backend_peer, MALFORMED);
 
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         // The sweep that retires the backend runs on an inner iteration of
         // the pass, or on the next pass.
@@ -16515,7 +16545,8 @@ mod tests {
         deliver_to_backend(&mut mux, backend_token, &mut backend_peer, RESPONSE);
 
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         let result = mux.ready(session, proxy.clone(), &mut metrics);
         let (forwarded, _) = drain_peer(&mut frontend_peer, b"hello");
@@ -16558,7 +16589,8 @@ mod tests {
         deliver_to_backend(&mut mux, backend_token, &mut backend_peer, MALFORMED);
 
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         for _ in 0..3 {
             if mux.ready(session.clone(), proxy.clone(), &mut metrics) == SessionResult::Close
@@ -16673,7 +16705,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
 
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
 
         LOOP_LIMIT_HITS.with(|hits| hits.set(0));
@@ -17105,7 +17138,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
 
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
 
         LOOP_LIMIT_HITS.with(|hits| hits.set(0));
@@ -18689,7 +18723,8 @@ mod tests {
         connection.readiness_mut().event = event;
         mux.router.backends.insert(Token(1), connection);
 
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         let before = shutdown_writes();
         mux.close(proxy, &mut metrics);

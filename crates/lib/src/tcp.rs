@@ -8,7 +8,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::Registry;
 use rusty_ulid::Ulid;
 use sozu_command::{
     ObjectKind,
@@ -35,6 +34,7 @@ use crate::{
     clock,
     listen_socket::{ListenSockets, OpenError},
     load_balancing::affinity_key_from_ip,
+    network::MioNetwork,
     pool::{Checkout, Pool},
     protocol::mux::router::cluster_reads_affinity_key,
     protocol::{
@@ -134,7 +134,7 @@ macro_rules! log_module_context {
 
 /// A TCP session, whose two connections belong to the network `N`: the sockets of
 /// the kernel for a worker.
-pub struct TcpSession<N: Network = Registry> {
+pub struct TcpSession<N: Network = MioNetwork> {
     backend_buffer: Option<Checkout>,
     backend_connected: BackendConnectionStatus,
     backend_id: Option<String>,
@@ -3217,7 +3217,7 @@ fn cluster_reads_request_load(cluster: &Cluster) -> bool {
 
 /// The TCP listeners of a worker, their clusters and what a session shares with the
 /// others, on the network `N`: the sockets of the kernel for a worker.
-pub struct TcpProxy<N: Network = Registry> {
+pub struct TcpProxy<N: Network = MioNetwork> {
     fronts: HashMap<ClusterId, Token>,
     backends: Rc<RefCell<BackendMap>>,
     listeners: HashMap<Token, Rc<RefCell<TcpListener>>>,
@@ -4148,7 +4148,7 @@ mod sni_routing_tests {
         metrics::METRICS,
         protocol::proxy_protocol::header::{Command, HeaderV2},
         retry::RetryPolicy,
-        socket::tests::proxy_count,
+        socket::{MioStream, tests::proxy_count},
         testing::{ServerParts, prebuild_server, provide_port},
         transport::{MemoryNetwork, MemoryTransport},
     };
@@ -5693,6 +5693,7 @@ mod sni_routing_tests {
             .parse()
             .expect("loopback address must parse");
         let socket = MioTcpStream::connect(peer).expect("mio connect must return a socket handle");
+        let socket = MioStream(socket);
 
         let before = sni_preread_active_gauge();
         let session = TcpSession::new_sni_preread(
@@ -5897,7 +5898,7 @@ mod sni_routing_tests {
             Token(0),
             listener,
             proxy,
-            MioTcpStream::from_std(server),
+            MioStream::from_std(server),
             server_peer,
             Duration::from_millis(0),
             Duration::from_secs(3),
@@ -6061,7 +6062,7 @@ mod sni_routing_tests {
             listener,
             Some(ProxyProtocolConfig::ExpectHeader),
             proxy,
-            MioTcpStream::from_std(frontend),
+            MioStream::from_std(frontend),
             frontend_peer,
             Duration::from_millis(0),
         )));
@@ -7752,7 +7753,7 @@ mod sni_routing_tests {
             Token,
             Rc<RefCell<TcpListener>>,
             Rc<RefCell<TcpProxy>>,
-            MioTcpStream,
+            MioStream,
             SocketAddr,
         ) -> TcpSession,
     ) -> DialFixture {
@@ -7827,7 +7828,7 @@ mod sni_routing_tests {
             frontend_token,
             listener,
             proxy,
-            MioTcpStream::from_std(frontend),
+            MioStream::from_std(frontend),
             frontend_peer,
         )));
         let proxy_session: Rc<RefCell<dyn ProxySession>> = session.clone();
@@ -9236,8 +9237,7 @@ mod relay_upgrade_tests {
     use sozu_command::{config::ListenerBuilder, proto::command::SocketAddress};
 
     use super::*;
-    use crate::{pool::Pool, testing::provide_port};
-    use mio::net::TcpStream as MioTcpStream;
+    use crate::{pool::Pool, socket::MioStream, testing::provide_port};
 
     fn test_listener() -> TcpListener {
         let config = ListenerBuilder::new_tcp(SocketAddress::new_v4(127, 0, 0, 1, provide_port()))
@@ -9296,10 +9296,10 @@ mod relay_upgrade_tests {
         frontend_buffer.fill(payload.len());
 
         let mut relay = RelayProxyProtocol::new(
-            MioTcpStream::from_std(frontend),
+            MioStream::from_std(frontend),
             Token(0),
             Ulid::generate(),
-            Some(MioTcpStream::from_std(backend)),
+            Some(MioStream::from_std(backend)),
             frontend_buffer,
         );
         // `into_pipe` never reads this, but a relay only ever upgrades with a

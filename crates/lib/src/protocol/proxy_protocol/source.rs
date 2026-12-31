@@ -114,10 +114,9 @@ pub(crate) mod testing {
         time::Duration,
     };
 
-    use mio::net::TcpStream;
     use socket2::{Domain, Socket, Type};
 
-    use crate::{AcceptError, metrics::names};
+    use crate::{AcceptError, metrics::names, socket::MioStream};
 
     /// The one address the listener under test must list:
     /// [`assert_only_listed_peers_are_accepted`] connects from it and from
@@ -184,7 +183,7 @@ pub(crate) mod testing {
     /// an edge-triggered listener would stop accepting.
     pub(crate) fn assert_only_listed_peers_are_accepted(
         listener: SocketAddr,
-        mut accept: impl FnMut() -> Result<(TcpStream, SocketAddr), AcceptError>,
+        mut accept: impl FnMut() -> Result<(MioStream, SocketAddr), AcceptError>,
     ) {
         assert!(
             matches!(accept(), Err(AcceptError::WouldBlock)),
@@ -249,6 +248,7 @@ mod tests {
         testing::{connect_from, is_closed_by_peer, untrusted_source_count},
         *,
     };
+    use crate::socket::MioStream;
 
     fn gate(entries: &[&str]) -> ProxySourceGate {
         ProxySourceGate::new(TrustedSources::parse(entries).expect("the test list must parse"))
@@ -314,7 +314,7 @@ mod tests {
             accepted
                 .set_nonblocking(true)
                 .expect("mio sockets are non-blocking");
-            listed.refuse(mio::net::TcpStream::from_std(accepted), &peer, &address);
+            listed.refuse(MioStream::from_std(accepted), &peer, &address);
             assert_eq!(
                 untrusted_source_count() - before,
                 refusal,

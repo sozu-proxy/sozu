@@ -9,14 +9,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::{
-    Events, Poll,
-    net::{TcpListener, TcpStream},
-};
+use mio::{Events, Poll, net::TcpListener};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use socket2::SockRef;
 use sozu_command_lib::ready::Ready;
-use sozu_lib::transport::{Network, Transport};
+use sozu_lib::{
+    network::MioNetwork,
+    socket::MioStream,
+    transport::{Network, Transport},
+};
 
 use super::{PATIENCE, TOKEN, address, queued_bytes, simulated_state, state, tcp_info};
 use crate::{
@@ -221,6 +222,7 @@ impl World for Simulated {
 
 struct Real {
     poll: Poll,
+    network: MioNetwork,
     events: Events,
     listener: Option<TcpListener>,
     address: SocketAddr,
@@ -228,14 +230,15 @@ struct Real {
     clients: Vec<Option<ClientSocket>>,
     /// Where each client connected from.
     names: Vec<SocketAddr>,
-    accepted: Vec<(usize, TcpStream)>,
+    accepted: Vec<(usize, MioStream)>,
 }
 
 impl Real {
     fn new(backlog: usize) -> Self {
         let poll = Poll::new().expect("an epoll");
+        let network = MioNetwork::of(&poll).expect("the same epoll");
         let any = SocketAddr::from(([127, 0, 0, 1], 0));
-        let listener = poll.registry().listen(any, None).expect("a listener");
+        let listener = network.listen(any, None).expect("a listener");
         let address = listener.local_addr().expect("the listener has an address");
         let backlog = libc::c_int::try_from(backlog).expect("a small backlog");
         // SAFETY: changes the backlog of a socket that this test owns.
@@ -243,6 +246,7 @@ impl Real {
         assert_eq!(status, 0, "{}", io::Error::last_os_error());
         Real {
             poll,
+            network,
             events: Events::with_capacity(8),
             listener: Some(listener),
             address,
@@ -261,12 +265,12 @@ impl Real {
 impl World for Real {
     fn register(&mut self) -> io::Result<()> {
         let listener = self.listener.as_mut().expect("the listener is open");
-        Network::register_listener(self.poll.registry(), listener, TOKEN)
+        self.network.register_listener(listener, TOKEN)
     }
 
     fn deregister(&mut self) -> io::Result<()> {
         let listener = self.listener.as_mut().expect("the listener is open");
-        Network::deregister_listener(self.poll.registry(), listener)
+        self.network.deregister_listener(listener)
     }
 
     fn epoll_wait(&mut self, expected: bool) -> Option<Ready> {
@@ -279,7 +283,7 @@ impl World for Real {
 
     fn accept(&mut self) -> io::Result<usize> {
         let listener = self.listener.as_ref().expect("the listener is open");
-        let (stream, peer) = Network::accept(self.poll.registry(), listener)?;
+        let (stream, peer) = self.network.accept(listener)?;
         let client = self.names.iter().position(|name| *name == peer);
         let client = client.expect("a client that connected");
         self.accepted.push((client, stream));
