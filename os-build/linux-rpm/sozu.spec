@@ -90,7 +90,8 @@ mkdir -p %{buildroot}%{_datadir}/%{name}/html
 cp -p crates/command/assets/custom_404.html %{buildroot}%{_datadir}/%{name}/html/404.html
 cp -p crates/command/assets/custom_503.html %{buildroot}%{_datadir}/%{name}/html/503.html
 
-#service running directory
+# Directory of the saved state. The package owns `state.json` as `%%ghost`, and has no
+# content for it: with a content, each upgrade puts an empty file over what Sōzu saved.
 mkdir -p %{buildroot}%{_sharedstatedir}/%{name}
 touch %{buildroot}%{_sharedstatedir}/%{name}/state.json
 
@@ -141,13 +142,29 @@ chcon -t %{name}_unit_file_t %{_unitdir}/%{name}@.service
 chcon -t %{name}_exec_t %{_bindir}/%{name}*
 chcon -R -t %{name}_var_run_t %{_sharedstatedir}/%{name}/
 chcon -R -t %{name}_var_run_t %{_rundir}/%{name}/
+# The RPMs up to 2.3.8 left the saved state readable by every account, and it can hold
+# private keys. rpm does not change the mode of a `%%ghost` that is already there.
+state=%{_sharedstatedir}/%{name}/state.json
+if [ -f "$state" ] && [ ! -L "$state" ] && [ -O "$state" ]; then
+  chmod 0600 "$state"
+fi
+%systemd_post %{name}.service
+
+%preun
+# A removal stops the units. An upgrade of the package does not: it is `sozu upgrade`
+# that replaces the running processes without a cut.
+%systemd_preun %{name}.service %{name}@.service
+if [ $1 -eq 0 ] && [ -d /run/systemd/system ]; then
+  systemctl stop '%{name}@*.service' || :
+fi
 
 %files
 %defattr(-,root,root,-)
 %config(noreplace) %{_sysconfdir}/%{name}/config.toml
 %{_bindir}/%{name}
 %{_rundir}/%{name}
-%{_sharedstatedir}/%{name}
+%dir %{_sharedstatedir}/%{name}
+%ghost %config(noreplace) %attr(0600,root,root) %{_sharedstatedir}/%{name}/state.json
 %{_datadir}/%{name}
 %{_datadir}/selinux/packages/%{name}.pp.bz2
 %{_unitdir}/%{name}.service

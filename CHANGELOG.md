@@ -13,6 +13,13 @@
 ### Changed
 
 - **BREAKING (library API).** In `sozu_lib::metrics`, the statsd lines leave on any `StatsdSocket`, a new trait with one method, and no longer on a `mio::net::UdpSocket` alone. `Aggregator::set_up_remote` takes such a socket, already connected to the collector, in place of a `UdpSocket` and an address. `Aggregator::socket` and `Aggregator::socket_mut` name the type they look for: `socket_mut::<MetricSocket>()` finds the one that `metrics::setup` makes. `metrics::setup`, `metrics::udp_bind` and `MetricSocket` do not change, and neither does what a collector receives.
+<!-- changelog-slot:package-trials -->
+
+### Fixed
+
+- Upgrading or reinstalling the RPM no longer empties the saved state. The package installed an empty `/var/lib/sozu/state.json`, which took the place of the file that Sōzu had written there, and the next start of Sōzu served what its configuration file declares and nothing else. The RPMs built from `os-build/linux-rpm/sozu.spec` up to 2.3.8 do that, also when they replace an earlier one. The package now owns this file without a content for it: an upgrade from an RPM of 2.3.8 keeps it, and so do a reinstallation and a removal. The upgrade also makes it readable by its owner only, where the earlier RPMs left it readable by every account. With an RPM of 2.3.8 or earlier, copy the file before such an operation, and put it back before Sōzu starts. A running Sōzu still has its state: `sozu state save -f /var/lib/sozu/state.json` writes it again. The file can hold private keys: delete it after a removal if you do not keep it.
+- Removing the RPM stops and disables `sozu.service` and the instances of `sozu@.service`. They went on running without their files. An upgrade of the package still restarts nothing: run `sozu upgrade` after it.
+- The Arch package builds with the default options of `makepkg`. Their `lto` has gcc write only its own bitcode in the C libraries that Cargo builds, which the linker of rustc cannot read, and the build stopped on `undefined symbol: _rjem_realloc`. The recipe turns it off for the C code; the Rust code keeps its link-time optimisation. The package also declares that it needs `glibc` and `libgcc`.
 
 <!-- changelog-slot:own-token-and-interest -->
 
