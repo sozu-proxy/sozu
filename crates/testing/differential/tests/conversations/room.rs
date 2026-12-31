@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use sozu_command_lib::proto::command::{ServerConfig, request::RequestType};
 use sozu_differential::{
     Conversation, Proxied,
-    conversation::{Step, Who, backend, client, http, order, proxy_header, tcp, wait},
+    conversation::{Step, Who, backend, client, counts, http, order, proxy_header, tcp, wait},
 };
 use sozu_sim::opening;
 
@@ -36,9 +36,14 @@ fn holds_six_buffers_and_evicts(config: &mut ServerConfig) {
     config.evict_on_queue_full = Some(true);
 }
 
-/// `who` connects, and the worker has it before anybody else comes.
-fn arrives(who: Who) -> Vec<Step> {
-    vec![who.connects(), wait(A_MOMENT)]
+/// Behind `its_first_step` the worker has accepted this client, its `nth`, before anybody else
+/// comes: of two that it accepts in one turn, it takes the last one first.
+fn is_here(its_first_step: Step, nth: i64) -> Vec<Step> {
+    vec![
+        its_first_step,
+        counts(&[("listener.accepted.total", nth)]),
+        wait(A_MOMENT),
+    ]
 }
 
 /// `who` asks something, and the worker does not accept it.
@@ -84,7 +89,7 @@ fn connections() -> Vec<Conversation> {
                 two_clients(),
                 vec![client(2).connects(), client(2).hears_a_close()],
                 waits_outside(client(3)),
-                arrives(client(4)),
+                vec![client(4).connects()],
                 leaves(client(0), backend(0)),
                 leaves(client(1), backend(1)),
                 vec![backend(2).hears_head("GET / HTTP/1.1\r\n")],
@@ -97,8 +102,8 @@ fn connections() -> Vec<Conversation> {
         http(
             "silent_connections_that_make_room",
             [
-                arrives(client(0)),
-                arrives(client(1)),
+                is_here(client(0).connects(), 1),
+                is_here(client(1).connects(), 2),
                 asks(client(2), backend(0)),
                 vec![client(0).hears_a_close()],
                 answers(backend(0), client(2)),
@@ -136,9 +141,9 @@ fn buffers() -> Vec<Conversation> {
         http(
             "clients_that_give_their_buffers",
             [
-                arrives(client(0)),
+                is_here(client(0).connects(), 1),
                 (1..4)
-                    .flat_map(|n| [client(n).sends(proxy_header()), wait(A_MOMENT)])
+                    .flat_map(|n| is_here(client(n).sends(proxy_header()), n as i64 + 1))
                     .collect(),
                 vec![client(0).sends(proxy_header())],
                 speaks(client(0)),
