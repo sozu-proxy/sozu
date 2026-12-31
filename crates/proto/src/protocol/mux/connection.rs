@@ -577,12 +577,12 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
-    /// True while an HTTP/2 connection drops the rest of a frame as it comes. Its
-    /// write pass sends no stream frame and no GOAWAY before the next one.
+    /// True while an HTTP/2 connection drops a frame whose rest is still to come. H1 has
+    /// no such state. See [`h2::ConnectionH2::is_discarding`].
     pub(super) fn is_discarding(&self) -> bool {
         match self {
             Connection::H1(_) => false,
-            Connection::H2(c) => matches!(c.core.state, h2::H2State::Discard),
+            Connection::H2(c) => c.core.is_discarding(),
         }
     }
 

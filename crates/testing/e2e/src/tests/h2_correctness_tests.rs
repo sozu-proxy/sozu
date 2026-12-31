@@ -41,7 +41,7 @@ use sozu_command_lib::{
     config::{DEFAULT_BUFFER_SIZE, ListenerBuilder},
     proto::command::{
         ActivateListener, AddCertificate, CertificateAndKey, ListenerType, RequestHttpFrontend,
-        SocketAddress, request::RequestType,
+        SocketAddress, UpdateHttpsListenerConfig, request::RequestType,
     },
 };
 use sozu_lib::protocol::mux::hpack::Decoder;
@@ -58,8 +58,8 @@ use crate::{
         h2_security_session::set_linger_zero,
         h2_utils::*,
         interim_response_tests::{
-            BUDGET, GET, H2_ERROR_CANCEL, POST, RawFrame, accept, body_of, finish, frames_until,
-            receive, request, send, setup,
+            BUDGET, GET, H2_ERROR_CANCEL, POST, RawFrame, TlsStream, accept, body_of, finish,
+            frames_until, receive, request, send, setup,
         },
         provide_port, repeat_until_error_or,
         tests::create_local_address,
@@ -5304,6 +5304,89 @@ fn test_h2_content_length_with_connection_close_keeps_the_h2_connection() {
                 "H2-CL-CLOSE-REUSE",
                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10\r\n\r\n0123456789",
             ),
+        ),
+        State::Success
+    );
+}
+
+// ============================================================================
+// A frame that Sōzu drops while it comes
+// ============================================================================
+
+/// A client sends half of a request that Sōzu refuses, one more than it may have
+/// open, and waits there for the answer to the one before. A refused request is
+/// dropped as it comes, and the answers of the connection waited for its last octet:
+/// this client got none, and its timeout closed the connection.
+///
+/// TO SEE THIS RED: in `ConnectionH2::dispatch_writable_state`
+/// (`crates/proto/src/protocol/mux/h2.rs`), end the pass in `H2State::Discard`.
+fn try_a_client_that_stops_inside_a_refused_request_has_its_other_answers() -> State {
+    let (mut worker, mut backend, front) = setup("H2-REFUSED-HALFWAY");
+    worker.send_proxy_request_type(RequestType::UpdateHttpsListener(
+        UpdateHttpsListenerConfig {
+            address: front.into(),
+            h2_max_concurrent_streams: Some(1),
+            ..Default::default()
+        },
+    ));
+    worker.read_to_last();
+    let mut tls = raw_h2_connection(front);
+    h2_handshake(&mut tls);
+    let write = |tls: &mut TlsStream, bytes: &[u8]| {
+        tls.write_all(bytes).expect("sozu must take these bytes");
+        tls.flush().expect("sozu must take these bytes");
+    };
+    let get =
+        |stream, path: &str| H2Frame::headers(stream, request(GET, path), true, true).encode();
+
+    write(&mut tls, &get(1, "/slow"));
+    let asked = accept(&mut backend, 0) && receive(&mut backend, 0, "/slow", BUDGET);
+    let refused = get(3, "/one-too-many");
+    let (first, rest) = refused.split_at(refused.len() / 2);
+    write(&mut tls, first);
+    let refusal = frames_until(&mut tls, &contains_rst_stream);
+
+    send(
+        &mut backend,
+        0,
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nslow",
+    );
+    let answer = frames_until(&mut tls, &|frames| body_of(frames, 1) == "slow");
+
+    // The connection goes on behind the rest of that frame.
+    write(&mut tls, rest);
+    write(&mut tls, &get(5, "/next"));
+    let next = receive(&mut backend, 0, "/next", BUDGET);
+    send(
+        &mut backend,
+        0,
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext",
+    );
+    let served = frames_until(&mut tls, &|frames| body_of(frames, 5) == "next");
+    println!("the client received {refusal:?}, then {answer:?}, then {served:?}");
+    finish(
+        worker,
+        "a client that stops inside a refused request",
+        &[
+            ("the backend got the first request", asked),
+            (
+                "the second one is refused",
+                extract_rst_streams(&refusal) == [(3, H2_ERROR_REFUSED_STREAM)],
+            ),
+            ("the first one is answered", body_of(&answer, 1) == "slow"),
+            ("the backend got the third request", next),
+            ("the third one is answered", body_of(&served, 5) == "next"),
+        ],
+    )
+}
+
+#[test]
+fn test_a_client_that_stops_inside_a_refused_request_has_its_other_answers() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2: an answer behind half of a refused request",
+            try_a_client_that_stops_inside_a_refused_request_has_its_other_answers
         ),
         State::Success
     );

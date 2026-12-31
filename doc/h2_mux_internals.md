@@ -748,7 +748,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust crates/proto/src/protocol/mux/h2.rs:5451-5464
+```rust crates/proto/src/protocol/mux/h2.rs:5445-5458
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -774,7 +774,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust crates/proto/src/protocol/mux/h2.rs:5502-5508
+```rust crates/proto/src/protocol/mux/h2.rs:5496-5502
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -814,7 +814,7 @@ taken at the top of `H2WritePhase::Flush`'s post-flush tail
 (`ConnectionH2::poll_write_target`, `crates/proto/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
 out of it:
 
-```rust crates/proto/src/protocol/mux/h2.rs:4041-4042
+```rust crates/proto/src/protocol/mux/h2.rs:4056-4057
                         let (client_rtt, server_rtt) =
                             self.snapshot_rtts(endpoint, stream.linked_token());
 ```
@@ -1186,7 +1186,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/proto/src/protocol/mux/h2.rs:10281-10285
+```rust crates/proto/src/protocol/mux/h2.rs:10275-10279
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1280,7 +1280,7 @@ borrowed view of live storage and is told the byte count afterwards.
 | `Frame(header)` | inline `handle_frame()` logic |
 | `ContinuationFrame(headers)` | inline continuation assembly |
 | `ClientPreface` / `ServerSettings` | handshake validation |
-| `Discard` | skips payload bytes: a refused stream's HEADERS payload (HPACK still decoded), or the unread rest of a DATA payload whose stream was removed mid-frame, read in pieces and credited to the connection window (`skip_orphaned_data_payload`, #1597). Its write pass withdraws WRITABLE once the control frames are flushed, since nothing else can be written meanwhile, and the end of the discard raises it again; left armed it spun the Mux loop to `MAX_LOOP_ITERATIONS` whenever the payload arrived in a later segment |
+| `Discard` | skips payload bytes: a refused stream's HEADERS payload (HPACK still decoded), or the unread rest of a DATA payload whose stream was removed mid-frame, read in pieces and credited to the connection window (`skip_orphaned_data_payload`, #1597). The other streams are written meanwhile, as between two frames. The final GOAWAY of a drain alone waits for the end of the discard, which raises WRITABLE for it |
 
 ### handle_header_state()
 
@@ -1376,7 +1376,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/proto/src/protocol/mux/h2.rs:10469-10473
+```rust crates/proto/src/protocol/mux/h2.rs:10463-10467
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1903,7 +1903,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/proto/src/protocol/mux/h2.rs:9746
+```rust crates/proto/src/protocol/mux/h2.rs:9740
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2160,7 +2160,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/proto/src/protocol/mux/h2.rs:8200-8202
+```rust crates/proto/src/protocol/mux/h2.rs:8194-8196
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2168,7 +2168,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/proto/src/protocol/mux/h2.rs:8214-8220
+```rust crates/proto/src/protocol/mux/h2.rs:8208-8214
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.
