@@ -26,8 +26,12 @@ use sozu_runtime_moonpool::net::{Arrival, Datagram, SimNetwork, SimUdp};
 use super::{PATIENCE, TOKEN, address, listener::of};
 use crate::{campaign_seeds, env_usize, seed_base};
 
-/// This many datagrams of any size find room in the queue of a real socket.
+/// How many datagrams wait at a socket at most. They find room there, whatever their size.
 const FEW: usize = 4;
+/// What the queue of a real socket is asked to hold. Linux takes the most that it allows
+/// (`net.core.rmem_max`), then twice as much: 416 KiB at least, for [`FEW`] times 65 KiB. A
+/// socket that asks for nothing has half of this, which is not enough.
+const ROOM: usize = 1 << 20;
 
 /// Who speaks with the proxy: its peer, then the stranger.
 const OTHERS: [usize; 2] = [0, 1];
@@ -219,6 +223,11 @@ impl Simulated {
         self.networks[0].udp_sockets()[0].unread
     }
 
+    /// How many wait for one of the others.
+    fn unread_by(&self, other: usize) -> usize {
+        self.others[other].as_ref().map_or(0, Vec::len)
+    }
+
     /// What the proxy sent arrives at once.
     fn settle(&mut self) {
         for Datagram { from, to, payload } in self.networks[0].take_datagrams() {
@@ -313,7 +322,14 @@ fn loopback(host: u8) -> SocketAddr {
 fn open(address: SocketAddr) -> PeerSocket {
     let socket = PeerSocket::bind(address).expect("a free port");
     socket.set_nonblocking(true).expect("O_NONBLOCK");
+    make_room(SockRef::from(&socket));
     socket
+}
+
+/// Give a socket the queue of [`ROOM`].
+fn make_room(socket: SockRef) {
+    let asked = socket.set_recv_buffer_size(ROOM);
+    asked.expect("SO_RCVBUF");
 }
 
 /// What `poll(2)` says of the socket, without taking anything from it.
@@ -363,6 +379,7 @@ impl Real {
                 .bind_datagram(loopback(LOCAL), None)
                 .expect("a socket"),
         };
+        make_room(SockRef::from(&socket));
         let real = Real {
             polls,
             events: Events::with_capacity(8),
@@ -516,7 +533,9 @@ impl Pair {
             | Step::Deregister(process)
             | Step::Receive(process, _) => self.has_it[process],
             Step::Send(process, other, _) => {
-                self.has_it[process] && (other == PEER || !self.simulated.is_connected)
+                self.has_it[process]
+                    && (other == PEER || !self.simulated.is_connected)
+                    && self.simulated.unread_by(other) < FEW
             }
             Step::Close(_) => self.has_it == [true; 2],
             // As for a listener: `Pair::allows` of `super::listener` says why.
