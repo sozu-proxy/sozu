@@ -311,6 +311,11 @@ pub async fn play<P: LocalProviders, W: Worker>(
             }
         }
     }
+    count_resets_once(&mut counters);
+    if scenario.resets_behind_an_answer() {
+        // Without TLS, only the worker that reads it counts it.
+        counters.remove(names::tcp::READ_RESET);
+    }
     if scenario.cuts_an_answer() {
         // Before it closes behind such an answer, the worker waits for a client that may
         // still be sending (`ConnectionH1::linger_behind`, in
@@ -324,6 +329,24 @@ pub async fn play<P: LocalProviders, W: Worker>(
         counters.retain(|name, _| !name.contains("bytes_"));
     }
     world.leaves(counters)
+}
+
+/// Put the resets of clients over TLS together, whoever finds them.
+///
+/// A client may reset its connection before the worker is done with the turn that sent the last
+/// answer. Then the worker reads the reset as it looks for another request. Else an event tells
+/// it, and the goodbye that it writes before it closes finds the reset.
+fn count_resets_once(counters: &mut Counters) {
+    let Some(written) = counters.remove(names::rustls::WRITE_RESET) else {
+        return;
+    };
+    let read = counters.entry(names::rustls::READ_RESET.to_owned());
+    *read.or_default() += written;
+    // Each of them counts as an error too.
+    let errors = counters.remove(names::rustls::WRITE_ERROR).unwrap_or(0) - written;
+    if errors != 0 {
+        counters.insert(names::rustls::WRITE_ERROR.to_owned(), errors);
+    }
 }
 
 /// Whether the worker counts no client any more.
