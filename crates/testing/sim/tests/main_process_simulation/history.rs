@@ -19,7 +19,10 @@ use crate::{
     SUPERSEDED, UNDONE_BEHIND, UNDONE_LATE,
     files::reloaded,
     machine::{Event, Machine},
-    objects::{Undo, active_listeners, are_alike, label, object, rules, subject, touched, whole},
+    objects::{
+        Undo, active_listeners, are_alike, label, object, removes_a_frontend_of, rules, subject,
+        touched, whole,
+    },
 };
 
 /// The task that waits for the workers to stop, then for the end of their processes.
@@ -316,6 +319,9 @@ impl History {
                 // not look at what a replacement changes, and undoes it all the same.
                 *undo = Undo::None;
             }
+            if let RequestType::RemoveCluster(cluster) = verb {
+                self.forgets(cluster);
+            }
             let index = match kind {
                 Kind::SavedState => self.entries.len() - first + 1,
                 _ => position,
@@ -347,6 +353,18 @@ impl History {
             is_of_start: false,
         });
         self.orders.len() - 1
+    }
+
+    /// The main process is told to remove `cluster`, for good. From now on, nothing puts back a
+    /// frontend that was removed from it before.
+    fn forgets(&mut self, cluster: &str) {
+        for entry in &mut self.entries {
+            if removes_a_frontend_of(entry.request(), cluster)
+                && let Some((_, undo)) = &mut entry.subject
+            {
+                *undo = Undo::None;
+            }
+        }
     }
 
     /// The main process sent the order `index`, and does not look at the answers.

@@ -31,7 +31,7 @@ use sozu_sim::{
 
 use crate::{
     ANSWERS_ALL, CUT_IN_HANDSHAKE, CUT_OFF, MISDIRECTED,
-    files::{HOSTNAMES, SECURED, TUNNELS},
+    files::{HOSTNAMES, LETTERS, SECURED, TUNNELS},
     machine::Event,
     metrics::Figures,
     secured::Handshake,
@@ -80,7 +80,7 @@ fn answer_of(
 
 /// The servers of `cluster` that a worker whose configuration is `state` may ask, for a visitor
 /// who had pages of the `known` ones.
-fn servers_of(
+pub fn servers_of(
     state: &ConfigState,
     cluster: &str,
     known: &BTreeSet<SocketAddr>,
@@ -222,7 +222,8 @@ impl Remains {
     }
 }
 
-/// A visitor whose connection ended before it had its answer, or while it still wanted it.
+/// A visitor whose connection ended before it had its answer, or while it still wanted it. Or
+/// somebody who wrote, and whose letter or flow is gone ([`Loss::of_letter`]).
 #[derive(Debug)]
 pub struct Loss {
     pub question: Option<usize>,
@@ -236,6 +237,21 @@ pub struct Loss {
     /// Whether that worker had read the question.
     pub is_read: bool,
     pub is_regular: bool,
+}
+
+impl Loss {
+    /// A letter went with its socket, or a flow with its `worker`.
+    pub fn of_letter(worker: Option<u32>) -> Loss {
+        Loss {
+            question: None,
+            address: LETTERS,
+            worker,
+            is_turned_away: false,
+            is_sent_away: false,
+            is_read: true,
+            is_regular: false,
+        }
+    }
 }
 
 /// What a worker has at the end of a turn, when it answers.

@@ -78,6 +78,15 @@
 //!     that it said it does not want any more. A worker that is told to leave says so at once,
 //!     then answers all that it was asked, and last says what the last question was that it
 //!     looked at. It leaves once the visitor has ended its side as well.
+//! 19. A datagram that waits at a listening socket of UDP is read once, by one of the workers
+//!     that have this socket in the end. None reads it while the socket goes from one to
+//!     another. The worker brings it to a server of the cluster that the listener is for then,
+//!     and the next ones of the same client to the same server, as long as this flow lasts.
+//!     The answers go back to this client. A flow ends once nobody has said anything for as
+//!     long as the listener said when it began. It also ends with the listener, and at once
+//!     when the worker is told to leave: an answer may be lost then, and another worker hears
+//!     the client who writes again. A flow never goes to another worker, and keeps none from
+//!     leaving. Once nobody writes any more, they all end, and no worker counts any.
 //!
 //! # How it is driven
 //!
@@ -100,7 +109,8 @@
 //! leaves. A server (`traffic.rs`) answers at once, or late. One listener is of TCP: what a
 //! visitor says there goes to a server as it is. Another one is of HTTPS (`secured.rs`), with
 //! certificates that the clients add, replace and remove. A visitor speaks HTTP/1.1 there, or
-//! HTTP/2.
+//! HTTP/2. The last one is of UDP (`letters.rs`): a few clients write there, and a server
+//! answers each datagram once, at once or late, or has nothing to say. This network loses none.
 //!
 //! The walk decides what the clients ask, when a worker works, and what goes wrong
 //! (`actors.rs`): a worker refuses an order, does it and does not say so, answers
@@ -112,7 +122,7 @@
 //!
 //! A message arrives whole or not at all: `command_channel_walk.rs` cuts them. What only
 //! the kernel can say (`fork`, `exec`, the signals) is up to `crates/bin/tests/`. Left
-//! out: the traffic over UDP, and the health checks with protected values.
+//! out: the health checks with protected values.
 
 use std::{
     convert::Infallible,
@@ -131,6 +141,8 @@ mod events;
 mod files;
 #[path = "main_process_simulation/history.rs"]
 mod history;
+#[path = "main_process_simulation/letters.rs"]
+mod letters;
 #[path = "main_process_simulation/machine.rs"]
 mod machine;
 #[path = "main_process_simulation/metrics.rs"]
@@ -211,6 +223,11 @@ const COUNTED: &str = "a worker that leaves says what it counted";
 const MISDIRECTED: &str = "a visitor asks for a server that its certificate does not name";
 const CUT_IN_HANDSHAKE: &str = "a worker leaves in the middle of the handshake of a visitor";
 const ANSWERS_ALL: &str = "a visitor waits for several pages when its worker leaves";
+const READ_BY_HEIR: &str = "a datagram waits for a worker that is yet to start";
+const READ_AT_LAST: &str = "a datagram waits while no worker accepts anything";
+const IN_TWO_WORKERS: &str = "a client of UDP has a flow in two workers";
+const ANSWERED_BY_ANOTHER: &str = "a worker answers over UDP in place of one that is gone";
+const NOBODY_SPEAKS: &str = "a flow of UDP ends because nobody says anything";
 
 /// More turns than the main process ever needs before it sleeps.
 const PATIENCE: usize = 200;
@@ -247,6 +264,8 @@ pub enum Action {
     LaunchesFail,
     /// Somebody asks for a page.
     VisitorComes,
+    /// Somebody writes over UDP.
+    SomebodyWrites,
     TimePasses,
 }
 
@@ -276,6 +295,7 @@ impl Model for World {
             Action::WorkerDies,
             Action::LaunchesFail,
             Action::VisitorComes,
+            Action::SomebodyWrites,
             Action::TimePasses,
         ]
     }
@@ -293,6 +313,7 @@ impl Model for World {
             (Action::ClientChanges, _) => 40,
             (Action::VisitorComes, _) => 30,
             (Action::TimePasses, _) => 20,
+            (Action::SomebodyWrites, _) => 15,
             (
                 Action::ClientAsks
                 | Action::ClientUsesFile
@@ -334,6 +355,7 @@ impl Model for World {
                     which.set(1 + rng.below(8) as u32);
                 }
                 Action::VisitorComes => self.visitor_comes(),
+                Action::SomebodyWrites => self.somebody_writes(8),
                 Action::TimePasses => self.time_passes(is_settling),
             }
             self.machine.exits_complete(is_settling);
@@ -347,6 +369,9 @@ impl Model for World {
                 self.run_main(is_settling);
             }
             self.check_losses();
+            if is_settling {
+                self.check_accounts();
+            }
         }));
         for event in self.machine.log.take() {
             cx.record(event);
@@ -414,6 +439,11 @@ impl Model for World {
             MISDIRECTED,
             CUT_IN_HANDSHAKE,
             ANSWERS_ALL,
+            READ_BY_HEIR,
+            READ_AT_LAST,
+            IN_TWO_WORKERS,
+            ANSWERED_BY_ANOTHER,
+            NOBODY_SPEAKS,
         ]
     }
 }

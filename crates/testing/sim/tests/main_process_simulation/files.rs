@@ -57,6 +57,8 @@ pub const TUNNELS: SocketAddr = address(3);
 /// How many seconds it lets its sessions go on once the worker was told to leave.
 const DRAINS: [Option<u32>; 3] = [None, Some(2), Some(10)];
 
+/// The UDP listener, where letters come.
+pub const LETTERS: SocketAddr = address(4);
 /// The HTTPS listener.
 pub const SECURED: SocketAddr = address(5);
 
@@ -347,13 +349,13 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
     };
     let udp_front = RequestUdpFrontend {
         cluster_id: cluster.to_owned(),
-        address: address(4).into(),
+        address: LETTERS.into(),
         ..Default::default()
     };
     let backend_id = (*rng.pick(&BACKENDS).expect("not empty")).to_owned();
     let backend_address = SocketAddress::from(server(&cluster, &backend_id));
     // A patch does not say on which interface its listener is.
-    let patches = if interface.is_some() { 0 } else { 3 };
+    let patches = if interface.is_some() { 0 } else { 6 };
     let leaf = rng.index(LEAVES.len()).expect("not empty");
     match rng.weighted(&[
         4, 2, 4, 2, 6, 6, 3, 3, 3, 3, 6, 3, 6, 3, 6, patches, 4, 2, 3,
@@ -447,6 +449,12 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
         Some(18) => RequestType::ReplaceCertificate(Offer::draw(rng).replace(SECURED.into(), leaf)),
         _ => {
             let front_timeout = rng.pick(&[20, 40, 80]).copied();
+            // The one of UDP says how long the next flows last.
+            let (proxy, listener) = if rng.chance(1, 2) {
+                (ListenerType::Udp, LETTERS.into())
+            } else {
+                (proxy, listener)
+            };
             match proxy {
                 ListenerType::Tcp => RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
                     address: listener,
@@ -457,6 +465,7 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
                 ListenerType::Udp => RequestType::UpdateUdpListener(UpdateUdpListenerConfig {
                     address: listener,
                     front_timeout,
+                    back_timeout: *rng.pick(&[None, Some(10), Some(60)]).expect("not empty"),
                     ..Default::default()
                 }),
                 ListenerType::Https => {

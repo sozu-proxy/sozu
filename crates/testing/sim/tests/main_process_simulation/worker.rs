@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use mio::{Interest, Poll, Token, unix::SourceFd};
 use moonpool_walk::sometimes;
 use sozu::command::{server::WorkerId, system::WorkerLaunch};
 use sozu_command_lib::{
@@ -36,7 +37,7 @@ use sozu_proto::metrics::LEASE_TTL_DEFAULT;
 use sozu_runtime_moonpool::net::ConnectionId;
 
 use crate::{
-    COUNTED, FINISHED, TAKEN_BACK,
+    COUNTED, FINISHED, READ_AT_LAST, TAKEN_BACK,
     metrics::Figures,
     network::Doors,
     objects::{
@@ -138,17 +139,39 @@ pub fn open_sockets() -> Option<BTreeMap<u64, usize>> {
     Some(open)
 }
 
-/// The sockets that have a port, even if they only wait unread between two processes.
-/// Linux tells it.
-pub fn bound_sockets() -> Option<BTreeSet<u64>> {
-    let mut bound = BTreeSet::new();
-    for table in ["/proc/net/tcp", "/proc/net/udp"] {
-        for line in fs::read_to_string(table).ok()?.lines().skip(1) {
-            let inode = line.split_whitespace().nth(9).expect("an inode");
-            bound.insert(inode.parse().expect("a number"));
-        }
+/// Which listening sockets are still open, even if they only wait unread between two processes.
+/// Linux takes a socket out of an epoll with its last descriptor, and tells what is left.
+///
+/// `/proc/net/udp` has them too, but Linux gives it in several parts: when somebody else closes a
+/// socket in between, it may leave out one that is open.
+pub struct OpenSockets(Poll);
+
+impl OpenSockets {
+    pub fn new() -> OpenSockets {
+        OpenSockets(Poll::new().expect("an epoll"))
     }
-    Some(bound)
+
+    /// Follow `socket`, which has just been opened.
+    pub fn follow(&self, socket: &OwnedFd) {
+        let name = usize::try_from(identity(socket)).expect("a system of 64 bits");
+        let mut source = SourceFd(&socket.as_raw_fd());
+        let registry = self.0.registry();
+        let is_new = registry.register(&mut source, Token(name), Interest::READABLE);
+        is_new.expect("a new socket");
+    }
+
+    /// Those that are open, by what the kernel calls them. `None` if the system does not tell.
+    pub fn list(&self) -> Option<BTreeSet<u64>> {
+        let epoll = self.0.as_raw_fd();
+        let followed = fs::read_to_string(format!("/proc/self/fdinfo/{epoll}")).ok()?;
+        // One reads `tfd: 5 events: 80002001 data: 61af pos:0 ino:61af sdev:8`.
+        let sockets = followed.lines().filter_map(|line| line.split_once("data:"));
+        let names = sockets.map(|(_, socket)| {
+            let name = socket.split_whitespace().next().expect("its name");
+            u64::from_str_radix(name, 16).expect("a number")
+        });
+        Some(names.collect())
+    }
 }
 
 /// What a worker says of an order.
@@ -171,6 +194,8 @@ struct Owed {
     event: Event,
     /// The connections to it. It says nothing before they are over.
     connections: BTreeSet<ConnectionId>,
+    /// The same for the flows, each by the address that the worker speaks from.
+    flows: BTreeSet<SocketAddr>,
     /// The visitors that the worker had. A session remembers the backends that it used, even
     /// once it has no connection to them, so this can wait until they left.
     visitors: BTreeSet<ConnectionId>,
@@ -706,6 +731,8 @@ impl Worker {
                 let handoff = under_way.ok_or("it did not give all its sockets")?;
                 self.returned = Some(self.sockets.to_owned());
                 self.paused = Some(handoff.id);
+                // Not even the rest of what it was reading.
+                self.check_letters(false);
             }
             (Some(false), None, true) => {
                 let under_way = self.handoff.as_ref().map(|handoff| &handoff.id);
@@ -716,6 +743,8 @@ impl Worker {
                 self.handoff = None;
                 let has_paused = self.paused.take().is_some();
                 sometimes!(has_paused && !self.has_taken_over(), TAKEN_BACK);
+                let has_read = self.real.as_ref().is_some_and(Real::has_read);
+                sometimes!(has_paused && has_read, READ_AT_LAST);
             }
             _ => unreachable!("no main process sends {step:?}"),
         }
@@ -731,9 +760,29 @@ impl Worker {
         if let Some(real) = &mut self.real {
             real.live(now, few);
             assert_eq!(self.hear(""), None, "worker {} answers nobody", self.id);
+            self.check_letters(few.is_none());
             let is_late = |lease: &Lease| lease.until + LEASE_DELAY <= now;
             let keeps = self.lease.as_ref().is_some_and(is_late);
             assert!(!keeps, "worker {} keeps a lease that is over", self.id);
+        }
+    }
+
+    /// The rule: as long as it accepts nothing, it reads no letter. Otherwise, none waits at its
+    /// socket once it `had_time`, not even those that came before.
+    fn check_letters(&self, had_time: bool) {
+        let real = self.real.as_ref().expect("a worker at work");
+        if self.paused.is_some() {
+            assert!(!real.has_read(), "worker {} reads a letter", self.id);
+        } else if had_time {
+            assert_eq!(real.unread(), 0, "letters that worker {} leaves", self.id);
+        }
+    }
+
+    /// The one of production has counted what it had to.
+    pub fn check_accounts(&mut self) {
+        if let Some(real) = &mut self.real {
+            let [counted, expected] = real.accounts();
+            assert_eq!(counted, expected, "what worker {} counted", self.id);
         }
     }
 
@@ -784,13 +833,15 @@ impl Worker {
         }
         let real = self.real.as_mut().expect("a worker at work");
         if real.is_over {
+            self.check_accounts();
             self.real = None;
             self.owed.clear();
             return answer;
         }
-        let now = real.now();
+        let (now, flows) = (real.now(), real.flows());
         for owed in &mut self.owed {
-            if !owed.visitors.iter().any(|id| real.holds(*id)) {
+            let is_there = |flow| flows.contains_key(flow);
+            if !owed.visitors.iter().any(|id| real.holds(*id)) && !owed.flows.iter().any(is_there) {
                 let since = *owed.since.get_or_insert(now);
                 assert!(
                     now <= since + EVENT_DELAY,
@@ -806,8 +857,11 @@ impl Worker {
     /// The one of production tells that nobody uses a backend that was removed.
     fn is_out_of_use(&mut self, event: &Event) {
         let real = self.real.as_ref().expect("a worker at work");
+        let flows = real.flows();
         let place = self.owed.iter().position(|owed| {
-            owed.event == *event && !owed.connections.iter().any(|id| real.holds(*id))
+            owed.event == *event
+                && !owed.connections.iter().any(|id| real.holds(*id))
+                && !owed.flows.iter().any(|flow| flows.contains_key(flow))
         });
         let place = place.unwrap_or_else(|| panic!("worker {} says {event:?}", self.id));
         self.owed.swap_remove(place);
@@ -905,7 +959,7 @@ impl Worker {
     }
 
     /// The rule: what a worker is to tell of once it has done `order`, which it is about to
-    /// do. A backend is out of use when the last connection to it that was there is over.
+    /// do. A backend is out of use when the last connection or flow to it that was there is over.
     fn owe(&mut self, order: &RequestType) {
         let backends = |cluster: &str| self.state.backends.get(cluster).into_iter().flatten();
         let removed: Vec<&Backend> = match order {
@@ -922,9 +976,12 @@ impl Worker {
             let real = self.real.as_ref().expect("a worker at work");
             let mut connections = real.connections();
             connections.retain(|_, address| *address == backend.address);
+            let mut flows = real.flows();
+            flows.retain(|_, address| *address == backend.address);
             // Those that an older removal waits for were not made through this one.
-            for older in self.owed.iter().flat_map(|owed| &owed.connections) {
-                connections.remove(older);
+            for older in &self.owed {
+                connections.retain(|connection, _| !older.connections.contains(connection));
+                flows.retain(|flow, _| !older.flows.contains(flow));
             }
             self.owed.push(Owed {
                 event: Event {
@@ -934,6 +991,7 @@ impl Worker {
                     ..Event::default()
                 },
                 connections: connections.into_keys().collect(),
+                flows: flows.into_keys().collect(),
                 visitors: real.visitors(),
                 since: None,
             });
@@ -978,6 +1036,7 @@ impl Worker {
         let open: BTreeSet<u64> = real.open().into_keys().collect();
         let expected: BTreeSet<u64> = self.sockets.values().copied().collect();
         assert_eq!(open, expected, "the sockets of {who}");
+        self.check_letters(false);
     }
 
     /// The rule: what a worker answers to an order that it just did, and what it makes of it.

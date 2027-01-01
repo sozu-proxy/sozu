@@ -40,7 +40,7 @@ use crate::{
         opens_or_closes, rules, whole,
     },
     trail::{Trail, tells},
-    worker::{Exit, Worker, bound_sockets, open_sockets, read_all},
+    worker::{Exit, Worker, open_sockets, read_all},
 };
 
 /// The signal handler of the main process, among the sockets that it watches.
@@ -1233,7 +1233,8 @@ impl World {
     /// none unread: the kernel would have new connections wait there, and nobody would
     /// accept them.
     fn check_given_sockets(&self) {
-        let (Some(open), Some(bound)) = (open_sockets(), bound_sockets()) else {
+        let bound = self.machine.street.borrow().sockets();
+        let (Some(open), Some(bound)) = (open_sockets(), bound) else {
             return;
         };
         let workers = self.machine.workers.borrow();
@@ -2027,6 +2028,21 @@ impl World {
         waiting.into_iter().map(|(_, visitor)| visitor).collect()
     }
 
+    /// Whether a worker still has a flow of UDP to end. One that does nothing more ends none.
+    fn has_flows(&self) -> bool {
+        let workers = self.machine.workers.borrow();
+        let street = self.machine.street.borrow();
+        let mut at_work = (workers.iter()).filter(|(_, it)| it.is_running() && !it.is_frozen);
+        at_work.any(|(number, _)| !street.flows_of(*number).is_empty())
+    }
+
+    /// Every worker that is still there has counted what it had to.
+    pub fn check_accounts(&self) {
+        for worker in self.machine.workers.borrow_mut().values_mut() {
+            worker.check_accounts();
+        }
+    }
+
     /// Every worker has served its visitors.
     fn check_visitors(&self) {
         let waiting = self.left_waiting();
@@ -2163,6 +2179,7 @@ impl World {
             && self.stop.is_none()
             && *unsettled == Unsettled::default()
             && self.left_waiting().is_empty()
+            && !self.has_flows()
         {
             Ok(())
         } else {

@@ -21,13 +21,20 @@
 //! Linux counts the bytes of its own structures, and here [`SimNetwork::set_udp_queues`]
 //! says how many there are.
 //!
+//! # Several processes
+//!
+//! Two sockets may share an address, as `SO_REUSEPORT` lets those of Sōzu do, and
+//! [`SimNetwork::bring`] says which one a datagram meets. One socket can also be in several
+//! processes ([`SimNetwork::share_udp`]), as a listener: each of their epolls tells of a
+//! datagram, and the first process that reads has it.
+//!
 //! # What is left out
 //!
-//! Several processes that have one socket, broadcast and multicast, a refusal other than
-//! that of a port, and a socket of IPv6 that hears IPv4.
+//! Broadcast and multicast, a refusal other than that of a port, and a socket of IPv6 that
+//! hears IPv4.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -68,7 +75,8 @@ pub struct UdpView {
     pub local: SocketAddr,
     /// The only one it exchanges datagrams with, when it is connected.
     pub peer: Option<SocketAddr>,
-    /// The token that its events come under, when it is registered.
+    /// The token that its events come under for the process that looks, when it
+    /// registered it.
     pub token: Option<Token>,
     /// How many datagrams wait for the proxy to read them.
     pub unread: usize,
@@ -100,10 +108,13 @@ pub(super) struct Udp {
 }
 
 pub(super) struct UdpSocket {
-    pub(super) process: ProcessId,
+    /// The processes that have it. It is closed with the last one.
+    pub(super) holders: BTreeSet<ProcessId>,
     local: SocketAddr,
     peer: Option<SocketAddr>,
-    pub(super) watch: Option<Watch>,
+    /// What the epoll of each process watches it for. An epoll goes on when its process
+    /// closes the socket and another one still has it.
+    pub(super) watches: BTreeMap<ProcessId, Watch>,
     arrived: VecDeque<Datagram>,
     lost: usize,
     unsent: usize,
@@ -150,7 +161,21 @@ impl SimNetwork {
     /// Every UDP socket that is open, the oldest first.
     pub fn udp_sockets(&self) -> Vec<UdpView> {
         let kernel = self.kernel.borrow();
-        kernel.udp.sockets.values().map(UdpSocket::view).collect()
+        let sockets = kernel.udp.sockets.values();
+        sockets.map(|its| its.view(self.process)).collect()
+    }
+
+    /// Give this process a descriptor of `socket`, whichever process has it, as
+    /// [`Self::share`] does for a listener. They have one queue, and any of them can read it.
+    pub fn share_udp(&self, socket: &SimUdp) -> SimUdp {
+        let mut kernel = self.kernel.borrow_mut();
+        let is_new = kernel.udp.socket(socket.id).holders.insert(self.process);
+        assert!(is_new, "the process has {socket:?} already");
+        drop(kernel);
+        SimUdp {
+            network: self.clone(),
+            id: socket.id,
+        }
     }
 
     /// A datagram reaches the machine. A connected socket has what its peer sends to its
@@ -199,8 +224,8 @@ impl SimNetwork {
         let socket = kernel.udp.socket(socket.id);
         assert!(
             socket.arrived.is_empty(),
-            "{socket:?} has datagrams of others",
-            socket = socket.view()
+            "the socket at {} has datagrams of others",
+            socket.local
         );
         if socket.local.ip().is_unspecified() {
             socket.local.set_ip(machine);
@@ -240,17 +265,22 @@ impl SimNetwork {
 
     /// The event of a datagram socket is wanted from now on, and epoll looks at once
     /// (`ep_insert`, `ep_modify`).
-    fn watch_udp(kernel: &mut Kernel, id: UdpId, watch: Watch) {
-        kernel.udp.socket(id).watch = Some(watch);
-        if kernel.udp_event(id).is_some() {
-            let process = kernel.udp.socket(id).process;
-            kernel.tell(process, Source::Udp(id));
+    fn watch_udp(&self, kernel: &mut Kernel, id: UdpId, watch: Watch) {
+        kernel.udp.socket(id).watches.insert(self.process, watch);
+        if kernel.udp_event(id, self.process).is_some() {
+            kernel.tell(self.process, Source::Udp(id));
         }
+    }
+
+    /// Whether the epoll of this process watches a datagram socket.
+    fn watches_udp(&self, kernel: &mut Kernel, id: UdpId) -> bool {
+        kernel.udp.socket(id).watches.contains_key(&self.process)
     }
 }
 
 /// A UDP socket of a [`SimNetwork`], as the proxy holds it. Dropping it closes it, as
-/// `close(2)` does. What it sent leaves all the same.
+/// `close(2)` does, unless another process has it too ([`SimNetwork::share_udp`]). What it
+/// sent leaves all the same.
 pub struct SimUdp {
     network: SimNetwork,
     id: UdpId,
@@ -268,7 +298,7 @@ impl Drop for SimUdp {
         let Ok(mut kernel) = self.network.kernel.try_borrow_mut() else {
             return;
         };
-        kernel.close_udp(self.id);
+        kernel.close_udp(self.id, self.network.process);
         kernel.check_invariants();
     }
 }
@@ -292,16 +322,16 @@ impl UdpProbeNetwork for SimNetwork {
         if let Some(error) = kernel.failing_registration.take() {
             return Err(error.into());
         }
-        if kernel.udp.socket(socket.id).watch.is_some() {
+        if self.watches_udp(&mut kernel, socket.id) {
             return Err(ErrorKind::AlreadyExists.into());
         }
         let interest = Interest::READABLE;
-        Self::watch_udp(&mut kernel, socket.id, Watch { token, interest });
+        self.watch_udp(&mut kernel, socket.id, Watch { token, interest });
         Ok(())
     }
 
     fn deregister_datagram(&self, socket: &mut SimUdp) -> io::Result<()> {
-        match self.call().unwatch_udp(socket.id) {
+        match self.call().unwatch_udp(socket.id, self.process) {
             Some(_) => Ok(()),
             None => Err(ErrorKind::NotFound.into()),
         }
@@ -347,10 +377,10 @@ impl UdpNetwork for SimNetwork {
         interest: Interest,
     ) -> io::Result<()> {
         let mut kernel = self.call();
-        if kernel.udp.socket(socket.id).watch.is_none() {
+        if !self.watches_udp(&mut kernel, socket.id) {
             return Err(ErrorKind::NotFound.into());
         }
-        Self::watch_udp(&mut kernel, socket.id, Watch { token, interest });
+        self.watch_udp(&mut kernel, socket.id, Watch { token, interest });
         Ok(())
     }
 
@@ -368,41 +398,45 @@ impl UdpNetwork for SimNetwork {
 }
 
 impl Kernel {
-    /// Epoll hears that a UDP socket changed: see [`Kernel::wake`].
+    /// Every epoll that watches a UDP socket hears that it changed: see [`Kernel::wake`].
     fn wake_udp(&mut self, id: UdpId, wake: Wake) {
         self.check_invariants();
-        let socket = self.udp.socket(id);
-        let Some(Watch { interest, .. }) = socket.watch else {
-            return;
-        };
-        let process = socket.process;
-        if wake.is_asked(interest) {
+        let watches = self.udp.socket(id).watches.iter();
+        let asked = watches.filter(|(_, its)| wake.is_asked(its.interest));
+        let asked: Vec<ProcessId> = asked.map(|(process, _)| *process).collect();
+        for process in asked {
             self.tell(process, Source::Udp(id));
         }
     }
 
-    /// What epoll has to say about a UDP socket that it watches.
-    pub(super) fn udp_event(&mut self, id: UdpId) -> Option<(Token, Ready)> {
+    /// What the epoll of `process` has to say about a UDP socket that it watches.
+    pub(super) fn udp_event(&mut self, id: UdpId, process: ProcessId) -> Option<(Token, Ready)> {
         let send_queue = self.udp.send_queue;
         let socket = self.udp.socket(id);
-        let Watch { token, interest } = socket.watch.expect("epoll only looks at what it watches");
+        let watch = socket.watches.get(&process);
+        let Watch { token, interest } = *watch.expect("epoll only looks at what it watches");
         let mask = socket.poll(send_queue).asked(interest);
         (!mask.is_empty()).then(|| (token, mask.into()))
     }
 
-    /// Epoll forgets a UDP socket, and what it had to say about it.
-    fn unwatch_udp(&mut self, id: UdpId) -> Option<Watch> {
-        let process = self.udp.socket(id).process;
+    /// The epoll of `process` forgets a UDP socket, and what it had to say about it.
+    pub(super) fn unwatch_udp(&mut self, id: UdpId, process: ProcessId) -> Option<Watch> {
         self.forget(process, Source::Udp(id));
-        self.udp.socket(id).watch.take()
+        self.udp.socket(id).watches.remove(&process)
     }
 
-    /// The proxy closes a UDP socket. After [`SimNetwork::exit`] it has none.
-    pub(super) fn close_udp(&mut self, id: UdpId) {
-        if self.udp.sockets.contains_key(&id) {
-            self.unwatch_udp(id);
-            self.udp.sockets.remove(&id);
+    /// A process closes a UDP socket. After [`SimNetwork::exit`] it has none.
+    pub(super) fn close_udp(&mut self, id: UdpId, process: ProcessId) {
+        let Some(socket) = self.udp.sockets.get_mut(&id) else {
+            return;
+        };
+        if !socket.holders.remove(&process) || !socket.holders.is_empty() {
+            return;
         }
+        for process in (0..self.woken.len()).map(ProcessId) {
+            self.unwatch_udp(id, process);
+        }
+        self.udp.sockets.remove(&id);
     }
 }
 
@@ -435,10 +469,10 @@ impl Udp {
         self.sockets.insert(
             id,
             UdpSocket {
-                process,
+                holders: BTreeSet::from([process]),
                 local,
                 peer,
-                watch: None,
+                watches: BTreeMap::new(),
                 arrived: VecDeque::new(),
                 lost: 0,
                 unsent: 0,
@@ -520,17 +554,18 @@ impl Udp {
         &self,
         process: ProcessId,
     ) -> impl Iterator<Item = (SocketAddr, Token)> {
-        let its = self
-            .sockets
-            .values()
-            .filter(move |its| its.process == process);
-        its.filter_map(|its| Some((its.local, its.watch?.token)))
+        let its = self.sockets.values();
+        its.filter_map(move |its| Some((its.local, its.watches.get(&process)?.token)))
     }
 
     pub(super) fn check_invariants(&self) {
         for (id, socket) in &self.sockets {
             let leaving = self.leaving.iter().filter(|(from, _)| from == id).count();
             debug_assert_eq!(socket.unsent, leaving, "{id:?} counts what it sent");
+            debug_assert!(
+                !socket.holders.is_empty(),
+                "{id:?} is open, and no process has it"
+            );
             debug_assert!(
                 socket.peer.is_some() || !socket.is_refused,
                 "only a connected socket hears of a refusal"
@@ -583,11 +618,11 @@ impl UdpSocket {
         Ok((size, from))
     }
 
-    fn view(&self) -> UdpView {
+    fn view(&self, process: ProcessId) -> UdpView {
         UdpView {
             local: self.local,
             peer: self.peer,
-            token: self.watch.map(|watch| watch.token),
+            token: self.watches.get(&process).map(|watch| watch.token),
             unread: self.arrived.len(),
             lost: self.lost,
             unsent: self.unsent,

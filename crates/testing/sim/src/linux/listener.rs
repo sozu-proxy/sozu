@@ -142,10 +142,10 @@ pub struct Simulated {
     accepted: Vec<SimStream>,
 }
 
-/// The listener of a process that has it.
-fn of<L>(listeners: &mut [Option<L>; 2], process: usize) -> &mut L {
-    let its = listeners[process].as_mut();
-    its.expect("the process has the listener")
+/// The socket of a process that has it.
+pub(super) fn of<S>(sockets: &mut [Option<S>; 2], process: usize) -> &mut S {
+    let its = sockets[process].as_mut();
+    its.expect("the process has the socket")
 }
 
 /// The listener and the clients of [`Simulated`].

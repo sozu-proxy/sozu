@@ -9,13 +9,14 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
+    os::fd::OwnedFd,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use moonpool_walk::{Rng, sometimes};
 use sozu_command_lib::state::ConfigState;
-use sozu_runtime_moonpool::net::{ConnectionId, Phase, SimListener, SimNetwork};
+use sozu_runtime_moonpool::net::{ConnectionId, Datagram, Phase, SimListener, SimNetwork, SimUdp};
 use sozu_sim::{
     certificates::Present,
     http1::Kind,
@@ -27,11 +28,12 @@ use sozu_sim::{
 
 use crate::{
     OUTLIVES, SERVED_BY_HEIR,
-    files::{DOORS, SECURED, TUNNELS},
+    files::{DOORS, LETTERS, SECURED, TUNNELS},
+    letters::{HEAP, Post, Turn, draw_writer},
     machine::Event,
     metrics::Figures,
     visitor::{Loss, Remains, Served, Visitor},
-    worker::bound_sockets,
+    worker::{OpenSockets, identity},
 };
 
 /// Room for all that somebody says at once.
@@ -51,9 +53,12 @@ struct Server {
 /// What is around the workers of a machine: who comes to them, and where they go.
 pub struct Street {
     outside: SimNetwork,
+    sockets: OpenSockets,
     /// The double of each listening socket, by what the kernel calls it. It is one more
     /// holder of it, for the processes that are no workers.
     doubles: BTreeMap<u64, SimListener>,
+    /// The same for the sockets of the UDP listener.
+    mailboxes: BTreeMap<u64, SimUdp>,
     /// How many workers have each socket.
     held: BTreeMap<u64, usize>,
     /// Whether the kernel tells which sockets there are. Nobody comes if it does not.
@@ -61,9 +66,13 @@ pub struct Street {
     visitors: BTreeMap<ConnectionId, Visitor>,
     servers: BTreeMap<ConnectionId, Server>,
     questions: usize,
+    /// Those who write to the UDP listener.
+    post: Post,
     losses: Vec<Loss>,
     /// The workers that were told to leave, and since when.
     leaving: BTreeMap<u32, Instant>,
+    /// Those that were told to stop at once.
+    stopped: BTreeSet<u32>,
     /// The certificates that the HTTPS listener of each worker has, if it has this listener.
     shown: BTreeMap<u32, Present>,
     /// What each worker has counted, but for what is still under way.
@@ -73,16 +82,21 @@ pub struct Street {
 
 impl Street {
     pub fn new(log: &Rc<RefCell<Vec<Event>>>) -> Rc<RefCell<Street>> {
+        let sockets = OpenSockets::new();
         Rc::new(RefCell::new(Street {
             outside: SimNetwork::new(BUFFER, BUFFER),
+            is_told: sockets.list().is_some(),
+            sockets,
             doubles: BTreeMap::new(),
+            mailboxes: BTreeMap::new(),
             held: BTreeMap::new(),
-            is_told: bound_sockets().is_some(),
             visitors: BTreeMap::new(),
             servers: BTreeMap::new(),
             questions: 0,
+            post: Post::new(log),
             losses: Vec::new(),
             leaving: BTreeMap::new(),
+            stopped: BTreeSet::new(),
             shown: BTreeMap::new(),
             counted: BTreeMap::new(),
             log: Rc::clone(log),
@@ -95,13 +109,29 @@ impl Street {
     }
 
     /// Keep a double of a listening `socket` that a worker opened, as long as a process has it.
-    pub fn watch(&mut self, socket: u64, double: &SimListener) {
-        self.doubles.insert(socket, self.outside.share(double));
+    pub fn watch(&mut self, socket: &OwnedFd, double: &SimListener) {
+        self.sockets.follow(socket);
+        let double = self.outside.share(double);
+        self.doubles.insert(identity(socket), double);
     }
 
     /// Give the network of a worker the double of a listening `socket` that it was given.
     pub fn double(&self, socket: u64, network: &SimNetwork) -> SimListener {
         network.share(&self.doubles[&socket])
+    }
+
+    /// The same as [`Street::watch`] for a UDP socket. The listeners of a crowd have no double.
+    pub fn watch_mailbox(&mut self, socket: &OwnedFd, double: Option<&SimUdp>) {
+        self.sockets.follow(socket);
+        let double = double.map(|double| self.outside.share_udp(double));
+        let mailbox = double.map(|double| (identity(socket), double));
+        self.mailboxes.extend(mailbox);
+    }
+
+    /// The same as [`Street::double`] for a UDP socket.
+    pub fn mailbox(&self, socket: u64, network: &SimNetwork) -> Option<SimUdp> {
+        let double = self.mailboxes.get(&socket);
+        double.map(|double| network.share_udp(double))
     }
 
     /// A worker has this `socket`.
@@ -118,15 +148,26 @@ impl Street {
         }
     }
 
+    /// Which listening sockets are open. `None` if the system does not tell.
+    pub fn sockets(&self) -> Option<BTreeSet<u64>> {
+        self.sockets.list()
+    }
+
     /// Close the doubles of the sockets that no process has any more, with their queues. The
     /// kernel takes its time to tell, so it is only asked about those that no worker has.
     fn close_doors(&mut self) {
         let held = &self.held;
-        if !self.doubles.keys().all(|socket| held.contains_key(socket))
-            && let Some(bound) = bound_sockets()
+        let mut sockets = self.doubles.keys().chain(self.mailboxes.keys());
+        if !sockets.all(|socket| held.contains_key(socket))
+            && let Some(open) = self.sockets()
         {
-            let is_open = |socket: &u64| held.contains_key(socket) || bound.contains(socket);
+            let is_open = |socket: &u64| held.contains_key(socket) || open.contains(socket);
             self.doubles.retain(|socket, _| is_open(socket));
+            let closed = self.mailboxes.extract_if(.., |socket, _| !is_open(socket));
+            for (_, mailbox) in closed {
+                self.losses
+                    .extend(self.post.is_closed(&self.outside, &mailbox));
+            }
         }
     }
 
@@ -134,7 +175,9 @@ impl Street {
     pub fn open_doors(&mut self) -> BTreeSet<SocketAddr> {
         self.close_doors();
         let open = self.outside.listeners();
-        open.into_iter().map(|listener| listener.address).collect()
+        let open = open.into_iter().map(|listener| listener.address);
+        let mailbox = self.mailboxes.values().next().map(|_| LETTERS);
+        open.chain(mailbox).collect()
     }
 
     /// Somebody comes to a listener and asks for a page, or somebody who is there does.
@@ -165,7 +208,8 @@ impl Street {
             _ if is_full => return None,
             _ => {
                 // Most of them know where a socket is, and prefer the one of HTTPS.
-                let mut open: Vec<SocketAddr> = self.open_doors().into_iter().collect();
+                let open = self.open_doors().into_iter();
+                let mut open: Vec<SocketAddr> = open.filter(|it| *it != LETTERS).collect();
                 open.extend(open.contains(&SECURED).then_some(SECURED));
                 let known = rng.pick(&open).filter(|_| rng.chance(3, 4));
                 let address = *known.or_else(|| rng.pick(&DOORS)).expect("not empty");
@@ -186,6 +230,29 @@ impl Street {
             self.questions += 1;
         }
         None
+    }
+
+    /// Somebody writes to the UDP listener: a few letters, or a heap of them once in so `often`.
+    /// The rest is as for [`Street::arrive`].
+    pub fn somebody_writes(
+        &mut self,
+        often: u64,
+        rng: &mut Rng,
+        last_launch: u32,
+    ) -> Option<SocketAddr> {
+        if !self.is_told {
+            return None;
+        }
+        self.close_doors();
+        let letters = if rng.chance(1, often) {
+            HEAP
+        } else {
+            1 + rng.below(3)
+        };
+        let writer = draw_writer(rng);
+        let is_there = (0..letters)
+            .all(|_| (self.post).is_written_to(&self.outside, writer, last_launch, rng));
+        (!is_there).then_some(LETTERS)
     }
 
     /// Somebody who waits for an answer leaves without it.
@@ -231,6 +298,11 @@ impl Street {
         self.shown.get(&worker).cloned()
     }
 
+    /// The process `worker` is told to stop at once. It does nothing more for anybody.
+    pub fn is_told_to_stop(&mut self, worker: u32) {
+        self.stopped.insert(worker);
+    }
+
     /// The process `worker`, whose configuration is `state`, is told to remove its listener at
     /// `address`. Those that it accepted there and that have no session yet go with it. For the
     /// others, what the listener had stays the rule.
@@ -251,6 +323,32 @@ impl Street {
         for visitor in self.theirs(worker) {
             visitor.is_told_to_forget(cluster);
         }
+    }
+
+    /// The process `worker` is told something that ends its flows ([`Post::is_told_to_end`]).
+    pub fn is_told_to_end_flows(&mut self, worker: u32) {
+        let counted = self.counted.entry(worker).or_default();
+        self.post.is_told_to_end(worker, counted);
+    }
+
+    /// The process `worker` read `datagram`.
+    pub fn is_read(&mut self, worker: u32, datagram: Datagram) {
+        self.post.is_read(worker, datagram);
+    }
+
+    /// The process `worker` starts something else, and [`Street::has_read`] is about that.
+    pub fn starts(&mut self, worker: u32) {
+        self.post.starts(worker);
+    }
+
+    /// Whether the process `worker` has read a letter since.
+    pub fn has_read(&self, worker: u32) -> bool {
+        self.post.has_read(worker)
+    }
+
+    /// The flows of the process `worker` ([`Post::flows_of`]).
+    pub fn flows_of(&self, worker: u32) -> BTreeMap<SocketAddr, SocketAddr> {
+        self.post.flows_of(worker)
     }
 
     /// Those that the process `worker` accepted.
@@ -276,16 +374,20 @@ impl Street {
         self.servers.insert(id, server);
     }
 
-    /// The process `worker` ended a turn at the time `now`, with the configuration `state`: what
-    /// it read then, it answers with it.
-    pub fn is_served(&mut self, worker: u32, state: &ConfigState, now: Instant) {
+    /// A worker ended a `turn`: what it read then, it answers with the configuration that it has.
+    pub fn is_served(&mut self, turn: &Turn) {
+        let worker = turn.worker;
         let served = Served {
-            state,
+            state: turn.state,
             shown: self.shown.get(&worker),
-            now,
+            now: turn.now,
             told: self.leaving.get(&worker).copied(),
         };
         let counted = self.counted.entry(worker).or_default();
+        self.post.is_served(turn, counted);
+        if self.stopped.contains(&worker) {
+            return;
+        }
         for (id, visitor) in &mut self.visitors {
             if visitor.worker == Some(worker) {
                 visitor.is_served(&self.outside.connection(*id), &served, counted);
@@ -353,10 +455,11 @@ impl Street {
         // The one of a TCP session counts once the server has answered.
         let calls = tunnels().filter(|tunnel| tunnel.is_calling()).count();
         figures.uses(self.used_by(network).len() - calls);
+        figures.has_flows(self.post.flows_of(worker).len());
         figures
     }
 
-    /// The visitors who wait for an answer: the worker that has each, and what to say of it.
+    /// Those who wait for an answer: the worker that has each, and what to say of it.
     pub fn waiting(&self) -> Vec<(Option<u32>, String)> {
         let waiting = self.visitors.iter().flat_map(|(id, visitor)| {
             let connection = self.outside.connection(*id);
@@ -364,7 +467,7 @@ impl Street {
             let waits = visitor.waits();
             waits.map(move |question| (visitor.worker, say(question)))
         });
-        waiting.collect()
+        waiting.chain(self.post.waiting()).collect()
     }
 
     /// Those who left without their answer since the last time.
@@ -375,6 +478,7 @@ impl Street {
     /// The machine closes the sockets that nobody has, and those who waited there leave.
     pub fn settles(&mut self, now: Instant) {
         self.close_doors();
+        self.losses.extend(self.post.settles(&self.outside));
         self.visitors_move(now, false);
     }
 
@@ -382,6 +486,7 @@ impl Street {
     /// take their time do as well.
     pub fn moves(&mut self, now: Instant, haste: bool) {
         self.servers_move(now, haste);
+        self.post.moves(&self.outside, now, haste);
         self.visitors_move(now, haste);
     }
 

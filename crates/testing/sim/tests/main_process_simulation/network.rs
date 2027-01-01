@@ -1,10 +1,10 @@
 //! The network of the workers.
 //!
 //! A listening socket is one of the kernel: it goes from a process to another one as in
-//! production (`ScmSocket`), and Linux says how long it lives. Nobody connects to it. It has
-//! a double in a network held in memory ([`SimNetwork`]), where the visitors come. That one
-//! is open as long as a process has the socket: a worker, the main process, or a message
-//! between them that nobody has read ([`Street`]).
+//! production (`ScmSocket`), and Linux says how long it lives. Nobody connects to it, nor
+//! writes to it. It has a double in a network held in memory ([`SimNetwork`]), where the
+//! visitors and the letters come. That one is open as long as a process has the socket: a
+//! worker, the main process, or a message between them that nobody has read ([`Street`]).
 
 use std::{
     cell::RefCell,
@@ -17,7 +17,9 @@ use std::{
 };
 
 use sozu_command_lib::{
-    listener_key::ListenerKey, proto::command::request::RequestType, ready::Ready,
+    listener_key::ListenerKey,
+    proto::command::{ListenerType, request::RequestType},
+    ready::Ready,
     state::ConfigState,
 };
 use sozu_proto::{
@@ -28,9 +30,16 @@ use sozu_proto::{
     turn::AfterTurn,
     udp::{UdpNetwork, UdpProbeNetwork},
 };
-use sozu_runtime_moonpool::net::{SimListener, SimNetwork, SimStream};
+use sozu_runtime_moonpool::net::{Datagram, SimListener, SimNetwork, SimStream, SimUdp, UdpView};
 
-use crate::{secured, traffic::Street, worker::identity};
+use crate::{
+    files::LETTERS,
+    letters::{MAILBOX, Turn},
+    objects::listener_of,
+    secured,
+    traffic::Street,
+    worker::identity,
+};
 
 /// The sockets that a worker listens on, by what the kernel calls them, each with its
 /// listener when the worker opened it.
@@ -74,6 +83,22 @@ pub struct Door {
     double: SimListener,
 }
 
+/// A UDP socket.
+#[derive(Debug)]
+pub struct Mailbox {
+    /// The one of the kernel, for a worker that listens on it.
+    socket: Option<Socket>,
+    /// Nobody writes to the listeners of a crowd.
+    double: Option<SimUdp>,
+}
+
+impl Mailbox {
+    fn double(&self) -> &SimUdp {
+        let double = self.double.as_ref();
+        double.expect("one through which somebody writes")
+    }
+}
+
 /// Where a listener is on this machine, which does not have the interface of a crowd.
 fn place(address: SocketAddr, interface: Option<&str>) -> SocketAddr {
     match interface {
@@ -115,7 +140,12 @@ impl Doors {
     /// world around goes on, in `haste` or not ([`Street::moves`]).
     pub fn ends_a_turn(&self, state: &ConfigState, after: AfterTurn, haste: bool) {
         let mut street = self.street.borrow_mut();
-        street.is_served(self.worker, state, clock::now());
+        street.is_served(&Turn {
+            worker: self.worker,
+            network: &self.sim,
+            state,
+            now: clock::now(),
+        });
         if after == AfterTurn::Wait {
             street.keeps_nobody(self.worker, &self.sim);
         }
@@ -128,6 +158,7 @@ impl Doors {
         let present = secured::changed(street.shown_by(self.worker), order, state);
         match order {
             RequestType::SoftStop(_) => street.is_told_to_leave(self.worker, clock::now()),
+            RequestType::HardStop(_) => street.is_told_to_stop(self.worker),
             RequestType::RemoveCluster(cluster) => {
                 street.is_told_to_forget(self.worker, cluster);
             }
@@ -136,7 +167,30 @@ impl Doors {
             }
             _ => {}
         }
+        if self.ends_flows(order) {
+            street.is_told_to_end_flows(self.worker);
+        }
         street.is_told_what_to_show(self.worker, present);
+    }
+
+    /// Whether `order` ends the flows of the worker. One that gave its sockets away has none to
+    /// close, and keeps its flows.
+    fn ends_flows(&self, order: &RequestType) -> bool {
+        let listener = ListenerKey::from(LETTERS);
+        let is_about_it = listener_of(order) == Some((ListenerType::Udp.into(), listener));
+        match order {
+            RequestType::SoftStop(_) | RequestType::HardStop(_) => true,
+            RequestType::RemoveListener(_) => is_about_it,
+            RequestType::DeactivateListener(_) => is_about_it && self.mailbox().is_some(),
+            _ => false,
+        }
+    }
+
+    /// The socket where the worker reads letters, if it has one.
+    pub fn mailbox(&self) -> Option<UdpView> {
+        let sockets = self.sim.udp_sockets().into_iter();
+        let mut its = sockets.filter(|socket| socket.token.is_some());
+        its.find(|socket| socket.peer.is_none())
     }
 
     fn have(&self, socket: OwnedFd, key: Option<ListenerKey>) -> Socket {
@@ -186,7 +240,7 @@ impl Network for Doors {
         let socket = TcpListener::bind(place(address, interface));
         let socket = OwnedFd::from(socket.map_err(ServerBindError::BindError)?);
         let double = self.sim.listen(address, None)?;
-        self.street.borrow_mut().watch(identity(&socket), &double);
+        self.street.borrow_mut().watch(&socket, &double);
         Ok(Door {
             socket: self.have(socket, key(address, interface)),
             double,
@@ -215,26 +269,35 @@ impl Network for Doors {
 }
 
 impl UdpProbeNetwork for Doors {
-    type Datagram = Socket;
+    type Datagram = Mailbox;
 
-    fn connect_datagram(&self, address: SocketAddr) -> io::Result<Socket> {
-        unreachable!("no client asked for {address}")
+    fn connect_datagram(&self, address: SocketAddr) -> io::Result<Mailbox> {
+        Ok(Mailbox {
+            socket: None,
+            double: Some(self.sim.connect_datagram(address)?),
+        })
     }
 
-    fn register_datagram(&self, _: &mut Socket, _: Token) -> io::Result<()> {
-        Ok(())
+    fn register_datagram(&self, mailbox: &mut Mailbox, token: Token) -> io::Result<()> {
+        match &mut mailbox.double {
+            Some(double) => self.sim.register_datagram(double, token),
+            None => Ok(()),
+        }
     }
 
-    fn deregister_datagram(&self, _: &mut Socket) -> io::Result<()> {
-        Ok(())
+    fn deregister_datagram(&self, mailbox: &mut Mailbox) -> io::Result<()> {
+        match &mut mailbox.double {
+            Some(double) => self.sim.deregister_datagram(double),
+            None => Ok(()),
+        }
     }
 
-    fn send(&self, _: &Socket, _: &[u8]) -> io::Result<usize> {
-        unreachable!("no datagram came")
+    fn send(&self, mailbox: &Mailbox, payload: &[u8]) -> io::Result<usize> {
+        UdpProbeNetwork::send(&self.sim, mailbox.double(), payload)
     }
 
-    fn recv(&self, _: &Socket, _: &mut [u8]) -> io::Result<usize> {
-        Err(ErrorKind::WouldBlock.into())
+    fn recv(&self, mailbox: &Mailbox, buffer: &mut [u8]) -> io::Result<usize> {
+        self.recv_from(mailbox, buffer).map(|(size, _)| size)
     }
 }
 
@@ -243,26 +306,57 @@ impl UdpNetwork for Doors {
         &self,
         address: SocketAddr,
         interface: Option<&str>,
-    ) -> Result<Socket, ServerBindError> {
+    ) -> Result<Mailbox, ServerBindError> {
         let socket = UdpSocket::bind(place(address, interface));
-        let socket = socket.map_err(ServerBindError::BindError)?;
-        Ok(self.have(socket.into(), key(address, interface)))
+        let socket = OwnedFd::from(socket.map_err(ServerBindError::BindError)?);
+        let double = match interface {
+            Some(_) => None,
+            None => Some(self.sim.bind_datagram(MAILBOX, None)?),
+        };
+        let mut street = self.street.borrow_mut();
+        street.watch_mailbox(&socket, double.as_ref());
+        drop(street);
+        Ok(Mailbox {
+            socket: Some(self.have(socket, key(address, interface))),
+            double,
+        })
     }
 
-    fn datagram_address(&self, socket: &Socket) -> io::Result<SocketAddr> {
-        UdpSocket::from(socket.socket.try_clone()?).local_addr()
+    fn datagram_address(&self, mailbox: &Mailbox) -> io::Result<SocketAddr> {
+        match &mailbox.socket {
+            Some(socket) => UdpSocket::from(socket.socket.try_clone()?).local_addr(),
+            None => self.sim.datagram_address(mailbox.double()),
+        }
     }
 
-    fn reregister_datagram(&self, _: &mut Socket, _: Token, _: Interest) -> io::Result<()> {
-        Ok(())
+    fn reregister_datagram(
+        &self,
+        mailbox: &mut Mailbox,
+        token: Token,
+        interest: Interest,
+    ) -> io::Result<()> {
+        match &mut mailbox.double {
+            Some(double) => self.sim.reregister_datagram(double, token, interest),
+            None => Ok(()),
+        }
     }
 
-    fn send_to(&self, _: &Socket, _: &[u8], _: SocketAddr) -> io::Result<usize> {
-        unreachable!("no datagram came")
+    fn send_to(&self, mailbox: &Mailbox, payload: &[u8], address: SocketAddr) -> io::Result<usize> {
+        self.sim.send_to(mailbox.double(), payload, address)
     }
 
-    fn recv_from(&self, _: &Socket, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        Err(ErrorKind::WouldBlock.into())
+    fn recv_from(&self, mailbox: &Mailbox, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let Some(double) = &mailbox.double else {
+            return Err(ErrorKind::WouldBlock.into());
+        };
+        let (size, from) = self.sim.recv_from(double, buffer)?;
+        let read = Datagram {
+            from,
+            to: self.sim.datagram_address(double)?,
+            payload: buffer[..size].to_owned(),
+        };
+        self.street.borrow_mut().is_read(self.worker, read);
+        Ok((size, from))
     }
 
     fn try_clone(&self) -> io::Result<Self> {
@@ -275,7 +369,8 @@ impl WorkerNetwork for Doors {
         door.socket.socket.as_raw_fd()
     }
 
-    fn datagram_fd(&self, socket: &Socket) -> RawFd {
+    fn datagram_fd(&self, mailbox: &Mailbox) -> RawFd {
+        let socket = mailbox.socket.as_ref().expect("one that it listens on");
         socket.socket.as_raw_fd()
     }
 
@@ -287,8 +382,13 @@ impl WorkerNetwork for Doors {
         Door { socket, double }
     }
 
-    unsafe fn datagram_from_fd(&self, fd: RawFd) -> Socket {
+    unsafe fn datagram_from_fd(&self, fd: RawFd) -> Mailbox {
         // SAFETY: as the caller says.
-        unsafe { self.given(fd) }
+        let socket = unsafe { self.given(fd) };
+        let street = self.street.borrow();
+        Mailbox {
+            double: street.mailbox(identity(&socket.socket), &self.sim),
+            socket: Some(socket),
+        }
     }
 }

@@ -21,6 +21,7 @@ use crate::{
     machine::{Event, Fault, shuffle},
     metrics,
     objects::{label, listener_of, touched},
+    traffic::Street,
     worker::{Draining, Outcome, Worker, write},
     world::{Client, Task, Waiting, World, changes_listeners, parts_of},
 };
@@ -148,9 +149,22 @@ impl World {
 
     /// Somebody comes to the service, or somebody who is there asks for something else.
     pub fn visitor_comes(&mut self) {
+        self.comes(Street::arrive);
+    }
+
+    /// Somebody writes to the UDP listener: a heap of letters once in so `often`.
+    pub fn somebody_writes(&mut self, often: u64) {
+        self.comes(|street, rng, last_launch| street.somebody_writes(often, rng, last_launch));
+    }
+
+    fn comes(&self, how: impl FnOnce(&mut Street, &mut Rng, u32) -> Option<SocketAddr>) {
         let machine = &self.machine;
         let mut rng = machine.rng.borrow_mut().fork();
-        let refused = (machine.street.borrow_mut()).arrive(&mut rng, machine.launches.get());
+        let refused = how(
+            &mut machine.street.borrow_mut(),
+            &mut rng,
+            machine.launches.get(),
+        );
         if let Some(address) = refused {
             assert!(
                 !machine.sure.borrow().contains(&address),
@@ -282,6 +296,19 @@ impl World {
         if goes_wrong {
             machine.go_wrong();
         }
+        let gives_up_its_place = match request {
+            RequestType::ReturnListenSockets(_) => true,
+            RequestType::ListenerHandoff(step) => {
+                (step.prepare, step.batch, step.resume()) == (None, None, false)
+            }
+            _ => false,
+        };
+        if gives_up_its_place {
+            // Somebody may write so much just before that it only reads a part of it.
+            worker.live(now, Some(0));
+            self.somebody_writes(2);
+            worker.live(now, Some(1));
+        }
         let done = match fault {
             // It still starts, and only then says so.
             Some(Fault::Refuses | Fault::Forgets) if worker.has_started => None,
@@ -318,6 +345,7 @@ impl World {
         if has_given_up_its_place {
             // The next worker is not there yet. Whoever comes now waits for it.
             self.visitor_comes();
+            self.somebody_writes(8);
         }
         if let Some(reception) = self.reception(number, &order.id) {
             reception.is_applied = Some(outcome.is_ok() && !is_in_vain);

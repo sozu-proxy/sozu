@@ -2,12 +2,13 @@
 //! gives, when epoll tells of it, and what the proxy hears when nobody listens.
 //!
 //! The socket is the one of a listener, which hears everybody, or the one of a flow, which
-//! is connected to its backend. Two others speak to it: its peer, and a stranger.
+//! is connected to its backend. Two others speak to it: its peer, and a stranger. The proxy
+//! may be two processes, which have the same socket when one gave it to the other.
 
 use std::{
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as PeerSocket},
-    os::fd::{AsRawFd, RawFd},
+    os::fd::{AsFd as _, AsRawFd, RawFd},
     time::{Duration, Instant},
 };
 
@@ -22,24 +23,36 @@ use sozu_proto::{
 use sozu_runtime_mio::network::MioNetwork;
 use sozu_runtime_moonpool::net::{Arrival, Datagram, SimNetwork, SimUdp};
 
-use super::{PATIENCE, TOKEN, address};
+use super::{PATIENCE, TOKEN, address, listener::of};
 use crate::{campaign_seeds, env_usize, seed_base};
+
+/// How many datagrams wait at a socket at most. They find room there, whatever their size.
+const FEW: usize = 4;
+/// What the queue of a real socket is asked to hold. Linux takes the most that it allows
+/// (`net.core.rmem_max`), then twice as much: 416 KiB at least, for [`FEW`] times 65 KiB. A
+/// socket that asks for nothing has half of this, which is not enough.
+const ROOM: usize = 1 << 20;
 
 /// Who speaks with the proxy: its peer, then the stranger.
 const OTHERS: [usize; 2] = [0, 1];
 const PEER: usize = 0;
 
+/// The proxy does the first ones, and the first number says which of its two processes.
 #[derive(Debug, Clone, Copy)]
 enum Step {
-    Register,
-    Reregister(Interest),
-    Deregister,
-    EpollWait,
-    /// The proxy reads one datagram into a buffer of this size.
-    Receive(usize),
-    /// The proxy sends this many bytes to one of the others. A connected socket only sends
-    /// to its peer.
-    Send(usize, usize),
+    Register(usize),
+    Reregister(usize, Interest),
+    Deregister(usize),
+    EpollWait(usize),
+    /// It reads one datagram into a buffer of this size.
+    Receive(usize, usize),
+    /// It sends this many bytes to one of the others. A connected socket only sends to its
+    /// peer.
+    Send(usize, usize, usize),
+    /// It gets the socket from the other process, which keeps it.
+    Share(usize),
+    /// It closes the socket, and the other process keeps it. Its epoll may still watch it.
+    Close(usize),
     /// One of the others sends this many bytes to the proxy.
     Sends(usize, usize),
     /// What one of the others received.
@@ -70,16 +83,21 @@ fn answer<T>(outcome: io::Result<T>, then: impl FnOnce(T) -> Answer) -> Answer {
 trait World {
     type Network: UdpNetwork;
 
+    /// One of the processes, and its socket.
     fn proxy(
         &mut self,
+        process: usize,
     ) -> (
         &Self::Network,
         &mut <Self::Network as UdpProbeNetwork>::Datagram,
     );
+    fn share(&mut self, process: usize);
+    /// The socket goes with the last process that has it.
+    fn close(&mut self, process: usize);
     /// Where one of the others is.
     fn address(&self, other: usize) -> SocketAddr;
     fn is_connected(&self) -> bool;
-    fn epoll_wait(&mut self, expected: bool) -> Option<Ready>;
+    fn epoll_wait(&mut self, process: usize, expected: bool) -> Option<Ready>;
     /// Whether the datagram found a socket.
     fn sends(&mut self, other: usize, bytes: &[u8]) -> bool;
     fn receives(&mut self, other: usize, expected: usize) -> Vec<Vec<u8>>;
@@ -88,10 +106,10 @@ trait World {
     /// Whether the proxy has something to read, and whether it was refused.
     fn facts(&self) -> [bool; 2];
 
-    fn receive(&mut self, size: usize) -> Answer {
+    fn receive(&mut self, process: usize, size: usize) -> Answer {
         let mut buf = vec![0; size];
         let connected = self.is_connected();
-        let (network, socket) = self.proxy();
+        let (network, socket) = self.proxy(process);
         let received = match connected {
             true => network.recv(socket, &mut buf).map(|size| (size, None)),
             false => network
@@ -107,10 +125,10 @@ trait World {
         })
     }
 
-    fn send(&mut self, other: usize, bytes: &[u8]) -> Answer {
+    fn send(&mut self, process: usize, other: usize, bytes: &[u8]) -> Answer {
         let to = self.address(other);
         let connected = self.is_connected();
-        let (network, socket) = self.proxy();
+        let (network, socket) = self.proxy(process);
         let sent = match connected {
             true => UdpProbeNetwork::send(network, socket, bytes),
             false => network.send_to(socket, bytes, to),
@@ -121,24 +139,32 @@ trait World {
     fn step(&mut self, step: Step, bytes: &[u8], expected: &Answer) -> Answer {
         let done = |outcome| answer(outcome, |()| Answer::Done);
         match step {
-            Step::Register => {
-                let (network, socket) = self.proxy();
+            Step::Register(process) => {
+                let (network, socket) = self.proxy(process);
                 done(network.register_datagram(socket, TOKEN))
             }
-            Step::Reregister(interest) => {
-                let (network, socket) = self.proxy();
+            Step::Reregister(process, interest) => {
+                let (network, socket) = self.proxy(process);
                 done(network.reregister_datagram(socket, TOKEN, interest))
             }
-            Step::Deregister => {
-                let (network, socket) = self.proxy();
+            Step::Deregister(process) => {
+                let (network, socket) = self.proxy(process);
                 done(network.deregister_datagram(socket))
             }
-            Step::EpollWait => {
+            Step::EpollWait(process) => {
                 let expected = matches!(expected, Answer::Event(Some(_)));
-                Answer::Event(self.epoll_wait(expected))
+                Answer::Event(self.epoll_wait(process, expected))
             }
-            Step::Receive(size) => self.receive(size),
-            Step::Send(other, _) => self.send(other, bytes),
+            Step::Receive(process, size) => self.receive(process, size),
+            Step::Send(process, other, _) => self.send(process, other, bytes),
+            Step::Share(process) => {
+                self.share(process);
+                Answer::Done
+            }
+            Step::Close(process) => {
+                self.close(process);
+                Answer::Done
+            }
             Step::Sends(other, _) => Answer::Heard(self.sends(other, bytes)),
             Step::Receives(other) => {
                 let expected = match expected {
@@ -163,8 +189,10 @@ trait World {
 const LOCAL: u8 = 1;
 
 struct Simulated {
-    network: SimNetwork,
-    socket: SimUdp,
+    /// One for each process.
+    networks: [SimNetwork; 2],
+    sockets: [Option<SimUdp>; 2],
+    local: SocketAddr,
     is_connected: bool,
     /// What each of the others received. `None` while its socket is closed.
     others: [Option<Vec<Vec<u8>>>; 2],
@@ -173,6 +201,7 @@ struct Simulated {
 impl Simulated {
     fn new(is_connected: bool) -> Self {
         let network = SimNetwork::new(0, 0);
+        let other = network.another_process();
         network.set_machine_address(address(LOCAL).ip());
         let socket = match is_connected {
             true => network.connect_datagram(address(2)).expect("a socket"),
@@ -181,21 +210,32 @@ impl Simulated {
                 .expect("a socket"),
         };
         Simulated {
-            network,
-            socket,
+            local: network.datagram_address(&socket).expect("its address"),
+            networks: [network, other],
+            sockets: [Some(socket), None],
             is_connected,
             others: OTHERS.map(|_| Some(Vec::new())),
         }
     }
 
+    /// How many datagrams wait for the proxy.
+    fn unread(&self) -> usize {
+        self.networks[0].udp_sockets()[0].unread
+    }
+
+    /// How many wait for one of the others.
+    fn unread_by(&self, other: usize) -> usize {
+        self.others[other].as_ref().map_or(0, Vec::len)
+    }
+
     /// What the proxy sent arrives at once.
     fn settle(&mut self) {
-        for Datagram { from, to, payload } in self.network.take_datagrams() {
+        for Datagram { from, to, payload } in self.networks[0].take_datagrams() {
             let mut others = OTHERS.into_iter();
             let other = others.find(|its| self.address(*its) == to);
             match &mut self.others[other.expect("one of the two")] {
                 Some(received) => received.push(payload),
-                None => self.network.bring_refusal(from, to),
+                None => self.networks[0].bring_refusal(from, to),
             }
         }
     }
@@ -204,8 +244,17 @@ impl Simulated {
 impl World for Simulated {
     type Network = SimNetwork;
 
-    fn proxy(&mut self) -> (&SimNetwork, &mut SimUdp) {
-        (&self.network, &mut self.socket)
+    fn proxy(&mut self, process: usize) -> (&SimNetwork, &mut SimUdp) {
+        (&self.networks[process], of(&mut self.sockets, process))
+    }
+
+    fn share(&mut self, process: usize) {
+        let socket = self.networks[process].share_udp(of(&mut self.sockets, 1 - process));
+        self.sockets[process] = Some(socket);
+    }
+
+    fn close(&mut self, process: usize) {
+        self.sockets[process] = None;
     }
 
     fn address(&self, other: usize) -> SocketAddr {
@@ -216,17 +265,16 @@ impl World for Simulated {
         self.is_connected
     }
 
-    fn epoll_wait(&mut self, _expected: bool) -> Option<Ready> {
-        let events = self.network.epoll_wait();
+    fn epoll_wait(&mut self, process: usize, _expected: bool) -> Option<Ready> {
+        let events = self.networks[process].epoll_wait();
         assert!(events.len() <= 1, "one socket has one event: {events:?}");
         events.first().map(|(_, ready)| *ready)
     }
 
     fn sends(&mut self, other: usize, bytes: &[u8]) -> bool {
-        let to = self.network.datagram_address(&self.socket);
-        let arrival = self.network.bring(Datagram {
+        let arrival = self.networks[0].bring(Datagram {
             from: self.address(other),
-            to: to.expect("its address"),
+            to: self.local,
             payload: bytes.to_owned(),
         });
         assert_ne!(arrival, Arrival::Lost, "the queue has room for every step");
@@ -247,16 +295,18 @@ impl World for Simulated {
     }
 
     fn facts(&self) -> [bool; 2] {
-        let view = &self.network.udp_sockets()[0];
+        let view = &self.networks[0].udp_sockets()[0];
         [view.unread > 0, view.is_refused]
     }
 }
 
 struct Real {
-    poll: Poll,
-    network: MioNetwork,
+    /// The epoll of each process.
+    polls: [Poll; 2],
+    networks: [MioNetwork; 2],
     events: Events,
-    socket: UdpSocket,
+    sockets: [Option<UdpSocket>; 2],
+    local: SocketAddr,
     is_connected: bool,
     others: [Option<PeerSocket>; 2],
     addresses: [SocketAddr; 2],
@@ -272,7 +322,14 @@ fn loopback(host: u8) -> SocketAddr {
 fn open(address: SocketAddr) -> PeerSocket {
     let socket = PeerSocket::bind(address).expect("a free port");
     socket.set_nonblocking(true).expect("O_NONBLOCK");
+    make_room(SockRef::from(&socket));
     socket
+}
+
+/// Give a socket the queue of [`ROOM`].
+fn make_room(socket: SockRef) {
+    let asked = socket.set_recv_buffer_size(ROOM);
+    asked.expect("SO_RCVBUF");
 }
 
 /// What `poll(2)` says of the socket, without taking anything from it.
@@ -309,8 +366,10 @@ fn received_memory(fd: RawFd) -> u32 {
 
 impl Real {
     fn new(is_connected: bool) -> Self {
-        let poll = Poll::new().expect("an epoll");
-        let network = MioNetwork::of(&poll).expect("the same epoll");
+        let polls = [(); 2].map(|()| Poll::new().expect("an epoll"));
+        let networks = polls.each_ref().map(MioNetwork::of);
+        let networks = networks.map(|network| network.expect("the same epoll"));
+        let network = &networks[0];
         let others = [2, 3].map(|host| open(loopback(host)));
         let addresses = others.each_ref().map(|its| its.local_addr());
         let addresses = addresses.map(|its| its.expect("an address"));
@@ -320,11 +379,13 @@ impl Real {
                 .bind_datagram(loopback(LOCAL), None)
                 .expect("a socket"),
         };
+        make_room(SockRef::from(&socket));
         let real = Real {
-            poll,
-            network,
+            polls,
             events: Events::with_capacity(8),
-            socket,
+            local: socket.local_addr().expect("its address"),
+            networks,
+            sockets: [Some(socket), None],
             is_connected,
             others: others.map(Some),
             addresses,
@@ -335,9 +396,13 @@ impl Real {
 
     /// The others speak with the proxy only, so that they hear when it does not receive.
     fn connect(&self, other: usize) {
-        let proxy = self.socket.local_addr().expect("its address");
-        let connected = self.other(other).connect(proxy);
+        let connected = self.other(other).connect(self.local);
         connected.expect("a UDP connect");
+    }
+
+    /// The socket, as long as a process has it.
+    fn fd(&self) -> Option<RawFd> {
+        self.sockets.iter().flatten().next().map(AsRawFd::as_raw_fd)
     }
 
     fn other(&self, other: usize) -> &PeerSocket {
@@ -360,8 +425,20 @@ fn wait_for<T>(mut look: impl FnMut() -> Option<T>) -> T {
 impl World for Real {
     type Network = MioNetwork;
 
-    fn proxy(&mut self) -> (&MioNetwork, &mut UdpSocket) {
-        (&self.network, &mut self.socket)
+    fn proxy(&mut self, process: usize) -> (&MioNetwork, &mut UdpSocket) {
+        (&self.networks[process], of(&mut self.sockets, process))
+    }
+
+    fn share(&mut self, process: usize) {
+        let copy = of(&mut self.sockets, 1 - process)
+            .as_fd()
+            .try_clone_to_owned();
+        let copy = PeerSocket::from(copy.expect("one more descriptor"));
+        self.sockets[process] = Some(UdpSocket::from_std(copy));
+    }
+
+    fn close(&mut self, process: usize) {
+        self.sockets[process] = None;
     }
 
     fn address(&self, other: usize) -> SocketAddr {
@@ -372,17 +449,18 @@ impl World for Real {
         self.is_connected
     }
 
-    fn epoll_wait(&mut self, expected: bool) -> Option<Ready> {
+    fn epoll_wait(&mut self, process: usize, expected: bool) -> Option<Ready> {
         let timeout = if expected { PATIENCE } else { Duration::ZERO };
-        self.poll
+        self.polls[process]
             .poll(&mut self.events, Some(timeout))
             .expect("epoll_wait");
         self.events.iter().next().map(Ready::from)
     }
 
     fn sends(&mut self, other: usize, bytes: &[u8]) -> bool {
-        let fd = self.socket.as_raw_fd();
-        let before = received_memory(fd);
+        let queue = self.fd();
+        let taken = || queue.map_or(0, received_memory);
+        let before = taken();
         let from = SockRef::from(self.other(other));
         assert_eq!(from.send(bytes).expect("a datagram leaves"), bytes.len());
         wait_for(|| {
@@ -390,7 +468,7 @@ impl World for Real {
             match refused.map(|error| error.kind()) {
                 Some(ErrorKind::ConnectionRefused) => Some(false),
                 Some(other) => panic!("{other} for a datagram"),
-                None => (received_memory(fd) > before).then_some(true),
+                None => (taken() > before).then_some(true),
             }
         })
     }
@@ -421,13 +499,17 @@ impl World for Real {
     }
 
     fn facts(&self) -> [bool; 2] {
-        polled(self.socket.as_raw_fd())
+        polled(self.fd().expect("a process has the socket"))
     }
 }
 
 struct Pair {
     simulated: Simulated,
     real: Real,
+    /// Which processes have the socket.
+    has_it: [bool; 2],
+    /// Which epolls watch it. One goes on after its process closed the socket.
+    watches: [bool; 2],
     is_open: [bool; 2],
     steps: Vec<Step>,
 }
@@ -437,6 +519,8 @@ impl Pair {
         Pair {
             simulated: Simulated::new(is_connected),
             real: Real::new(is_connected),
+            has_it: [true, false],
+            watches: [false; 2],
             is_open: [true; 2],
             steps: Vec::new(),
         }
@@ -444,12 +528,22 @@ impl Pair {
 
     fn allows(&self, step: Step) -> bool {
         match step {
-            Step::Send(other, _) => other == PEER || !self.simulated.is_connected,
-            Step::Sends(other, _) | Step::Closes(other) | Step::Receives(other) => {
-                self.is_open[other]
+            Step::Register(process)
+            | Step::Reregister(process, _)
+            | Step::Deregister(process)
+            | Step::Receive(process, _) => self.has_it[process],
+            Step::Send(process, other, _) => {
+                self.has_it[process]
+                    && (other == PEER || !self.simulated.is_connected)
+                    && self.simulated.unread_by(other) < FEW
             }
+            Step::Close(_) => self.has_it == [true; 2],
+            // As for a listener: `Pair::allows` of `super::listener` says why.
+            Step::Share(process) => !self.has_it[process] && !self.watches[process],
+            Step::EpollWait(_) => true,
+            Step::Sends(other, _) => self.is_open[other] && self.simulated.unread() < FEW,
+            Step::Closes(other) | Step::Receives(other) => self.is_open[other],
             Step::Opens(other) => !self.is_open[other],
-            _ => true,
         }
     }
 
@@ -458,7 +552,7 @@ impl Pair {
         self.steps.push(step);
         let first = self.steps.len();
         let bytes = match step {
-            Step::Send(_, size) | Step::Sends(_, size) => size,
+            Step::Send(_, _, size) | Step::Sends(_, size) => size,
             _ => 0,
         };
         let bytes: Vec<u8> = (first..first + bytes)
@@ -469,6 +563,10 @@ impl Pair {
         let steps = &self.steps;
         assert_eq!(simulated, real, "simulated, then real, after {steps:?}");
         match step {
+            Step::Register(process) => self.watches[process] = true,
+            Step::Deregister(process) => self.watches[process] = false,
+            Step::Share(process) => self.has_it[process] = true,
+            Step::Close(process) => self.has_it[process] = false,
             Step::Closes(other) => self.is_open[other] = false,
             Step::Opens(other) => self.is_open[other] = true,
             _ => {}
@@ -486,36 +584,56 @@ impl Pair {
         }
         simulated
     }
+
+    /// Whoever has the socket closes it, and both worlds say so to the next datagram.
+    fn close(mut self) {
+        for process in (0..2).filter(|process| self.has_it[*process]) {
+            self.simulated.close(process);
+            self.real.close(process);
+        }
+        for other in OTHERS.into_iter().filter(|other| self.is_open[*other]) {
+            let simulated = self.simulated.sends(other, b"too late");
+            let real = self.real.sends(other, b"too late");
+            assert_eq!([simulated, real], [false; 2], "after {:?}", self.steps);
+        }
+    }
 }
 
-fn draw(rng: &mut StdRng) -> Step {
+fn draw(rng: &mut StdRng, processes: usize) -> Step {
     const BOTH: Interest = Interest::READABLE.add(Interest::WRITABLE);
+    let process = rng.random_range(0..processes);
     let other = usize::from(rng.random_bool(0.3));
     let size = *[0, 1, 20, 1_000, 65_507]
         .choose(rng)
         .expect("one of the sizes");
-    match rng.random_range(0..100) {
-        0..6 => Step::Register,
-        6..14 => Step::Reregister(if rng.random_bool(0.5) {
-            BOTH
-        } else {
-            Interest::READABLE
-        }),
-        14..16 => Step::Deregister,
-        16..38 => Step::EpollWait,
-        38..56 => Step::Receive(*[0, 10, 65_535].choose(rng).expect("one of the sizes")),
-        56..58 => Step::Send(other, 65_508),
-        58..70 => Step::Send(other, size),
+    match rng.random_range(0..110) {
+        0..6 => Step::Register(process),
+        6..14 => {
+            let is_both = rng.random_bool(0.5);
+            Step::Reregister(process, if is_both { BOTH } else { Interest::READABLE })
+        }
+        14..16 => Step::Deregister(process),
+        16..38 => Step::EpollWait(process),
+        38..56 => {
+            let size = [0, 10, 65_535].choose(rng).expect("one of the sizes");
+            Step::Receive(process, *size)
+        }
+        56..58 => Step::Send(process, other, 65_508),
+        58..70 => Step::Send(process, other, size),
         70..86 => Step::Sends(other, size),
         86..90 => Step::Receives(other),
         90..95 => Step::Closes(other),
-        _ => Step::Opens(other),
+        95..100 => Step::Opens(other),
+        100..107 => Step::Share(process),
+        _ => Step::Close(process),
     }
 }
 
 /// To SEE THIS RED: in `crates/runtime-moonpool/src/net/datagram.rs`, wake the reader only
 /// when its queue was empty, wake the writer only once a write was refused, read what is in
-/// the queue before a refusal, or give a connected socket what a stranger sends.
+/// the queue before a refusal, or give a connected socket what a stranger sends; in
+/// `Kernel::wake_udp`, wake one process only; in `Kernel::close_udp`, unwatch the socket for
+/// the process that closes it, or close it for all.
 #[test]
 fn a_udp_socket_answers_like_one_of_linux() {
     let count = env_usize("SOZU_NET_SIM_SEEDS").unwrap_or(400);
@@ -524,14 +642,16 @@ fn a_udp_socket_answers_like_one_of_linux() {
         eprintln!("seed {seed}");
         let mut pair = Pair::new(rng.random_bool(0.6));
         if rng.random_bool(0.8) {
-            pair.step(Step::Register);
+            pair.step(Step::Register(0));
         }
+        let processes = rng.random_range(1..=2);
         for _ in 0..60 {
-            let step = draw(&mut rng);
+            let step = draw(&mut rng, processes);
             if pair.allows(step) {
                 pair.step(step);
             }
         }
+        pair.close();
     }
 }
 
@@ -541,7 +661,7 @@ fn a_udp_socket_answers_like_one_of_linux() {
 fn a_full_queue_loses_what_comes_last() {
     const SENT: usize = 200;
     let mut real = Real::new(false);
-    let small = SockRef::from(&real.socket).set_recv_buffer_size(1);
+    let small = SockRef::from(&*of(&mut real.sockets, 0)).set_recv_buffer_size(1);
     small.expect("SO_RCVBUF");
     for nth in 0..SENT {
         let sent = real.other(PEER).send(&[nth as u8; 100]);
@@ -554,16 +674,16 @@ fn a_full_queue_loses_what_comes_last() {
         }
         read
     };
-    let kept = read_all(&mut || real.receive(100));
+    let kept = read_all(&mut || real.receive(0, 100));
     let first: Vec<u8> = (0..kept.len()).map(|nth| nth as u8).collect();
     assert!(!kept.is_empty() && kept.len() < SENT, "{} kept", kept.len());
     assert_eq!(kept, first);
 
     let mut simulated = Simulated::new(false);
-    simulated.network.set_udp_queues(kept.len(), 1);
+    simulated.networks[0].set_udp_queues(kept.len(), 1);
     let from: IpAddr = simulated.address(PEER).ip();
     let arrivals = (0..SENT).map(|nth| {
-        simulated.network.bring(Datagram {
+        simulated.networks[0].bring(Datagram {
             from: SocketAddr::new(from, simulated.address(PEER).port()),
             to: address(LOCAL),
             payload: vec![nth as u8; 100],
@@ -571,5 +691,5 @@ fn a_full_queue_loses_what_comes_last() {
     });
     let lost = arrivals.filter(|its| *its == Arrival::Lost).count();
     assert_eq!(lost, SENT - kept.len());
-    assert_eq!(read_all(&mut || simulated.receive(100)), kept);
+    assert_eq!(read_all(&mut || simulated.receive(0, 100)), kept);
 }

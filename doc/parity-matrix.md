@@ -27,7 +27,7 @@ behaviour says why.
 | [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |  | 6 | 10 |  |
 | [Configuration state](#configuration-state) | 16 | 176 | 12 | 6 | 5 |  |  | 16 |  |
 | [Protected health-check headers](#protected-health-check-headers) | 10 | 180 | 3 |  | 1 |  |  | 9 | 1 |
-| [Main process](#main-process) | 38 | 232 | 32 |  | 18 |  | 21 | 12 | 5 |
+| [Main process](#main-process) | 38 | 232 | 32 |  | 18 |  | 22 | 12 | 4 |
 | [Hot upgrade](#hot-upgrade) | 12 | 106 | 40 |  | 5 |  | 10 | 1 | 1 |
 | [Command line](#command-line) | 14 | 49 | 13 |  | 5 |  |  | 14 |  |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |  |  | 8 | 1 |
@@ -83,7 +83,7 @@ behaviour says why.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 | 28 |  | 25 | 2 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |  |  |  | 3 |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |  |  | 4 |  |
-| **Distinct tests** | 1381 | 3458 | 955 | 45 | | 439 | 38 | 887 | 17 |
+| **Distinct tests** | 1381 | 3458 | 955 | 45 | | 439 | 39 | 887 | 16 |
 
 ## Configuration file
 
@@ -186,7 +186,7 @@ The supervisor: it validates a request, spreads it over the workers, gathers the
 | Behaviour | Unit | E2E | Simulation | Fuzz | Moonpool |
 |---|--:|--:|--:|--:|--:|
 | A request is validated by the main process before it is recorded or sent<br><sub>`sozu::command::requests::frontend_validation_tests::*`</sub><br><sub>`sozu::command::requests::listener_validation_tests::*`</sub><br><sub>`sozu::command::server::tests::scatter_sends_client_auth_listeners_on_the_mtls_verb`</sub><br><sub>`mutable_commands_runtime_e2e::rejected_*`</sub> | 22 | 10 |  |  | core |
-| A mutation changes the saved state and the traffic together, for every kind of object<br><sub>`mutable_commands_runtime_e2e::*`</sub><br><sub>**On mio only:** Not yet for every kind of object: no client of `main_process_simulation` speaks UDP.</sub> |  | 24 |  |  | no |
+| A mutation changes the saved state and the traffic together, for every kind of object<br><sub>`mutable_commands_runtime_e2e::*`</sub><br><sub>On Moonpool: main_process_simulation</sub> |  | 24 |  |  | simulated |
 | A change no worker accepted is reverted; one acknowledgement keeps it<br><sub>`sozu::command::requests::rollback_predicate_tests::*`</sub><br><sub>`sozu::command::rollback::tests::*`</sub><br><sub>`sozu::command::server::tests::*unwind*`</sub><br><sub>`sozu::command::server::tests::stacked_unacknowledged_orders_*`</sub><br><sub>`sozu::command::server::tests::cancelling_*`</sub><br><sub>On Moonpool: main_process_simulation</sub> | 21 |  |  |  | simulated |
 | The undo of an order leaves alone what a worker accepted since<br><sub>**Gap:** The initial state took back a listener although a worker had accepted a later order on it, and put back the frontend of a cluster that was gone. `a_listener_stands_once_a_worker_accepted_a_later_order_on_it` and `a_failed_removal_does_not_bring_back_the_frontend_of_a_removed_cluster` came with the fix, and the simulation `main_process_simulation` after it.</sub><br><sub>On Moonpool: main_process_simulation</sub> |  |  |  |  | simulated |
 | An order that is undone is undone on the workers that started with it too<br><sub>**Gap:** The initial state undid it for the main process only. `an_order_is_undone_on_the_worker_that_started_with_it` and `an_activation_is_undone_on_the_worker_made_to_listen_with_it` came with the fix, and the simulation `main_process_simulation` after it.</sub><br><sub>On Moonpool: main_process_simulation</sub> |  |  |  |  | simulated |
