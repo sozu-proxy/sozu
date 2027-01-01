@@ -17,6 +17,7 @@ use std::{
 };
 
 use moonpool_core::{LocalNetworkProvider, LocalTcpListener, Providers, TokioProviders};
+use moonpool_walk::Rng;
 use socket2::{Domain, SockRef, Socket, Type};
 use sozu_command_lib::{
     channel::Channel,
@@ -36,6 +37,7 @@ use crate::{
     logs::AccessLog,
     orders::{initial_state, server_config},
     play::{self, Sites, Stream, play},
+    scenario::ROOMS,
 };
 
 const WORKER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
@@ -74,6 +76,12 @@ pub fn run(scenario: &Scenario) -> Record {
         // The worker inherits its socket, so nobody can take its port meanwhile.
         let front = StdListener::bind((WORKER, 0)).expect("a free port");
         front.set_nonblocking(true).expect("a socket of its own");
+        // A connection has the room of its listener. Without a limit the loopback, whose segments
+        // are long, gives it megabytes, and no answer ever waits for a client. Linux doubles what
+        // it is told.
+        let room = ROOMS[Rng::new(scenario.seed ^ 0x6d_696f).below(3) as usize];
+        let sized = SockRef::from(&front).set_send_buffer_size(room / 2);
+        sized.expect("a socket of its own");
         // A port that is taken and that nobody listens on refuses connections. One whose queue
         // is full ignores them.
         let take = |ip| {

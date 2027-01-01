@@ -51,6 +51,10 @@ pub struct Scenario {
 /// What a socket of the worker holds at least, when no client naps.
 pub(crate) const LEAST_ROOM: usize = 4_096;
 
+/// What one may hold of what the worker sends: as much as Linux gives at first to a connection
+/// over a network, or less.
+pub(crate) const ROOMS: [usize; 3] = [87_040, 16_384, LEAST_ROOM];
+
 /// The deadlines of the listener, in seconds.
 #[derive(Clone, Copy, Debug)]
 pub struct Timeouts {
