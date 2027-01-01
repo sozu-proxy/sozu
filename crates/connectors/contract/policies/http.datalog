@@ -22,6 +22,15 @@ action("state:import", "write", "privileged");
 action("config:reload", "write", "privileged");
 action("session:close", "write", "privileged");
 
+// without_backend_cluster(action, type): what a token kept to some backend clusters does though the
+// request names none. Listeners and limits are read, and not written: a change reaches every backend
+// cluster. Certificates, events and the whole state show those of the others. Each subject has its
+// own operations.
+without_backend_cluster("instance:read", "instance");
+without_backend_cluster("operation:read", "instance");
+without_backend_cluster("config:read", "listener");
+without_backend_cluster("config:read", "limit");
+
 // The session of an operator or a mandate never comes as it is to an instance: the admin has to
 // narrow it to the target and the action first.
 // @id attenuated

@@ -81,6 +81,37 @@ The instance checks it again before a privileged action, in case the admin forgo
 
 Connectors only have the public key: it verifies, and signs nothing.
 
+## To keep a token to some backend clusters
+
+A right is about a type of resource. An optional fact keeps the token to some backend clusters, the
+clusters of Sōzu. There is one for each, and none means no limit:
+
+```text
+only_backend_cluster("shop-web");
+only_backend_cluster("shop-api");
+```
+
+Every type of token takes it, an account, a client or a mandate. Such a token then acts on the
+frontends, the backends and the settings of these backend clusters, within its rights.
+
+- **It names them.** Each backend cluster that a request names has to be one of them, the one that a
+  frontend leaves as well as the one that it joins. A request that names none is refused, unless it
+  is on a closed list, `without_backend_cluster` in the policies: to read the instance, the listeners
+  and the limits, to follow its own operations, and what the console needs.
+- **What is shared is closed to it**, whatever its rights: to write a listener or a limit, the
+  certificates, the events, the whole state, to stop or to enrol an instance, the audit.
+  `possible_within_backend_clusters` says it for an operation, before somebody signs an account.
+- **What it makes is no wider.** The issuer names, in `Request::backend_clusters`, those of the
+  session or of the mandate that it is about to sign. If it forgets, it gets a refusal.
+- **A mistake is refused.** A limit that is not one identifier makes the token `malformed`.
+- **It is about backend clusters, not about host names.** A client kept to `shop-web` can send any
+  host name that is still free to `shop-web`.
+- **A token has a size.** The session of an operator with every right holds about 75 identifiers of
+  36 characters, or 100 of 24.
+
+A service that shows a collection reads `Verified::only_backend_clusters`, asks for the right on
+these, and answers with what belongs to them.
+
 ## To change it
 
 The same lists are in the policies, in the OpenAPI documents and in the code. The tests compare

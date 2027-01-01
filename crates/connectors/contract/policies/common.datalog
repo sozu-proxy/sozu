@@ -2,13 +2,15 @@
 //
 // AUTHORITY facts, which the issuer writes in the first block and signs:
 //   schema, lb_cluster, token_type, subject, holder, expires_at, audience, right,
-//   mandate, mandate_revision, account_expires_at, proved_at
+//   mandate, mandate_revision, account_expires_at, proved_at,
+//   only_backend_cluster(id)  optional, one for each backend cluster that the token is kept to
 // AMBIENT facts, which the service writes from its identity, the connection, the route and the
 // validated parameters, never from the token:
 //   service_audience, service_lb_cluster, time, latest_expiry, presenter, operation,
 //   resource(type, id)   the target of the request, which the attenuations look at
 //   affects(type)        the type on which the right is due: one evaluation for each type touched
 //   backend_cluster(id)  the backend cluster that the target depends on, one for each evaluation
+//   backend_cluster_limits(n)  how many backend clusters the token is kept to, 0 when it is to none
 //   attenuation_blocks, request_revision, idempotency_key, request_digest,
 //   revocation_list,
 //   privileged_action(a) a privileged action that the configuration opens, one fact for each
@@ -63,3 +65,12 @@ check if operation($a), action($a, $class, $scope);
 check if revocation_list("fresh")
       or revocation_list("stale"), operation($a), action($a, "read", $s)
       or operation("revocation:publish");
+
+// A token can be kept to some backend clusters: each one that the request names is then one of them.
+// A request that names none passes only if it is on the list of the service, which holds what every
+// backend cluster shares and what shows none of them. An object without a backend cluster is named
+// by the empty string, so it is refused.
+// @id backend-cluster
+check if backend_cluster_limits(0)
+      or backend_cluster($c), only_backend_cluster($c)
+      or operation($a), affects($kind), without_backend_cluster($a, $kind);

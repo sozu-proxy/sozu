@@ -454,6 +454,8 @@ fn authority_and_ambient_names_are_disjoint() {
             "resource",
             "affects",
             "backend_cluster",
+            "backend_cluster_limits",
+            "without_backend_cluster",
             "attenuation_blocks",
             "request_revision",
             "idempotency_key",

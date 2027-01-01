@@ -56,7 +56,7 @@ fn nothing_else_is_open_in_a_token() {
             "max_symbols_per_block": 192,
             "max_terms_per_predicate": 2,
             "max_name_length": 32,
-            "max_string_length": 256,
+            "max_string_length": 1024,
             "allowed_term_types": ["date", "integer", "string"],
         })
     );
@@ -358,4 +358,46 @@ fn a_grant_hides_nothing_of_another_operation() {
         signed_digest: None,
     });
     assert_eq!(built.decide(&policy), refusal);
+}
+
+/// A limit to some backend clusters makes the token longer. The session of an operator has the most
+/// facts besides: these numbers fit in it, and the issuer can evaluate what it copies the limit in.
+#[test]
+fn a_token_is_kept_to_as_many_backend_clusters_as_the_readme_says() {
+    let (table, keys) = (Table::read(), Keys::default());
+    let policy = Policy::of(Service::Issuer);
+    let decide = |case: &str, clusters: &[String]| {
+        let mut built = keys.build(&table, table.case(case));
+        let kept: String = (clusters.iter())
+            .map(|id| format!("only_backend_cluster(\"{id}\");\n"))
+            .collect();
+        let spec = &table.tokens[&built.case.token];
+        let source = template(&spec.template) + &kept;
+        let signed = sign(&source, NOW + spec.expires_in, 1, keys.first());
+        built.token = token_of(&signed);
+        built.request.backend_clusters = clusters.to_vec();
+        built.decide(&policy).map(|_| ())
+    };
+    let named = |n: usize, length: usize| -> Vec<String> {
+        (0..n).map(|n| format!("{n:0>length$}")).collect()
+    };
+    for case in ["account-signs-in", "grant-a-mandate"] {
+        // An identifier has 256 characters at most, and each of them has 4 bytes at most.
+        assert_eq!(decide(case, &["🦀".repeat(256)]), Ok(()), "{case}");
+        for (length, fits) in [(24, 100), (36, 75), (256, 14)] {
+            assert_eq!(
+                decide(case, &named(fits, length)),
+                Ok(()),
+                "{case} {length}"
+            );
+            // The token is refused as a shape, before anything is evaluated.
+            let beyond = decide(case, &named(2 * fits, length));
+            assert!(
+                beyond
+                    .as_ref()
+                    .is_err_and(|e| e.0[0].starts_with("token-limit:")),
+                "{case} {length}: {beyond:?}"
+            );
+        }
+    }
 }

@@ -185,6 +185,33 @@ impl Service {
     }
 }
 
+impl Service {
+    /// What a token that is kept to some backend clusters does though the request names none of them:
+    /// `without_backend_cluster` of the policies. Everything else names one, or is refused.
+    pub const fn without_backend_cluster(self) -> &'static [Operation] {
+        use Action::*;
+        use ResourceType::*;
+        match self {
+            Self::Http => &[
+                (InstanceRead, Instance),
+                (OperationRead, Instance),
+                (ConfigRead, Listener),
+                (ConfigRead, Limit),
+            ],
+            Self::Admin => &[
+                (MemberRead, Member),
+                (DesiredRead, DesiredRevision),
+                (DesiredWrite, DesiredRevision),
+                (ReconciliationRead, Reconciliation),
+                (ReconciliationStart, Reconciliation),
+                (ConfigRead, Listener),
+                (ConfigRead, Limit),
+            ],
+            Self::Issuer => &[],
+        }
+    }
+}
+
 impl Action {
     /// A read still passes with a stale revocation list, and without a proof of possession.
     pub const fn is_read(self) -> bool {
@@ -428,6 +455,27 @@ pub fn account_operations() -> BTreeSet<Operation> {
         .filter(|(action, _)| *action != Action::RevocationPublish);
     let of_the_console = [&CONSOLE_READS[..], &CONSOLE_WRITES, &ONLY_BY_NAME].concat();
     of_routes.chain(of_the_console).collect()
+}
+
+/// What the admin does on a mandate or a reconciliation, whose backend clusters it names.
+const ON_NAMED_CLUSTERS: [Operation; 3] = [
+    (Action::MandateGrant, ResourceType::Mandate),
+    (Action::MandateRevoke, ResourceType::Mandate),
+    (Action::ReconciliationCancel, ResourceType::Reconciliation),
+];
+
+/// Whether an account kept to some backend clusters can ever do this. The others are about what all
+/// the backend clusters share, as a listener or a certificate, or about the instance as a whole: the
+/// services refuse them to such an account, whatever its rights. Whoever signs it says so, rather
+/// than let its operator find out.
+pub fn possible_within_backend_clusters(operation: Operation) -> bool {
+    let (action, on) = operation;
+    let names_one = |right: &&Right| {
+        right.action == action && right.affects.contains(&on) && !right.backend_clusters.is_empty()
+    };
+    (Service::ALL.iter()).any(|service| service.without_backend_cluster().contains(&operation))
+        || ON_NAMED_CLUSTERS.contains(&operation)
+        || (HTTP_ROUTES.iter().flat_map(|route| route.rights)).any(|right| names_one(&right))
 }
 
 /// The operations asked for, and those of the console that go with them. An account with
