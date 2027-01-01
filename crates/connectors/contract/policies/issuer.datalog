@@ -27,18 +27,18 @@ check if operation($a), $a !== "account:prove"
       or resource("account", "*")
       or resource("account", $id), subject($s), $s === "user:" + $id;
 
-// What is signed in the name of an account does not outlive it: it ends with the token that is shown
-// at the latest, or with the account that the session names.
+// What is signed in the name of an account does not outlive it: it ends at the latest with the account
+// token that is shown, or with the account that the session names. The end of a session says nothing.
 // @id within-account-end
 check if operation($a), $a !== "account:prove", $a !== "mandate:grant"
-      or granted_until($g), expires_at($e), $g <= $e
+      or token_type("account"), granted_until($g), expires_at($e), $g <= $e
       or granted_until($g), account_expires_at($e), $g <= $e;
 
 // To enrol an instance, or to grant a mandate that ends after `long_grant` (24 hours), takes a proof
 // of identity younger than `recent_proof` (five minutes).
 // @id recent-proof
 check if operation($a), $a !== "member:enroll", $a !== "mandate:grant"
-      or proved_at($p), recent_proof($r), $p >= $r
+      or proved_at($p), recent_proof($r), $p >= $r, latest_proof($n), $p <= $n
       or operation("mandate:grant"), granted_until($g), long_grant($l), $g <= $l;
 
 // What a mandate may hold, even when its author has more.

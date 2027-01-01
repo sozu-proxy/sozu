@@ -173,35 +173,58 @@ fn a_token_lives_no_longer_than_its_type() {
     }
 }
 
-/// A proof of identity is recent for five minutes, the last second included, at an instance as at the
-/// issuer. A mandate of 24 hours does without, and not one second more.
+/// A proof of identity is recent for five minutes, the last second included, and is not made later than
+/// now, give or take the clocks. Each privileged action asks for one, and so does a mandate of more
+/// than 24 hours.
 #[test]
 fn a_proof_of_identity_is_recent_for_five_minutes() {
     let (table, keys) = (Table::read(), Keys::default());
-    let too_old = Err(refused(&["check:recent-proof"]));
-    for (service, case) in [
-        (Service::Http, "privileged-explicit"),
-        (Service::Issuer, "mandate-of-seven-days"),
-    ] {
-        let mut built = keys.build(&table, table.case(case));
-        let policy = Policy::of(service);
-        // The tokens of the cases were proved one minute before `NOW`.
-        built.request.now = NOW + 4 * 60;
-        let source = template(&table.tokens[&built.case.token].template);
-        let token = sign(&source, built.request.now + 600, 1, keys.first());
-        built.token = match service {
-            Service::Issuer => token_of(&token),
-            _ => append_source(&token_of(&token), "check if operation($any);"),
-        };
-        assert!(built.decide(&policy).is_ok(), "{case}");
-        built.request.now += 1;
-        assert_eq!(built.decide(&policy), too_old, "{case}");
+    let refusal = Err(refused(&["check:recent-proof"]));
+    // The tokens of the cases were proved one minute before `NOW`.
+    let proved = NOW - 60;
+    let both_sides = |built: &mut Built<'_>, policy: &Policy, what: &str| {
+        for (at, is_recent) in [
+            (proved - 31, false),
+            (proved - 30, true),
+            (proved + 5 * 60, true),
+            (proved + 5 * 60 + 1, false),
+        ] {
+            built.request.now = at;
+            let decided = built.decide(policy);
+            if is_recent {
+                assert!(decided.is_ok(), "{what} at {at}: {decided:?}");
+            } else {
+                assert_eq!(decided, refusal, "{what} at {at}");
+            }
+        }
+    };
 
-        if let Some(grant) = &mut built.request.grant {
-            grant.until = built.request.now + DAY;
-            assert!(built.decide(&policy).is_ok(), "a mandate of 24 hours");
-            built.request.grant.as_mut().expect("a grant").until += 1;
-            assert_eq!(built.decide(&policy), too_old, "one second more");
+    let privileged = Service::Http.actions().iter().filter(|a| a.is_privileged());
+    let mut actions = 0;
+    for action in privileged {
+        let mut built = keys.build(&table, table.case("privileged-explicit"));
+        let on = built.request.affects[0];
+        let token = keys.issue_with_right("session-operations", *action, on);
+        built.token = append_source(&token, "check if operation($any);");
+        built.request.operation = *action;
+        built.request.privileged_actions = vec![*action];
+        both_sides(&mut built, &Policy::of(Service::Http), action.as_str());
+        actions += 1;
+    }
+    assert_eq!(actions, 5);
+
+    let policy = Policy::of(Service::Issuer);
+    let mut built = keys.build(&table, table.case("mandate-of-seven-days"));
+    built.token = token_of(&sign(&template("session"), NOW + 600, 1, keys.first()));
+    both_sides(&mut built, &policy, "a mandate of seven days");
+    // At the last instant, the proof is too old: 24 hours do without, and not one second more.
+    let day = built.request.now + DAY;
+    for (until, expected) in [(day, None), (day + 1, Some(&refusal))] {
+        built.request.grant.as_mut().expect("a grant").until = until;
+        let decided = built.decide(&policy);
+        match expected {
+            None => assert!(decided.is_ok(), "{decided:?}"),
+            Some(refusal) => assert_eq!(&decided, refusal),
         }
     }
 }

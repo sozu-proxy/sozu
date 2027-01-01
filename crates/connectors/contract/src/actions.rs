@@ -434,8 +434,9 @@ pub fn account_operations() -> BTreeSet<Operation> {
 /// `config:apply` on `backend` alone could neither see an instance, nor publish its change.
 ///
 /// Nothing is implied later: the token holds what this returns, and whoever signs it shows the
-/// operations that were added. They open nothing more on an instance, because a mandate never
-/// exceeds its author, and to publish takes the operation on each type that changes.
+/// operations that were added. On an instance, they open the read of the types that the account
+/// writes, and no other write: a mandate never exceeds its author, and to publish takes the operation
+/// on each type that changes.
 pub fn with_the_console(
     asked: impl IntoIterator<Item = Operation>,
 ) -> Result<BTreeSet<Operation>, NotOfAnAccount> {

@@ -13,6 +13,7 @@
 //   revocation_list,
 //   privileged_action(a) a privileged action that the configuration opens, one fact for each
 //   recent_proof         five minutes ago: a proof of identity made since then is recent
+//   latest_proof         now, and some seconds more for the clocks: no proof is made later
 //   granted_right, granted_audience, granted_digest, granted_until, signed_digest, long_grant
 //                        at the issuer only
 // Two values of `expires_at`, of `account_expires_at` or of `proved_at` make a malformed token, which

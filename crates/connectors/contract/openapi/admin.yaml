@@ -328,6 +328,7 @@ paths:
         `If-Match` is the ETag of the revision the author read. If another one is in force, the answer is 412 `revision-conflict` with both sets of changes, and nothing is written.
         Publishing sends nothing to any member, and ends the running reconciliation as `superseded`. The new revision needs its own mandate.
         A rollback is a new revision with the content of an old one. A draft that changes a type its author may not read is refused with 403. So is one that adds, edits or removes a resource of a type on which the author lacks this operation: the admin is no way around an account.
+        To remove a limit takes `config:apply` on `limit`, because an instance sets limits and never deletes one. Local parameters take the operation of what they are about: `config:apply` on `listener` for `listeners`, `certificate:apply` on `certificate` for `certificates`, and `config:apply` on both `frontend` and `backend-cluster` for `secrets`.
       x-rights: [['desired:write', desired-revision], ['config:apply', listener, changes], ['config:apply', frontend, changes], ['config:apply', backend-cluster, changes], ['config:apply', backend, changes], ['config:apply', limit, changes], ['certificate:apply', certificate, changes], ['config:delete', listener, changes], ['config:delete', frontend, changes], ['config:delete', backend-cluster, changes], ['config:delete', backend, changes], ['config:delete', certificate, changes], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
       parameters:
         - {$ref: '#/components/parameters/Csrf'}
@@ -852,7 +853,7 @@ components:
     ServiceToken: {type: string, maxLength: 8192, description: 'A Biscuit of the member, useless without its certificate'}
     Action:
       type: string
-      enum: ['member:read', 'member:enroll', 'desired:read', 'desired:write', 'reconciliation:read', 'reconciliation:start', 'reconciliation:cancel', 'observation:publish', 'mandate:grant', 'mandate:revoke', 'audit:read']
+      enum: ['member:read', 'member:enroll', 'desired:read', 'desired:write', 'reconciliation:read', 'reconciliation:start', 'reconciliation:cancel', 'observation:publish', 'mandate:grant', 'mandate:revoke', 'audit:read', 'config:read', 'config:apply', 'config:delete', 'certificate:read', 'certificate:apply', 'account:prove']
     Right:
       type: array
       description: The pair `right(action, type)`

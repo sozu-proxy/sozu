@@ -490,6 +490,15 @@ fn the_rights_of_the_admin_are_known() {
             used.insert((action, on));
         }
     }
+    // What the audit can look for: what the admin decides on, and what it asks the issuer.
+    let audited = document.object("/components/schemas/Action")["enum"].clone();
+    let decided = [Service::Admin, Service::Issuer]
+        .map(Service::actions)
+        .concat();
+    let decided: BTreeSet<_> = decided.iter().map(|action| action.as_str()).collect();
+    assert_eq!(strings(&audited).len(), decided.len());
+    assert_eq!(BTreeSet::from_iter(strings(&audited)), decided);
+
     let actions: BTreeSet<_> = used.iter().map(|(action, _)| *action).collect();
     assert_eq!(actions, Service::Admin.actions().iter().copied().collect());
 

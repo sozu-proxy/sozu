@@ -245,6 +245,36 @@
       "template": "account",
       "expires_in": 600,
       "about": "Account token of Alice, ten minutes before its end."
+    },
+    "session-alice-outlives-the-account": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: a session of 15 minutes, for an account that ends in one.",
+      "replace": [["account_expires_at({account_expires_at});", "account_expires_at(2026-12-31T12:01:00Z);"]]
+    },
+    "session-alice-future-proof": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: a proof of identity one minute ahead.",
+      "replace": [["proved_at({proved_at});", "proved_at(2026-12-31T12:01:00Z);"]]
+    },
+    "session-odile-future-proof": {
+      "template": "session-operations",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: a proof of identity one minute ahead.",
+      "replace": [["proved_at({proved_at});", "proved_at(2026-12-31T12:01:00Z);"]]
+    },
+    "account-with-a-proof": {
+      "template": "account",
+      "expires_in": 2592000,
+      "about": "Mistake of an issuer: an account token that holds a proof of identity.",
+      "replace": [["expires_at({expires_at});", "expires_at({expires_at}); proved_at(2026-12-31T11:59:00Z);"]]
+    },
+    "account-with-an-account-end": {
+      "template": "account",
+      "expires_in": 2592000,
+      "about": "Mistake of an issuer: an account token with a second end, far away.",
+      "replace": [["expires_at({expires_at});", "expires_at({expires_at}); account_expires_at(2099-01-01T00:00:00Z);"]]
     }
   },
   "cases": [
@@ -2022,6 +2052,25 @@
       "why": "The admin then asks for the account token again."
     },
     {
+      "id": "mandate-of-seven-days-future-proof",
+      "direction": "admin to issuer",
+      "title": "Alice grants seven days, with a proof one minute ahead",
+      "token": "session-alice-future-proof",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 604800
+      },
+      "expect": "deny",
+      "reasons": ["check:recent-proof"],
+      "why": "Such a proof would stay recent for longer than five minutes."
+    },
+    {
       "id": "mandate-of-one-day-old-proof",
       "direction": "admin to issuer",
       "title": "Alice grants 24 hours, an hour after her proof",
@@ -2057,6 +2106,25 @@
       "expect": "deny",
       "reasons": ["check:within-account-end"],
       "why": "Her account ends in twelve hours, and a mandate of 24 hours would outlive it."
+    },
+    {
+      "id": "mandate-by-a-session-past-its-account",
+      "direction": "admin to issuer",
+      "title": "The session of Alice outlives her account, and the mandate would end with the session",
+      "token": "session-alice-outlives-the-account",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:within-account-end"],
+      "why": "The end of a session says nothing of the one of the account."
     },
     {
       "id": "enroll-old-proof",
@@ -2801,6 +2869,44 @@
       "why": "The issuer checks each operation of the session before it signs it."
     },
     {
+      "id": "account-with-a-proof",
+      "direction": "operator to issuer",
+      "title": "Alice signs in with an account token that holds a proof of identity",
+      "token": "account-with-a-proof",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:session-facts"],
+      "why": "The session gets its proof from the sign-in, never from the token."
+    },
+    {
+      "id": "account-with-an-account-end",
+      "direction": "operator to issuer",
+      "title": "Alice signs in with an account token that holds the end of an account",
+      "token": "account-with-an-account-end",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:session-facts"],
+      "why": "The token ends with `expires_at`, and a second end could be the later one."
+    },
+    {
       "id": "account-missing-operation",
       "direction": "operator to issuer",
       "title": "The session asks to delete backends",
@@ -2953,6 +3059,44 @@
       "expect": "deny",
       "reasons": ["check:own-account"],
       "why": "The proof has to come from the account of the session."
+    },
+    {
+      "id": "account-proves-for-the-end-of-its-name",
+      "direction": "operator to issuer",
+      "title": "Alice shows her token in the session of `lice`",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "lice"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:own-account"],
+      "why": "The whole name has to be the same."
+    },
+    {
+      "id": "account-proves-for-the-start-of-its-name",
+      "direction": "operator to issuer",
+      "title": "Alice shows her token in the session of `ali`",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "ali"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:own-account"],
+      "why": "The whole name has to be the same."
     },
     {
       "id": "account-narrowed",
@@ -3182,6 +3326,37 @@
       "expect": "deny",
       "reasons": ["check:recent-proof"],
       "why": "A privileged action asks for a proof younger than 5 minutes, and the instance checks it itself."
+    },
+    {
+      "id": "privileged-future-proof",
+      "direction": "admin to http",
+      "title": "Odile stops lb-03, with a proof one minute ahead",
+      "token": "session-odile-future-proof",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "lifecycle:manage",
+            "resource": ["instance", "lb-03"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "lifecycle:manage",
+        "resource": ["instance", "lb-03"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"privileged_actions": ["lifecycle:manage"]},
+      "expect": "deny",
+      "reasons": ["check:recent-proof"],
+      "why": "Such a proof would stay recent for longer than five minutes."
     },
     {
       "id": "mandate-two-proofs",

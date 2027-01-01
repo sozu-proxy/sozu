@@ -48,8 +48,9 @@ pub const MAX_LIFETIMES: [(&str, u64); 6] = [
 /// How far apart the clocks of the issuer and of a service may be, in seconds.
 pub const CLOCK_SKEW: u64 = 30;
 
-/// How long a proof of identity is recent, in seconds. A privileged action, an enrolment and a
-/// mandate longer than [`LONG_GRANT`] ask for a recent one.
+/// How long a proof of identity is recent, in seconds. The rules ask for a recent one before a
+/// privileged action, an enrolment and a mandate longer than [`LONG_GRANT`]. The admin also does
+/// before it removes an instance, which no other service sees.
 pub const RECENT_PROOF: u64 = 5 * 60;
 
 /// The longest mandate that an operator grants without a recent proof of identity, in seconds.
@@ -263,7 +264,7 @@ pub struct Trust {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub subject: String,
-    /// `session`, `mandate`, `service` or `client`, and `account` at the issuer.
+    /// `session`, `mandate`, `service`, `client` or `account`. Only the issuer accepts the last one.
     pub token_type: String,
     /// The number of the root key that signed the token.
     pub root_key: u32,
@@ -302,6 +303,8 @@ impl Refusal {
     /// `check:recent-proof` is a 403 at an instance, where nobody can prove who they are. The admin,
     /// which hands on the refusals of the issuer, answers 401 `step-up-required`: the operator shows
     /// the token of their account again.
+    ///
+    /// It is not for a sign-in: whatever the issuer says there, the admin answers 401 `login-refused`.
     pub fn status(&self, service: Service) -> u16 {
         let statuses = self.0.iter().map(|code| status_of(code, service));
         // The contract has them in the order of their numbers, and a mistake comes last.
@@ -800,6 +803,8 @@ fn ambient_facts(
     }
     let recent = request.now.saturating_sub(RECENT_PROOF);
     facts.push(fact("recent_proof", [Term::Date(recent)]));
+    let latest = request.now.saturating_add(CLOCK_SKEW);
+    facts.push(fact("latest_proof", [Term::Date(latest)]));
     if service == Service::Issuer {
         let long = request.now.saturating_add(LONG_GRANT);
         facts.push(fact("long_grant", [Term::Date(long)]));

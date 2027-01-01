@@ -75,7 +75,8 @@ other operation, and ends with the account at the latest. An instance never sees
 and refuses one.
 
 The session says when the account token was last shown. An operator who takes a privileged action,
-enrols an instance or grants a mandate of more than 24 hours showed it less than five minutes before.
+enrols or removes an instance, or grants a mandate of more than 24 hours, showed it less than five
+minutes before.
 The instance checks it again before a privileged action, in case the admin forgot.
 
 Connectors only have the public key: it verifies, and signs nothing.

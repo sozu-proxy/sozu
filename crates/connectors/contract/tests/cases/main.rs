@@ -467,6 +467,7 @@ fn authority_and_ambient_names_are_disjoint() {
             "signed_digest",
             "long_grant",
             "recent_proof",
+            "latest_proof",
             "grantable",
             "action",
             "accepted_type",
