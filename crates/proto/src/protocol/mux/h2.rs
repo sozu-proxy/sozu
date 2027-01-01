@@ -716,6 +716,28 @@ enum BackendResponseContent {
     Premature,
 }
 
+/// The read that comes before the streams of a connection are judged, see
+/// [`ConnectionH2::judge_streams`].
+#[derive(Debug)]
+struct LateRead {
+    /// The first pass that found a stream past its deadline.
+    since: Instant,
+    /// Whether the socket of this connection has been found empty since.
+    is_done: bool,
+    /// Whether the other connections of the session were asked for a read since.
+    has_asked: bool,
+}
+
+/// What [`ConnectionH2::late_streams`] wait for, once the session has nothing to do. The
+/// first comes before the second, whichever connections they are for.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum LateStreams {
+    /// The peers on the other side of the proxy may have spoken in time: read them.
+    AskTheOthers,
+    /// Everybody was read.
+    Judge,
+}
+
 pub struct ConnectionH2 {
     /// Connection/session ULID propagated from the parent [`super::Mux`]. Used to
     /// stamp the session slot of the `[session req cluster backend]` log
@@ -976,6 +998,17 @@ pub struct ConnectionH2 {
     /// listener left the deadline to its default, for as long as the
     /// connection lasts.
     pub(super) idle_covers_dials: bool,
+    /// How long a stream may stay past its deadline until what its peer sent is read
+    /// ([`Self::judge_streams`]). `Mux` sets it from the listener
+    /// (`h2_stream_read_grace_seconds`), as long as the connection lasts. Zero judges
+    /// at once.
+    pub(super) stream_read_grace: Duration,
+    /// Set while streams that are past their deadline wait for that read.
+    late_read: Option<LateRead>,
+    /// The next read has no event behind it (`Connection::ask_for_a_read`,
+    /// `crates/proto/src/protocol/mux/connection.rs`): it is no activity of the peer
+    /// unless it brings bytes.
+    pub(super) reads_without_event: bool,
     /// RFC 9113 §5.1.2 back-pressure: count of stream refusals
     /// (REFUSED_STREAM emitted via [`Self::refuse_stream_and_discard`]) within
     /// the current back-pressure window. When the count reaches
@@ -1972,7 +2005,8 @@ impl ConnectionH2 {
     /// at, or `None` for "no timer". The adapter reflects this onto the real
     /// wheel; nothing in this module touches `crate::timer`.
     ///
-    /// The earlier of the idle deadline and, on a frontend, the SETTINGS ACK
+    /// The first of the idle deadline and, on a frontend, the end of the read of late
+    /// streams (`Self::late_read_deadline`) and the SETTINGS ACK
     /// deadline (`Self::settings_ack_deadline`): a client that never
     /// acknowledges our SETTINGS and then stays silent gives the read and
     /// write passes nothing to wake on, so only the timer can reach that
@@ -1989,10 +2023,30 @@ impl ConnectionH2 {
         {
             return self.settings_ack_read_until;
         }
-        match (self.timeout_deadline, self.settings_ack_deadline()) {
-            (Some(timeout), Some(settings_ack)) => Some(timeout.min(settings_ack)),
-            (timeout, settings_ack) => timeout.or(settings_ack),
-        }
+        let deadlines = [
+            self.timeout_deadline,
+            self.settings_ack_deadline(),
+            self.late_read_deadline(),
+        ];
+        deadlines.into_iter().flatten().min()
+    }
+
+    /// The end of the time that the streams past their deadline have to be read, on a
+    /// frontend: a client whose reads are paused may give no pass that would see it. A
+    /// backend connection publishes none, as for [`Self::settings_ack_deadline`].
+    #[inline]
+    fn late_read_deadline(&self) -> Option<Instant> {
+        let since = self.late_read.as_ref().map(|read| read.since)?;
+        let is_timed = self.position.is_server();
+        is_timed.then(|| since.checked_add(self.stream_read_grace))?
+    }
+
+    /// Whether the timer fired for [`Self::late_read_deadline`] and for nothing else: the
+    /// connection itself is not idle for too long.
+    pub(super) fn is_due_for_late_streams_only(&self, now: Instant) -> bool {
+        self.late_read_deadline()
+            .is_some_and(|deadline| now >= deadline)
+            && self.timeout_deadline.is_none_or(|deadline| now < deadline)
     }
 
     /// RFC 9113 §6.5: the instant the SETTINGS this frontend sent has waited
@@ -2062,10 +2116,21 @@ impl ConnectionH2 {
     /// The end of a read that left some of its space empty. Unless `status` says that
     /// the socket has more, an acknowledgement that is overdue is not in it.
     fn input_ran_out(&mut self, status: SocketResult) -> MuxResult {
-        if status != SocketResult::Continue && self.settings_ack_overdue() {
+        if status == SocketResult::Continue {
+            return MuxResult::Continue;
+        }
+        self.late_input_is_read();
+        if self.settings_ack_overdue() {
             return self.settings_ack_timeout();
         }
         MuxResult::Continue
+    }
+
+    /// Nothing more is to come of what waited for this connection to read it.
+    fn late_input_is_read(&mut self) {
+        if let Some(read) = &mut self.late_read {
+            read.is_done = true;
+        }
     }
 
     /// Give up on the acknowledgement: GOAWAY(SETTINGS_TIMEOUT), RFC 9113
@@ -2272,6 +2337,9 @@ impl ConnectionH2 {
             metric_events: Vec::new(),
             stream_idle_timeout,
             idle_covers_dials: false,
+            stream_read_grace: Duration::ZERO,
+            late_read: None,
+            reads_without_event: false,
             refuse_count_window: 0,
             refuse_window_start: now,
             mcs_backpressure_applied: false,
@@ -2979,7 +3047,8 @@ impl ConnectionH2 {
         // Pass 4 Medium #3: per-stream idle guard. Slow-multiplex Slowloris
         // sends DATA or HEADERS on one stream just often enough to reset the
         // connection-level timer for all; per-stream deadlines catch it.
-        self.cancel_timed_out_streams(context, endpoint);
+        self.judge_streams(context, endpoint);
+        let has_event = !std::mem::take(&mut self.reads_without_event);
 
         // RFC 9113 §6.5: check if peer has timed out on SETTINGS ACK, once
         // what it sent has been read (`Self::read_before_settings_ack_timeout`)
@@ -3009,6 +3078,7 @@ impl ConnectionH2 {
             } else {
                 self.readiness.event.remove(Ready::READABLE);
             }
+            self.late_input_is_read();
             return H2ReadTarget::Done(MuxResult::Continue);
         };
         // Every frame read can queue an answer in `self.output` (an ACK, a
@@ -3024,11 +3094,13 @@ impl ConnectionH2 {
         }
         match stream_id {
             H2StreamId::Zero => {}
-            H2StreamId::Other { .. } => {
+            H2StreamId::Other { .. } if has_event => {
                 // Reading DATA frame payload for an application stream.
                 // This is real application activity — reset the timeout.
                 self.arm_timeout();
             }
+            // `Self::handle_read` does it once bytes came.
+            H2StreamId::Other { .. } => {}
         }
         let skipping = self.skipping_orphaned_payload();
         let kawa = read_buffer(
@@ -3090,6 +3162,11 @@ impl ConnectionH2 {
         E: Endpoint,
         L: ListenerHandler + L7ListenerHandler,
     {
+        if matches!(stream_id, H2StreamId::Other { .. })
+            && matches!(outcome, H2ReadOutcome::Filled { size, .. } if size > 0)
+        {
+            self.arm_timeout();
+        }
         let skipping = self.skipping_orphaned_payload();
         if let H2ReadOutcome::Filled {
             status: SocketResult::Closed | SocketResult::Error,
@@ -5732,9 +5809,65 @@ impl ConnectionH2 {
     /// complete response, and are immediately removed from the streams map so
     /// they no longer count against MAX_CONCURRENT_STREAMS.
     /// Backend endpoints are notified and metrics are finalized.
+    ///
+    /// Judges at once. The passes that read or write go through `Self::judge_streams`.
     pub fn cancel_timed_out_streams<E, L>(&mut self, context: &mut Context<L>, endpoint: &mut E)
     where
         E: Endpoint,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let timed_out = self.timed_out_streams(context);
+        self.late_read = None;
+        self.cancel_streams(timed_out, context, endpoint);
+    }
+
+    /// [`Self::cancel_timed_out_streams`], once what the peers sent has been read: a
+    /// worker that was held up may have it unread, and a peer that spoke in time is not
+    /// late.
+    ///
+    /// The first pass that finds a stream past its deadline only begins that read. The
+    /// session goes on until its sockets are empty: DATA or HEADERS put the deadline of
+    /// their stream off, and so does the write that a WINDOW_UPDATE allows. Then
+    /// `Mux::judge_late_streams` cancels the streams that are still late, in that same
+    /// pass.
+    ///
+    /// [`Self::stream_read_grace`] bounds it for a connection whose peer never stops
+    /// sending, or whose reads are paused.
+    pub(super) fn judge_streams<E, L>(&mut self, context: &mut Context<L>, endpoint: &mut E)
+    where
+        E: Endpoint,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let timed_out = self.timed_out_streams(context);
+        if timed_out.is_empty() {
+            self.late_read = None;
+            return;
+        }
+        let read = self.late_read.get_or_insert(LateRead {
+            since: self.now,
+            is_done: false,
+            has_asked: false,
+        });
+        if self.now.saturating_duration_since(read.since) >= self.stream_read_grace {
+            self.late_read = None;
+            self.cancel_streams(timed_out, context, endpoint);
+        }
+    }
+
+    /// Where the read of [`Self::judge_streams`] is, once it found the socket of this
+    /// connection empty. The other connections are to be asked once.
+    #[inline]
+    pub(super) fn late_streams(&mut self) -> Option<LateStreams> {
+        let read = self.late_read.as_mut().filter(|read| read.is_done)?;
+        match std::mem::replace(&mut read.has_asked, true) {
+            false => Some(LateStreams::AskTheOthers),
+            true => Some(LateStreams::Judge),
+        }
+    }
+
+    /// The streams past one of their deadlines, and which.
+    fn timed_out_streams<L>(&mut self, context: &Context<L>) -> Vec<(StreamId, &'static str)>
+    where
         L: ListenerHandler + L7ListenerHandler,
     {
         // Entry point: `Mux::timeout` reaches this directly, without going
@@ -5758,10 +5891,8 @@ impl ConnectionH2 {
         if self.stream_table.is_empty()
             || (self.stream_table.activity_is_empty() && self.stream_table.fc_stall_is_empty())
         {
-            return;
+            return Vec::new();
         }
-        let now = self.now;
-        let deadline = self.stream_idle_timeout;
         // Two independent per-stream guards — see
         // `H2StreamTable::collect_timed_out`. The liveness one has the grace of
         // its stream (`Self::set_idle_deadline`) on top of this deadline, the
@@ -5770,10 +5901,20 @@ impl ConnectionH2 {
         // the bidirectional liveness guard (`stream_last_activity_at`) misses,
         // because an inbound DATA drip keeps the liveness timer warm while the
         // response stays window-blocked.
-        let timed_out = self.stream_table.collect_timed_out(now, deadline);
-        if timed_out.is_empty() {
-            return;
-        }
+        self.stream_table
+            .collect_timed_out(self.now, self.stream_idle_timeout)
+    }
+
+    fn cancel_streams<E, L>(
+        &mut self,
+        timed_out: Vec<(StreamId, &'static str)>,
+        context: &mut Context<L>,
+        endpoint: &mut E,
+    ) where
+        E: Endpoint,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let deadline = self.stream_idle_timeout;
         for (sid, reason) in timed_out {
             let deadline = match reason {
                 "H2::IdleTimeout" => deadline.saturating_add(self.stream_table.idle_grace(sid)),
@@ -6580,6 +6721,8 @@ impl ConnectionH2 {
         // the elapsed check is still true, and we emit another
         // `warn!` + `goaway()` pair, each bumping `h2.goaway.sent.*`.
         self.settings_sent_at = None;
+        // The same goes for the streams past their deadline: nothing is read for them now.
+        self.late_read = None;
         // Severity tiering: only `InternalError` implies a sozu-side bug when
         // WE emit it. Every other non-`NoError` reason is "peer misbehaved,
         // sozu defended correctly" — operators don't need paging on abusive
@@ -10154,6 +10297,23 @@ impl<Front: transport::Transport> H2Shell<Front> {
             &mut ShellEndpoint::new(endpoint, &self.socket, &self.local_rtt),
         );
         self.settle();
+    }
+
+    /// [`Self::cancel_timed_out_streams`], if the read of [`ConnectionH2::judge_streams`]
+    /// is over.
+    pub(super) fn cancel_late_streams<E, L>(&mut self, context: &mut Context<L>, endpoint: &mut E)
+    where
+        E: Endpoint,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        if self
+            .core
+            .late_read
+            .as_ref()
+            .is_some_and(|read| read.is_done)
+        {
+            self.cancel_timed_out_streams(context, endpoint);
+        }
     }
 
     /// [`ConnectionH2::end_stream`], forwarded and drained.

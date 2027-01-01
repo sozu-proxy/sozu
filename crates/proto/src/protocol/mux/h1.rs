@@ -188,6 +188,10 @@ pub struct ConnectionH1 {
     /// request that its backend did not take whole frees it too, and re-arms it
     /// in the keep-alive arm of `handle_write`.
     pub parked_on_buffer_pressure: bool,
+    /// The next read has no event behind it (`Connection::ask_for_a_read`,
+    /// `crates/proto/src/protocol/mux/connection.rs`): it is no activity of the peer
+    /// unless it brings bytes.
+    pub(super) reads_without_event: bool,
     /// A write to the client failed (reset, broken pipe or another socket
     /// error): nothing more can be flushed to it, so the connection reports
     /// no pending write and the session closes instead of waiting to flush.
@@ -423,6 +427,7 @@ impl ConnectionH1 {
             timeout_duration,
             timeout_deadline: now.checked_add(timeout_duration),
             parked_on_buffer_pressure: false,
+            reads_without_event: false,
             write_failed: false,
             close_notify_sent: false,
             session_ulid,
@@ -664,9 +669,10 @@ impl ConnectionH1 {
         // reading its response and the backend may never answer, so it moves
         // the deadline of neither (LIFECYCLE invariant 34).
         let stream = &context.streams[stream_id];
+        let has_event = !std::mem::take(&mut self.reads_without_event);
         if self.reads_ahead(stream) {
             self.readiness.interest.remove(Ready::READABLE);
-        } else if !self.awaits_head(stream) {
+        } else if has_event && !self.awaits_head(stream) {
             self.arm_timeout(context.now);
         }
         let stream = &mut context.streams[stream_id];
@@ -758,7 +764,8 @@ impl ConnectionH1 {
         let ahead = self.reads_ahead(stream);
         // Read before the bytes land in the storage: a byte that comes to a
         // connection between two requests starts the head of the next one.
-        let between_requests = self.awaits_head(stream)
+        let awaits_head = self.awaits_head(stream);
+        let between_requests = awaits_head
             && self.requests > 0
             && stream.front.is_initial()
             && stream.front.storage.unparsed_data().is_empty();
@@ -794,6 +801,8 @@ impl ConnectionH1 {
         );
         if between_requests && size > 0 {
             self.arm_head_timeout(context.now);
+        } else if size > 0 && !ahead && !awaits_head {
+            self.arm_timeout(context.now);
         }
         crate::protocol::mux::h2::record_metric(self.position.bytes_in_event(size));
         self.position.count_bytes_in(parts.metrics, size);

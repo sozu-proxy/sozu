@@ -572,6 +572,9 @@ message UpdateHttpListenerConfig {
     // — see HttpListenerConfig. Reaches the next HTTP/1.1 connection and the
     // next HTTP/2 stream.
     optional bool elide_client_forwarding_headers   = 47;
+    // How long a stream past its deadlines may stay until what its peer sent is
+    // read, in seconds — see HttpListenerConfig. Affects new connections only.
+    optional uint32 h2_stream_read_grace_seconds    = 48;
 }
 
 // Partial-update patch for a running HTTPS listener.
@@ -700,6 +703,9 @@ message UpdateHttpsListenerConfig {
     // — see HttpListenerConfig. Reaches the next HTTP/1.1 connection and the
     // next HTTP/2 stream.
     optional bool elide_client_forwarding_headers   = 48;
+    // How long a stream past its deadlines may stay until what its peer sent is
+    // read, in seconds — see HttpListenerConfig. Affects new connections only.
+    optional uint32 h2_stream_read_grace_seconds    = 49;
 }
 
 // The peers allowed to send a PROXY protocol header to a listener, as carried
@@ -963,6 +969,12 @@ message HttpListenerConfig {
     // these headers, leave it off so the backend keeps receiving them.
     // Default: false.
     optional bool elide_client_forwarding_headers = 41 [default = false];
+    // How long an HTTP/2 stream past `h2_stream_idle_timeout_seconds` may stay
+    // until what its peer already sent is read, in seconds. A worker that was held
+    // up may have it unread. 0 judges the stream at once. At most
+    // `h2_stream_idle_timeout_seconds`, or 30 when that one is absent.
+    // Default: 1.
+    optional uint32 h2_stream_read_grace_seconds = 42;
 }
 
 // details of an HTTPS listener
@@ -1177,6 +1189,9 @@ message HttpsListenerConfig {
     // Remove the forwarding headers a client sends instead of trusting them
     // — see HttpListenerConfig. Default: false.
     optional bool elide_client_forwarding_headers = 56 [default = false];
+    // How long an HTTP/2 stream past its deadlines may stay until what its peer
+    // sent is read, in seconds — see HttpListenerConfig. Default: 1.
+    optional uint32 h2_stream_read_grace_seconds = 57;
 }
 
 // details of an TCP listener

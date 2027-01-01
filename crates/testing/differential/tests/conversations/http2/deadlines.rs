@@ -377,7 +377,11 @@ fn drips() -> Vec<Conversation> {
                     vec![theirs.hears_the_end()],
                     byte(100),
                     byte(101),
-                    vec![wait(SECOND), its.opens(1)],
+                    vec![
+                        wait(SECOND),
+                        its.opens(1),
+                        its.hears_at_most(&speech(300)[102..=102]),
+                    ],
                 ]
                 .concat(),
             ),
@@ -388,7 +392,16 @@ fn drips() -> Vec<Conversation> {
             "upload_under_a_closed_window",
             blocked(
                 "POST /",
-                [piece(), piece(), vec![wait(SECOND), its.sends("a piece")]].concat(),
+                [
+                    piece(),
+                    piece(),
+                    vec![
+                        wait(SECOND),
+                        its.sends("a piece"),
+                        theirs.hears_at_most("a piece"),
+                    ],
+                ]
+                .concat(),
             ),
         )
         .served_in_http2()

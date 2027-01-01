@@ -505,6 +505,9 @@ pub(crate) struct MemoryTransport {
     /// What went wrong. The next call is told, and it is forgotten, as in the
     /// kernel. A read takes what arrived first.
     pub(crate) error: std::cell::Cell<Option<ErrorKind>>,
+    /// Whether it was a `peek` that was told: [`Transport::was_reset`] stays `false`
+    /// then, since only the reads and the writes of a session look for a reset.
+    pub(crate) error_went_to_a_peek: std::cell::Cell<bool>,
     /// Whether the peer reset the connection: once a call was told the error, a
     /// write finds a broken pipe.
     pub(crate) reset: bool,
@@ -519,6 +522,11 @@ pub(crate) struct MemoryTransport {
 #[cfg(test)]
 impl Read for MemoryTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.arrived.is_empty()
+            && let Some(error) = self.error.take()
+        {
+            return Err(error.into());
+        }
         let size = self.peek(buf)?;
         self.arrived.drain(..size);
         Ok(size)
@@ -592,9 +600,9 @@ impl Transport for MemoryTransport {
         write_stream_vectored(self, bufs)
     }
 
-    /// Known once a call was told the error.
+    /// Known once a read or a write was told the error.
     fn was_reset(&self) -> bool {
-        self.reset && self.error.get().is_none()
+        self.reset && self.error.get().is_none() && !self.error_went_to_a_peek.get()
     }
 
     fn protocol(&self) -> TransportProtocol {
@@ -621,6 +629,7 @@ impl Transport for MemoryTransport {
         if self.arrived.is_empty()
             && let Some(error) = self.error.take()
         {
+            self.error_went_to_a_peek.set(true);
             return Err(error.into());
         }
         if self.arrived.is_empty() && !self.ended {

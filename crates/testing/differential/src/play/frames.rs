@@ -164,6 +164,22 @@ impl<P: LocalProviders> Listens<'_, P> {
                     bytes.len()
                 )));
             }
+            Act::HearsAtMost(bytes) => {
+                let mut left = &bytes[..];
+                while !left.is_empty() {
+                    let event = self.hear_event(mouth, stream).await?;
+                    let next = match &event {
+                        Event::Part(_, Part::Body(piece)) => left.strip_prefix(&piece[..]),
+                        Event::Reset(..) => {
+                            let came = self.frames().came.get_mut(&stream);
+                            came.expect("it had this one").push_front(event);
+                            break;
+                        }
+                        _ => None,
+                    };
+                    left = next.ok_or_else(|| format!("hears {event:?} before a reset"))?;
+                }
+            }
             Act::HearsAPage => {
                 let mut page = Vec::new();
                 loop {

@@ -22,8 +22,8 @@ use sozu_command::{
     response::HttpFrontend,
     state::{
         ClusterId, validate_forwarded_headers, validate_h2_flood_knobs_http,
-        validate_proxy_protocol_trusted_sources, validate_proxy_protocol_trusted_sources_patch,
-        validate_sozu_id_header,
+        validate_h2_stream_read_grace_patch, validate_proxy_protocol_trusted_sources,
+        validate_proxy_protocol_trusted_sources_patch, validate_sozu_id_header,
     },
 };
 
@@ -1026,6 +1026,13 @@ impl L7ListenerHandler for HttpListener {
         self.config.h2_stream_idle_timeout_seconds.is_none()
     }
 
+    fn get_h2_stream_read_grace(&self) -> std::time::Duration {
+        crate::h2_stream_read_grace(
+            self.config.h2_stream_read_grace_seconds,
+            self.config.h2_stream_idle_timeout_seconds,
+        )
+    }
+
     fn get_h2_stream_idle_timeout(&self) -> std::time::Duration {
         // Inherit `back_timeout` when the knob is unset so listeners tuned for
         // long-running backends do not cancel streams at the 30 s security
@@ -1606,6 +1613,16 @@ impl HttpListener {
         // templates, `validate_listener_request` in
         // `crates/bin/src/command/requests.rs`), so both refuse the same patches.
         validate_h2_flood_knobs_http(patch)?;
+        validate_h2_stream_read_grace_patch(
+            (
+                patch.h2_stream_read_grace_seconds,
+                patch.h2_stream_idle_timeout_seconds,
+            ),
+            (
+                self.config.h2_stream_read_grace_seconds,
+                self.config.h2_stream_idle_timeout_seconds,
+            ),
+        )?;
         if let Some(ref hdr) = patch.sozu_id_header {
             validate_sozu_id_header(hdr)?;
         }
@@ -1721,6 +1738,9 @@ impl HttpListener {
         }
         if let Some(v) = patch.h2_stream_idle_timeout_seconds {
             config.h2_stream_idle_timeout_seconds = Some(v);
+        }
+        if let Some(v) = patch.h2_stream_read_grace_seconds {
+            config.h2_stream_read_grace_seconds = Some(v);
         }
         if let Some(v) = patch.h2_graceful_shutdown_deadline_seconds {
             config.h2_graceful_shutdown_deadline_seconds = Some(v);
@@ -3873,6 +3893,26 @@ mod tests {
             client.connected(b"");
             // At the first PING behind the deadline.
             assert_eq!(client.ends(1), (CANCELLED, u64::from(idle) + 1));
+        }
+    }
+
+    /// An unset read of late streams lasts a second, also for a state saved before the option
+    /// existed, and one that is too long is lowered to the deadline it comes after.
+    ///
+    /// To SEE THIS RED: change the default, or leave the maximum out of
+    /// `crate::h2_stream_read_grace`.
+    #[test]
+    fn h2_stream_read_grace_is_a_second_and_never_over_its_deadline() {
+        for (grace, idle, seconds) in [
+            (None, None, 1),
+            (None, Some(0), 1),
+            (Some(0), None, 0),
+            (Some(30), None, 30),
+            (Some(31), None, 30),
+            (Some(8), Some(5), 5),
+        ] {
+            let applied = crate::h2_stream_read_grace(grace, idle);
+            assert_eq!(applied, Duration::from_secs(seconds), "{grace:?} {idle:?}");
         }
     }
 

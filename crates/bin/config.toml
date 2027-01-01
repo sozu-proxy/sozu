@@ -762,6 +762,12 @@ cipher_list = [
 # 0 disables.
 # h2_stream_refusal_percent = 50
 
+# Seconds an HTTP/2 stream past h2_stream_idle_timeout_seconds may stay until
+# what its client already sent is read: a worker that had no CPU for a while may
+# have it unread. At most h2_stream_idle_timeout_seconds, or 30 when that is
+# unset. 0 judges the stream at once. Default: 1.
+# h2_stream_read_grace_seconds = 1
+
 # H2 catch-all protocol-drift budget. 1-second sliding window with half-decay,
 # default 2000 (a burst of 2000, or about 1000 per second sustained). See
 # `doc/configure.md` (Tuning h2_max_glitch_count) for the decision matrix;

@@ -407,6 +407,8 @@ pub enum Act {
     HearsHead(Expected),
     /// The next bytes of a body. It opens a window that is used up when more have to come.
     HearsBody(Vec<u8>),
+    /// These bytes of a body, or only the start of them before a reset. It opens no window.
+    HearsAtMost(Vec<u8>),
     /// The end of a message, with these trailers.
     HearsTheEnd(Vec<(&'static str, &'static str)>),
     /// A body that Sōzu writes itself, and the end.
@@ -522,6 +524,12 @@ impl On {
     /// Hear the next bytes of a body.
     pub fn hears(self, bytes: impl Into<Vec<u8>>) -> Step {
         self.does(Act::HearsBody(bytes.into()))
+    }
+
+    /// Hear these bytes, or as many of them as come before a reset. For what a peer says too
+    /// late: how much of it the worker has when it judges the stream depends on the network.
+    pub fn hears_at_most(self, bytes: impl Into<Vec<u8>>) -> Step {
+        self.does(Act::HearsAtMost(bytes.into()))
     }
 
     /// Hear that nothing more comes.

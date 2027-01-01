@@ -660,6 +660,22 @@ pub enum FrontendFromRequestError {
     PathDivergence(RouterError),
 }
 
+/// [`L7ListenerHandler::get_h2_stream_read_grace`] of a listener that has these
+/// `h2_stream_read_grace_seconds` and `h2_stream_idle_timeout_seconds`. Every way to
+/// configure it refuses a longer time than the maximum, except a saved state, which is
+/// loaded with a warning: the maximum applies then.
+pub(crate) fn h2_stream_read_grace(
+    read_grace_seconds: Option<u32>,
+    idle_timeout_seconds: Option<u32>,
+) -> std::time::Duration {
+    use sozu_command::config::{
+        DEFAULT_H2_STREAM_READ_GRACE_SECONDS, h2_stream_read_grace_maximum,
+    };
+    let seconds = read_grace_seconds.unwrap_or(DEFAULT_H2_STREAM_READ_GRACE_SECONDS);
+    let maximum = h2_stream_read_grace_maximum(idle_timeout_seconds);
+    std::time::Duration::from_secs(seconds.min(maximum).into())
+}
+
 pub trait L7ListenerHandler {
     fn get_sticky_name(&self) -> &str;
 
@@ -790,6 +806,13 @@ pub trait L7ListenerHandler {
     /// A silent stream has more, see [`Self::h2_stream_idle_timeout_is_default`].
     fn get_h2_stream_idle_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(30)
+    }
+
+    /// How long a stream past that deadline may stay until what its peer already sent is
+    /// read, `h2_stream_read_grace_seconds`. The backend connections of the listener's
+    /// sessions follow it too, as they do the deadline.
+    fn get_h2_stream_read_grace(&self) -> std::time::Duration {
+        h2_stream_read_grace(None, None)
     }
 
     /// Whether the operator left [`Self::get_h2_stream_idle_timeout`] to its

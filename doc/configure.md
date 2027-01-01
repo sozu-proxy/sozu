@@ -3268,7 +3268,8 @@ sent straight to the command socket, so the value is never silently rewritten.
 Replaying a state file saved before those checks existed is the one exception:
 the listener is kept and its threshold clamped to the floor, because dropping
 it would unbind it and take its frontends offline. `sozu` logs that at `warn!`
-with the key to fix, and counts `config.load_h2_knob_clamped`.
+with the key to fix, and counts `config.load_h2_knob_clamped`. A replayed
+`h2_stream_read_grace_seconds` above its maximum is lowered to it in the same way.
 
 The seven thresholds:
 
@@ -3358,6 +3359,7 @@ per-listener with safe compile-time defaults:
 | `h2_stream_shrink_ratio`                | 2                       | Shrink threshold ratio for recycled stream slots, each of which holds two pool buffers. The internal stream Vec is shrunk when `total_slots > active_streams * ratio`, checked when a stream is created and at the end of every pass over the connection; a connection with no stream open keeps `ratio` slots. Minimum: 2. |
 | `h2_max_header_list_size`               | 65536                   | Maximum accumulated HPACK-decoded header list size per request. Sōzu announces it to the peer (`SETTINGS_MAX_HEADER_LIST_SIZE`, RFC 9113 §6.5.2) and refuses a header block that passes it. Accounted as name + value + 32 octets per field, per §6.5.2; the per-field overhead also bounds the field count. The head of a request must also fit in `buffer_size`, which a client is not told: with the default 16393, a request is refused well before 65536.                                                                                                                                                                                                              |
 | `h2_stream_idle_timeout_seconds`        | `max(30, back_timeout)` | Per-stream idle timeout in seconds. An open H2 stream on which no application data moves in either direction (non-empty DATA, or HEADERS) for this duration is cancelled (`RST_STREAM` / `CANCEL`, or `NO_ERROR` behind a complete response) to defend against slow-multiplex Slowloris. When unset the listener inherits `back_timeout` (floored at 30 s), and a stream on which nothing moves has the time of the backend connections of its request on top: 46.5 s with the defaults, see "The default stream idle timeout" below. Set it explicitly to cap the per-stream deadline, below `back_timeout` when under a slow-multiplex attack: a value that is set is the deadline of every stream, connection time included. Active uploads that trickle DATA frames reset the timer on each frame. The same timeout, without the time of the backend connections, also governs a second, independent guard: a stream whose buffered response cannot drain because the peer keeps its receive window exhausted (HTTP/2 window-stall / `WINDOW_UPDATE`-drip) is reaped too. That flow-control-stall guard is NOT refreshed by inbound activity, so neither an inbound DATA drip nor a `WINDOW_UPDATE(+1)` drip can keep a window-stalled stream alive: the deadline clears only on a genuinely open send window or once cumulative outbound progress reaches one max DATA frame (16 KiB), so a trickle below that floor ages out and is reaped, while legitimate slow-but-steady transfers (sustaining more than ~0.5 KiB/s at the 30 s default) are unaffected. The guard is bidirectional — it also reaps a stalled request **upload** to a slow H2 backend (returning the client a 502), so raise this timeout if you proxy large uploads to slow H2 backends. A continuously window-blocked peer sustaining less than ~0.5 KiB/s for a full timeout is the one disclosed residual (raise the timeout to tolerate it). |
+| `h2_stream_read_grace_seconds` | 1 | How long an HTTP/2 stream may stay past its deadline until what its peers already sent is read, see "Streams past their deadline" below. `0` judges it at once. At most `h2_stream_idle_timeout_seconds` (1 when that is 0), or 30 when it is unset: a longer value is refused. |
 | `h2_max_header_table_size`              | 65536                   | Maximum HPACK dynamic table size (`SETTINGS_HEADER_TABLE_SIZE`) accepted from the peer. Caps the peer-advertised value to prevent unbounded HPACK encoder memory growth.                                                                                                                                                                                                                                                                                                                                                                                   |
 | `h2_max_header_fields`                  | 128                     | Maximum number of materialized header fields, enforced per HEADERS block and (independently) per trailers block — HPACK fields plus expanded cookie crumbs (RFC 9113 §8.2.3). Bounds the HPACK indexed-reference "header bomb", where 1-byte indexed references amplify into per-entry bookkeeping; cookie crumbs are counted individually (cf. Apache CVE-2026-49975). The same value bounds the trailer section of an HTTP/1.1 chunked request, where one field more is answered 400 (#1701). Minimum: 1. |
 | `h2_graceful_shutdown_deadline_seconds` | 5                       | Maximum wall-clock seconds to wait for in-flight H2 streams after `GOAWAY(NO_ERROR)` has been sent during soft-stop. This includes a request whose header block is still arriving when the soft-stop lands. Once the deadline elapses the connection is forcibly closed, after a final `GOAWAY(NO_ERROR)` whose `last_stream_id` excludes a stream whose header block never completed. It also bounds the HTTP/2 sessions drained by `sozu cluster close-sessions`. Set to `0` to disable the forced close entirely — shutdown (or that drain) then waits for every stream to drain naturally (use with caution: a long-running request can delay the whole soft-stop indefinitely).                                                                                                                                                                         |
@@ -3377,10 +3379,30 @@ h2_max_header_list_size = 65536                   # HPACK decoded header budget
 # per-stream idle timeout; unset, max(30, back_timeout) and the time to connect to the
 # backends. Any value set here, 30 included, leaves that time out:
 # h2_stream_idle_timeout_seconds = 30
+h2_stream_read_grace_seconds = 1                  # read before a late stream is reset (0 = at once)
 h2_max_header_table_size = 65536                  # HPACK dynamic table size cap
 h2_max_header_fields = 128                         # max header fields/request (incl. cookie crumbs)
 h2_graceful_shutdown_deadline_seconds = 5         # soft-stop forced-close deadline (0 = wait forever)
 ```
+
+##### Streams past their deadline
+
+A worker that had no CPU for a while finds streams past
+`h2_stream_idle_timeout_seconds` whose client or backend was in time: the bytes wait
+in the socket. The worker reads both sides before it judges. DATA puts the deadline of
+its stream off, and a window that opens lets the response go. A stream for which
+nobody sent anything is reset in the same pass, once the sockets are empty.
+
+`h2_stream_read_grace_seconds` bounds that read. A late stream lasts so much longer,
+one second by default, when that read cannot end:
+
+- its client never stops sending, so that the socket is never empty;
+- the reads of its client are paused, because Sōzu has no room for more.
+
+With `0` a late stream is reset before anything is read, as in 2.3.8. A saved state
+without the option gets the default. One that has a longer value than
+`h2_stream_idle_timeout_seconds` allows is loaded with a warning, and the workers
+apply the longest that is allowed.
 
 ##### The default stream idle timeout
 
@@ -6543,6 +6565,7 @@ request on, while an open HTTP/1.1 connection keeps the old one until it closes
 | `h2_max_header_table_size`                | `u32` (≥ 1)     | per-connection setup | `65536`                 | HPACK dynamic table size cap (`SETTINGS_HEADER_TABLE_SIZE`)                                                                                                  |
 | `h2_max_header_fields`                    | `u32` (≥ 1)     | per-connection setup | `128`                   | Materialized header fields per HEADERS/trailers block, cookie crumbs included (RFC 9113 §8.2.3); also the H1 chunked request trailer bound. `0` refuses every request. |
 | `h2_stream_idle_timeout_seconds`          | `u32`           | per-connection setup | `max(30, back_timeout)` | Per-stream idle timeout (slow-multiplex Slowloris defence). When unset, inherits `back_timeout` floored at 30 s, and a silent stream has the time of its backend connections on top (46.5 s with the defaults, see "The default stream idle timeout"); set explicitly to cap below `back_timeout`. |
+| `h2_stream_read_grace_seconds` | `u32` | per-connection setup | `1` | How long an HTTP/2 stream may stay past its deadline until what its peers already sent is read (see "Streams past their deadline"). `0` = judged at once. At most `h2_stream_idle_timeout_seconds`, or 30 when that is unset. |
 | `h2_graceful_shutdown_deadline_seconds`   | `u32`           | per-connection setup | `5`                     | Forced-close deadline after `GOAWAY(NO_ERROR)` on soft-stop. `0` = wait forever.                                                                             |
 | `drain_timeout_seconds`                   | `u32` (seconds) | at soft stop         | `0`                     | How long a WebSocket session keeps forwarding after a soft stop; `0` closes it at once. Read while the soft stop runs, so it applies to sessions already open, those that are draining included (see "Draining TCP and WebSocket sessions on soft stop") |
 

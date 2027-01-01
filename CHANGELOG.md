@@ -40,6 +40,15 @@
 ### Changed
 
 - **BREAKING (library API).** `sozu_command_lib::proto::command::WorkerInfos` has a field `missing`, and `sozu_lib::socket::ServerBindError` a variant `BindDenied`.
+<!-- changelog-slot:h2-streams-read-first -->
+
+### Added
+
+- `h2_stream_read_grace_seconds`, an option of the HTTP and HTTPS listeners: how long an HTTP/2 stream may stay past its deadline until what its peers already sent is read. The default is 1 second, and `0` resets the stream at once, as before. It is at most `h2_stream_idle_timeout_seconds`, or 30 when that is unset. `sozu listener http update` and `sozu listener https update` take `--h2-stream-read-grace-seconds`, for the next connections.
+
+### Fixed
+
+- An HTTP/2 stream is no longer reset with `CANCEL` when its client was in time and Sōzu had yet to read it. A worker that had no CPU for a while judged its streams before it read the socket, so an upload whose DATA had arrived, or a response whose window had been opened, was cut. The same went for a stream whose backend had answered. A stream for which nothing came is reset at the same moment as before; one whose client never stops sending, or whose reads are paused, lasts `h2_stream_read_grace_seconds` longer at most.
 
 <!-- changelog-slot:draining-worker-keeps-its-listeners -->
 
