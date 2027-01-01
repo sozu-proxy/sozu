@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use mio::{Interest, Poll, Token, unix::SourceFd};
 use moonpool_walk::sometimes;
 use sozu::command::{server::WorkerId, system::WorkerLaunch};
 use sozu_command_lib::{
@@ -138,17 +139,39 @@ pub fn open_sockets() -> Option<BTreeMap<u64, usize>> {
     Some(open)
 }
 
-/// The sockets that have a port, even if they only wait unread between two processes.
-/// Linux tells it.
-pub fn bound_sockets() -> Option<BTreeSet<u64>> {
-    let mut bound = BTreeSet::new();
-    for table in ["/proc/net/tcp", "/proc/net/udp"] {
-        for line in fs::read_to_string(table).ok()?.lines().skip(1) {
-            let inode = line.split_whitespace().nth(9).expect("an inode");
-            bound.insert(inode.parse().expect("a number"));
-        }
+/// Which listening sockets are still open, even if they only wait unread between two processes.
+/// Linux takes a socket out of an epoll with its last descriptor, and tells what is left.
+///
+/// `/proc/net/udp` has them too, but Linux gives it in several parts: when somebody else closes a
+/// socket in between, it may leave out one that is open.
+pub struct OpenSockets(Poll);
+
+impl OpenSockets {
+    pub fn new() -> OpenSockets {
+        OpenSockets(Poll::new().expect("an epoll"))
     }
-    Some(bound)
+
+    /// Follow `socket`, which has just been opened.
+    pub fn follow(&self, socket: &OwnedFd) {
+        let name = usize::try_from(identity(socket)).expect("a system of 64 bits");
+        let mut source = SourceFd(&socket.as_raw_fd());
+        let registry = self.0.registry();
+        let is_new = registry.register(&mut source, Token(name), Interest::READABLE);
+        is_new.expect("a new socket");
+    }
+
+    /// Those that are open, by what the kernel calls them. `None` if the system does not tell.
+    pub fn list(&self) -> Option<BTreeSet<u64>> {
+        let epoll = self.0.as_raw_fd();
+        let followed = fs::read_to_string(format!("/proc/self/fdinfo/{epoll}")).ok()?;
+        // One reads `tfd: 5 events: 80002001 data: 61af pos:0 ino:61af sdev:8`.
+        let sockets = followed.lines().filter_map(|line| line.split_once("data:"));
+        let names = sockets.map(|(_, socket)| {
+            let name = socket.split_whitespace().next().expect("its name");
+            u64::from_str_radix(name, 16).expect("a number")
+        });
+        Some(names.collect())
+    }
 }
 
 /// What a worker says of an order.

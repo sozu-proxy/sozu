@@ -40,7 +40,7 @@ use crate::{
         opens_or_closes, rules, whole,
     },
     trail::{Trail, tells},
-    worker::{Exit, Worker, bound_sockets, open_sockets, read_all},
+    worker::{Exit, Worker, open_sockets, read_all},
 };
 
 /// The signal handler of the main process, among the sockets that it watches.
@@ -1233,7 +1233,8 @@ impl World {
     /// none unread: the kernel would have new connections wait there, and nobody would
     /// accept them.
     fn check_given_sockets(&self) {
-        let (Some(open), Some(bound)) = (open_sockets(), bound_sockets()) else {
+        let bound = self.machine.street.borrow().sockets();
+        let (Some(open), Some(bound)) = (open_sockets(), bound) else {
             return;
         };
         let workers = self.machine.workers.borrow();

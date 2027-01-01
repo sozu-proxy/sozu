@@ -186,7 +186,7 @@ impl Network for Doors {
         let socket = TcpListener::bind(place(address, interface));
         let socket = OwnedFd::from(socket.map_err(ServerBindError::BindError)?);
         let double = self.sim.listen(address, None)?;
-        self.street.borrow_mut().watch(identity(&socket), &double);
+        self.street.borrow_mut().watch(&socket, &double);
         Ok(Door {
             socket: self.have(socket, key(address, interface)),
             double,
@@ -245,8 +245,9 @@ impl UdpNetwork for Doors {
         interface: Option<&str>,
     ) -> Result<Socket, ServerBindError> {
         let socket = UdpSocket::bind(place(address, interface));
-        let socket = socket.map_err(ServerBindError::BindError)?;
-        Ok(self.have(socket.into(), key(address, interface)))
+        let socket = OwnedFd::from(socket.map_err(ServerBindError::BindError)?);
+        self.street.borrow().is_opened(&socket);
+        Ok(self.have(socket, key(address, interface)))
     }
 
     fn datagram_address(&self, socket: &Socket) -> io::Result<SocketAddr> {

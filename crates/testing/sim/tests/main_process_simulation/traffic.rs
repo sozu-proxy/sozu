@@ -9,6 +9,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
+    os::fd::OwnedFd,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -31,7 +32,7 @@ use crate::{
     machine::Event,
     metrics::Figures,
     visitor::{Loss, Remains, Served, Visitor},
-    worker::bound_sockets,
+    worker::{OpenSockets, identity},
 };
 
 /// Room for all that somebody says at once.
@@ -51,6 +52,7 @@ struct Server {
 /// What is around the workers of a machine: who comes to them, and where they go.
 pub struct Street {
     outside: SimNetwork,
+    sockets: OpenSockets,
     /// The double of each listening socket, by what the kernel calls it. It is one more
     /// holder of it, for the processes that are no workers.
     doubles: BTreeMap<u64, SimListener>,
@@ -73,11 +75,13 @@ pub struct Street {
 
 impl Street {
     pub fn new(log: &Rc<RefCell<Vec<Event>>>) -> Rc<RefCell<Street>> {
+        let sockets = OpenSockets::new();
         Rc::new(RefCell::new(Street {
             outside: SimNetwork::new(BUFFER, BUFFER),
+            is_told: sockets.list().is_some(),
+            sockets,
             doubles: BTreeMap::new(),
             held: BTreeMap::new(),
-            is_told: bound_sockets().is_some(),
             visitors: BTreeMap::new(),
             servers: BTreeMap::new(),
             questions: 0,
@@ -95,8 +99,10 @@ impl Street {
     }
 
     /// Keep a double of a listening `socket` that a worker opened, as long as a process has it.
-    pub fn watch(&mut self, socket: u64, double: &SimListener) {
-        self.doubles.insert(socket, self.outside.share(double));
+    pub fn watch(&mut self, socket: &OwnedFd, double: &SimListener) {
+        self.sockets.follow(socket);
+        let double = self.outside.share(double);
+        self.doubles.insert(identity(socket), double);
     }
 
     /// Give the network of a worker the double of a listening `socket` that it was given.
@@ -118,14 +124,24 @@ impl Street {
         }
     }
 
+    /// A worker opened the UDP `socket`, which has no double.
+    pub fn is_opened(&self, socket: &OwnedFd) {
+        self.sockets.follow(socket);
+    }
+
+    /// Which listening sockets are open. `None` if the system does not tell.
+    pub fn sockets(&self) -> Option<BTreeSet<u64>> {
+        self.sockets.list()
+    }
+
     /// Close the doubles of the sockets that no process has any more, with their queues. The
     /// kernel takes its time to tell, so it is only asked about those that no worker has.
     fn close_doors(&mut self) {
         let held = &self.held;
         if !self.doubles.keys().all(|socket| held.contains_key(socket))
-            && let Some(bound) = bound_sockets()
+            && let Some(open) = self.sockets()
         {
-            let is_open = |socket: &u64| held.contains_key(socket) || bound.contains(socket);
+            let is_open = |socket: &u64| held.contains_key(socket) || open.contains(socket);
             self.doubles.retain(|socket, _| is_open(socket));
         }
     }
