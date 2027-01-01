@@ -114,6 +114,9 @@ const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
 /// A response that answers nothing. No other one has its status.
 const BABBLE: &[u8] = b"HTTP/1.1 202 Accepted\r\nx-exchange: babble\r\ncontent-length: 0\r\n\r\n";
 
+/// A window that holds every answer, over HTTP/2.
+const WIDE: u32 = 1 << 24;
+
 const NO_ERROR: u32 = 0;
 const PROTOCOL_ERROR: u32 = 1;
 const INTERNAL_ERROR: u32 = 2;
@@ -843,6 +846,9 @@ struct Client {
     gulp: usize,
     /// It connects, and never says anything.
     shy: bool,
+    /// As a browser does, it opens its windows wide each time it asks for something, over
+    /// HTTP/2. The other ones have those of their settings.
+    wide: bool,
     /// Nothing more is asked on it.
     closing: bool,
     /// The last stream that the worker says it looks at, over HTTP/2.
@@ -1448,10 +1454,15 @@ impl World {
             self.clients.len()
         );
         self.network.set_send_buffer(id, self.to_clients);
+        let mut peer = self.endpoint(Kind::Response, version, 100);
+        let wide = self.random.random_bool(0.5);
+        if wide {
+            peer.open_window(0, WIDE);
+        }
         self.clients.push(Client {
             id,
             version,
-            peer: self.endpoint(Kind::Response, version, 100),
+            peer,
             streams: BTreeMap::new(),
             next: if version == Version::Http2 { 1 } else { 0 },
             held: BTreeMap::new(),
@@ -1464,6 +1475,7 @@ impl World {
                 false => self.gulp(),
             },
             shy,
+            wide,
             closing: false,
             told: None,
             broken: None,
@@ -1541,6 +1553,9 @@ impl World {
         let bare = exchange.body.framing == Framing::Bare;
         exchange.head.start = asking.peer.written();
         exchange.head.end = asking.peer.head(stream, start, &fields, bare);
+        if asking.wide {
+            asking.peer.open_window(stream, WIDE);
+        }
         if exchange.expects {
             asking.held.insert(stream, body);
         } else if !bare {
@@ -2173,9 +2188,9 @@ impl World {
         }
         // It cannot open them any more.
         if self.random.random_bool(0.7) {
-            client.peer.open_window(0, 1 << 24);
+            client.peer.open_window(0, WIDE);
             for stream in client.streams.keys() {
-                client.peer.open_window(*stream, 1 << 24);
+                client.peer.open_window(*stream, WIDE);
             }
         } else if client.version == Version::Http2 {
             for id in client.streams.values() {
@@ -2203,10 +2218,9 @@ impl World {
         (dropped && client.streams.iter().any(is_whole)).then_some(rest)
     }
 
-    /// The client ends its stream in the middle of a frame, `rest` bytes before the end of
-    /// it. It can open no window any more, but the answers that fit must come.
-    fn client_breaks_off(&mut self, number: usize, rest: usize) {
-        self.client_sends(number, self.random.random_range(0..rest));
+    /// The requests of a client whose answer may not fit in the windows that it has opened
+    /// so far.
+    fn narrow_answers(&self, number: usize) -> Vec<usize> {
         let client = &self.clients[number];
         let to_come = |id: usize| {
             let exchange = &self.exchanges[id];
@@ -2221,12 +2235,17 @@ impl World {
         let fits =
             |stream: u32, id: usize| open && to_come(id) <= client.peer.window(stream, client.sent);
         let streams = client.streams.iter().map(|(stream, id)| (*stream, *id));
-        let narrow: Vec<usize> = streams
-            .filter(|(stream, id)| !fits(*stream, *id))
-            .map(|(_, id)| id)
-            .collect();
+        let narrow = streams.filter(|(stream, id)| !fits(*stream, *id));
+        narrow.map(|(_, id)| id).collect()
+    }
+
+    /// The client ends its stream in the middle of a frame, `rest` bytes before the end of
+    /// it. It can open no window any more, but the answers that fit must come.
+    fn client_breaks_off(&mut self, number: usize, rest: usize) {
+        self.client_sends(number, self.random.random_range(0..rest));
+        let narrow = self.narrow_answers(number);
         assert_sometimes!(
-            narrow.len() < client.streams.len(),
+            narrow.len() < self.clients[number].streams.len(),
             "a client ends its stream inside a frame that the worker drops, and waits"
         );
         for id in narrow {
@@ -2716,8 +2735,13 @@ impl World {
         if slow && exchange.is_long(Place::Interim) && exchange.answer.interim.len() > 1 {
             exchange.excuses.insert(Excuse::LongAnswer);
         }
+        // One that dies of a request answers nothing behind it, as in `Self::answer`.
+        let interim = match link.doomed {
+            None => exchange.answer.interim.clone(),
+            Some(_) => Vec::new(),
+        };
         let mut heads = Vec::new();
-        for status in exchange.answer.interim.clone() {
+        for status in interim {
             let mut fields = vec![
                 ("x-exchange", id.to_string()),
                 (HIDDEN, "backend".to_owned()),
@@ -2765,8 +2789,13 @@ impl World {
             .get_mut(&link_id)
             .expect("an accepted connection");
         let exchange = &mut self.exchanges[id];
-        if link.mute {
+        // One that dies of a request answers nothing behind it.
+        if link.mute || link.doomed.is_some() {
             return;
+        }
+        // The next backend fares better than the first one, more often than not.
+        if exchange.attempts.len() > 1 && self.random.random_bool(0.7) {
+            exchange.answer.cut = None;
         }
         let before = link.peer.written();
         let bodiless = exchange.is_bodiless(exchange.answer.status);
@@ -3126,6 +3155,19 @@ impl World {
         self.finish(id);
     }
 
+    /// Half of the time, the client whose session has this connection asks for something
+    /// just before its backend does what it is about to do there: the worker hears of the
+    /// request first.
+    fn client_asks_first(&mut self, id: ConnectionId) {
+        let (client, cluster) = (self.links[&id].client, self.links[&id].cluster);
+        let client = client.filter(|client| self.asking_clients().contains(client));
+        let asks = !self.interrupts && self.random.random_bool(0.5);
+        if let Some(client) = client.filter(|_| asks) {
+            self.ask(client, cluster);
+            self.client_sends(client, usize::MAX);
+        }
+    }
+
     /// A backend that serves nobody speaks.
     fn backend_babbles(&mut self, id: ConnectionId) {
         self.backend_receives(id, usize::MAX);
@@ -3254,11 +3296,22 @@ impl World {
             }
             Action::ClientSends => {
                 if let Some(client) = self.pick(&self.speaking_clients()) {
+                    // Few clients come there with an answer that can still come: each of them stops.
+                    let awaits = |world: &World| {
+                        world.narrow_answers(client).len() < world.clients[client].streams.len()
+                    };
                     match self.dropped_rest(client) {
-                        Some(rest) if self.random.random_bool(0.3) => {
+                        Some(rest) if awaits(self) || self.random.random_bool(0.3) => {
                             self.client_breaks_off(client, rest);
                         }
                         _ => {
+                            let it = &self.clients[client];
+                            let next = it.peer.frame_at(it.sent + 1).map_or(0, |(_, rest)| rest);
+                            // It may stop inside a frame.
+                            let size = match next > 0 && self.random.random_bool(0.3) {
+                                true => self.random.random_range(1..next + 1),
+                                false => size,
+                            };
                             self.client_sends(client, size);
                         }
                     }
@@ -3295,6 +3348,7 @@ impl World {
                         links
                     };
                     if let Some(link) = self.pick(&links) {
+                        self.client_asks_first(link);
                         self.backend_ends(link, ending);
                     }
                 }
@@ -3342,6 +3396,7 @@ impl World {
             }
             Action::BackendBabbles => {
                 if let Some(link) = self.pick(&links) {
+                    self.client_asks_first(link);
                     self.backend_babbles(link);
                 }
             }
@@ -3608,6 +3663,20 @@ impl World {
                 still[exchange.client] = still[exchange.client].min(exchange.still);
             }
         }
+        let moved = |it: &Exchange| it.quiet.max(it.still.min(still[it.client]));
+        // The worker knows nothing of the requests behind what it read of an HTTP/2 client.
+        // They go with the connection, once all the others have gone silent.
+        let reads = self
+            .clients
+            .iter()
+            .map(|client| self.network.connection(client.id).read);
+        let reads: Vec<usize> = reads.collect();
+        let mut known: Vec<Duration> = self.clients.iter().map(|client| client.age).collect();
+        for it in &self.exchanges {
+            if it.head.end <= reads[it.client] {
+                known[it.client] = known[it.client].min(moved(it));
+            }
+        }
         // A connection to a backend is given up on at its own time, whoever waits for it.
         let connect_timeout = Duration::from_secs(self.config.connect_timeout.into());
         let overdue = self.dialing.iter();
@@ -3622,13 +3691,16 @@ impl World {
                 continue;
             }
             let dialed = exchange.cluster.is_some_and(|it| overdue.contains(&it));
-            let still = exchange.still.min(still[exchange.client]);
+            let moved = match exchange.head.end <= reads[exchange.client] {
+                true => moved(exchange),
+                false => known[exchange.client],
+            };
             let links = self.links.values();
             let quiet = links
                 .filter(|link| link.client.is_none_or(|client| client == exchange.client))
                 .map(Link::idle)
                 .chain([client.work.quiet])
-                .chain((client.version == Version::Http2).then_some(exchange.quiet.max(still)))
+                .chain((client.version == Version::Http2).then_some(moved))
                 .max();
             if !exchange.got.whole && (dialed || quiet >= Some(silence)) {
                 let in_hand = self.is_in_hand(id);
@@ -3689,7 +3761,7 @@ impl World {
     }
 
     /// Whether an answer waits behind another one that cannot leave, or for the end of a
-    /// request that never comes. Only a timeout ends that.
+    /// request that never comes, or for a body that is not there. Only a timeout ends that.
     // FIXME the worker reads nothing more of a connection once one stream has more than
     // its buffer holds, so what lets the bytes of that buffer leave may be stuck behind, on
     // both sides at once. RFC 9113 §5.2.2 warns of that very case.
@@ -3705,7 +3777,15 @@ impl World {
                     .connection(self.clients[exchange.client].id)
                     .held
         });
+        // Behind a backend that babbled, a request gets the answer to the one before: if
+        // that is a HEAD, the worker waits for the body that its head announces.
+        let misled = self.clients.iter().any(|client| {
+            let mut waiting = client.streams.values().map(|id| &self.exchanges[*id]);
+            waiting.any(|it| it.excuses.contains(&Excuse::Babble) && it.got.head > Some(0))
+                && self.network.connection(client.id).held
+        });
         endless
+            || misled
             || self.links.iter().any(|(id, link)| {
                 let Some(client) = link.client.map(|client| &self.clients[client]) else {
                     return false;
@@ -3810,12 +3890,18 @@ impl World {
             && end.is_none_or(|end| connection.read < end)
     }
 
-    /// Whether the head of a request fills the buffer of an HTTP/1.1 client, and no backend has
-    /// it yet. The worker has no room to read more, so it does not know that nothing follows.
+    /// Whether a request fills the buffer of an HTTP/1.1 client: no backend has any of it yet,
+    /// or the one that does takes no more. The worker has no room to read more, so it does not
+    /// know that nothing follows.
     fn has_no_room(&self, number: usize) -> bool {
+        let client = &self.clients[number];
+        let read = self.network.connection(client.id).read;
+        let is_full = |it: &Exchange| match it.attempts.last() {
+            Some(attempt) => self.network.connection(attempt.link).waits_for_room,
+            None => it.is_long(Place::Request) || read >= it.head.start + self.limits.buffer_size,
+        };
         let mut its = self.exchanges.iter().filter(|it| it.client == number);
-        self.clients[number].version == Version::Http1
-            && its.any(|it| it.is_long(Place::Request) && it.attempts.is_empty() && !it.got.whole)
+        client.version == Version::Http1 && its.any(|it| !it.got.whole && is_full(it))
     }
 
     /// A client that ended its stream, and waits for nothing that can still come, must see
