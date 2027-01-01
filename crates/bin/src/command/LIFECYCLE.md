@@ -274,7 +274,9 @@ to acknowledge its hard stop, once the wait confirms the child's identity.
 Exit reconciliation takes at most one additional `worker_timeout` (at least
 one second). If exit remains unproven, the stop reports failure to the waiting
 clients or logs it for `SIGTERM` alone. The main stays in `WorkersStopping`
-and retains the child. A new hard stop can retry the check.
+and retains the child. A new hard stop can retry the check. An upgrade is refused.
+Every worker that the main can reach was told to leave and stops listening. One whose
+exit is unproven can hold its own listening sockets until its process ends.
 
 `StopTask::on_finish` uses the same exit-check deadline for ordinary
 `Stopped` sessions with a waitable child or pidfd. Before replying,
@@ -1056,7 +1058,20 @@ asks for the upgrade of this worker before the barrier is answered takes the
 recovery over, with a whole `worker_timeout` (`GatheringTask::give_recovery_to`):
 the upgrade goes on from the sockets that came late. While the worker is being asked
 to listen again, its upgrade is refused, as during any other one. A supervisor that
-is told to stop leaves such a worker as it is.
+is told to stop has no worker listen again.
+
+A listening socket in a message that nobody reads stays open: the kernel completes the
+connections of new clients, and nobody accepts them. Two kinds of workers have nobody left
+to read what they sent: every worker of a supervisor that stops, which upgrades none again
+even if it has to stay (§1.3), and a dead worker whose upgrade was given up, whose session
+stays until its exit is proven or the stop is over. Each sweep of the tasks closes the
+supervisor's end of their SCM sockets (`Server::close_abandoned_handoffs`,
+`crates/bin/src/command/server/workers.rs`), and the kernel closes the unread messages with
+the last copy of it. Two other processes can hold one for a moment: a child that has not
+called `exec` yet, and a main that was replaced and has not exited yet. A worker that
+reaches the order later cannot send: it keeps its sockets, and closes them when it reads
+the stop. The end stays open while the supervisor gives a replacement its own sockets
+(`Server::listener_forwards`), and closes at the sweep that follows.
 
 After a successful legacy acknowledgment or ordered `Status` reply, the
 supervisor receives exactly one legacy frame and requires the complete protocol

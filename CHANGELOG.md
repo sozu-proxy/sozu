@@ -86,6 +86,12 @@
 - An order about a listener no longer fails because a worker is leaving. After `sozu upgrade`, or `sozu upgrade --worker`, the worker that is replaced goes on with its open sessions, and answered `found no listener` to a change of a frontend, a certificate or a listener. The client was told that its order had failed, although the new workers had applied it. Such an order now also applies to the worker that is leaving: an HTTP/2 request whose headers are still arriving follows it. The main process no longer asks that worker to activate or deactivate a listener while another worker does it. A leaving worker of 2.3.8 or earlier still refuses the frontend, certificate and listener changes: the upgrade that leaves such a version does not gain this.
 - A change of `drain_timeout_seconds` also counts for the sessions that a leaving worker is already draining. The new deadline is counted from the start of the soft stop.
 
+<!-- changelog-slot:stop-during-a-worker-upgrade -->
+
+### Fixed
+
+- `sozu shutdown` or `SIGTERM` during `sozu upgrade --worker` no longer leaves listening sockets that nobody serves. A worker that is replaced sends its listening sockets to the main process. A stop that came before the main process had read them ended the upgrade, and left them open until the last session of the worker was over: a new client got a connection and then no answer, and a datagram got lost without an error. They are closed at once now, and a new client is refused, as after a shutdown alone. The same goes for the sockets of a worker that dies after its upgrade was given up, or during the stop.
+
 <!-- changelog-slot:upgrade-honours-timeout -->
 
 ### Fixed

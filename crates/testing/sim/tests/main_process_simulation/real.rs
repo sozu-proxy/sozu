@@ -10,7 +10,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     env, io,
-    net::SocketAddr,
+    net::{Shutdown, SocketAddr},
     os::{fd::AsRawFd, unix::net::UnixStream},
     rc::Rc,
     time::{Instant, SystemTime},
@@ -358,6 +358,12 @@ impl Real {
             ..scm_socket(&self.scm[0])
         };
         scm.receive_listener_batch().ok()
+    }
+
+    /// Nobody takes the listening sockets that it sends from now on.
+    pub fn has_no_taker(&self) {
+        let closed = self.scm[0].shutdown(Shutdown::Both);
+        closed.expect("an open socket");
     }
 
     /// The sockets that it listens on.

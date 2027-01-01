@@ -677,6 +677,35 @@ impl Server {
             .collect();
     }
 
+    /// Close this end of the sockets by which the workers hand their listening sockets over,
+    /// where no upgrade will read them any more. What waits there unread goes with it, and a
+    /// worker that is yet to send keeps its own sockets, for its send fails.
+    ///
+    /// The kernel keeps a listening socket open for as long as a message holds it: it
+    /// completes the connections of new clients, and nobody accepts them.
+    ///
+    /// A main process that stops upgrades no worker again, even if it has to stay
+    /// ([`ServerState::WorkersStopping`]). Nobody asks a dead worker for what it sent after
+    /// its upgrade was given up, and its session can outlive it.
+    pub(super) fn close_abandoned_handoffs(&mut self) {
+        let is_stopping = self.run_state != ServerState::Running;
+        for (token, worker) in &mut self.workers {
+            let is_dead = worker.run_state == RunState::Stopped
+                && worker.listener_handoff_recovery.is_some()
+                && !self.upgrading_workers.contains(&worker.id);
+            // One that still gets its own sockets needs this end until that is over.
+            if (is_stopping || is_dead)
+                && !self.listener_forwards.contains_key(token)
+                && let Err(error) = worker.close_scm_socket()
+            {
+                warn!(
+                    "worker {}: could not close its SCM endpoint: {}",
+                    worker.id, error
+                );
+            }
+        }
+    }
+
     /// Whether the worker `id` hands its listening sockets over in several messages. It
     /// gives up as soon as an order changes one of its listeners
     /// (`Server::cancel_listener_handoff`, `crates/proto/src/server.rs`). An unresolved

@@ -287,13 +287,7 @@ impl World {
             }
             _ => false,
         };
-        let is_repeated = fault == Some(Fault::Repeats);
-        let goes_wrong = match request {
-            RequestType::ReturnListenSockets(_) => is_repeated || worker.is_in_crowd(),
-            RequestType::ListenerHandoff(_) => is_repeated,
-            _ => false,
-        };
-        if goes_wrong {
+        if matches!(request, RequestType::ReturnListenSockets(_)) && worker.is_in_crowd() {
             machine.go_wrong();
         }
         let gives_up_its_place = match request {
@@ -309,10 +303,15 @@ impl World {
             self.somebody_writes(2);
             worker.live(now, Some(1));
         }
+        assert!(
+            self.stop.is_some() || !worker.has_no_taker(),
+            "worker {} can no longer hand its listening sockets over",
+            worker.id
+        );
         let done = match fault {
             // It still starts, and only then says so.
             Some(Fault::Refuses | Fault::Forgets) if worker.has_started => None,
-            _ => Some(worker.obey(&order, is_repeated, now)),
+            _ => Some(worker.obey(&order, now)),
         };
         let outcome = match (fault, done) {
             (Some(Fault::Refuses), _) => Err("it does not want to".to_owned()),

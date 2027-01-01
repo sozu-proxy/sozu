@@ -7,7 +7,7 @@ use std::{
     collections::BTreeSet,
     fs,
     io::Write as _,
-    os::{fd::AsRawFd, unix::net::UnixStream as StdUnixStream},
+    os::{fd::IntoRawFd, unix::net::UnixStream as StdUnixStream},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -56,8 +56,8 @@ struct Rig {
     dir: tempfile::TempDir,
     /// The other end of every client connection.
     peers: Vec<StdUnixStream>,
-    /// `ScmSocket` borrows the descriptor of the first one.
-    _scm: (StdUnixStream, StdUnixStream),
+    /// Where the worker would send its listening sockets.
+    _scm: StdUnixStream,
 }
 
 impl Rig {
@@ -80,8 +80,9 @@ impl Rig {
         let mut hub = CommandHub::new(listener, None, config, "sozu".to_owned()).expect("a hub");
         let (main_side, worker) =
             Channel::generate_nonblocking(4096, 65536).expect("a worker channel");
-        let scm = StdUnixStream::pair().expect("a pair of sockets");
-        let scm_socket = ScmSocket::new(scm.0.as_raw_fd()).expect("an SCM socket");
+        // The main process closes its end.
+        let (scm_main, scm) = StdUnixStream::pair().expect("a pair of sockets");
+        let scm_socket = ScmSocket::new(scm_main.into_raw_fd()).expect("an SCM socket");
         hub.server
             .register_worker(0, 0, main_side, scm_socket)
             .expect("a worker");

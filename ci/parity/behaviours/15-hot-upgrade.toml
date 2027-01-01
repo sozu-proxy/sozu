@@ -51,6 +51,12 @@ gap = "The initial state left them unread until someone asked for another upgrad
 simulations = ["main_process_simulation"]
 
 [[behaviour]]
+name = "The listening sockets that a worker hands over during a stop, or as it dies, are closed"
+tests = []
+gap = "The initial state left them unread, and nobody accepted the connections of new clients until the last session of the worker was over. `a_stop_closes_the_listening_sockets_that_wait_unread`, `the_listening_sockets_of_a_dead_worker_do_not_outlive_it` and `a_stop_during_a_worker_upgrade_refuses_new_clients_at_once` came with the fix, and the simulation `main_process_simulation` asks for it since."
+simulations = ["main_process_simulation"]
+
+[[behaviour]]
 name = "An order that nobody acknowledged is undone without ending a handoff of listeners"
 tests = []
 gap = "No test of the initial state, which told no worker to undo an order. `an_order_that_is_undone_does_not_end_a_handoff_of_listening_sockets` passes there as it is, and proves it since. The simulation `main_process_simulation` asks for it too."

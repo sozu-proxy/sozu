@@ -49,6 +49,9 @@ const SIGTERM: Token = Token(usize::MAX);
 const UNDO_TASK: &str = "sozu::command::requests::UndoTask";
 /// The one that replaces a worker.
 const UPGRADE_TASK: &str = "sozu::command::upgrade::UpgradeWorkerTask";
+/// The one that first gives a worker what it needs for its protected health checks: that of
+/// the worker which replaces another one goes on with the upgrade.
+const BOOTSTRAP_TASK: &str = "sozu::command::protected::WorkerBootstrapTask";
 /// The one that waits for the first answer of any other worker.
 const START_TASK: &str = "sozu::command::server::workers::WorkerReadinessTask";
 
@@ -1231,8 +1234,10 @@ impl World {
 
     /// The main process keeps none of the listening sockets that a worker gave, and leaves
     /// none unread: the kernel would have new connections wait there, and nobody would
-    /// accept them.
-    fn check_given_sockets(&self) {
+    /// accept them. Once it stops, that holds each time that it sleeps, whether or not the
+    /// worker answers. Until then, it holds `at_rest`, and for a worker that is gone each time
+    /// that it sleeps without an upgrade of any worker under way, or a bootstrap.
+    fn check_given_sockets(&self, at_rest: bool) {
         let bound = self.machine.street.borrow().sockets();
         let (Some(open), Some(bound)) = (open_sockets(), bound) else {
             return;
@@ -1242,13 +1247,18 @@ impl World {
         for socket in workers.values().flat_map(|w| w.sockets.values().copied()) {
             *held.entry(socket).or_insert(0) += 1;
         }
-        // It cannot know that a worker sent some, unless this one says so.
+        // It cannot know that a worker sent some, unless this one says so, and may have yet to
+        // look. They can be those that a worker which is gone gave before.
         let surprising = workers
             .values()
-            .filter(|w| w.is_running() && (w.is_silent || w.has_sent_twice));
+            .filter(|w| self.stop.is_none() && w.is_running() && (w.is_silent || !at_rest));
         let unread: BTreeSet<_> = surprising.flat_map(|w| &w.given).collect();
+        let is_due = at_rest || self.stop.is_some();
+        let mut tasks = self.unsettled.tasks.values();
+        let is_upgrading = tasks.any(|kind| [UPGRADE_TASK, BOOTSTRAP_TASK].contains(kind));
         for (worker, socket) in workers
             .values()
+            .filter(|w| is_due || !(w.is_running() || is_upgrading))
             .flat_map(|w| w.given.iter().map(|s| (w.id, s)))
         {
             assert_eq!(
@@ -1938,6 +1948,7 @@ impl World {
             "the main process does not see who reads its events: {unseen:?}"
         );
         self.check_alarm(sleep);
+        self.check_given_sockets(false);
         self.machine.note(Event::Slept {
             at: self.machine.clock.get(),
             until: sleep.deadline,
@@ -2068,7 +2079,7 @@ impl World {
                     "worker {deaf} answers, and is not asked to listen again"
                 );
             }
-            self.check_given_sockets();
+            self.check_given_sockets(true);
         }
         if !unsettled.unanswered.is_empty() {
             let swallowed = |order| workers.values().any(|worker| worker.has_swallowed(order));

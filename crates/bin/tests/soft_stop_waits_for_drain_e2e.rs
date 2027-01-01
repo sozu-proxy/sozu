@@ -15,6 +15,11 @@
 //! stop message, the slow request to complete with a `200` and the main to
 //! exit.
 //!
+//! A second test orders the stop while the worker hands its listening sockets
+//! over to be replaced, and requires that new clients are refused during the
+//! drain (`Server::close_abandoned_handoffs`,
+//! `crates/bin/src/command/server/workers.rs`).
+//!
 //! `#[ignore]`d so a contributor's `cargo test` stays fast; CI runs it from its
 //! process-level e2e step (`.github/workflows/ci.yml`). Run it by hand with:
 //!
@@ -26,13 +31,18 @@
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
+use sozu_command_lib::{
+    channel::Channel,
+    proto::command::{Request, Response, ResponseStatus, SoftStop, request::RequestType},
+    ready::Ready,
+};
 use sozu_lib::testing::provide_port;
 
 /// How long the backend holds `/slow` before answering: well past the 1 s
@@ -108,16 +118,12 @@ fn reap(pid_file: &Path, master: &mut Child, deadline: Instant) -> bool {
     false
 }
 
-#[test]
-#[ignore = "process-level: spawns a real master and worker and binds ephemeral ports; run from the dedicated CI step or with --ignored (see module docs)"]
-fn soft_shutdown_reports_success_after_the_drain() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let socket_path = temp.path().join("sozu.sock");
-    let config_path = temp.path().join("config.toml");
-    let pid_file = temp.path().join("sozu.pid");
-    let (slow_received_tx, slow_received) = mpsc::channel();
-    let backend_port = spawn_backend(slow_received_tx);
-    let front_port = provide_port();
+/// Start a main process with one worker. Its HTTP listener at
+/// `front_port` sends to the backend at `backend_port`.
+fn start(temp: &Path, front_port: u16, backend_port: u16) -> (Child, PathBuf, PathBuf) {
+    let socket_path = temp.join("sozu.sock");
+    let config_path = temp.join("config.toml");
+    let pid_file = temp.join("sozu.pid");
 
     // The default `ctl_command_timeout` is longer than the drain, and would
     // hide a shutdown that applies it.
@@ -151,18 +157,36 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "drain-backen
     );
     std::fs::write(&config_path, &config).expect("write config");
 
-    let mut master = Command::new(env!("CARGO_BIN_EXE_sozu"))
+    let master = Command::new(env!("CARGO_BIN_EXE_sozu"))
         .args(["start", "-c", config_path.to_str().unwrap()])
         .spawn()
         .expect("spawn sozu start");
+    (master, config_path, pid_file)
+}
 
+/// Wait until the proxy answers on `front_port`. Returns whether it does.
+fn serves(front_port: u16) -> bool {
     let ready_by = Instant::now() + Duration::from_secs(20);
     while !get(front_port, "/ready", Duration::from_secs(5)).starts_with(b"HTTP/1.1 200") {
         if Instant::now() > ready_by {
-            reap(&pid_file, &mut master, Instant::now());
-            panic!("the proxy never answered on 127.0.0.1:{front_port}");
+            return false;
         }
         thread::sleep(Duration::from_millis(200));
+    }
+    true
+}
+
+#[test]
+#[ignore = "process-level: spawns a real master and worker and binds ephemeral ports; run from the dedicated CI step or with --ignored (see module docs)"]
+fn soft_shutdown_reports_success_after_the_drain() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (slow_received_tx, slow_received) = mpsc::channel();
+    let backend_port = spawn_backend(slow_received_tx);
+    let front_port = provide_port();
+    let (mut master, config_path, pid_file) = start(temp.path(), front_port, backend_port);
+    if !serves(front_port) {
+        reap(&pid_file, &mut master, Instant::now());
+        panic!("the proxy never answered on 127.0.0.1:{front_port}");
     }
 
     let slow = thread::spawn(move || get(front_port, "/slow", Duration::from_secs(40)));
@@ -191,6 +215,86 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "drain-backen
     assert!(
         stdout.contains("Successfully closed 1 workers, 0 errors"),
         "the CLI must print the final stop message, got {stdout:?}"
+    );
+    assert!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "the request the worker was draining must complete, got {:?}",
+        String::from_utf8_lossy(&response)
+    );
+    assert!(exited, "the main process must exit after the soft stop");
+}
+
+/// An operator orders `sozu upgrade --worker 0`, then `sozu shutdown` before the worker has
+/// handed its listening sockets over. While the worker drains, nobody listens any more: a new
+/// client is refused at once, as after a `sozu shutdown` alone.
+///
+/// Both orders leave in one write. The main process treats one in each turn of its event loop,
+/// so the stop always comes before the end of the turn that reads the answer of the worker:
+/// the upgrade never goes on.
+///
+/// TO SEE THIS RED: take the call of `Server::close_abandoned_handoffs` out of
+/// `CommandHub::finish_ready_tasks` (`crates/bin/src/command/server.rs`). The connections
+/// succeed until the slow request is over.
+#[test]
+#[ignore = "process-level: spawns a real master and worker and binds ephemeral ports; run from the dedicated CI step or with --ignored (see module docs)"]
+fn a_stop_during_a_worker_upgrade_refuses_new_clients_at_once() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (slow_received_tx, slow_received) = mpsc::channel();
+    let backend_port = spawn_backend(slow_received_tx);
+    let front_port = provide_port();
+    let (mut master, _, pid_file) = start(temp.path(), front_port, backend_port);
+    if !serves(front_port) {
+        reap(&pid_file, &mut master, Instant::now());
+        panic!("the proxy never answered on 127.0.0.1:{front_port}");
+    }
+
+    let slow = thread::spawn(move || get(front_port, "/slow", Duration::from_secs(40)));
+    slow_received
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the backend never received the slow request");
+
+    let socket_path = temp.path().join("sozu.sock");
+    let mut orders: Channel<Request, Response> =
+        Channel::from_path(socket_path.to_str().expect("UTF-8"), 16_384, 163_840)
+            .expect("connect to the command socket");
+    for order in [
+        RequestType::UpgradeWorker(0),
+        RequestType::SoftStop(SoftStop {}),
+    ] {
+        orders
+            .write_message(&order.into())
+            .expect("queue the order");
+    }
+    orders.handle_events(Ready::WRITABLE);
+    orders.run().expect("send both orders");
+    orders.blocking().expect("a blocking channel");
+    let end_of_upgrade = loop {
+        let answer = orders
+            .read_message_blocking_timeout(Some(Duration::from_secs(10)))
+            .expect("the upgrade gets an answer");
+        if answer.status() == ResponseStatus::Failure {
+            break answer.message;
+        }
+    };
+
+    while TcpStream::connect(("127.0.0.1", front_port)).is_ok() && !slow.is_finished() {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let is_draining = !slow.is_finished();
+
+    let response = slow.join().expect("slow request thread");
+    let exited = reap(
+        &pid_file,
+        &mut master,
+        Instant::now() + Duration::from_secs(20),
+    );
+    assert_eq!(
+        end_of_upgrade, "Upgrade of worker 0 interrupted by supervisor shutdown",
+        "the stop must come before the end of the upgrade"
+    );
+    assert!(
+        is_draining,
+        "new clients must be refused while the worker drains, not once it is over"
     );
     assert!(
         response.starts_with(b"HTTP/1.1 200"),
