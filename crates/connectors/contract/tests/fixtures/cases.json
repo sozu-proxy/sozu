@@ -324,6 +324,22 @@
           "expires_at({expires_at}); only_backend_cluster(\"shop-web\"); only_backend_cluster(\"shop-api\");"
         ]
       ]
+    },
+    "client-deploy-two-clusters": {
+      "template": "client-mtls",
+      "expires_in": 86400,
+      "about": "Direct client of lb-03 in two clusters of load balancers, jardin and verger.",
+      "replace": [["lb_cluster(\"jardin\");", "lb_cluster(\"jardin\"); lb_cluster(\"verger\");"]]
+    },
+    "account-alice-two-clusters": {
+      "template": "account",
+      "expires_in": 2592000,
+      "about": "Account token of Alice, for the admins of two clusters of load balancers, jardin and verger.",
+      "replace": [
+        ["lb_cluster(\"jardin\");", "lb_cluster(\"jardin\"); lb_cluster(\"verger\");"],
+        ["holder(\"admin:jardin\");", "holder(\"admin:jardin\"); holder(\"admin:verger\");"],
+        ["audience(\"issuer:jardin\");", "audience(\"issuer:jardin\"); audience(\"issuer:verger\");"]
+      ]
     }
   },
   "cases": [
@@ -4416,6 +4432,179 @@
       "expect": "deny",
       "reasons": ["check:backend-cluster"],
       "why": "An instance carries every backend cluster."
+    },
+    {
+      "id": "two-clusters-the-first",
+      "direction": "client to http",
+      "title": "The client of two clusters writes to lb-03 of jardin",
+      "token": "client-deploy-two-clusters",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_shop1"],
+        "presenter": "client:deploy",
+        "backend_clusters": ["shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "The first cluster of load balancers that the token names."
+    },
+    {
+      "id": "two-clusters-the-second",
+      "direction": "client to http",
+      "title": "It writes to lb-03 of verger",
+      "token": "client-deploy-two-clusters",
+      "request": {
+        "to": "http:lb-03",
+        "lb_cluster": "verger",
+        "operation": "config:apply",
+        "resource": ["backend", "be_shop1"],
+        "presenter": "client:deploy",
+        "backend_clusters": ["shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "The second one. An instance of the same name in each: the token is good for both."
+    },
+    {
+      "id": "two-clusters-a-third",
+      "direction": "client to http",
+      "title": "It writes to lb-03 of potager",
+      "token": "client-deploy-two-clusters",
+      "request": {
+        "to": "http:lb-03",
+        "lb_cluster": "potager",
+        "operation": "config:apply",
+        "resource": ["backend", "be_shop1"],
+        "presenter": "client:deploy",
+        "backend_clusters": ["shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:lb-cluster"],
+      "why": "The instance knows the key, and its cluster is not in the token."
+    },
+    {
+      "id": "two-clusters-another-instance",
+      "direction": "client to http",
+      "title": "It writes to lb-09 of verger",
+      "token": "client-deploy-two-clusters",
+      "request": {
+        "to": "http:lb-09",
+        "lb_cluster": "verger",
+        "operation": "config:apply",
+        "resource": ["backend", "be_shop1"],
+        "presenter": "client:deploy",
+        "backend_clusters": ["shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:audience"],
+      "why": "A cluster gives none of its instances: the token names each."
+    },
+    {
+      "id": "one-cluster-in-another",
+      "direction": "client to http",
+      "title": "The client of jardin only writes to lb-03 of verger",
+      "token": "client-deploy",
+      "request": {
+        "to": "http:lb-03",
+        "lb_cluster": "verger",
+        "operation": "config:apply",
+        "resource": ["backend", "be_shop1"],
+        "presenter": "client:deploy",
+        "backend_clusters": ["shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:lb-cluster"],
+      "why": "Without a second name, a token stays in its own cluster."
+    },
+    {
+      "id": "two-clusters-signs-in-to-the-first",
+      "direction": "operator to issuer",
+      "title": "Alice signs in to the admin of jardin with the account of two clusters",
+      "token": "account-alice-two-clusters",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_for": 900
+      },
+      "expect": "allow",
+      "why": "The session is for jardin: the issuer names one cluster in it."
+    },
+    {
+      "id": "two-clusters-signs-in-to-the-second",
+      "direction": "operator to issuer",
+      "title": "She signs in to the admin of verger with the same token",
+      "token": "account-alice-two-clusters",
+      "request": {
+        "to": "issuer:verger",
+        "lb_cluster": "verger",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:verger",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_for": 900
+      },
+      "expect": "allow",
+      "why": "One token, and one session for each admin."
+    },
+    {
+      "id": "two-clusters-another-admin",
+      "direction": "operator to issuer",
+      "title": "The admin of verger asks for a session in jardin",
+      "token": "account-alice-two-clusters",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:verger",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:own-admin"],
+      "why": "Both are holders. An admin that was taken over reaches no other cluster with what an operator pastes in it."
+    },
+    {
+      "id": "two-clusters-not-this-one",
+      "direction": "operator to issuer",
+      "title": "The account of jardin only signs in to the admin of verger",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:verger",
+        "lb_cluster": "verger",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:verger",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:audience", "check:bearer", "check:holder", "check:lb-cluster"],
+      "why": "It names neither this cluster, nor its issuer, nor its admin."
     }
   ]
 }

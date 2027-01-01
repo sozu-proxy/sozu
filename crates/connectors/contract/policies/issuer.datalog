@@ -13,6 +13,11 @@ action("member:enroll", "write", "ordinary");
 // some of these: the issuer names, as `backend_cluster`, those that the session or the mandate to sign
 // is kept to. It names those of a mandate to revoke too. What is kept to none names none.
 
+// An account token can name several clusters of load balancers, and the admin of each as a holder. An
+// admin signs in to its own cluster only.
+// @id own-admin
+reject if presenter($p), $p.starts_with("admin:"), service_lb_cluster($c), $p !== "admin:" + $c;
+
 // A narrowed token makes no other token: its checks are about the request that shows it, and the new
 // signature would lose them. So the issuer reads whole tokens only.
 // @id whole-token

@@ -4,6 +4,8 @@
 //   schema, lb_cluster, token_type, subject, holder, expires_at, audience, right,
 //   mandate, mandate_revision, account_expires_at, proved_at,
 //   only_backend_cluster(id)  optional, one for each backend cluster that the token is kept to
+// One `lb_cluster` only, except in an account or a client token, which can name several clusters of
+// load balancers. Such a token is then good for the instances and the admins that it names, in each.
 // AMBIENT facts, which the service writes from its identity, the connection, the route and the
 // validated parameters, never from the token:
 //   service_audience, service_lb_cluster, time, latest_expiry, presenter, operation,

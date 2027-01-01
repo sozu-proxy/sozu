@@ -52,6 +52,7 @@ paths:
       summary: Show an account token to sign in
       description: |
         `token` is the account token of the operator: a Biscuit signed by the issuer, with an end and the operations of this account. The admin only carries it: the issuer checks it, then signs a session of 15 minutes that holds no other operation and never outlives it.
+        An account token can name several clusters of load balancers. The session is for the one of this admin only: the operator signs in to each admin with the same token.
         No session exists yet, so no CSRF token either: the origin and the JSON body protect this call.
         A refusal is 401 `login-refused`. Its `authorization_code` says `account-expired` or `account-closed` when the issuer signed this token, and `refused` in every other case. 10 calls per minute and per address (429 beyond).
       security: []

@@ -81,6 +81,16 @@ fn an_authority_says_one_thing_only() {
         let source = format!("{source}\n{added}");
         assert_eq!(verified(&source), Err(refused(&[code])), "{added}");
     }
+    // A person or a program can work on several clusters of load balancers. What is signed for one
+    // admin or one instance names one.
+    for name in ["account", "client-mtls", "client-bearer", "client-kept"] {
+        let two = template(name) + "\nlb_cluster(\"verger\");";
+        assert!(verified(&two).is_ok(), "{name}");
+    }
+    for name in ["mandate", "service-controller", "service-member"] {
+        let two = template(name) + "\nlb_cluster(\"verger\");";
+        assert_eq!(verified(&two), Err(refused(&["malformed"])), "{name}");
+    }
     for (source, name, code) in [
         (&session, "subject(", "subject"),
         (&session, "token_type(", "check:token-type"),

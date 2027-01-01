@@ -498,6 +498,7 @@ fn a_refusal_has_the_status_of_the_document() {
         ("check:whole-token", 401),
         ("check:account-use", 401),
         ("check:own-account", 401),
+        ("check:own-admin", 401),
     ]);
     for service in [Service::Admin, Service::Issuer] {
         for (code, expected) in &of_the_issuer {

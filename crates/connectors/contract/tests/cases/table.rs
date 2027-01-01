@@ -121,6 +121,9 @@ pub struct Narrowing {
 pub struct RequestSpec {
     /// The audience of the service that receives the request.
     pub to: String,
+    /// The cluster of load balancers of this service.
+    #[serde(default = "jardin")]
+    pub lb_cluster: String,
     pub operation: Action,
     pub resource: (ResourceType, String),
     /// Defaults to the type of `resource`.
@@ -145,6 +148,10 @@ pub struct RequestSpec {
     pub granted_digest: Option<Digest>,
     /// Seconds from the instant of the request to the end of what it asks for.
     pub granted_for: Option<u64>,
+}
+
+fn jardin() -> String {
+    "jardin".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -423,7 +430,7 @@ impl Keys {
             },
             request: Request {
                 service_name: case.service().1.to_owned(),
-                lb_cluster: "jardin".to_owned(),
+                lb_cluster: request.lb_cluster.clone(),
                 operation: request.operation,
                 resource: request.resource.clone(),
                 affects: if request.affects.is_empty() {

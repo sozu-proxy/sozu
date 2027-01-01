@@ -112,6 +112,24 @@ frontends, the backends and the settings of these backend clusters, within its r
 A service that shows a collection reads `Verified::only_backend_clusters`, asks for the right on
 these, and answers with what belongs to them.
 
+## To name several clusters of load balancers
+
+Every token names the cluster of load balancers that it is good for. An account or a client token can
+name several, with one fact for each, and the services that it reaches in them:
+
+```text
+lb_cluster("jardin");
+lb_cluster("verger");
+audience("http:lb-03");
+```
+
+- **Each name holds in each cluster.** This token reaches `lb-03` of `jardin` and `lb-03` of `verger`.
+  To give other instances, operations or backend clusters in each, sign two tokens.
+- **An account opens one session in each.** It names the issuer and the admin of both, as `audience`
+  and as `holder`. A session and a mandate are for one admin, so they name one cluster.
+- **Both have to know the public key of its issuer**, and to receive its revocation: each cluster has
+  its own list.
+
 ## To change it
 
 The same lists are in the policies, in the OpenAPI documents and in the code. The tests compare

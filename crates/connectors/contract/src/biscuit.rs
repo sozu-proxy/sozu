@@ -66,6 +66,10 @@ pub const MAX_ROUNDS: usize = MAX_AUTHORITY_FACTS;
 const MAX_AUTHORITY_FACTS: usize = 192;
 const MAX_AUTHORITY_TERMS: usize = 2;
 
+/// The tokens that are good for each cluster of load balancers that they name. The others are made for
+/// one admin, or for one instance.
+const OF_SEVERAL_LB_CLUSTERS: [&str; 2] = ["account", "client"];
+
 /// The optional fact that keeps a token to a backend cluster: one fact for each.
 const ONLY_BACKEND_CLUSTER: &str = "only_backend_cluster";
 
@@ -337,6 +341,7 @@ fn status_of(code: &str, service: Service) -> u16 {
         | "check:token-type"
         | "check:audience"
         | "check:holder"
+        | "check:own-admin"
         | "check:expired"
         | "check:lifetime"
         | "check:session-facts"
@@ -687,12 +692,11 @@ fn authority(token: &Biscuit) -> Result<(Identity, BTreeSet<String>), Refusal> {
     let subject = one_text(values("subject")?, "subject")?;
     let token_type = one_text(values("token_type")?, "check:token-type")?;
     // None at all is left to the checks, which have a code for it.
-    for name in [
-        "lb_cluster",
-        "expires_at",
-        "account_expires_at",
-        "proved_at",
-    ] {
+    let mut one_at_most = vec!["expires_at", "account_expires_at", "proved_at"];
+    if !OF_SEVERAL_LB_CLUSTERS.contains(&token_type.as_str()) {
+        one_at_most.push("lb_cluster");
+    }
+    for name in one_at_most {
         if values(name)?.len() > 1 {
             return Err(Refusal::one("malformed"));
         }
