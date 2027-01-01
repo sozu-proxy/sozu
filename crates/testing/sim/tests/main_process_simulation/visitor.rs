@@ -30,7 +30,7 @@ use sozu_sim::{
 };
 
 use crate::{
-    ANSWERS_ALL, AWAITED, CUT_IN_HANDSHAKE, CUT_OFF, MISDIRECTED,
+    ANSWERS_ALL, AWAITED, CUT_IN_HANDSHAKE, CUT_OFF, LET_GO, MISDIRECTED,
     files::{HOSTNAMES, LETTERS, SECURED, TUNNELS},
     machine::{Event, TICK},
     metrics::Figures,
@@ -45,6 +45,9 @@ const QUIET: Duration = Duration::from_millis(20_000 - 50);
 /// How long a worker that is told to leave waits for the end of a handshake, and for a word of
 /// the visitor at a time.
 pub const PATIENCE: Duration = Duration::from_secs(2);
+/// How many seconds a listener of HTTP or HTTPS waits then for the next question of who had an
+/// answer, if it says nothing.
+const GRACE: u32 = 5;
 /// The last stream of a GOAWAY that only says that another one comes (RFC 9113, section 6.8).
 const SOON: u32 = (1 << 31) - 1;
 /// Why somebody resets a stream: the page is of no use any more (section 7).
@@ -105,12 +108,23 @@ fn fronts_at(state: &ConfigState, address: SocketAddr) -> impl Iterator<Item = &
     fronts.filter(move |front| front.address == address)
 }
 
-/// How long the TCP listener of a worker whose configuration is `state` lets its sessions go on
-/// once the worker was told to leave, if it does.
-fn drain_of(state: &ConfigState) -> Option<Duration> {
-    let mut listeners = state.tcp_listeners.values();
-    let listener = listeners.find(|listener| listener.address == TUNNELS.into())?;
-    let seconds = listener.drain_timeout_seconds.filter(|drain| *drain > 0)?;
+/// How long the listener at `address` of a worker whose configuration is `state` leaves to those
+/// who are there once the worker was told to leave, if it does: to a session of the TCP one, and
+/// to a visitor of another who is between two questions.
+fn drain_of(state: &ConfigState, address: SocketAddr) -> Option<Duration> {
+    let at = address.into();
+    let seconds = if address == TUNNELS {
+        let mut listeners = state.tcp_listeners.values();
+        listeners.find(|it| it.address == at)?.drain_timeout_seconds
+    } else {
+        let http = state.http_listeners.values();
+        let http = http.map(|it| (it.address, it.drain_timeout_seconds));
+        let https = state.https_listeners.values();
+        let https = https.map(|it| (it.address, it.drain_timeout_seconds));
+        let (_, own) = http.chain(https).find(|(address, _)| *address == at)?;
+        own.or(Some(GRACE))
+    };
+    let seconds = seconds.filter(|drain| *drain > 0)?;
     Some(Duration::from_secs(seconds.into()))
 }
 
@@ -225,7 +239,7 @@ impl Remains {
         Rc::new(Remains {
             fronts: fronts_at(state, address).cloned().collect(),
             certificates: shown.filter(|_| address == SECURED),
-            drain: drain_of(state),
+            drain: drain_of(state, address),
         })
     }
 }
@@ -244,7 +258,8 @@ pub struct Loss {
     pub is_sent_away: bool,
     /// Whether that worker had read the question.
     pub is_read: bool,
-    pub is_regular: bool,
+    /// It had said nothing for as long as a listener allows ([`QUIET`]).
+    pub was_quiet: bool,
 }
 
 impl Loss {
@@ -257,7 +272,7 @@ impl Loss {
             is_turned_away: false,
             is_sent_away: false,
             is_read: true,
-            is_regular: false,
+            was_quiet: false,
         }
     }
 }
@@ -298,14 +313,22 @@ pub struct Visitor {
     /// handshake).
     pub is_sent_away: bool,
     voice: Box<dyn Endpoint>,
-    is_http2: bool,
+    pub is_http2: bool,
+    /// Its worker was told to leave before it asked for the last time.
+    pub is_late: bool,
     /// How many questions it asked.
     asked: u32,
     /// How many bytes it sent.
     sent: usize,
+    /// The same when its worker began its last turn.
+    arrived: usize,
+    /// This one had then been told to leave, and had read all of it and owed nothing.
+    is_idle: bool,
     pub questions: Vec<Question>,
     /// The stream of the last one that its worker read.
     last_read: u32,
+    /// Its worker read one.
+    has_asked: bool,
     /// Over HTTP/2, its worker has to tell it that it leaves.
     has_to_know: bool,
     /// What its worker said of that (GOAWAY).
@@ -347,10 +370,14 @@ impl Visitor {
             is_sent_away: false,
             voice,
             is_http2,
+            is_late: false,
             asked: 0,
             sent: 0,
+            arrived: 0,
+            is_idle: false,
             questions: Vec::new(),
             last_read: 0,
+            has_asked: false,
             has_to_know: false,
             farewell: None,
             answered: None,
@@ -514,6 +541,12 @@ impl Visitor {
         }
         let is_leaving = served.told.is_some();
         let remains = self.remains.as_deref();
+        let drain = match remains {
+            Some(remains) => remains.drain,
+            None => drain_of(served.state, self.address),
+        };
+        let is_over = |told| drain.is_none_or(|drain| served.now - told >= drain);
+        let is_late = served.told.is_some_and(is_over);
         if let Some(tls) = &mut self.tls {
             if connection.read == self.sent && !self.has_given_up {
                 let kept = remains.map(|remains| remains.certificates.as_ref());
@@ -577,11 +610,28 @@ impl Visitor {
                 question.cluster = cluster.map(str::to_owned);
                 question.due = Some(due);
                 self.last_read = question.stream;
+                self.has_asked = true;
                 counted.reads();
                 sometimes!(self.is_awaited, AWAITED);
             }
             question.is_last |= is_leaving && !question.is_served;
         }
+        if !self.has_asked || self.is_http2 {
+            return;
+        }
+        // What it asked before the turn is for this worker, however late it is.
+        let has_come = |sent: usize| sent <= self.arrived;
+        let is_owed = |it: &Question| it.is_read() || it.sent.is_some_and(has_come);
+        self.is_sent_away = is_late && !self.questions.iter().any(is_owed);
+        self.is_done |= self.is_sent_away && self.is_idle;
+        sometimes!(self.is_sent_away && self.is_idle && drain.is_some(), LET_GO);
+    }
+
+    /// Whether its worker waits for the next question of it, and for nothing else. The first one
+    /// has another rule ([`PATIENCE`]), and so has HTTP/2.
+    pub fn may_ask_again(&self) -> bool {
+        let has_none = !self.questions.iter().any(Question::is_read);
+        self.address != TUNNELS && !self.is_http2 && self.has_asked && has_none
     }
 
     /// The worker of a visitor who came to the TCP listener ended a turn with the configuration
@@ -617,7 +667,7 @@ impl Visitor {
             }
         }
         if let Some(since) = since {
-            let drain = tunnel.drain.unwrap_or_else(|| drain_of(state));
+            let drain = tunnel.drain.unwrap_or_else(|| drain_of(state, TUNNELS));
             let is_late = drain.is_none_or(|drain| since >= drain);
             sometimes!(is_late && drain.is_some(), CUT_OFF);
             self.is_sent_away |= is_late;
@@ -631,16 +681,21 @@ impl Visitor {
     }
 
     /// Its worker begins a turn, and learns in this one that it left, if it did. A worker that
-    /// `is_leaving` has nothing more to do for somebody who has all the answers.
+    /// `is_leaving` has nothing more to do for somebody who has all the answers, once it does
+    /// not wait for another question either.
     pub fn begins_a_turn(&mut self, connection: &ConnectionView, is_leaving: bool) {
         let has_left = self.has_given_up || connection.peer_ended;
         let is_over = if self.address == TUNNELS {
             // It hears nothing before the server that it called answers.
             has_left && (self.tunnel.as_ref()).is_some_and(|it| it.servers.is_some())
         } else {
-            has_left || (is_leaving && self.questions.is_empty())
+            has_left || (is_leaving && !self.may_ask_again() && self.questions.is_empty())
         };
-        self.is_done = is_over && connection.held && !connection.is_outside();
+        let is_inside = connection.held && !connection.is_outside();
+        self.arrived = self.sent;
+        self.is_idle =
+            is_leaving && is_inside && self.may_ask_again() && connection.read == self.sent;
+        self.is_done = is_over && is_inside;
     }
 
     /// Whether its worker keeps this `connection` for nobody at the end of a turn. Over HTTP/2,
@@ -755,6 +810,7 @@ impl Visitor {
 
     /// Its `connection` is over at the time `now`. Returns what it misses.
     pub fn is_cut(&mut self, connection: &ConnectionView, now: Instant) -> Vec<Loss> {
+        let was_quiet = self.answered.is_some_and(|since| now - since >= QUIET);
         let loss = |question: Option<&Question>| Loss {
             question: question.map(|question| question.number),
             address: self.address,
@@ -762,22 +818,20 @@ impl Visitor {
             is_turned_away: self.is_turned_away,
             is_sent_away: self.is_sent_away,
             is_read: self.address == TUNNELS || question.is_none_or(Question::is_read),
-            is_regular: self.answered.is_some(),
+            was_quiet,
         };
         let open = self.questions.iter().filter(|it| it.is_open());
         let mut losses: Vec<Loss> = open.map(|question| loss(Some(question))).collect();
-        // A session of the TCP listener may keep quiet for a while. One of TLS ends with a word
-        // (`close_notify`), so that nobody takes what came for all there was. One of HTTP/2
+        // Whoever stays may keep quiet for a while, but over HTTP/2. A session of TLS ends with a
+        // word (`close_notify`), so that nobody takes what came for all there was. One of HTTP/2
         // ends with the last question that the worker looked at.
+        let may_stay = self.stays && self.answered.is_some() && !was_quiet;
         let is_unsaid = match &mut self.tls {
             Some(tls) => {
                 let is_told = !self.is_http2 || self.farewell == Some(self.last_read);
-                !tls.is_told_the_end() || !is_told
+                !tls.is_told_the_end() || !is_told || (may_stay && !self.is_http2)
             }
-            None => {
-                let is_quiet = |since| now - since >= QUIET;
-                self.address == TUNNELS && self.stays && !self.answered.is_none_or(is_quiet)
-            }
+            None => may_stay,
         };
         if losses.is_empty() && is_unsaid && !connection.peer_ended {
             losses.push(loss(None));

@@ -12,9 +12,9 @@ use sozu_command_lib::{
     config::{Config, ListenerBuilder},
     proto::command::{
         ActivateListener, AddBackend, Cluster, DeactivateListener, HttpListenerConfig,
-        ListenerType, PathRule, RemoveBackend, RemoveCertificate, RemoveListener,
-        ReplaceHttpFrontend, Request, RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend,
-        RulePosition, SocketAddress, TcpListenerConfig, UdpListenerConfig,
+        HttpsListenerConfig, ListenerType, PathRule, RemoveBackend, RemoveCertificate,
+        RemoveListener, ReplaceHttpFrontend, Request, RequestHttpFrontend, RequestTcpFrontend,
+        RequestUdpFrontend, RulePosition, SocketAddress, TcpListenerConfig, UdpListenerConfig,
         UpdateHttpListenerConfig, UpdateHttpsListenerConfig, UpdateTcpListenerConfig,
         UpdateUdpListenerConfig, WorkerRequest, request::RequestType,
     },
@@ -54,8 +54,9 @@ const LISTENERS: [(ListenerType, u8); 5] = [
 pub const DOORS: [SocketAddr; 4] = [address(1), address(2), TUNNELS, SECURED];
 /// The TCP listener. A worker brings what its visitors say to a server, and reads none of it.
 pub const TUNNELS: SocketAddr = address(3);
-/// How many seconds it lets its sessions go on once the worker was told to leave.
-const DRAINS: [Option<u32>; 3] = [None, Some(2), Some(10)];
+/// How many seconds a listener leaves to those who are there once the worker was told to
+/// leave: to the sessions of the TCP one, and to who has nothing under way at another.
+const DRAINS: [Option<u32>; 4] = [None, Some(0), Some(2), Some(10)];
 
 /// The UDP listener, where letters come.
 pub const LETTERS: SocketAddr = address(4);
@@ -136,7 +137,8 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
             "[[listeners]]\nprotocol = {protocol:?}\naddress = \"{address}\""
         )
         .expect("a string takes all");
-        if let (ListenerType::Tcp, Some(&Some(drain))) = (kind, rng.pick(&DRAINS)) {
+        let has_visitors = *kind != ListenerType::Udp;
+        if let (true, Some(&Some(drain))) = (has_visitors, rng.pick(&DRAINS)) {
             writeln!(text, "drain_timeout_seconds = {drain}").expect("a string takes all");
         }
     }
@@ -399,11 +401,15 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
             }),
             ListenerType::Https => {
                 let listener = ListenerBuilder::new_https(listener).to_tls(None);
-                RequestType::AddHttpsListener(listener.expect("a listener"))
+                RequestType::AddHttpsListener(HttpsListenerConfig {
+                    drain_timeout_seconds: *rng.pick(&DRAINS).expect("not empty"),
+                    ..listener.expect("a listener")
+                })
             }
             ListenerType::Http => RequestType::AddHttpListener(HttpListenerConfig {
                 address: listener,
                 sticky_name: "SOZUBALANCEID".to_owned(),
+                drain_timeout_seconds: *rng.pick(&DRAINS).expect("not empty"),
                 ..Default::default()
             }),
         },
@@ -472,12 +478,14 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
                     RequestType::UpdateHttpsListener(UpdateHttpsListenerConfig {
                         address: listener,
                         front_timeout,
+                        drain_timeout_seconds: *rng.pick(&DRAINS).expect("not empty"),
                         ..Default::default()
                     })
                 }
                 ListenerType::Http => RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
                     address: listener,
                     front_timeout,
+                    drain_timeout_seconds: *rng.pick(&DRAINS).expect("not empty"),
                     ..Default::default()
                 }),
             }

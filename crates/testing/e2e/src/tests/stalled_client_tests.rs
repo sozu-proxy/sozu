@@ -53,7 +53,7 @@ use crate::{
     mock::{https_client::Verifier, sync_backend::Backend as SyncBackend},
     port_registry::bind_std_listener,
     sozu::worker::Worker,
-    tests::{State, repeat_until_error_or, setup_test},
+    tests::{State, close_idle_connections_at_once, repeat_until_error_or, setup_test},
 };
 
 /// `front_timeout` of the listeners, in seconds.
@@ -456,6 +456,10 @@ fn try_a_soft_stop_ends_the_page_in_flight() -> State {
         1,
         false,
     );
+    // With time left, the next request is served: see `try_a_soft_stop_ends_both_pages`.
+    if !close_idle_connections_at_once(&mut worker, front) {
+        return State::Undecided;
+    }
     let page = "x".repeat(PAGE);
     let response = http_ok_response(page.as_str());
     let (start, end) = response.split_at(response.len() - 10);
@@ -502,6 +506,71 @@ fn test_a_soft_stop_ends_the_page_of_a_client_that_sent_its_next_request() {
         3,
         "soft stop: a client that sent its next request",
         try_a_soft_stop_ends_the_page_in_flight,
+    );
+    assert_eq!(state, State::Success);
+}
+
+/// The same client, whose worker leaves its idle connections time for one more request.
+/// Its page began before the stop, so it could not say that the connection closes.
+fn try_a_soft_stop_ends_both_pages() -> State {
+    const PAGE: usize = 100_000;
+    const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    let front = create_local_address();
+    let (config, listeners, state) = Worker::empty_http_config(front);
+    let (mut worker, backends) =
+        setup_test("PIPELINED-DRAIN", config, listeners, state, front, 1, false);
+    let page = "x".repeat(PAGE);
+    let response = http_ok_response(page.as_str());
+    let (start, end) = response.split_at(response.len() - 10);
+    let mut backend = SyncBackend::new("PIPELINED-DRAIN", backends[0], start);
+    backend.connect();
+
+    let mut client = connect_with_small_receive_buffer(front);
+    client.set_read_timeout(Some(BUDGET)).unwrap();
+    client.write_all(GET).unwrap();
+    assert!(accept_within(&mut backend, 0, BUDGET), "no request came");
+    backend.receive(0);
+    backend.send(0);
+    client.write_all(GET).unwrap();
+
+    worker.soft_stop();
+    let live = await_metric(&mut worker, names::server::LIVE, BUDGET, |live| live == 0);
+    backend.set_response(end);
+    backend.send(0);
+    // The client reads nothing of the first page before the worker has the second.
+    let asked = backend.receive(0);
+    backend.set_response(http_ok_response("the second page"));
+    backend.send(0);
+    let stopped = stops_within(&worker, BUDGET);
+    let mut received = Vec::new();
+    let read = client.read_to_end(&mut received);
+    let received = String::from_utf8_lossy(&received);
+    let second = received.split_once(page.as_str()).map(|(_, second)| second);
+    println!("live: {live:?}, asked: {asked:?}, stopped: {stopped}, read: {read:?}, {second:?}");
+
+    let is_told = second.is_some_and(|second| {
+        second.contains("\r\nConnection: close\r\n") && second.ends_with("the second page")
+    });
+    if reap(worker) && stopped && read.is_ok() && is_told {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+/// A client that sent its next request during a page gets both, and the second says that
+/// the connection closes.
+///
+/// TO SEE THIS RED: in `Mux::announce_last_exchange`
+/// (`crates/proto/src/protocol/mux/mod.rs`), set neither `closes_after_next` nor
+/// `HttpContext::closing`.
+#[test]
+fn test_a_soft_stop_serves_the_request_that_a_client_sent_during_its_page() {
+    let state = repeat_until_error_or(
+        3,
+        "soft stop: a client that sent its next request, and has time for it",
+        try_a_soft_stop_ends_both_pages,
     );
     assert_eq!(state, State::Success);
 }

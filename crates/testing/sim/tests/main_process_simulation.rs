@@ -55,7 +55,9 @@
 //!     accepted, but for a TCP one. One that is told to remove a listener gives none to who
 //!     has just come there.
 //! 14. A worker that is told to leave does so once its visitors are served, and no later, and
-//!     tells each of them that it is the last answer. It keeps nothing for a visitor who left
+//!     tells each of them that it is the last answer. Who had an answer over HTTP/1.1, and
+//!     asks for nothing, may stay for as long as the listener says, five seconds if it says
+//!     nothing, and what it asks by then has its answer. It keeps nothing for a visitor who left
 //!     without waiting. It tells that a server is out of use once nobody uses it, and not
 //!     before.
 //! 15. A worker counts what its visitors went through since it started: who came and who is
@@ -220,6 +222,8 @@ const SERVED_BY_HEIR: &str = "a visitor waits for the worker that replaces the o
 const FINISHED: &str = "a worker serves its visitors before it leaves";
 const OUTLIVES: &str = "a TCP session goes on while its worker leaves";
 const CUT_OFF: &str = "a TCP session is cut once the time of its listener is over";
+const SERVED_LAST: &str = "a visitor asks a worker that leaves for something, and has it";
+const LET_GO: &str = "a visitor who asks for nothing goes once the time of its listener is over";
 const COUNTED: &str = "a worker that leaves says what it counted";
 const MISDIRECTED: &str = "a visitor asks for a server that its certificate does not name";
 const CUT_IN_HANDSHAKE: &str = "a worker leaves in the middle of the handshake of a visitor";
@@ -437,6 +441,8 @@ impl Model for World {
             FINISHED,
             OUTLIVES,
             CUT_OFF,
+            SERVED_LAST,
+            LET_GO,
             COUNTED,
             MISDIRECTED,
             CUT_IN_HANDSHAKE,

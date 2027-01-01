@@ -29,6 +29,8 @@ const FLOWS_ENDED: &str = "udp.flows.evicted";
 const LETTERS: &str = "udp.datagrams.in";
 const REPLIES: &str = "udp.datagrams.out";
 const DROPPED: &str = "udp.datagrams.dropped";
+/// The visitors of the other listeners who may still ask for something then.
+const IDLE: &str = "server.drain.http1_sessions";
 /// The time that each request took.
 const REQUEST_TIME: &str = "request_time";
 /// It comes with a histogram, which is what the main process can add up.
@@ -60,6 +62,7 @@ pub fn names() -> Vec<String> {
         LETTERS,
         REPLIES,
         DROPPED,
+        IDLE,
         REQUEST_TIME,
     ];
     let names = names.into_iter().map(str::to_owned);
@@ -138,9 +141,11 @@ impl Figures {
         self.count(None, CLIENTS, clients as u64);
     }
 
-    /// These sessions of a TCP listener go on although the worker was told to leave.
-    pub fn drains(&mut self, tunnels: usize) {
+    /// These sessions of a TCP listener go on although the worker was told to leave, and so
+    /// do these `idle` visitors of the others.
+    pub fn drains(&mut self, tunnels: usize, idle: usize) {
         self.count(None, DRAINING, tunnels as u64);
+        self.count(None, IDLE, idle as u64);
     }
 
     /// Somebody new writes to the UDP listener.

@@ -27,7 +27,7 @@ use sozu_sim::{
 };
 
 use crate::{
-    OUTLIVES, SERVED_BY_HEIR,
+    OUTLIVES, SERVED_BY_HEIR, SERVED_LAST,
     files::{DOORS, LETTERS, SECURED, TUNNELS},
     letters::{HEAP, Post, Turn, draw_writer},
     machine::Event,
@@ -224,6 +224,8 @@ impl Street {
             }
         };
         let visitor = self.visitors.get_mut(&id).expect("a visitor");
+        let leaves = |worker: u32| self.leaving.contains_key(&worker);
+        visitor.is_late = visitor.worker.is_some_and(leaves);
         for _ in 0..visitor.needs(rng) {
             let asked = visitor.asks(&self.outside, id, self.questions, rng);
             self.log.borrow_mut().push(asked);
@@ -408,7 +410,7 @@ impl Street {
     }
 
     /// The process `worker` begins a turn. It learns in this one who left. If it has to leave
-    /// itself, those who have their answer are to go as well.
+    /// itself, those who have their answer are to go as well once their time is over.
     pub fn begins_a_turn(&mut self, worker: u32) {
         let is_leaving = self.leaving.contains_key(&worker);
         for (id, visitor) in &mut self.visitors {
@@ -462,7 +464,8 @@ impl Street {
         figures.waits(asked.filter(|question| question.is_read()).count());
         let tunnels = || theirs().filter_map(|visitor| visitor.tunnel.as_ref());
         if self.leaving.contains_key(&worker) {
-            figures.drains(tunnels().count());
+            let idle = theirs().filter(|visitor| visitor.may_ask_again());
+            figures.drains(tunnels().count(), idle.count());
         }
         // The one of a TCP session counts once the server has answered.
         let calls = tunnels().filter(|tunnel| tunnel.is_calling()).count();
@@ -561,6 +564,7 @@ impl Street {
                 let worker = visitor.worker.expect("the one that answers");
                 visitor.has_answer(server, now);
                 if visitor.address != TUNNELS {
+                    sometimes!(visitor.is_late && !visitor.is_http2, SERVED_LAST);
                     let counted = self.counted.entry(worker).or_default();
                     counted.answers(question.cluster.as_deref(), question.status);
                 } else {

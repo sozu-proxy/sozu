@@ -297,6 +297,7 @@ pub fn request(order: Order, changes: &Changes, sites: &Sites, timeouts: Timeout
         ..Default::default()
     };
     let name = |backend: usize| format!("backend-{backend}");
+    let drain = |patch: u64| if patch % 2 == 1 { timeouts.front } else { 0 };
     match order {
         Order::AddListener(number) => {
             let address = front(number);
@@ -334,12 +335,13 @@ pub fn request(order: Order, changes: &Changes, sites: &Sites, timeouts: Timeout
             RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
                 address: front(number),
                 sozu_id_header: Some(format!("x-named-{patch}")),
+                drain_timeout_seconds: Some(drain(patch)),
                 ..Default::default()
             })
         }
         Order::Patch(number, patch) => RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
             address: front(number),
-            drain_timeout_seconds: Some(if patch % 2 == 1 { timeouts.front } else { 0 }),
+            drain_timeout_seconds: Some(drain(patch)),
             ..Default::default()
         }),
         Order::AddCluster(number) => RequestType::AddCluster(Cluster {

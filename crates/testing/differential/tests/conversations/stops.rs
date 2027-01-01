@@ -193,32 +193,23 @@ fn requests() -> Vec<Conversation> {
         ]
     };
     let greets = || client(0).greets(Offer::to("served"));
-    vec![
+    // It had a request, and waits for the next one.
+    let idle = |name, stays: Vec<Step>| {
+        let ends = vec![client(0).hears_the_end(), backend(0).hears_the_end()];
+        let stops = soft_stop([stays, ends].concat());
         http(
-            "idle_connection_when_the_worker_stops",
-            [
-                exchange(client(0), backend(0)),
-                vec![soft_stop(vec![
-                    client(0).hears_the_end(),
-                    backend(0).hears_the_end(),
-                ])],
-            ]
-            .concat(),
-        ),
-        http(
-            "idle_connection_that_drains",
-            [
-                exchange(client(0), backend(0)),
-                vec![soft_stop(vec![
-                    client(0).hears_nothing_for(SECOND),
-                    client(0).hears_the_end(),
-                    backend(0).hears_the_end(),
-                ])],
-            ]
-            .concat(),
+            name,
+            [exchange(client(0), backend(0)), vec![stops]].concat(),
         )
-        .waits_for_a_deadline()
-        .where_the_worker(drains_briefly),
+    };
+    // Its time is not over yet.
+    let stays = || vec![client(0).hears_nothing_for(SECOND)];
+    vec![
+        idle("idle_connection_when_the_worker_stops", stays()).waits_for_a_deadline(),
+        idle("idle_connection_that_does_not_drain", vec![]).where_the_worker(never_drains),
+        idle("idle_connection_that_drains", stays())
+            .waits_for_a_deadline()
+            .where_the_worker(drains_briefly),
         http(
             "request_on_an_idle_connection_that_drains",
             [
@@ -354,6 +345,32 @@ fn requests() -> Vec<Conversation> {
                         client(0).hears("fine"),
                         client(0).hears_a_close(),
                     ]),
+                ],
+            ]
+            .concat(),
+        )
+        .where_the_worker(never_drains),
+        http(
+            "request_pipelined_as_the_worker_drains",
+            [
+                asks(client(0), backend(0)),
+                vec![
+                    backend(0).sends(ok(8) + "fine"),
+                    client(0).hears_head("HTTP/1.1 200 OK\r\n"),
+                    client(0).hears("fine"),
+                    soft_stop(
+                        [
+                            vec![
+                                client(0).sends(GET),
+                                wait(A_MOMENT),
+                                backend(0).sends("fine"),
+                                client(0).hears("fine"),
+                                backend(0).hears_head("GET / HTTP/1.1\r\n"),
+                            ],
+                            last_answer(),
+                        ]
+                        .concat(),
+                    ),
                 ],
             ]
             .concat(),

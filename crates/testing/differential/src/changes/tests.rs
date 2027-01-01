@@ -165,6 +165,32 @@ fn some_ask_for_the_first_time_behind_the_stop() {
     assert!(count > 20, "{count} of 1000 seeds");
 }
 
+/// So are those who had an answer before, unless their listener gives them no time. The two
+/// have rules of their own, and each has enough seeds.
+#[test]
+fn some_ask_again_behind_the_stop() {
+    let asks_behind_it = |seed: &u64, before: bool| {
+        let acts = acts(*seed, &Changes::draw(&mut Rng::new(*seed)));
+        let stop = acts.iter().position(|act| matches!(act, Act::Stops { .. }));
+        let (before_it, behind_it) = acts.split_at(stop.unwrap_or(acts.len()));
+        let who_asks = |act: &Act| match act {
+            Act::Asks { client, .. }
+            | Act::AsksTheRest { client, .. }
+            | Act::Streams { client, .. }
+            | Act::ComesIn { client, .. } => Some(*client),
+            _ => None,
+        };
+        let known: BTreeSet<_> = before_it.iter().filter_map(who_asks).collect();
+        let mut behind = behind_it.iter().filter_map(who_asks);
+        behind.any(|client| known.contains(&client) == before)
+    };
+    for before in [false, true] {
+        let count = (0..1000).filter(|seed| asks_behind_it(seed, before));
+        let count = count.count();
+        assert!(count > 20, "{count} of 1000 seeds, before: {before}");
+    }
+}
+
 /// Why these seeds never give `order` to a worker. An order that is new has to be in one
 /// of these arms.
 fn left_out(order: &RequestType) -> Option<&'static str> {
