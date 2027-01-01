@@ -6,7 +6,7 @@ use biscuit_auth::{BlockLimits, DeserializationLimits};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sozu_connector_contract::{
-    actions::{Action, ResourceType, Service},
+    actions::{Action, ResourceType, Service, account_operations},
     biscuit::{Grant, MAX_ROUNDS, Policy, Presenter, run_limits, token_limits},
 };
 
@@ -56,7 +56,7 @@ fn nothing_else_is_open_in_a_token() {
             "max_symbols_per_block": 192,
             "max_terms_per_predicate": 2,
             "max_name_length": 32,
-            "max_string_length": 256,
+            "max_string_length": 1024,
             "allowed_term_types": ["date", "integer", "string"],
         })
     );
@@ -358,4 +358,41 @@ fn a_grant_hides_nothing_of_another_operation() {
         signed_digest: None,
     });
     assert_eq!(built.decide(&policy), refusal);
+}
+
+/// A limit to some backend clusters makes the token longer. The session of an operator has the most
+/// facts besides: one for each operation, and one for each instance.
+#[test]
+fn a_token_is_kept_to_as_many_backend_clusters_as_the_readme_says() {
+    let (table, keys) = (Table::read(), Keys::default());
+    let policy = Policy::of(Service::Issuer);
+    let rights: String = (account_operations().iter())
+        .map(|(action, on)| format!("right(\"{action}\", \"{on}\");\n"))
+        .collect();
+    let grant = |members: usize, clusters: &[String]| {
+        let mut built = keys.build(&table, table.case("grant-a-mandate"));
+        let session = template("session");
+        let bare = (session.lines())
+            .filter(|line| !line.starts_with("right(") && !line.starts_with("audience(\"http:"));
+        let source: String = (bare.map(|line| format!("{line}\n")))
+            .chain([rights.clone()])
+            .chain((1..=members).map(|n| format!("audience(\"http:lb-{n:02}\");\n")))
+            .chain((clusters.iter()).map(|id| format!("only_backend_cluster(\"{id}\");\n")))
+            .collect();
+        built.token = token_of(&sign(&source, NOW + 900, 1, keys.first()));
+        built.request.backend_clusters = clusters.to_vec();
+        built.decide(&policy).map(|_| ())
+    };
+    let named = |n: usize, length: usize| -> Vec<String> {
+        (0..n).map(|n| format!("{n:0>length$}")).collect()
+    };
+    for (members, length, fits) in [(3, 36, 70), (3, 24, 95), (64, 36, 40), (64, 24, 55)] {
+        let (most, beyond) = (named(fits, length), named(2 * fits, length));
+        assert_eq!(grant(members, &most), Ok(()), "{members} {length}");
+        // The token is refused as a shape, before anything is evaluated.
+        let refusal = grant(members, &beyond).expect_err("too long");
+        assert!(refusal.0[0].starts_with("token-limit:"), "{refusal}");
+    }
+    // An identifier has 256 characters at most, and each of them has 4 bytes at most.
+    assert_eq!(grant(3, &["🦀".repeat(256)]), Ok(()));
 }

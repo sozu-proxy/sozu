@@ -26,6 +26,8 @@ info:
     `["frontend","tcp",address,sni,[alpn...]]`, `["frontend","udp",address]` and `["backend",backend_cluster_id,backend_id,address]`. An absent value is `null`.
 
     `x-biscuit` is the table of routes for the authorizer. Each entry gives `action`, the `resource` that attenuations look at, `affects` (the types: the token needs the right on each one) and `backend-clusters`. One evaluation for each pair of a type and a backend cluster; every one must pass. Without any backend cluster declared: one evaluation for each type, without the fact `backend_cluster`.
+    The issuer can keep a token to some backend clusters, with one fact `only_backend_cluster` for each. Such a token has to name one of them in every request, or gets 403 `check:backend-cluster`. It names none to read the instance, its own operations, the listeners and the limits. What every backend cluster shares stays closed to it, whatever its rights: to write a listener or a limit, the certificates, the events, the whole state, and the privileged actions on the instance. The limit is about backend clusters, and not about host names: such a token can still send any route that is free to a backend cluster of its own, even a path of a host name that another team uses.
+    A token names the cluster of load balancers that it is good for, and this instance has to be in it. A client token can name several: it is then good for the instances that it names, in each of them.
     Values are runtime expressions of OpenAPI (`$request.path.x`, `$request.query.x`, `$request.body#/x`), or `*`, `$connector.member` (configuration), `$computed.listener_id` and `$computed.frontend_id` (computed from the body by the rule above). In `backend-clusters`, a query parameter that is absent declares nothing and a repeated one declares each value; a body field that is absent or `null`, and an empty value, declare the empty string, which stands for "no backend cluster" and which a token kept to some backend clusters refuses.
     `on-refusal: gap` turns a 403 of this entry into a gap of the document; without it, or with `deny`, the request is refused.
     `x-biscuit-refusals` gives the HTTP status of every `authorization_code`. A `*` stands for the rest of the code. With several reasons, 401 wins, then 403.
@@ -73,6 +75,7 @@ x-biscuit-refusals:
   - check:mandate-revision
   - check:privileged
   - check:recent-proof
+  - check:backend-cluster
   - check:action-known
   '503': ['check:revocation-list', evaluation-timeout]
 paths:
@@ -1680,7 +1683,7 @@ paths:
       operationId: listBackendClusters
       tags: [backend-clusters]
       summary: List the backend clusters
-      description: 'At most 100 a page: Sōzu needs one read for each.'
+      description: 'At most 100 a page: Sōzu needs one read for each. A token kept to some backend clusters is refused here, and reads each of them by its path.'
       security:
       - {biscuit: ['config:read']}
       x-biscuit:
@@ -4527,6 +4530,16 @@ components:
                 request_id: req-01KDT0Q7
                 retry: {allowed: false, how: never}
                 authorization_code: attenuation:block-1:backend_cluster
+            only_backend_clusters:
+              value:
+                type: urn:problem-type:sozu:forbidden
+                title: The token does not allow this
+                status: 403
+                instance: urn:sozu:request:req-01KDT0Q7
+                code: forbidden
+                request_id: req-01KDT0Q7
+                retry: {allowed: false, how: never}
+                authorization_code: check:backend-cluster
             privileged:
               value:
                 type: urn:problem-type:sozu:privileged-disabled

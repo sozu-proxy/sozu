@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sozu_connector_contract::{
     actions::{
         Action, HTTP_ROUTES, NotOfAnAccount, OnRefusal, Operation, ResourceType, Right, Service,
-        Source, account_operations, with_the_console,
+        Source, account_operations, possible_within_backend_clusters, with_the_console,
     },
     biscuit::{Policy, Refusal},
     types::{PrivilegedAction, Verb},
@@ -126,6 +126,80 @@ fn the_actions_of_the_code_are_those_of_the_policies() {
     }
     let of_a_service: BTreeSet<_> = (Service::ALL.iter()).flat_map(|s| s.actions()).collect();
     assert_eq!(of_a_service, Action::ALL.iter().collect());
+}
+
+/// What a token kept to some backend clusters does without naming one: the same list in the code and
+/// in the policies. No route of it names a backend cluster, because the rule would not look at it.
+#[test]
+fn what_needs_no_backend_cluster_is_listed_twice() {
+    for service in Service::ALL {
+        let statements = Policy::of(*service).statements;
+        let in_policy: BTreeSet<_> = (statements.iter())
+            .filter_map(|s| {
+                Some(
+                    s.source
+                        .strip_prefix("without_backend_cluster(")?
+                        .to_owned(),
+                )
+            })
+            .collect();
+        let listed = service.without_backend_cluster();
+        let coded = listed
+            .iter()
+            .map(|(action, on)| format!("\"{action}\", \"{on}\")"));
+        assert_eq!(in_policy, coded.collect(), "{service}");
+        for (action, on) in listed {
+            assert!(service.actions().contains(action), "{service}: {action}");
+            assert!(
+                *action == Action::DesiredWrite || action.is_read(),
+                "{service}: {action} writes"
+            );
+            assert!(
+                !matches!(
+                    on,
+                    ResourceType::Frontend | ResourceType::BackendCluster | ResourceType::Backend
+                ),
+                "{service}: {on} belongs to a backend cluster"
+            );
+        }
+    }
+    let listed = Service::Http.without_backend_cluster();
+    let rights = || HTTP_ROUTES.iter().flat_map(|route| route.rights);
+    for (action, on) in listed {
+        let asked: Vec<_> = rights()
+            .filter(|right| right.action == *action && right.affects.contains(on))
+            .collect();
+        assert!(!asked.is_empty(), "no route asks for {action} on {on}");
+        for right in asked {
+            assert!(right.backend_clusters.is_empty(), "{right:?}");
+        }
+    }
+}
+
+/// What whoever signs an account tells its operator: these would be refused every time.
+#[test]
+fn some_operations_reach_every_backend_cluster() {
+    use ResourceType::{Audit, Certificate, Instance, Limit, Listener, Member};
+    let of_an_account = account_operations();
+    let never: BTreeSet<_> = (of_an_account.iter().copied())
+        .filter(|operation| !possible_within_backend_clusters(*operation))
+        .collect();
+    let expected = [
+        (Action::CertificateRead, Certificate),
+        (Action::EventRead, Instance),
+        (Action::ConfigApply, Listener),
+        (Action::ConfigApply, Limit),
+        (Action::ConfigDelete, Listener),
+        (Action::ConfigDelete, Certificate),
+        (Action::CertificateApply, Certificate),
+        (Action::LifecycleManage, Instance),
+        (Action::StateExport, Instance),
+        (Action::StateImport, Instance),
+        (Action::ConfigReload, Instance),
+        (Action::MemberEnroll, Member),
+        (Action::AuditRead, Audit),
+    ];
+    assert_eq!(never, operations(&expected));
 }
 
 #[test]
@@ -422,6 +496,7 @@ fn a_refusal_has_the_status_of_the_document() {
         ("check:whole-token", 401),
         ("check:account-use", 401),
         ("check:own-account", 401),
+        ("check:own-admin", 401),
     ]);
     for service in [Service::Admin, Service::Issuer] {
         for (code, expected) in &of_the_issuer {
@@ -535,6 +610,37 @@ fn the_rights_of_the_admin_are_known() {
             "the http connector has no {source}"
         );
     }
+}
+
+/// An answer that leaves something out says it: the types, and the backend clusters that are left.
+#[test]
+fn what_the_admin_hides_is_said() {
+    fn objects(node: &Value, found: &mut usize) {
+        if let Some(fields) = node.get("properties").and_then(Value::as_object)
+            && fields.contains_key("hidden_types")
+        {
+            *found += 1;
+            let required = strings(&node["required"]);
+            for name in ["hidden_types", "only_backend_clusters"] {
+                assert!(fields.contains_key(name), "no {name}: {required:?}");
+                assert!(required.contains(&name), "{name} is optional: {required:?}");
+            }
+        }
+        match node {
+            Value::Array(items) => items.iter().for_each(|item| objects(item, found)),
+            Value::Object(fields) => fields.values().for_each(|field| objects(field, found)),
+            _ => {}
+        }
+    }
+    let document = Document::read("admin");
+    let mut found = 0;
+    for part in ["/paths", "/components"] {
+        objects(&json!(document.object(part)), &mut found);
+    }
+    assert_eq!(found, 7);
+    // A mandate has no content to hide, and the list leaves some out.
+    let list = "/paths/~1api~1mandates/get/responses/200/content/application~1json/schema";
+    assert!(strings(&document.object(list)["required"]).contains(&"only_backend_clusters"));
 }
 
 fn operations(of: &[(Action, ResourceType)]) -> BTreeSet<Operation> {

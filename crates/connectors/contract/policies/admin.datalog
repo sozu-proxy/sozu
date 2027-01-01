@@ -27,6 +27,17 @@ action("config:apply", "write", "ordinary");
 action("config:delete", "write", "ordinary");
 action("certificate:apply", "write", "ordinary");
 
+// without_backend_cluster(action, type): what a token kept to some backend clusters does though the
+// request names none. The content of an answer or of a revision is another question, which names
+// its backend clusters. To start or cancel a reconciliation, and to grant or revoke a mandate, is
+// about backend clusters, which the admin names.
+without_backend_cluster("member:read", "member");
+without_backend_cluster("desired:read", "desired-revision");
+without_backend_cluster("desired:write", "desired-revision");
+without_backend_cluster("reconciliation:read", "reconciliation");
+without_backend_cluster("config:read", "listener");
+without_backend_cluster("config:read", "limit");
+
 // An instance publishes under its own identity only, and does nothing else here.
 // @id own-observation
 allow if operation("observation:publish"), token_type("service"),

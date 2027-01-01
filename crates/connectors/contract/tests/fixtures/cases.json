@@ -275,6 +275,71 @@
       "expires_in": 2592000,
       "about": "Mistake of an issuer: an account token with a second end, far away.",
       "replace": [["expires_at({expires_at});", "expires_at({expires_at}); account_expires_at(2099-01-01T00:00:00Z);"]]
+    },
+    "client-shop": {
+      "template": "client-kept",
+      "expires_in": 86400,
+      "about": "Direct client of lb-03, kept to the two backend clusters of the shop."
+    },
+    "session-alice-shop": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Session of Alice, kept to the two backend clusters of the shop.",
+      "replace": [
+        [
+          "expires_at({expires_at});",
+          "expires_at({expires_at}); only_backend_cluster(\"shop-web\"); only_backend_cluster(\"shop-api\");"
+        ]
+      ]
+    },
+    "session-odile-shop": {
+      "template": "session-operations",
+      "expires_in": 900,
+      "about": "Session of Odile, with the explicit privileged rights, kept to the two backend clusters of the shop.",
+      "replace": [
+        [
+          "expires_at({expires_at});",
+          "expires_at({expires_at}); only_backend_cluster(\"shop-web\"); only_backend_cluster(\"shop-api\");"
+        ]
+      ]
+    },
+    "mandate-r42-shop": {
+      "template": "mandate",
+      "expires_in": 86400,
+      "about": "Mandate of 24 hours, kept to the two backend clusters of the shop.",
+      "replace": [
+        [
+          "expires_at({expires_at});",
+          "expires_at({expires_at}); only_backend_cluster(\"shop-web\"); only_backend_cluster(\"shop-api\");"
+        ]
+      ]
+    },
+    "account-alice-shop": {
+      "template": "account",
+      "expires_in": 2592000,
+      "about": "Account token of Alice, kept to the two backend clusters of the shop.",
+      "replace": [
+        [
+          "expires_at({expires_at});",
+          "expires_at({expires_at}); only_backend_cluster(\"shop-web\"); only_backend_cluster(\"shop-api\");"
+        ]
+      ]
+    },
+    "client-deploy-two-clusters": {
+      "template": "client-mtls",
+      "expires_in": 86400,
+      "about": "Direct client of lb-03 in two clusters of load balancers, jardin and verger.",
+      "replace": [["lb_cluster(\"jardin\");", "lb_cluster(\"jardin\"); lb_cluster(\"verger\");"]]
+    },
+    "account-alice-two-clusters": {
+      "template": "account",
+      "expires_in": 2592000,
+      "about": "Account token of Alice, for the admins of two clusters of load balancers, jardin and verger.",
+      "replace": [
+        ["lb_cluster(\"jardin\");", "lb_cluster(\"jardin\"); lb_cluster(\"verger\");"],
+        ["holder(\"admin:jardin\");", "holder(\"admin:jardin\"); holder(\"admin:verger\");"],
+        ["audience(\"issuer:jardin\");", "audience(\"issuer:jardin\"); audience(\"issuer:verger\");"]
+      ]
     }
   },
   "cases": [
@@ -3426,6 +3491,1169 @@
       "expect": "deny",
       "reasons": ["check:session-facts"],
       "why": "The end of an account and a proof of identity are about a session only: the issuer took the wrong token."
+    },
+    {
+      "id": "kept-client-writes",
+      "direction": "client to http",
+      "title": "The client of the shop changes a backend of shop-web",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_shop1"],
+        "presenter": "client:deploy-shop",
+        "backend_clusters": ["shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "The backend cluster that the route names is one of those of the token."
+    },
+    {
+      "id": "kept-client-other-cluster",
+      "direction": "client to http",
+      "title": "The same client changes a backend of payment",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_pay1"],
+        "presenter": "client:deploy-shop",
+        "backend_clusters": ["payment"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "It has the right on this type, and not on this backend cluster."
+    },
+    {
+      "id": "kept-client-moves-a-frontend",
+      "direction": "client to http",
+      "title": "It moves a frontend from shop-web to shop-api",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["frontend", "fe_x"],
+        "presenter": "client:deploy-shop",
+        "backend_clusters": ["shop-web", "shop-api"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "The old one and the new one are declared, and each is one of its own."
+    },
+    {
+      "id": "kept-client-takes-a-frontend",
+      "direction": "client to http",
+      "title": "It takes a frontend of payment for shop-web",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["frontend", "fe_x"],
+        "presenter": "client:deploy-shop",
+        "backend_clusters": ["payment", "shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "The frontend leaves a backend cluster that is not its own."
+    },
+    {
+      "id": "kept-client-gives-a-frontend",
+      "direction": "client to http",
+      "title": "It gives a frontend of shop-web to payment",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["frontend", "fe_x"],
+        "presenter": "client:deploy-shop",
+        "backend_clusters": ["shop-web", "payment"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "Two evaluations: the first one passes, and hides nothing of the second."
+    },
+    {
+      "id": "kept-client-frontend-without-cluster",
+      "direction": "client to http",
+      "title": "It takes a frontend that has no backend cluster",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["frontend", "fe_x"],
+        "presenter": "client:deploy-shop",
+        "backend_clusters": ["", "shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "The empty string says \"none\", and no token is kept to it."
+    },
+    {
+      "id": "kept-client-deletes-its-cluster",
+      "direction": "client to http",
+      "title": "It removes shop-api, with its frontends and its backends",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:delete",
+        "resource": ["backend-cluster", "shop-api"],
+        "presenter": "client:deploy-shop",
+        "affects": ["backend-cluster", "frontend", "backend"],
+        "backend_clusters": ["shop-api"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "Each type is evaluated with the backend cluster."
+    },
+    {
+      "id": "kept-client-filters",
+      "direction": "client to http",
+      "title": "It lists the frontends of its two backend clusters",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:read",
+        "resource": ["frontend", "*"],
+        "presenter": "client:deploy-shop",
+        "backend_clusters": ["shop-web", "shop-api"]
+      },
+      "expect": "allow",
+      "why": "The filter of the collection names them."
+    },
+    {
+      "id": "kept-client-lists-everything",
+      "direction": "client to http",
+      "title": "It lists the frontends without a filter",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:read",
+        "resource": ["frontend", "*"],
+        "presenter": "client:deploy-shop"
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "The answer would show those of the others. The client names its backend clusters."
+    },
+    {
+      "id": "kept-client-whole-state",
+      "direction": "client to http",
+      "title": "It reads the whole state",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:read",
+        "resource": ["instance", "lb-03"],
+        "presenter": "client:deploy-shop",
+        "affects": ["listener", "frontend", "backend-cluster", "backend", "limit"]
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "The listeners would pass, and not the frontends: one type is enough to refuse."
+    },
+    {
+      "id": "kept-client-reads-the-instance",
+      "direction": "client to http",
+      "title": "It reads the version of Sōzu and its workers",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "instance:read",
+        "resource": ["instance", "lb-03"],
+        "presenter": "client:deploy-shop"
+      },
+      "expect": "allow",
+      "why": "On the list: it says nothing of a backend cluster."
+    },
+    {
+      "id": "kept-client-follows-its-operation",
+      "direction": "client to http",
+      "title": "It follows the operation that it started",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "operation:read",
+        "resource": ["instance", "lb-03"],
+        "presenter": "client:deploy-shop"
+      },
+      "expect": "allow",
+      "why": "On the list: a subject sees its own operations only."
+    },
+    {
+      "id": "kept-client-reads-the-listeners",
+      "direction": "client to http",
+      "title": "It reads the listeners",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:read",
+        "resource": ["listener", "*"],
+        "presenter": "client:deploy-shop"
+      },
+      "expect": "allow",
+      "why": "On the list: every backend cluster shares them."
+    },
+    {
+      "id": "kept-client-names-another-cluster-there",
+      "direction": "client to http",
+      "title": "It reads the listeners, and the request names payment",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:read",
+        "resource": ["listener", "*"],
+        "presenter": "client:deploy-shop",
+        "backend_clusters": ["payment"]
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "The list is for a request that names none. What is named is always looked at."
+    },
+    {
+      "id": "kept-client-reads-the-limits",
+      "direction": "client to http",
+      "title": "It reads the limits",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:read",
+        "resource": ["limit", "*"],
+        "presenter": "client:deploy-shop"
+      },
+      "expect": "allow",
+      "why": "On the list: every backend cluster shares them."
+    },
+    {
+      "id": "kept-client-changes-a-listener",
+      "direction": "client to http",
+      "title": "It changes a listener",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["listener", "li_x"],
+        "presenter": "client:deploy-shop",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "Every backend cluster shares it: the right alone is not enough."
+    },
+    {
+      "id": "kept-client-reads-the-certificates",
+      "direction": "client to http",
+      "title": "It lists the certificates",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "certificate:read",
+        "resource": ["certificate", "*"],
+        "presenter": "client:deploy-shop"
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "They name the hosts of everybody, and belong to no backend cluster."
+    },
+    {
+      "id": "kept-client-metrics",
+      "direction": "client to http",
+      "title": "It reads the metrics of shop-web",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "metrics:read",
+        "resource": ["instance", "lb-03"],
+        "presenter": "client:deploy-shop",
+        "backend_clusters": ["shop-web"]
+      },
+      "expect": "allow",
+      "why": "The parameter of the query names it."
+    },
+    {
+      "id": "kept-client-other-metrics",
+      "direction": "client to http",
+      "title": "It reads the metrics of shop-web and of payment",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "metrics:read",
+        "resource": ["instance", "lb-03"],
+        "presenter": "client:deploy-shop",
+        "backend_clusters": ["shop-web", "payment"]
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "Each value of the parameter is evaluated."
+    },
+    {
+      "id": "kept-client-events",
+      "direction": "client to http",
+      "title": "It follows the events of the instance",
+      "token": "client-shop",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "event:read",
+        "resource": ["instance", "lb-03"],
+        "presenter": "client:deploy-shop"
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "They are about every backend cluster, and the route has no filter."
+    },
+    {
+      "id": "kept-client-adds-a-cluster",
+      "direction": "client to http",
+      "title": "It adds payment to its token, without a limit of shape",
+      "token": "client-shop",
+      "attenuations": [{"raw": "only_backend_cluster(\"payment\");"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_pay1"],
+        "presenter": "client:deploy-shop",
+        "backend_clusters": ["payment"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"without_token_limits": true},
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "A fact of an added block does not exist for the policy."
+    },
+    {
+      "id": "kept-client-narrowed",
+      "direction": "client to http",
+      "title": "It hands on its token for shop-web only, and the receiver tries shop-api",
+      "token": "client-shop",
+      "attenuations": [{"raw": "check if backend_cluster(\"shop-web\");"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_shop2"],
+        "presenter": "client:deploy-shop",
+        "backend_clusters": ["shop-api"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:backend_cluster"],
+      "why": "A holder narrows what the issuer gave, by a check on the same fact."
+    },
+    {
+      "id": "kept-session-to-lb-03",
+      "direction": "admin to http",
+      "title": "Alice, kept to the shop, changes a backend of shop-web on lb-03",
+      "token": "session-alice-shop",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_shop1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_shop1"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "The delegation keeps what the issuer wrote, and the instance checks it alone."
+    },
+    {
+      "id": "kept-session-other-cluster",
+      "direction": "admin to http",
+      "title": "The same session changes a backend of payment",
+      "token": "session-alice-shop",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_pay1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_pay1"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["payment"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "An admin that forgets to check changes nothing to it."
+    },
+    {
+      "id": "kept-mandate-to-lb-03",
+      "direction": "admin to http",
+      "title": "The controller carries the backends of shop-api to lb-03",
+      "token": "mandate-r42-shop",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_shop2"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_shop2"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["shop-api"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1,
+        "revision": "r42"
+      },
+      "expect": "allow",
+      "why": "A mandate can be kept to some backend clusters of its revision."
+    },
+    {
+      "id": "kept-mandate-other-cluster",
+      "direction": "admin to http",
+      "title": "The controller carries a backend of payment under the same mandate",
+      "token": "mandate-r42-shop",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_pay1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_pay1"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["payment"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1,
+        "revision": "r42"
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "The revision holds this change, and the mandate does not."
+    },
+    {
+      "id": "kept-session-closes-sessions",
+      "direction": "admin to http",
+      "title": "Odile, kept to the shop, closes the sessions of shop-web",
+      "token": "session-odile-shop",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "session:close",
+            "resource": ["backend-cluster", "shop-web"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "session:close",
+        "resource": ["backend-cluster", "shop-web"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"privileged_actions": ["session:close"]},
+      "expect": "allow",
+      "why": "A privileged action that names a backend cluster."
+    },
+    {
+      "id": "kept-session-stops-the-instance",
+      "direction": "admin to http",
+      "title": "Odile, kept to the shop, stops lb-03",
+      "token": "session-odile-shop",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "lifecycle:manage",
+            "resource": ["instance", "lb-03"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "lifecycle:manage",
+        "resource": ["instance", "lb-03"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"privileged_actions": ["lifecycle:manage"]},
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "To stop an instance reaches every backend cluster."
+    },
+    {
+      "id": "kept-session-sees-the-members",
+      "direction": "browser to admin",
+      "title": "Alice, kept to the shop, sees the instances",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "member:read",
+        "resource": ["member", "*"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "allow",
+      "why": "On the list: the state of an instance names no backend cluster."
+    },
+    {
+      "id": "kept-session-opens-a-revision",
+      "direction": "browser to admin",
+      "title": "She opens the revision r43",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "allow",
+      "why": "On the list: the content is the next question."
+    },
+    {
+      "id": "kept-session-reads-its-backends",
+      "direction": "browser to admin",
+      "title": "The same, for the backends of her backend clusters",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:read",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin",
+        "affects": ["backend"],
+        "backend_clusters": ["shop-web", "shop-api"]
+      },
+      "expect": "allow",
+      "why": "The admin asks for those of the token, and shows what belongs to them."
+    },
+    {
+      "id": "kept-session-reads-every-backend",
+      "direction": "browser to admin",
+      "title": "The same, for the backends of everybody",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:read",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin",
+        "affects": ["backend"]
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "An admin that names no backend cluster shows none."
+    },
+    {
+      "id": "kept-session-reads-the-listeners",
+      "direction": "browser to admin",
+      "title": "The same, for the listeners",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:read",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin",
+        "affects": ["listener"]
+      },
+      "expect": "allow",
+      "why": "On the list: every backend cluster shares them."
+    },
+    {
+      "id": "kept-session-reads-the-limits",
+      "direction": "browser to admin",
+      "title": "The same, for the limits",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:read",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin",
+        "affects": ["limit"]
+      },
+      "expect": "allow",
+      "why": "On the list: every backend cluster shares them."
+    },
+    {
+      "id": "kept-session-publishes",
+      "direction": "browser to admin",
+      "title": "She publishes the revision r43",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:write",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "allow",
+      "why": "On the list: what it changes is the next question."
+    },
+    {
+      "id": "kept-session-changes-its-backends",
+      "direction": "browser to admin",
+      "title": "Her revision changes backends of shop-web",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:apply",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin",
+        "affects": ["backend"],
+        "backend_clusters": ["shop-web"]
+      },
+      "expect": "allow",
+      "why": "The admin names the backend clusters that the revision changes."
+    },
+    {
+      "id": "kept-session-changes-others",
+      "direction": "browser to admin",
+      "title": "Her revision also changes a backend of payment",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:apply",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin",
+        "affects": ["backend"],
+        "backend_clusters": ["shop-web", "payment"]
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "The admin is no way around an account."
+    },
+    {
+      "id": "kept-session-changes-a-certificate",
+      "direction": "browser to admin",
+      "title": "Her revision changes a certificate",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "certificate:apply",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin",
+        "affects": ["certificate"]
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "It belongs to no backend cluster."
+    },
+    {
+      "id": "kept-session-reads-reconciliations",
+      "direction": "browser to admin",
+      "title": "She reads the reconciliations",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "reconciliation:read",
+        "resource": ["reconciliation", "*"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "allow",
+      "why": "On the list: the commands that it shows are another question."
+    },
+    {
+      "id": "kept-session-starts-her-reconciliation",
+      "direction": "browser to admin",
+      "title": "She starts a reconciliation that changes shop-web",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "reconciliation:start",
+        "resource": ["reconciliation", "*"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["shop-web"]
+      },
+      "expect": "allow",
+      "why": "The admin names the backend clusters that it will change."
+    },
+    {
+      "id": "kept-session-starts-a-reconciliation",
+      "direction": "browser to admin",
+      "title": "She starts a reconciliation that changes payment too",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "reconciliation:start",
+        "resource": ["reconciliation", "*"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["shop-web", "payment"]
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "The mandate of somebody else would let it: to start it is still not for her."
+    },
+    {
+      "id": "kept-session-starts-a-reconciliation-of-a-listener",
+      "direction": "browser to admin",
+      "title": "She starts a reconciliation that changes a listener too",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "reconciliation:start",
+        "resource": ["reconciliation", "*"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["shop-web", ""]
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "The empty string stands for what every backend cluster shares."
+    },
+    {
+      "id": "kept-session-cancels-her-reconciliation",
+      "direction": "browser to admin",
+      "title": "She cancels a reconciliation that still changes shop-web",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "reconciliation:cancel",
+        "resource": ["reconciliation", "rec-7f3a"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["shop-web"]
+      },
+      "expect": "allow",
+      "why": "The admin names the backend clusters that it still changes."
+    },
+    {
+      "id": "kept-session-cancels-a-reconciliation",
+      "direction": "browser to admin",
+      "title": "She cancels a reconciliation that still changes payment too",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "reconciliation:cancel",
+        "resource": ["reconciliation", "rec-7f3a"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["shop-web", "payment"]
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "To cancel it would stop a change of somebody else."
+    },
+    {
+      "id": "kept-session-reads-the-audit",
+      "direction": "browser to admin",
+      "title": "She reads the audit",
+      "token": "session-alice-shop",
+      "request": {"to": "admin:jardin", "operation": "audit:read", "resource": ["audit", "*"], "presenter": "admin:jardin"},
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "It says what everybody did."
+    },
+    {
+      "id": "kept-account-signs-in",
+      "direction": "operator to issuer",
+      "title": "Alice signs in with an account kept to the shop",
+      "token": "account-alice-shop",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["shop-web", "shop-api"],
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "allow",
+      "why": "The issuer names what the session will be kept to: here, all that the account is."
+    },
+    {
+      "id": "kept-account-opens-a-wider-session",
+      "direction": "operator to issuer",
+      "title": "The same account, for a session kept to payment too",
+      "token": "account-alice-shop",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["shop-web", "payment"],
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "A session never reaches a backend cluster that its account does not."
+    },
+    {
+      "id": "kept-account-opens-a-session-kept-to-none",
+      "direction": "operator to issuer",
+      "title": "The same account, for a session that is kept to none",
+      "token": "account-alice-shop",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "An issuer that forgets to copy the limit signs nothing."
+    },
+    {
+      "id": "kept-session-grants-a-mandate",
+      "direction": "admin to issuer",
+      "title": "Alice, kept to the shop, grants a mandate kept to shop-web",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N2"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["shop-web"],
+        "granted_rights": [["config:apply", "frontend"], ["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01", "http:lb-03"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "allow",
+      "why": "Less than what she has."
+    },
+    {
+      "id": "kept-session-grants-a-wider-mandate",
+      "direction": "admin to issuer",
+      "title": "She grants a mandate kept to shop-web and payment",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N2"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["shop-web", "payment"],
+        "granted_rights": [["config:apply", "frontend"], ["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01", "http:lb-03"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "An operator gives only what they have."
+    },
+    {
+      "id": "kept-session-grants-a-mandate-kept-to-none",
+      "direction": "admin to issuer",
+      "title": "She grants a mandate that is kept to none",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N2"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "frontend"], ["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01", "http:lb-03"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "It would reach every backend cluster."
+    },
+    {
+      "id": "session-grants-a-kept-mandate",
+      "direction": "admin to issuer",
+      "title": "Alice, kept to none, grants a mandate kept to payment",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N2"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["payment"],
+        "granted_rights": [["config:apply", "frontend"], ["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01", "http:lb-03"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "allow",
+      "why": "Who is kept to none can keep a mandate to some."
+    },
+    {
+      "id": "kept-session-revokes-its-mandate",
+      "direction": "admin to issuer",
+      "title": "Alice, kept to the shop, revokes a mandate kept to shop-web",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:revoke",
+        "resource": ["mandate", "mdt-01KDT0N2"],
+        "presenter": "admin:jardin",
+        "backend_clusters": ["shop-web"]
+      },
+      "expect": "allow",
+      "why": "The issuer names what the mandate is kept to."
+    },
+    {
+      "id": "kept-session-revokes-a-mandate-kept-to-none",
+      "direction": "admin to issuer",
+      "title": "She revokes a mandate that is kept to none",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:revoke",
+        "resource": ["mandate", "mdt-01KDT0N2"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "It would stop the corrections of every backend cluster."
+    },
+    {
+      "id": "kept-session-enrolls",
+      "direction": "admin to issuer",
+      "title": "She enrols an instance",
+      "token": "session-alice-shop",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "member:enroll",
+        "resource": ["member", "lb-04"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["check:backend-cluster"],
+      "why": "An instance carries every backend cluster."
+    },
+    {
+      "id": "two-clusters-the-first",
+      "direction": "client to http",
+      "title": "The client of two clusters writes to lb-03 of jardin",
+      "token": "client-deploy-two-clusters",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_shop1"],
+        "presenter": "client:deploy",
+        "backend_clusters": ["shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "The first cluster of load balancers that the token names."
+    },
+    {
+      "id": "two-clusters-the-second",
+      "direction": "client to http",
+      "title": "It writes to lb-03 of verger",
+      "token": "client-deploy-two-clusters",
+      "request": {
+        "to": "http:lb-03",
+        "lb_cluster": "verger",
+        "operation": "config:apply",
+        "resource": ["backend", "be_shop1"],
+        "presenter": "client:deploy",
+        "backend_clusters": ["shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "The second one. An instance of the same name in each: the token is good for both."
+    },
+    {
+      "id": "two-clusters-a-third",
+      "direction": "client to http",
+      "title": "It writes to lb-03 of potager",
+      "token": "client-deploy-two-clusters",
+      "request": {
+        "to": "http:lb-03",
+        "lb_cluster": "potager",
+        "operation": "config:apply",
+        "resource": ["backend", "be_shop1"],
+        "presenter": "client:deploy",
+        "backend_clusters": ["shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:lb-cluster"],
+      "why": "The instance knows the key, and its cluster is not in the token."
+    },
+    {
+      "id": "two-clusters-another-instance",
+      "direction": "client to http",
+      "title": "It writes to lb-09 of verger",
+      "token": "client-deploy-two-clusters",
+      "request": {
+        "to": "http:lb-09",
+        "lb_cluster": "verger",
+        "operation": "config:apply",
+        "resource": ["backend", "be_shop1"],
+        "presenter": "client:deploy",
+        "backend_clusters": ["shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:audience"],
+      "why": "A cluster gives none of its instances: the token names each."
+    },
+    {
+      "id": "one-cluster-in-another",
+      "direction": "client to http",
+      "title": "The client of jardin only writes to lb-03 of verger",
+      "token": "client-deploy",
+      "request": {
+        "to": "http:lb-03",
+        "lb_cluster": "verger",
+        "operation": "config:apply",
+        "resource": ["backend", "be_shop1"],
+        "presenter": "client:deploy",
+        "backend_clusters": ["shop-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:lb-cluster"],
+      "why": "Without a second name, a token stays in its own cluster."
+    },
+    {
+      "id": "two-clusters-signs-in-to-the-first",
+      "direction": "operator to issuer",
+      "title": "Alice signs in to the admin of jardin with the account of two clusters",
+      "token": "account-alice-two-clusters",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_for": 900
+      },
+      "expect": "allow",
+      "why": "The session is for jardin: the issuer names one cluster in it."
+    },
+    {
+      "id": "two-clusters-signs-in-to-the-second",
+      "direction": "operator to issuer",
+      "title": "She signs in to the admin of verger with the same token",
+      "token": "account-alice-two-clusters",
+      "request": {
+        "to": "issuer:verger",
+        "lb_cluster": "verger",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:verger",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_for": 900
+      },
+      "expect": "allow",
+      "why": "One token, and one session for each admin."
+    },
+    {
+      "id": "two-clusters-another-admin",
+      "direction": "operator to issuer",
+      "title": "The admin of verger asks for a session in jardin",
+      "token": "account-alice-two-clusters",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:verger",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:own-admin"],
+      "why": "Both are holders. A session goes to the admin of the cluster that it is for."
+    },
+    {
+      "id": "two-clusters-not-this-one",
+      "direction": "operator to issuer",
+      "title": "The account of jardin only signs in to the admin of verger",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:verger",
+        "lb_cluster": "verger",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:verger",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:audience", "check:bearer", "check:holder", "check:lb-cluster"],
+      "why": "It names neither this cluster, nor its issuer, nor its admin."
     }
   ]
 }

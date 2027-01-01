@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use biscuit_auth::{Algorithm, Biscuit, UnverifiedBiscuit};
+use biscuit_auth::{
+    Algorithm, Biscuit, UnverifiedBiscuit,
+    builder::{Fact, Term},
+};
 use data_encoding::HEXLOWER;
 use sozu_connector_contract::{
     actions::Service,
@@ -78,6 +81,16 @@ fn an_authority_says_one_thing_only() {
         let source = format!("{source}\n{added}");
         assert_eq!(verified(&source), Err(refused(&[code])), "{added}");
     }
+    // A person or a program can work on several clusters of load balancers. What is signed for one
+    // admin or one instance names one.
+    for name in ["account", "client-mtls", "client-bearer", "client-kept"] {
+        let two = template(name) + "\nlb_cluster(\"verger\");";
+        assert!(verified(&two).is_ok(), "{name}");
+    }
+    for name in ["mandate", "service-controller", "service-member"] {
+        let two = template(name) + "\nlb_cluster(\"verger\");";
+        assert_eq!(verified(&two), Err(refused(&["malformed"])), "{name}");
+    }
     for (source, name, code) in [
         (&session, "subject(", "subject"),
         (&session, "token_type(", "check:token-type"),
@@ -95,6 +108,45 @@ fn an_authority_says_one_thing_only() {
             "no {name}"
         );
     }
+}
+
+/// The limit is optional, so a mistake of the issuer in it must not read as no limit at all.
+#[test]
+fn a_limit_to_some_backend_clusters_is_read_or_refused() {
+    let (table, keys) = (Table::read(), Keys::default());
+    let trust = keys.build(&table, table.case("operator-to-admin")).trust;
+    let clusters = |source: &str| {
+        let token = token_of(&sign(source, NOW + 600, 1, keys.first()));
+        let verified = verify(&token, &trust)?;
+        let clusters = verified.only_backend_clusters().cloned();
+        Ok(clusters.map(|clusters| clusters.into_iter().collect::<Vec<_>>()))
+    };
+    let (session, kept) = (template("session"), template("client-kept"));
+    assert_eq!(clusters(&session), Ok(None));
+    let shop = ["shop-api", "shop-web"].map(str::to_owned).to_vec();
+    assert_eq!(clusters(&kept), Ok(Some(shop)));
+    for source in [&session, &kept] {
+        for wrong in [
+            "only_backend_cluster(\"\");",
+            "only_backend_cluster(7);",
+            "only_backend_cluster(\"shop-web\", \"shop-api\");",
+            // Nothing reads these names, so the token would be kept to nothing.
+            "only_backend_clusters(\"shop-web\");",
+            "only_cluster(\"shop-web\");",
+        ] {
+            let refusal = Err(refused(&["malformed"]));
+            assert_eq!(clusters(&format!("{source}\n{wrong}")), refusal, "{wrong}");
+        }
+    }
+
+    // The text of the language has no fact without a term, and a program can still make one.
+    let empty = Fact::new("only_backend_cluster".to_owned(), Vec::<Term>::new());
+    let token = (Biscuit::builder().code_with_params(&session, dates(NOW + 600), HashMap::new()))
+        .and_then(|builder| builder.fact(empty))
+        .and_then(|builder| builder.root_key_id(1).build(keys.first()))
+        .expect("a token");
+    let refusal = verify(&token_of(&token), &trust).err();
+    assert_eq!(refusal, Some(refused(&["malformed"])));
 }
 
 /// The issuer makes none of these, and a service takes none of them.
