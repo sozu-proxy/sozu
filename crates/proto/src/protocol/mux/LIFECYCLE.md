@@ -3184,7 +3184,11 @@ generates itself to a partly received request (400, 401, 413, 503, 504, or a
 408 after part of a head): each lingers, bounded by `request_timeout`. A
 whole request with another one behind it lingers too, whether the bytes of the
 next one are read already or wait in the socket: a client is not read while its
-request is in flight, but the READABLE event stays. Closed on those bytes, a
+request is in flight, but the READABLE event stays. A drain reads it all the same
+(§8.3), and a head that fills its buffer to the last byte has that read park and
+drop the event, so `parked_on_buffer_pressure` counts as bytes that wait: without
+it the client lost the page that answered it
+(`a_close_lingers_behind_a_head_that_filled_its_buffer`). Closed on those bytes, a
 client that pipelined behind a `Connection: close` lost the end of a large
 response. The next request may also come after the close, and then the reset
 still cuts what the client has not read. The two closes behind a response that

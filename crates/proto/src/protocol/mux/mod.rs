@@ -10096,22 +10096,31 @@ mod tests {
         let connection = if http2 {
             connected_h2_backend(mux, pool, address, socket)
         } else {
-            let backend = Backend::new("test-backend", address, None, None, None);
-            let backend = mux.backend_registry.id_for(&Rc::new(RefCell::new(backend)));
-            let mut connection = Connection::new_h1_client(
-                mux.session_ulid,
-                socket,
-                "test-cluster".into(),
-                backend,
-                STAGED_BACK_TIMEOUT,
-            );
-            let Connection::H1(h1) = &mut connection else {
-                unreachable!("new_h1_client builds an H1 connection")
-            };
-            mark_connected(h1);
-            connection
+            memory_h1_backend(mux, address, socket)
         };
         memory_send(mux, connection, token)
+    }
+
+    /// A connection to an HTTP/1.1 backend at `address`, over `socket`.
+    fn memory_h1_backend(
+        mux: &mut MemoryMux,
+        address: SocketAddr,
+        socket: crate::transport::MemoryTransport,
+    ) -> Connection<crate::transport::MemoryTransport> {
+        let backend = Backend::new("test-backend", address, None, None, None);
+        let backend = mux.backend_registry.id_for(&Rc::new(RefCell::new(backend)));
+        let mut connection = Connection::new_h1_client(
+            mux.session_ulid,
+            socket,
+            "test-cluster".into(),
+            backend,
+            STAGED_BACK_TIMEOUT,
+        );
+        let Connection::H1(h1) = &mut connection else {
+            unreachable!("new_h1_client builds an H1 connection")
+        };
+        mark_connected(h1);
+        connection
     }
 
     /// Send the next request that waits, whose slot is answered, over `connection`.
@@ -13276,6 +13285,53 @@ mod tests {
             });
             assert_eq!(output.matches(message).count(), 1, "one log: {output}");
         }
+    }
+
+    /// The head of a request can fill its buffer to the last byte. A drain that reads its
+    /// client finds no room then, and drops the event: nothing is unparsed and nothing is
+    /// readable, yet the next request may wait in the socket, where the close behind a page
+    /// would turn it into a reset.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::linger_behind`
+    /// (`crates/proto/src/protocol/mux/h1.rs`), leave `parked_on_buffer_pressure` out of
+    /// `pipelining`: the session closes, with the next request unread.
+    #[test]
+    fn a_close_lingers_behind_a_head_that_filled_its_buffer() {
+        const SIZE: usize = 16384;
+        const NEXT: &[u8] = b"GET /next HTTP/1.1\r\n";
+
+        let mut head = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Filler: \r\n\r\n".to_vec();
+        let filler = vec![b'x'; SIZE - head.len()];
+        head.splice(head.len() - 4..head.len() - 4, filler);
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, SIZE)));
+        let mut mux = memory_client(&pool, false, &[&head, NEXT].concat());
+        // The backend takes the beginning of the request.
+        let socket = crate::transport::MemoryTransport {
+            room: 200,
+            ..Default::default()
+        };
+        let address = "192.0.2.1:80".parse().expect("a valid address");
+        let backend = memory_h1_backend(&mut mux, address, socket);
+        memory_send(&mut mux, backend, MEMORY_BACKEND);
+        assert!(!mux.shutting_down(), "premise: a request is in flight");
+        let client = mux.frontend.socket_handler_mut();
+        assert_eq!(client.arrived, NEXT, "premise: there is no room for it");
+
+        memory_backend(&mut mux).socket_handler_mut().ended = true;
+        mux.update_readiness(MEMORY_BACKEND, Ready::READABLE | Ready::HUP);
+        let result = mux.ready(
+            Rc::new(RefCell::new(NoDialSession)),
+            Rc::new(RefCell::new(RemoveOnlyProxy)),
+            &mut SessionMetrics::new(None),
+        );
+        assert_eq!(result, SessionResult::Continue, "{:?}", mux.frontend);
+        assert!(mux.frontend.is_lingering(), "{:?}", mux.frontend);
+        let client = mux.frontend.socket_handler_mut();
+        assert!(
+            client.sent.starts_with(b"HTTP/1.1 502 "),
+            "the client is told"
+        );
+        assert!(client.arrived.is_empty(), "what it sent is read");
     }
 
     /// A session that lingers behind a response has logged its request. What the
