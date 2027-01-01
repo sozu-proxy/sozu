@@ -665,9 +665,11 @@ pub enum Observation {
 #[derive(Debug, Default)]
 pub(crate) struct BackendRegistry {
     entries: Vec<RegistryEntry>,
+    /// How many of `entries` keep their backend ([`RegistryEntry::kept`]).
+    kept: usize,
     /// The backend of the last connection that this session gave to the pool of the
     /// worker. A client at rest holds no connection, and a `CloseSessions` order finds
-    /// it by this one (`Mux::targets`).
+    /// it by this one (`Mux::targets`), also once the backend is gone.
     last_rested: Option<BackendSlot>,
     /// Whether this session keeps its connections until it closes, instead of giving them
     /// to the pool. It was ordered to end (`Mux::shutting_down`): whoever drains a
@@ -679,6 +681,12 @@ pub(crate) struct BackendRegistry {
 /// One slot of the [`BackendRegistry`]: the handle, plus the [`BackendId`]
 /// identity fields read from it once, when it was interned.
 ///
+/// The session keeps the backend as long as it has a connection to it, and no longer
+/// ([`BackendRegistry::release_unused`]). Each request chooses a backend, so a client that
+/// stays has been to all of them, and a backend that is removed ends with its last
+/// connection: its `Drop` says `RemovedBackendHasNoConnections`. The slot of a backend
+/// that is gone names the next one ([`BackendRegistry::intern`]).
+///
 /// The cached `backend_id` is what keeps `BackendRegistry::id_for`
 /// allocation-free on every dial after a backend's first (#1564). It cannot go
 /// stale: `Backend::backend_id` and `Backend::address` are never written after
@@ -686,7 +694,10 @@ pub(crate) struct BackendRegistry {
 /// which takes a new slot with its own entry.
 #[derive(Debug)]
 struct RegistryEntry {
-    handle: Rc<RefCell<Backend>>,
+    /// The backend, if anybody keeps it.
+    handle: Weak<RefCell<Backend>>,
+    /// The same one, when this session keeps it.
+    kept: Option<Rc<RefCell<Backend>>>,
     backend_id: Rc<str>,
     address: SocketAddr,
     /// The cluster the backend belongs to, which labels what the drain
@@ -699,7 +710,8 @@ struct RegistryEntry {
 }
 
 impl BackendRegistry {
-    /// Name `backend` with a slot, reusing the one it already has.
+    /// Name `backend` with a slot, reusing the one it already has, and keep it until
+    /// [`Self::release_unused`] finds no connection to it.
     ///
     /// Identity is `Rc::ptr_eq`, not the backend's id or address: two dials
     /// separated by a reload that replaced the registry entry are two
@@ -712,36 +724,92 @@ impl BackendRegistry {
     /// session and backend; that copy and the table's own growth are the only
     /// allocations this path makes.
     fn intern(&mut self, backend: &Rc<RefCell<Backend>>) -> BackendSlot {
-        match self.slot_of(backend) {
-            Some(slot) => slot,
-            None => {
-                let (backend_id, address) = {
-                    let borrow = backend.borrow();
-                    (Rc::from(borrow.backend_id.as_str()), borrow.address)
-                };
-                // A session almost always dials one backend: its first entry
-                // sizes the table for exactly one instead of four (#1610),
-                // and a second distinct backend grows it as usual.
-                if self.entries.capacity() == 0 {
-                    self.entries.reserve_exact(1);
-                }
-                self.entries.push(RegistryEntry {
-                    handle: backend.clone(),
-                    backend_id,
-                    address,
-                    cluster_id: None,
-                });
-                BackendSlot(self.entries.len() - 1)
-            }
+        let slot = self.slot_of(backend).unwrap_or_else(|| self.name(backend));
+        let entry = &mut self.entries[slot.0];
+        if entry.kept.is_none() {
+            entry.kept = Some(Rc::clone(backend));
+            self.kept += 1;
         }
+        debug_assert!(
+            entry
+                .kept
+                .as_ref()
+                .is_some_and(|it| Rc::ptr_eq(it, backend)),
+            "a slot names one backend as long as it is there"
+        );
+        slot
+    }
+
+    /// Give `backend`, which has no slot, that of a backend that is gone, or a new one.
+    ///
+    /// Nothing names the former one any more: the session has no connection to it, and a
+    /// charge is applied before the next selection. But `last_rested` keeps its own.
+    fn name(&mut self, backend: &Rc<RefCell<Backend>>) -> BackendSlot {
+        let (backend_id, address) = {
+            let borrow = backend.borrow();
+            (Rc::from(borrow.backend_id.as_str()), borrow.address)
+        };
+        let entry = RegistryEntry {
+            handle: Rc::downgrade(backend),
+            kept: None,
+            backend_id,
+            address,
+            cluster_id: None,
+        };
+        let is_free = |(slot, known): (usize, &RegistryEntry)| {
+            known.handle.strong_count() == 0 && self.last_rested != Some(BackendSlot(slot))
+        };
+        if let Some(slot) = self.entries.iter().enumerate().position(is_free) {
+            debug_assert!(self.entries[slot].kept.is_none(), "a kept backend is there");
+            self.entries[slot] = entry;
+            return BackendSlot(slot);
+        }
+        // A session almost always dials one backend: its first entry
+        // sizes the table for exactly one instead of four (#1610),
+        // and a second distinct backend grows it as usual.
+        if self.entries.capacity() == 0 {
+            self.entries.reserve_exact(1);
+        }
+        self.entries.push(entry);
+        BackendSlot(self.entries.len() - 1)
     }
 
     /// The slot of `backend`, `None` when this session never chose it.
     fn slot_of(&self, backend: &Rc<RefCell<Backend>>) -> Option<BackendSlot> {
         let mut entries = self.entries.iter();
         entries
-            .position(|known| Rc::ptr_eq(&known.handle, backend))
+            .position(|known| std::ptr::eq(known.handle.as_ptr(), Rc::as_ptr(backend)))
             .map(BackendSlot)
+    }
+
+    /// Keep the backends that one of `connections` leads to, and no other. Every charge was
+    /// applied ([`Self::apply_all`]), and no selection is under way.
+    fn release_unused<Back: transport::Transport + Debug>(
+        &mut self,
+        connections: &router::BackendConnections<Back>,
+    ) {
+        if self.kept == 0 {
+            return;
+        }
+        for (slot, entry) in self.entries.iter_mut().enumerate() {
+            let leads_there = |connection: &Connection<Back>| {
+                matches!(connection.position(), Position::Client(_, backend, _)
+                    if backend.slot() == BackendSlot(slot))
+            };
+            if entry.kept.is_some() && !connections.iter().any(|(_, it)| leads_there(it)) {
+                entry.kept = None;
+                self.kept -= 1;
+            }
+        }
+        debug_assert_eq!(
+            self.kept,
+            self.entries.iter().filter(|it| it.kept.is_some()).count(),
+            "the count is that of the table"
+        );
+        debug_assert!(
+            self.kept <= connections.len(),
+            "a session keeps a backend for a connection to it"
+        );
     }
 
     /// Build the core's view of a backend it is about to be handed.
@@ -757,7 +825,7 @@ impl BackendRegistry {
             address: entry.address,
             metric_incarnation: Default::default(),
             observe: ObserveMode::Connect,
-            dial_generation: entry.handle.borrow().dial_generation,
+            dial_generation: backend.borrow().dial_generation,
             is_private: false,
         }
     }
@@ -780,7 +848,7 @@ impl BackendRegistry {
     }
 
     fn get(&self, slot: BackendSlot) -> Option<&Rc<RefCell<Backend>>> {
-        self.entries.get(slot.0).map(|entry| &entry.handle)
+        self.entries.get(slot.0)?.kept.as_ref()
     }
 
     /// Resolve one of the core's opaque [`BackendId`]s to the registry handle
@@ -796,8 +864,9 @@ impl BackendRegistry {
     /// moved `Mux::frontend` out by the time it needs it; a field access
     /// borrows disjointly where a `&self` method on `Mux` could not.
     ///
-    /// `None` cannot happen for an id this session minted — the table never
-    /// shrinks — so a caller treats it as the desync it would be.
+    /// `None` cannot happen for the id of a connection that this session has, which
+    /// keeps its backend ([`Self::release_unused`]), so a caller treats it as the desync
+    /// it would be.
     pub(crate) fn handle(&self, backend: &BackendId) -> Option<&Rc<RefCell<Backend>>> {
         self.get(backend.slot())
     }
@@ -807,12 +876,19 @@ impl BackendRegistry {
     ///
     /// `BackendList::remove_backend` and `BackendMap::remove_cluster`
     /// (`crates/proto/src/backends.rs`) mark a backend `Closing` as they drop it, and
-    /// the registry still holds that very `Rc`. A backend added again later,
-    /// even at the same address, is a new `Rc` in a new slot, so a
-    /// connection dialled to the old one stays retired. Reads one `RefCell`
+    /// the registry still holds that very `Rc`, as `backend` is the one of a connection. A
+    /// backend added again later, even at the same address, is a new `Rc` in another slot,
+    /// so a connection dialled to the old one stays retired. Reads one `RefCell`
     /// borrow and allocates nothing.
     pub(crate) fn is_retired(&self, backend: &BackendId) -> bool {
-        self.get(backend.slot()).is_some_and(|handle| {
+        let Some(entry) = self.entries.get(backend.slot().0) else {
+            return false;
+        };
+        debug_assert!(
+            entry.kept.is_some(),
+            "{backend:?} has a connection, so it is kept"
+        );
+        entry.kept.as_ref().is_none_or(|handle| {
             let handle = handle.borrow();
             handle.status != crate::backends::BackendStatus::Normal
                 || handle.dial_generation != backend.dial_generation
@@ -855,18 +931,21 @@ impl BackendRegistry {
     /// site live here now: this is where both halves are observable, and one
     /// copy covers every emitter instead of each carrying its own.
     fn apply(&self, delta: BackendDelta, backends: &RefCell<BackendMap>) {
-        let Some(entry) = self.entries.get(delta.slot.0) else {
-            // Unreachable while the vector only grows, which it does. Report
+        let entry = self.entries.get(delta.slot.0);
+        let Some((entry, handle)) = entry.and_then(|entry| Some((entry, entry.kept.as_ref()?)))
+        else {
+            // Unreachable: a session keeps the backend until each charge is applied
+            // (`BackendRegistry::release_unused`). Report
             // rather than panic: losing one charge is a drifting gauge, and
             // dropping a session over it would be worse.
             error!(
-                "{} backend accounting delta {:?} names a slot this session never minted",
+                "{} backend accounting delta {:?} names a backend this session does not keep",
                 log_module_context!(),
                 delta
             );
             return;
         };
-        let mut backend = entry.handle.borrow_mut();
+        let mut backend = handle.borrow_mut();
         match delta.change {
             BackendChange::StreamsStarted(count) => {
                 let before = backend.active_requests;
@@ -3246,6 +3325,7 @@ impl<
             self.bound_client_that_holds_output();
             self.rest_backends(&proxy);
         }
+        self.backend_registry.release_unused(&self.router.backends);
         self.reschedule();
         // The pass is over: slots it recycled give their buffers back now,
         // not when this connection next opens a stream, which may be never.
@@ -3268,6 +3348,7 @@ impl<
     fn timeout(&mut self, token: Token, metrics: &mut SessionMetrics) -> StateResult {
         let result = self.timeout_inner(token, metrics);
         self.apply_backend_deltas();
+        self.backend_registry.release_unused(&self.router.backends);
         self.reschedule();
         // A timeout recycles streams too (the stream idle deadline, the
         // frontend timeout): same release as on the way out of `Mux::ready`.
@@ -3407,6 +3488,7 @@ impl<
             h1.discard_unread_input();
         }
         self.apply_backend_deltas();
+        self.backend_registry.release_unused(&self.router.backends);
         self.reschedule();
         result
     }
@@ -9863,7 +9945,7 @@ mod tests {
     /// assertion carries no size literal.
     ///
     /// TO SEE THIS RED: drop the `reserve_exact(1)` in
-    /// `BackendRegistry::intern`. The first entry then allocates four
+    /// `BackendRegistry::name`. The first entry then allocates four
     /// `RegistryEntry` slots.
     #[test]
     fn the_first_interned_backend_sizes_the_registry_for_one() {
@@ -9892,6 +9974,56 @@ mod tests {
             "the first interned backend must size the registry for one entry"
         );
         assert_eq!(&*id.backend_id, "interned-first");
+    }
+
+    /// The configuration adds and removes a backend 1,000 times while one client stays, and
+    /// each of them serves it once. The session keeps none of them, and its table does not
+    /// grow. What the last one was called stays known, for a `CloseSessions` order.
+    ///
+    /// TO SEE THIS RED: in `BackendRegistry::name`, never take the slot of a backend that is
+    /// gone. The table ends with 1,000 entries.
+    #[test]
+    fn a_registry_keeps_no_backend_that_is_gone() {
+        let no_connection =
+            router::BackendConnections::<crate::transport::MemoryTransport>::default();
+        let mut registry = BackendRegistry::default();
+        for round in 0..1000 {
+            let backend = Rc::new(RefCell::new(Backend::new(
+                &format!("round-{round}"),
+                SocketAddr::from(([127, 0, 0, 1], 7005)),
+                None,
+                None,
+                None,
+            )));
+            let id = registry.id_for(&backend);
+            registry.bind_cluster(&id, &ClusterId::from("reloaded"));
+            assert!(
+                registry
+                    .handle(&id)
+                    .is_some_and(|it| Rc::ptr_eq(it, &backend))
+            );
+            registry.last_rested = Some(id.slot());
+            registry.release_unused(&no_connection);
+            assert_eq!(
+                Rc::strong_count(&backend),
+                1,
+                "it is that of the configuration"
+            );
+            drop(backend);
+            let name = |backend_id: &str| crate::SessionTarget {
+                cluster_id: "reloaded".to_owned(),
+                backend_id: Some(backend_id.to_owned()),
+                address: None,
+            };
+            assert!(registry.last_rested_matches(&name(&format!("round-{round}"))));
+            assert!(!registry.last_rested_matches(&name("round-none")));
+        }
+        assert_eq!(registry.kept, 0);
+        assert!(
+            registry.entries.len() <= 2,
+            "{} entries",
+            registry.entries.len()
+        );
     }
 
     /// #1985: what the core observes on a backend connection reaches the

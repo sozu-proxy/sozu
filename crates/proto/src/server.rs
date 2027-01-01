@@ -6610,6 +6610,8 @@ mod idle_backends_tests {
     };
 
     const CLUSTER: &str = "idle-worker";
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
     type Idle = IdleBackends<Named<MioNetwork>>;
     type Open = Connection<Named<MioNetwork>>;
 
@@ -6755,6 +6757,64 @@ mod idle_backends_tests {
             let expires = Instant::now() + Duration::from_secs(3600);
             let idle = self.server.idle_backends();
             IdleBackends::check_in(idle, &self.backend(), None, token, expires, connection);
+        }
+
+        /// Have the worker listen to HTTP clients, for the cluster. An HTTP/2 client does not
+        /// have to ask for it.
+        fn listen_http(&mut self) -> SocketAddr {
+            let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+            let mut listener = ListenerBuilder::new_http(address);
+            listener.with_h2c_prior_knowledge(true);
+            for order in [
+                RequestType::AddHttpListener(listener.to_http(None).expect("a listener")),
+                RequestType::ActivateListener(ActivateListener {
+                    interface: None,
+                    address,
+                    proxy: ListenerType::Http as i32,
+                    from_scm: false,
+                }),
+                RequestType::AddHttpFrontend(RequestHttpFrontend {
+                    cluster_id: Some(CLUSTER.to_owned()),
+                    address,
+                    hostname: "localhost".to_owned(),
+                    path: PathRule::prefix("/"),
+                    ..Default::default()
+                }),
+            ] {
+                self.order(order);
+            }
+            self.listener.set_nonblocking(true).expect("a socket");
+            address.into()
+        }
+
+        /// A client of the worker, which never waits long for an answer.
+        fn connect(&mut self, address: SocketAddr) -> StdTcpStream {
+            let client = StdTcpStream::connect(address).expect("the worker listens");
+            let wait = Some(Duration::from_millis(20));
+            client.set_read_timeout(wait).expect("a read timeout");
+            self.turns();
+            client
+        }
+
+        /// The backend answers [`RESPONSE`] to `client` on a new connection, which is
+        /// returned. The client reads it, and may ask again.
+        #[track_caller]
+        fn serve(&mut self, client: &mut StdTcpStream) -> StdTcpStream {
+            let (mut peer, _) = self.listener.accept().expect("a new connection");
+            peer.set_nonblocking(false).expect("a socket");
+            let mut request = [0; 1024];
+            let read = peer.read(&mut request).expect("the request");
+            assert!(request[..read].starts_with(b"GET / HTTP/1.1\r\n"));
+            peer.write_all(RESPONSE.as_bytes()).expect("it is sent");
+            self.turns();
+            let mut got = Vec::new();
+            let end = client.read_to_end(&mut got).map_err(|error| error.kind());
+            assert_eq!(end, Err(ErrorKind::WouldBlock), "the client may ask again");
+            let got = String::from_utf8(got).expect("text");
+            let lines = got.split_inclusive("\r\n");
+            let lines = lines.filter(|line| !line.starts_with("Sozu-Id: "));
+            assert_eq!(lines.collect::<String>(), RESPONSE);
+            peer
         }
 
         #[track_caller]
@@ -6941,65 +7001,16 @@ mod idle_backends_tests {
     /// leave `Stream::back` as it is. The client gets the two heads in one.
     #[test]
     fn a_request_that_a_connection_at_rest_loses_gets_nothing_of_it() {
-        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
-        const RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
         let (server, _main) = bare_server_with_command_channel(1000, 10000);
         let mut fixture = Fixture::new(server);
-        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
-        let listener = ListenerBuilder::new_http(address).to_http(None);
-        for order in [
-            RequestType::AddHttpListener(listener.expect("a listener")),
-            RequestType::ActivateListener(ActivateListener {
-                interface: None,
-                address,
-                proxy: ListenerType::Http as i32,
-                from_scm: false,
-            }),
-            RequestType::AddHttpFrontend(RequestHttpFrontend {
-                cluster_id: Some(CLUSTER.to_owned()),
-                address,
-                hostname: "localhost".to_owned(),
-                path: PathRule::prefix("/"),
-                ..Default::default()
-            }),
-        ] {
-            fixture.order(order);
-        }
-        fixture.listener.set_nonblocking(true).expect("a socket");
-        let wait = Some(Duration::from_millis(20));
-        let connect = |fixture: &mut Fixture, asks: bool| {
-            let client = StdTcpStream::connect(SocketAddr::from(address));
-            let mut client = client.expect("the worker listens");
-            client.set_read_timeout(wait).expect("a read timeout");
-            if asks {
-                client.write_all(REQUEST).expect("it is sent");
-            }
-            fixture.turns();
-            client
-        };
-        // The backend answers on its new connection, and the client reads this.
-        let serve = |fixture: &mut Fixture, client: &mut StdTcpStream| {
-            let (mut peer, _) = fixture.listener.accept().expect("a new connection");
-            peer.set_nonblocking(false).expect("a socket");
-            let mut request = [0; 1024];
-            let read = peer.read(&mut request).expect("the request");
-            assert!(request[..read].starts_with(b"GET / HTTP/1.1\r\n"));
-            peer.write_all(RESPONSE.as_bytes()).expect("it is sent");
-            fixture.turns();
-            let mut got = Vec::new();
-            let end = client.read_to_end(&mut got).map_err(|error| error.kind());
-            assert_eq!(end, Err(ErrorKind::WouldBlock), "the client may ask again");
-            let got = String::from_utf8(got).expect("text");
-            let lines = got.split_inclusive("\r\n");
-            let lines = lines.filter(|line| !line.starts_with("Sozu-Id: "));
-            assert_eq!(lines.collect::<String>(), RESPONSE);
-            peer
-        };
-        let mut first = connect(&mut fixture, true);
-        let mut peer = serve(&mut fixture, &mut first);
+        let address = fixture.listen_http();
+        let mut first = fixture.connect(address);
+        first.write_all(REQUEST).expect("it is sent");
+        fixture.turns();
+        let mut peer = fixture.serve(&mut first);
         assert_eq!(fixture.idle().len(), 1, "premise: it is at rest");
 
-        let mut second = connect(&mut fixture, false);
+        let mut second = fixture.connect(address);
         second.write_all(REQUEST).expect("it is sent");
         let events = fixture.wait();
         assert_eq!(
@@ -7018,7 +7029,37 @@ mod idle_backends_tests {
             "premise: it took the one at rest"
         );
         fixture.turns();
-        serve(&mut fixture, &mut second);
+        fixture.serve(&mut second);
+    }
+
+    /// A client that stays does not keep the backends that served it. One that is removed
+    /// is out of use with its last connection, which was at rest: the worker says so at
+    /// once, and once.
+    ///
+    /// To SEE THIS RED: in `BackendRegistry::release_unused`
+    /// (`crates/proto/src/protocol/mux/mod.rs`), return at once. The worker says it when the
+    /// client leaves.
+    #[test]
+    fn a_client_that_stays_does_not_keep_a_removed_backend() {
+        let (server, _main) = bare_server_with_command_channel(1000, 10000);
+        let mut fixture = Fixture::new(server);
+        let address = fixture.listen_http();
+        let mut client = fixture.connect(address);
+        client.write_all(REQUEST).expect("it is sent");
+        fixture.turns();
+        let _peer = fixture.serve(&mut client);
+        assert_eq!(fixture.idle().len(), 1, "premise: it is at rest");
+        let backend = Rc::downgrade(&fixture.backend());
+        assert!(backend.strong_count() > 0, "premise: it is configured");
+
+        let removal = fixture.remove_backend();
+        assert_eq!(fixture.order(removal), 1, "nobody uses it any more");
+        assert_eq!(backend.strong_count(), 0, "neither does the client");
+
+        drop(client);
+        fixture.turns();
+        assert_eq!(fixture.backends_out_of_use(), 0, "it was said already");
+        fixture.assert_nothing_is_left();
     }
 
     /// No connection was at rest for longer than a session may be silent. The first one that
