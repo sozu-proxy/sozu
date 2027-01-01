@@ -945,10 +945,11 @@ jobs:
   # ran, plus clippy and the tests without its default features.
   #
   # `sozu-connector-contract` joined them as what the `http` and `admin`
-  # connectors will share. It links none of the other crates.
+  # connectors will share, then `sozu-admin-connector`, whose issuer signs what
+  # they accept. Neither links any of the other crates.
   #
   # It is its own job rather than a `pipeline` step because nothing in these
-  # eight crates varies by crypto provider or by the cells' feature flags, so
+  # nine crates varies by crypto provider or by the cells' feature flags, so
   # nine cells would re-run one identical result nine times. The flags are
   # not merely redundant but rejected: `cargo clippy -p sozu-pki-connector
   # --no-default-features --features crypto-ring,opentelemetry,splice,simd`
@@ -976,13 +977,13 @@ jobs:
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 20
     env:
-      # Every package here but `sozu-connector-contract` and `poule` is reached
+      # Every package here but the contract, the admin connector and `poule` is reached
       # through `sozu-command-lib`, whose `build.rs` runs `prost-build`: no Rust
-      # file compiles before `protoc` succeeds. `cmake` is a fallback of `aws-lc-sys`, which all four
-      # connectors reach — the pulsar one through `magnetar`'s
-      # `crypto-aws-lc-rs`, the other three through the TLS of their Sentry
-      # client. `sozu-client` alone would need `protoc` only, and the two
-      # others neither.
+      # file compiles before `protoc` succeeds. `cmake` is a fallback of `aws-lc-sys`, which all
+      # the connectors reach — the pulsar one through `magnetar`'s
+      # `crypto-aws-lc-rs`, the admin one to sign certificates, the other three
+      # through the TLS of their Sentry client. `sozu-client` alone would need
+      # `protoc` only, and the two others neither.
       PACKAGES: >-
         -p sozu-client
         -p sozu-prometheus-connector
@@ -990,6 +991,7 @@ jobs:
         -p sozu-pulsar-connector
         -p sozu-acme-connector
         -p sozu-connector-contract
+        -p sozu-admin-connector
         -p poule
     steps:
       # The self-hosted image carries these and a job there has no `sudo`, so
@@ -1051,8 +1053,8 @@ jobs:
       # without the others. It also compiles `sozu-lib`, which the crates above do
       # not reach.
       #
-      # `sozu connector acme` is not in the default: no other step of a pull request
-      # runs its tests in `sozu`.
+      # `sozu connector acme` and `sozu connector admin` are not in the default: no
+      # other step of a pull request runs their tests in `sozu`.
       #
       # Hence `--no-default-features`: on top of the default, every line below
       # would be the build with the four. `$base` is the rest of the default.
@@ -1062,7 +1064,8 @@ jobs:
       # them, as the packages with ring or OpenSSL: no other job of a pull
       # request lints `sozu` that way. In `crates/bin/tests/`, the features change the
       # four targets named here only: the cells of the matrix run all of that
-      # directory with the four, or with none.
+      # directory with the four, or with none. `connector_admin_issuer` is the fifth,
+      # which `connector-admin` alone builds.
       #
       # The tests run with one connector and one exporter too:
       # `a_service_needs_its_own_feature` can only fail in a build that has one
@@ -1072,12 +1075,12 @@ jobs:
       - name: Lint and test the connector and exporter commands of sozu
         run: |
           base=jemallocator,simd,crypto-aws-lc-rs
-          all=connector-acme,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar
-          for features in "" connector-acme connector-pki connector-pulsar exporter-prometheus exporter-pulsar "$all"; do
+          all=connector-acme,connector-admin,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar
+          for features in "" connector-acme connector-admin connector-pki connector-pulsar exporter-prometheus exporter-pulsar "$all"; do
             cargo clippy --locked --all-targets -p sozu --no-default-features --features "$base,$features" -- -D warnings
           done
           cargo test --locked -p sozu --no-default-features --features "$base,connector-pki,exporter-prometheus" --lib --test documented_commands --verbose
-          cargo test --locked -p sozu --no-default-features --features "$base,$all" --lib --test documented_commands --test connector_acme_log_target --test connector_pki_log_target --test exporter_prometheus_log_target --verbose
+          cargo test --locked -p sozu --no-default-features --features "$base,$all" --lib --test documented_commands --test connector_acme_log_target --test connector_admin_issuer --test connector_pki_log_target --test exporter_prometheus_log_target --verbose
 
       # The third set is that of the `sozu` binary.
       - name: Lint kawa

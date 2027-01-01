@@ -292,10 +292,11 @@ pub enum SubCmd {
         cmd: ConnectionAttemptsCmd,
     },
     /// Run a companion connector from this binary. Each connector has its
-    /// Cargo feature, on by default except `connector-acme`; without the
-    /// feature the subcommand does not exist.
+    /// Cargo feature, on by default except `connector-acme` and
+    /// `connector-admin`; without the feature the subcommand does not exist.
     #[cfg(any(
         feature = "connector-acme",
+        feature = "connector-admin",
         feature = "connector-pki",
         feature = "connector-pulsar"
     ))]
@@ -3922,6 +3923,7 @@ mod tests {
                 "connector",
                 &[
                     ("acme", cfg!(feature = "connector-acme")),
+                    ("admin", cfg!(feature = "connector-admin")),
                     ("pki", cfg!(feature = "connector-pki")),
                     ("pulsar", cfg!(feature = "connector-pulsar")),
                 ][..],
@@ -4065,6 +4067,7 @@ pub enum ExporterCmd {
 /// Connectors available in this build. One variant per `connector-*` feature.
 #[cfg(any(
     feature = "connector-acme",
+    feature = "connector-admin",
     feature = "connector-pki",
     feature = "connector-pulsar"
 ))]
@@ -4118,5 +4121,20 @@ pub enum ConnectorCmd {
         // The names of the option and of the field: see `Pulsar` above.
         #[clap(short = 'n', long = "connector-config")]
         connector_config: Option<PathBuf>,
+    },
+    /// Sign the tokens and the certificates that the `http` and `admin`
+    /// connectors accept, and revoke the tokens. Today the admin connector is this
+    /// issuer alone.
+    ///
+    /// It reads no configuration of Sōzu, and runs where there is no Sōzu. The
+    /// global `--json` prints its answers in JSON.
+    #[cfg(feature = "connector-admin")]
+    #[clap(
+        name = "admin",
+        about = "sign the tokens and the certificates of the connectors, and revoke the tokens"
+    )]
+    Admin {
+        #[clap(subcommand)]
+        cmd: sozu_admin_connector::cli::AdminCmd,
     },
 }

@@ -57,6 +57,9 @@ pub enum CtlError {
     #[cfg(feature = "connector-acme")]
     #[error("the acme connector failed: {0}")]
     AcmeConnector(sozu_acme_connector::Error),
+    #[cfg(feature = "connector-admin")]
+    #[error("{0}")]
+    AdminConnector(sozu_admin_connector::cli::Error),
     #[cfg(feature = "exporter-prometheus")]
     #[error("the prometheus exporter failed: {0}")]
     PrometheusExporter(sozu_prometheus_connector::Error),
@@ -193,6 +196,15 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
         return Ok(());
     }
 
+    // The issuer needs neither too: it runs on a machine that may have no Sōzu.
+    #[cfg(feature = "connector-admin")]
+    if let SubCmd::Connector {
+        cmd: cmd @ cli::ConnectorCmd::Admin { .. },
+    } = args.cmd
+    {
+        return run_connector(cmd, args.json);
+    }
+
     let config_path = get_config_file_path(&args).map_err(CtlError::GetConfig)?;
 
     // `config check` validates the whole file, backend names included; any
@@ -239,11 +251,12 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
     // the command socket through a client of their own.
     #[cfg(any(
         feature = "connector-acme",
+        feature = "connector-admin",
         feature = "connector-pki",
         feature = "connector-pulsar"
     ))]
     if let SubCmd::Connector { cmd } = args.cmd {
-        return run_connector(cmd);
+        return run_connector(cmd, args.json);
     }
 
     // Matched here because the Pulsar exporter alone reads `config`.
@@ -474,6 +487,7 @@ fn runs_as_a_service(command: &SubCmd) -> bool {
     match command {
         #[cfg(any(
             feature = "connector-acme",
+            feature = "connector-admin",
             feature = "connector-pki",
             feature = "connector-pulsar"
         ))]
@@ -677,15 +691,21 @@ pub fn create_channel(config: &Config) -> Result<Channel<Request, Response>, Ctl
 
 #[cfg(any(
     feature = "connector-acme",
+    feature = "connector-admin",
     feature = "connector-pki",
     feature = "connector-pulsar"
 ))]
-/// Run a companion connector in the foreground until it is interrupted.
+/// Run a companion connector in the foreground, until it is interrupted or, for
+/// the issuer, until it has answered.
 ///
 /// As for the exporter, `crates/bin/` only parses arguments: the connector crate owns
 /// its tokio runtime behind a blocking entry point, so the
 /// no-`async fn`-in-`crates/bin/` rule holds.
-fn run_connector(cmd: cli::ConnectorCmd) -> Result<(), CtlError> {
+fn run_connector(
+    cmd: cli::ConnectorCmd,
+    // The issuer alone has an answer to print.
+    #[cfg_attr(not(feature = "connector-admin"), expect(unused_variables))] json: bool,
+) -> Result<(), CtlError> {
     match cmd {
         #[cfg(feature = "connector-pulsar")]
         cli::ConnectorCmd::Pulsar { connector_config } => {
@@ -705,6 +725,10 @@ fn run_connector(cmd: cli::ConnectorCmd) -> Result<(), CtlError> {
 
             sozu_acme_connector::run(connector_config, Output::Host)
                 .map_err(CtlError::AcmeConnector)
+        }
+        #[cfg(feature = "connector-admin")]
+        cli::ConnectorCmd::Admin { cmd } => {
+            sozu_admin_connector::cli::run(cmd, json).map_err(CtlError::AdminConnector)
         }
     }
 }
