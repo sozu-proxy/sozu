@@ -52,7 +52,7 @@ behaviour says why.
 | [HTTP/1, connection fields](#http1-connection-fields) | 15 | 15 | 11 |  |  | 2 |  | 13 |  |
 | [HTTP/1, upgrades](#http1-upgrades) | 35 | 18 | 37 |  |  | 16 |  | 19 |  |
 | [HTTP/1, writing messages](#http1-writing-messages) | 21 | 31 | 9 |  | 1 | 7 |  | 14 |  |
-| [HTTP/1, reused connections](#http1-reused-connections) | 31 | 31 | 24 |  | 2 | 24 |  | 7 |  |
+| [HTTP/1, reused connections](#http1-reused-connections) | 32 | 31 | 24 |  | 3 | 24 |  | 8 |  |
 | [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 67 | 58 | 40 |  | 3 | 56 | 1 | 10 |  |
 | [HTTP/2, frames and preface](#http2-frames-and-preface) | 37 | 60 | 20 | 5 | 2 | 8 |  | 29 |  |
 | [HTTP/2, settings](#http2-settings) | 11 | 11 | 4 |  | 4 | 2 |  | 9 |  |
@@ -83,7 +83,7 @@ behaviour says why.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 | 28 |  | 25 | 2 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |  |  |  | 3 |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |  |  | 4 |  |
-| **Distinct tests** | 1381 | 3458 | 955 | 45 | | 439 | 39 | 887 | 16 |
+| **Distinct tests** | 1382 | 3458 | 955 | 45 | | 439 | 39 | 888 | 16 |
 
 ## Configuration file
 
@@ -750,6 +750,7 @@ Several requests on a connection, towards clients and backends.
 | A request is never placed on an idle HTTP/1.1 backend connection that has unread input<br><sub>`sozu_lib::protocol::mux::router::backend_selection_order_tests::a_pooled_connection_with_unexamined_input_is_never_reused`</sub><br><sub>On both runtimes: idle_backend_that_speaks</sub> | 1 |  |  |  | played |
 | Bytes an idle HTTP/1.1 backend sends out of turn never answer the next HTTP/1.1 request<br><sub>`sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h1_bytes_a_backend_sends_while_idle_never_answer_the_next_request`</sub><br><sub>`sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h1_timeout_notice_on_an_idle_connection_is_closed_and_not_counted`</sub><br><sub>On both runtimes: idle_backend_that_speaks</sub> |  | 2 |  |  | played |
 | Bytes an idle HTTP/1.1 backend sends out of turn never answer the next HTTP/2 stream<br><sub>`sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h2_bytes_an_h1_backend_sends_while_idle_never_answer_the_next_stream`</sub><br><sub>On both runtimes: idle_backend_that_speaks_behind_http2</sub> |  | 1 |  |  | played |
+| A request that goes to another backend before any of it left gets nothing of what the first one said<br><sub>**Gap:** In the initial state, the start of a response that the first backend had sent out of turn stayed in front of the response of the next one. `a_request_sent_elsewhere_gets_nothing_of_the_first_backend` came with the fix.</sub> |  |  |  |  | core |
 | A request sent on a kept-alive HTTP/1.1 backend connection counts as in flight until it ends<br><sub>`sozu_lib::protocol::mux::h2::tests::invariant_14_an_h1_keep_alive_reuse_is_charged`</sub> | 1 |  |  |  | core |
 | A request sent on a kept backend connection that had already closed is sent again on a new one, not answered 502<br><sub>`sozu_e2e::tests::tests::test_issue_806`</sub><br><sub>`sozu_lib::protocol::mux::tests::a_stale_pooled_upstream_that_never_answered_is_replayed_not_502`</sub><br><sub>On both runtimes: kept_connection_that_ends_as_the_request_leaves, kept_connection_that_ends_under_a_request</sub> | 1 | 1 |  |  | played |
 | A request is not sent again once a byte of its response was received<br><sub>`sozu_lib::protocol::mux::tests::a_buffered_response_byte_forecloses_the_replay`</sub><br><sub>`sozu_lib::protocol::mux::tests::a_forwarded_response_byte_forecloses_the_replay`</sub><br><sub>On both runtimes: kept_connection_that_ends_behind_a_byte</sub> | 2 |  |  |  | played |
@@ -836,7 +837,7 @@ Who is late, what the client is told, and how the connection closes.
 | A drain_timeout_seconds set at runtime on a TCP or HTTPS listener applies to its sessions<br><sub>**Gap:** No test of the initial state. `tcp::sni_routing_tests::a_drain_set_at_runtime_keeps_the_open_sessions` and `https::tests::a_drain_set_at_runtime_keeps_the_open_tunnels` prove it since.</sub><br><sub>On both runtimes: tcp_session_that_drains_when_its_listener_is_told</sub> |  |  |  |  | played |
 | A backend that closes without answering the request it received is answered 502<br><sub>`sozu_e2e::tests::tests::test_http_behaviors`</sub><br><sub>On both runtimes: new_connection_that_ends_under_a_request, new_connection_that_is_reset_under_a_request</sub> |  | 1 |  |  | played |
 | A soft stop closes an idle kept-alive HTTP/1.1 connection without writing anything to it, then the worker stops<br><sub>`sozu_e2e::tests::tests::test_msg_close`</sub><br><sub>On both runtimes: idle_connection_when_the_worker_stops, half_a_request_when_the_worker_stops</sub> |  | 1 |  |  | played |
-| An HTTP/1.1 client whose next request arrives as the worker stops still receives the end of the response before it<br><sub>**Gap:** The initial state left that request unread when no event had announced it, and the reset took the end of the response away. `a_soft_stop_reads_what_no_event_has_announced_yet` came with the fix.</sub><br><sub>On both runtimes: request_pipelined_as_the_worker_stops</sub> |  |  |  |  | played |
+| An HTTP/1.1 client whose next request arrives as the worker stops still receives the end of the response before it<br><sub>**Gap:** The initial state left that request unread when no event had announced it, and the reset took the end of the response away. `a_soft_stop_reads_what_no_event_has_announced_yet` came with the fix, and `a_close_lingers_behind_a_head_that_filled_its_buffer` with the one for a request that leaves no room in its buffer.</sub><br><sub>On both runtimes: request_pipelined_as_the_worker_stops</sub> |  |  |  |  | played |
 | A backend that stops while the zombie check runs never takes the worker down<br><sub>`sozu_e2e::tests::tests::test_issue_808`</sub><br><sub>**Gap:** The body of this test is commented out: it checks nothing and always passes.</sub><br><sub>On both runtimes: backend_that_ends_before_its_session_is_a_zombie</sub> |  | 1 |  |  | played |
 
 ## HTTP/2, frames and preface

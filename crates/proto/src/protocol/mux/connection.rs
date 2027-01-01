@@ -300,6 +300,16 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
+    /// When an idle peer has had its time, or `None` for no such moment.
+    /// [`Self::poll_timeout`] answers another deadline of an HTTP/2 connection when it comes
+    /// first, and that one can go away before it passes.
+    pub(super) fn idle_deadline(&self) -> Option<Instant> {
+        match self {
+            Connection::H1(c) => c.core.timeout_deadline,
+            Connection::H2(c) => c.core.timeout_deadline,
+        }
+    }
+
     /// The configured idle timeout, carried so the adapter's container keeps a
     /// current `duration()` for whoever inherits it (the WebSocket upgrade
     /// hands it to `Pipe`, which re-arms from it).

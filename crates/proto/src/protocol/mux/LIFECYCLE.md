@@ -1689,7 +1689,10 @@ re-validates every delivery and puts an early one back — §7.6.
     `SocketHandler::bytes_sent` (`crates/runtime-mio/src/socket.rs`); `Mux::reschedule`
     notes it in `MuxTimeouts::frontend_mark` with each new deadline. The bytes a
     write accepts would not tell: rustls accepts up to 64 KiB that the kernel
-    has refused.
+    has refused. That deadline is the one of an idle client
+    (`Connection::idle_deadline`, `connection.rs`), and no other: the one of a
+    SETTINGS acknowledgement comes first and goes with it, and noted in its
+    place it made Sōzu forget what the client had taken until then.
   - The attempt comes before the question, because a client may read too slowly
     to raise a WRITABLE edge within `front_timeout`: Linux raises one when a
     third of the send buffer is free, and takes bytes well before that.
@@ -2514,10 +2517,13 @@ the same `Mux::log_and_recycle_open_streams` and
 `Mux::ready_inner` after the frontend write, before the `pending_links` pass,
 which skips every recycled stream, so nothing is re-linked; and again at the
 top of `Mux::ready_inner`, for a linger started by a timeout or a soft stop,
-neither of which holds the proxy. Recycled slots keep their buffers until the
-session drops, at the latest at the short deadline. With that, lingering after
-an error costs a session slot, two stream buffers per recycled slot and a
-socket for at most 1 s and 256 KiB of reads. The write side is shut by then, so
+neither of which holds the proxy. The stream table still names these streams:
+`ConnectionH2::timed_out_streams` judges none during a linger, or a late one
+is logged twice (`a_late_stream_of_a_connection_in_error_is_logged_once`).
+Recycled slots keep their buffers until the session drops, at the latest at
+the short deadline. With that, lingering after an error costs a session slot,
+two stream buffers per recycled slot and a socket for at most 1 s and 256 KiB
+of reads. The write side is shut by then, so
 what a recycled slot still holds does not delay the close that the client's EOF
 decides (`Mux::delay_close_for_frontend_flush`). A client can reset its
 connection between the last write and `shutdown_write`, which then fails:
@@ -3184,7 +3190,11 @@ generates itself to a partly received request (400, 401, 413, 503, 504, or a
 408 after part of a head): each lingers, bounded by `request_timeout`. A
 whole request with another one behind it lingers too, whether the bytes of the
 next one are read already or wait in the socket: a client is not read while its
-request is in flight, but the READABLE event stays. Closed on those bytes, a
+request is in flight, but the READABLE event stays. A drain reads it all the same
+(§8.3), and a head that fills its buffer to the last byte has that read park and
+drop the event, so `parked_on_buffer_pressure` counts as bytes that wait: without
+it the client lost the page that answered it
+(`a_close_lingers_behind_a_head_that_filled_its_buffer`). Closed on those bytes, a
 client that pipelined behind a `Connection: close` lost the end of a large
 response. The next request may also come after the close, and then the reset
 still cuts what the client has not read. The two closes behind a response that
@@ -3529,6 +3539,14 @@ was it encoded for an H2 upstream?
 | encoded for an H2 backend, unsent (`!front.consumed`, `front_bound_to_backend`) | no | `SendDefault(502)` — its frames belong to that connection |
 | written, replayable | no | `ReplayOnFreshBackend` — re-link and re-serialize the captured bytes |
 | written, not replayable | no | `SendDefault(502)` |
+
+A `Reconnect` also empties the back kawa and its storage (`Stream::relink`,
+`stream.rs`). Nothing of the request left, so what the lost connection said
+answers nobody: a backend can reset a connection that it kept open behind the
+start of a response. The response of the next backend used to be parsed behind
+these bytes, and the client got the two heads in one, or a 502 or a 507 when
+they did not parse or filled the buffer. Pinned by
+`a_request_sent_elsewhere_gets_nothing_of_the_first_backend` (`mod.rs`).
 
 An H2 backend's write pass HPACK-encodes the request into `front.out` and pops
 its blocks (`kawa.prepare`) before any byte is written, and the socket may take
@@ -5068,6 +5086,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `a_request_that_ends_behind_a_held_up_response_leaves_its_client_a_deadline`,
     `a_client_that_takes_a_byte_is_kept_past_its_deadline`,
     `an_h2_client_that_takes_nothing_is_closed_at_its_deadline`,
+    `what_a_client_took_before_it_acknowledged_the_settings_counts`,
     `an_early_delivery_keeps_what_the_client_had_taken`,
     `a_drain_pass_pushes_the_deadline_only_for_a_client_that_takes_something`
     and `bytes_behind_a_whole_request_move_no_deadline`

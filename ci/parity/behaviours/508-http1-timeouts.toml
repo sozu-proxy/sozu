@@ -481,7 +481,7 @@ runtimes = ["idle_connection_when_the_worker_stops", "half_a_request_when_the_wo
 [[behaviour]]
 name = "An HTTP/1.1 client whose next request arrives as the worker stops still receives the end of the response before it"
 tests = []
-gap = "The initial state left that request unread when no event had announced it, and the reset took the end of the response away. `a_soft_stop_reads_what_no_event_has_announced_yet` came with the fix."
+gap = "The initial state left that request unread when no event had announced it, and the reset took the end of the response away. `a_soft_stop_reads_what_no_event_has_announced_yet` came with the fix, and `a_close_lingers_behind_a_head_that_filled_its_buffer` with the one for a request that leaves no room in its buffer."
 runtimes = ["request_pipelined_as_the_worker_stops"]
 
 [[behaviour]]

@@ -502,6 +502,8 @@ pub(crate) struct MemoryTransport {
     pub(crate) room: usize,
     /// What was written to the peer.
     pub(crate) sent: Vec<u8>,
+    /// Whether it counts that, as a TCP socket of the kernel does.
+    pub(crate) counts: bool,
     /// What went wrong. The next call is told, and it is forgotten, as in the
     /// kernel. A read takes what arrived first.
     pub(crate) error: std::cell::Cell<Option<ErrorKind>>,
@@ -598,6 +600,10 @@ impl Transport for MemoryTransport {
 
     fn socket_write_vectored(&mut self, bufs: &[IoSlice]) -> (usize, SocketResult) {
         write_stream_vectored(self, bufs)
+    }
+
+    fn bytes_sent(&self) -> Option<usize> {
+        self.counts.then_some(self.sent.len())
     }
 
     /// Known once a read or a write was told the error.

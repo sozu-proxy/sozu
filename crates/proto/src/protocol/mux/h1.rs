@@ -1996,9 +1996,13 @@ impl ConnectionH1 {
             || !request.storage.is_empty();
         // The client sends requests one behind the other, and this close drops
         // the ones that follow. READABLE is not asked for while a whole request
-        // is in flight, but its event stays.
-        let pipelining =
-            !request.storage.unparsed_data().is_empty() || self.readiness.event.is_readable();
+        // is in flight, but its event stays. A drain reads all the same
+        // (`Mux::drive_frontend_shutdown_io`, `crates/proto/src/protocol/mux/mod.rs`),
+        // and a request that fills its buffer to the last byte has it park
+        // instead, which drops the event.
+        let pipelining = !request.storage.unparsed_data().is_empty()
+            || self.readiness.event.is_readable()
+            || self.parked_on_buffer_pressure;
         // Not for a first request refused without a byte, such as by
         // `RedirectPolicy::SilentClose`.
         let answered = stream.back.consumed || self.requests > 1;
@@ -2342,7 +2346,7 @@ impl ConnectionH1 {
                 }
                 EndStreamAction::Reconnect => {
                     debug!("{} H1 RECONNECT", log_context!(self));
-                    stream.state = StreamState::Link;
+                    stream.relink();
                     context.pending_links.push_back(stream_id);
                 }
                 EndStreamAction::ReplayOnFreshBackend => match stream.queue_upstream_replay() {

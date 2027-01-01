@@ -634,6 +634,19 @@ impl Stream {
         std::mem::replace(&mut self.state, StreamState::Recycle)
     }
 
+    /// Ask for another backend, when the one of this stream is lost before anything of the
+    /// request left. What came from it answers nobody, such as a response that it sent at
+    /// the end of a connection kept open: the response of the next one would come behind.
+    pub(super) fn relink(&mut self) {
+        debug_assert!(
+            !self.front.consumed,
+            "a request that a backend has in part goes to no other one as it is"
+        );
+        self.back.clear();
+        self.back.storage.clear();
+        self.state = StreamState::Link;
+    }
+
     /// May this stream's request be re-issued on a fresh upstream
     /// connection?
     ///
