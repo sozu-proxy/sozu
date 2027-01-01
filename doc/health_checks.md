@@ -1088,7 +1088,8 @@ socket, as a richer `BackendEvent` (`crates/command/src/command.proto`) carrying
 `SubscribeEvents` is unaffected and still delivers the plain `Event`.
 
 **The consumer contract**, which `sozu top` (#2005) and the Pulsar exporter
-(#2004) both follow:
+(#2004) both follow. For a program in Rust, the module `events` of
+[`sozu-client`](../crates/client/README.md#events) reads the socket this way:
 
 - *At-most-once.* A reader that stops draining loses events rather than
   stalling the main process; the loss is counted in `events_socket.dropped`.

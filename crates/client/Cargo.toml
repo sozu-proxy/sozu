@@ -19,6 +19,7 @@ async-trait = { workspace = true }
 bb8 = { workspace = true }
 config = { workspace = true }
 mio = { workspace = true, features = ["os-poll", "os-ext", "net"] }
+prost = { workspace = true }
 serde_json = { workspace = true }
 sozu-command-lib = { workspace = true }
 
@@ -33,4 +34,4 @@ default = []
 unpooled = ["tokio/sync"]
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }

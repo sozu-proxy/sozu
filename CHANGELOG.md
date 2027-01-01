@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:client-events -->
+
+### Added
+
+- `sozu-client` has the module `events`, which reads the events socket of Sōzu (`events_socket`): it waits for the socket, splits the frames, and says why a connection is over and how many events Sōzu dropped because the reader was too slow. It was a private part of `sozu exporter pulsar`, which now uses it, and whose behaviour and log lines are the same.
+
 <!-- changelog-slot:connector-acme -->
 
 ### Added

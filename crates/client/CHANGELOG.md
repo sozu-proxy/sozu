@@ -5,6 +5,11 @@
 - The crate moved from `CleverCloud/sozu-client` to the repository of Sōzu, and
   takes its version number: 2.3.8 comes after 0.7.2, and the next version is the
   one of the next Sōzu.
+- Add the module `events`, which reads the events socket of Sōzu (`events_socket`):
+  `connect`, `read_frames`, `next_frame`, `decode` and `note_sequence`. It was a
+  private part of `sozu exporter pulsar`. It logs nothing: the end of a connection
+  (`End`) and a gap in the events (`Continuity`) are given to the caller. The crate
+  now depends on `prost`, as `sozu-command-lib` already did.
 - Resolve a relative `command_socket` from the directory of Sōzu's configuration
   file, as Sōzu does. `config::canonicalize_command_socket` returned the path of
   the configuration file itself, and `ConnectionProperties::try_from` kept the
