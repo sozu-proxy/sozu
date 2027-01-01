@@ -9539,7 +9539,7 @@ impl ConnectionH2 {
                         context
                             .debug
                             .push(DebugEvent::Str(format!("Retry {stream_gid}")));
-                        stream.state = StreamState::Link;
+                        stream.relink();
                         context.pending_links.push_back(stream_gid);
                     }
                 }

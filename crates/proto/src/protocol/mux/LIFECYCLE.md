@@ -3537,6 +3537,14 @@ was it encoded for an H2 upstream?
 | written, replayable | no | `ReplayOnFreshBackend` — re-link and re-serialize the captured bytes |
 | written, not replayable | no | `SendDefault(502)` |
 
+A `Reconnect` also empties the back kawa and its storage (`Stream::relink`,
+`stream.rs`). Nothing of the request left, so what the lost connection said
+answers nobody: a backend can reset a connection that it kept open behind the
+start of a response. The response of the next backend used to be parsed behind
+these bytes, and the client got the two heads in one, or a 502 or a 507 when
+they did not parse or filled the buffer. Pinned by
+`a_request_sent_elsewhere_gets_nothing_of_the_first_backend` (`mod.rs`).
+
 An H2 backend's write pass HPACK-encodes the request into `front.out` and pops
 its blocks (`kawa.prepare`) before any byte is written, and the socket may take
 none of them. `front.consumed` is then still false, but the request is no

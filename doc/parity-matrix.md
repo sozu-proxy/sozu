@@ -52,7 +52,7 @@ behaviour says why.
 | [HTTP/1, connection fields](#http1-connection-fields) | 15 | 15 | 11 |  |  | 2 |  | 13 |  |
 | [HTTP/1, upgrades](#http1-upgrades) | 35 | 18 | 37 |  |  | 16 |  | 19 |  |
 | [HTTP/1, writing messages](#http1-writing-messages) | 21 | 31 | 9 |  | 1 | 7 |  | 14 |  |
-| [HTTP/1, reused connections](#http1-reused-connections) | 31 | 31 | 24 |  | 2 | 24 |  | 7 |  |
+| [HTTP/1, reused connections](#http1-reused-connections) | 32 | 31 | 24 |  | 3 | 24 |  | 8 |  |
 | [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 67 | 58 | 40 |  | 3 | 56 | 1 | 10 |  |
 | [HTTP/2, frames and preface](#http2-frames-and-preface) | 37 | 60 | 20 | 5 | 2 | 8 |  | 29 |  |
 | [HTTP/2, settings](#http2-settings) | 11 | 11 | 4 |  | 4 | 2 |  | 9 |  |
@@ -83,7 +83,7 @@ behaviour says why.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 | 28 |  | 25 | 2 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |  |  |  | 3 |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |  |  | 4 |  |
-| **Distinct tests** | 1381 | 3458 | 955 | 45 | | 439 | 39 | 887 | 16 |
+| **Distinct tests** | 1382 | 3458 | 955 | 45 | | 439 | 39 | 888 | 16 |
 
 ## Configuration file
 
@@ -750,6 +750,7 @@ Several requests on a connection, towards clients and backends.
 | A request is never placed on an idle HTTP/1.1 backend connection that has unread input<br><sub>`sozu_lib::protocol::mux::router::backend_selection_order_tests::a_pooled_connection_with_unexamined_input_is_never_reused`</sub><br><sub>On both runtimes: idle_backend_that_speaks</sub> | 1 |  |  |  | played |
 | Bytes an idle HTTP/1.1 backend sends out of turn never answer the next HTTP/1.1 request<br><sub>`sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h1_bytes_a_backend_sends_while_idle_never_answer_the_next_request`</sub><br><sub>`sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h1_timeout_notice_on_an_idle_connection_is_closed_and_not_counted`</sub><br><sub>On both runtimes: idle_backend_that_speaks</sub> |  | 2 |  |  | played |
 | Bytes an idle HTTP/1.1 backend sends out of turn never answer the next HTTP/2 stream<br><sub>`sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h2_bytes_an_h1_backend_sends_while_idle_never_answer_the_next_stream`</sub><br><sub>On both runtimes: idle_backend_that_speaks_behind_http2</sub> |  | 1 |  |  | played |
+| A request that goes to another backend before any of it left gets nothing of what the first one said<br><sub>**Gap:** In the initial state, the start of a response that the first backend had sent out of turn stayed in front of the response of the next one. `a_request_sent_elsewhere_gets_nothing_of_the_first_backend` came with the fix.</sub> |  |  |  |  | core |
 | A request sent on a kept-alive HTTP/1.1 backend connection counts as in flight until it ends<br><sub>`sozu_lib::protocol::mux::h2::tests::invariant_14_an_h1_keep_alive_reuse_is_charged`</sub> | 1 |  |  |  | core |
 | A request sent on a kept backend connection that had already closed is sent again on a new one, not answered 502<br><sub>`sozu_e2e::tests::tests::test_issue_806`</sub><br><sub>`sozu_lib::protocol::mux::tests::a_stale_pooled_upstream_that_never_answered_is_replayed_not_502`</sub><br><sub>On both runtimes: kept_connection_that_ends_as_the_request_leaves, kept_connection_that_ends_under_a_request</sub> | 1 | 1 |  |  | played |
 | A request is not sent again once a byte of its response was received<br><sub>`sozu_lib::protocol::mux::tests::a_buffered_response_byte_forecloses_the_replay`</sub><br><sub>`sozu_lib::protocol::mux::tests::a_forwarded_response_byte_forecloses_the_replay`</sub><br><sub>On both runtimes: kept_connection_that_ends_behind_a_byte</sub> | 2 |  |  |  | played |

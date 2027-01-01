@@ -148,6 +148,12 @@ tests = [
 runtimes = ["idle_backend_that_speaks_behind_http2"]
 
 [[behaviour]]
+name = "A request that goes to another backend before any of it left gets nothing of what the first one said"
+tests = []
+gap = "In the initial state, the start of a response that the first backend had sent out of turn stayed in front of the response of the next one. `a_request_sent_elsewhere_gets_nothing_of_the_first_backend` came with the fix."
+core = true
+
+[[behaviour]]
 name = "A request sent on a kept-alive HTTP/1.1 backend connection counts as in flight until it ends"
 tests = ["sozu_lib::protocol::mux::h2::tests::invariant_14_an_h1_keep_alive_reuse_is_charged"]
 core = true

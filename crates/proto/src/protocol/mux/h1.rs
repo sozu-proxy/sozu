@@ -2346,7 +2346,7 @@ impl ConnectionH1 {
                 }
                 EndStreamAction::Reconnect => {
                     debug!("{} H1 RECONNECT", log_context!(self));
-                    stream.state = StreamState::Link;
+                    stream.relink();
                     context.pending_links.push_back(stream_id);
                 }
                 EndStreamAction::ReplayOnFreshBackend => match stream.queue_upstream_replay() {

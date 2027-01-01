@@ -10876,6 +10876,92 @@ mod tests {
         }
     }
 
+    /// A connection that its backend had kept open is reset before the next request leaves,
+    /// behind what answers nobody: the start of a head, a head that fills its buffer, or no
+    /// HTTP. Another backend takes the request, and the client gets its response alone.
+    ///
+    /// TO SEE THIS RED: in `Stream::relink` (`crates/proto/src/protocol/mux/stream.rs`),
+    /// leave `Stream::back` as it is, then its storage only; or do without `Stream::relink`
+    /// in `ConnectionH1::end_stream`, or in `ConnectionH2::end_stream`. The client gets the
+    /// two heads in one, a 507 or a 502.
+    #[test]
+    fn a_request_sent_elsewhere_gets_nothing_of_the_first_backend() {
+        const RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        const START: &str = "HTTP/1.1 200 OK\r\nX-Stray: ";
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, 16384)));
+        let strays = [
+            START.to_owned(),
+            START.to_owned() + &"x".repeat(16384),
+            "no HTTP\r\n\r\n".to_owned(),
+        ];
+        for (http2, stray) in [false, true]
+            .into_iter()
+            .flat_map(|http2| strays.each_ref().map(|stray| (http2, stray)))
+        {
+            let (mut mux, _) = memory_exchange(&pool, http2, false);
+            memory_backend(&mut mux).socket_handler_mut().arrived = RESPONSE.into();
+            memory_io(&mut mux);
+            let next = memory_request(http2, 3);
+            mux.frontend.socket_handler_mut().arrived.extend(next);
+            memory_io(&mut mux);
+            let slot = mux.context.pending_links.pop_front();
+            let slot = slot.expect("premise: the next request was read");
+
+            let kept = mux.router.backends.remove(&MEMORY_BACKEND);
+            let mut kept = kept.expect("premise: the backend keeps its connection");
+            let socket = kept.socket_handler_mut();
+            (socket.arrived, socket.reset) = (stray.as_bytes().to_vec(), true);
+            socket.error.set(Some(ErrorKind::ConnectionReset));
+            assert!(
+                kept.start_stream(slot, &mut mux.context),
+                "premise: nothing tells yet that the connection is over"
+            );
+            attach_backend(&mut mux, slot, MEMORY_BACKEND, kept);
+            memory_io(&mut mux);
+            // What `Mux::ready` does with a connection that its backend closed.
+            let closed = mux.router.backends.remove(&MEMORY_BACKEND);
+            let mut closed = closed.expect("premise: the request is on that connection");
+            closed.close(&mut mux.context, EndpointServer(&mut mux.frontend));
+            assert_eq!(mux.context.pending_links, [slot], "another one takes it");
+
+            memory_dial(&mut mux, &pool, false, MEMORY_BACKEND);
+            memory_backend(&mut mux).socket_handler_mut().arrived = RESPONSE.into();
+            memory_io(&mut mux);
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            let mut responses = Vec::new();
+            if http2 {
+                let mut decoder = hpack::Decoder::new();
+                for (kind, _, _, payload) in h2_frames(sent) {
+                    if kind == 0 {
+                        responses.push(payload.to_vec());
+                    } else if kind == 1 {
+                        let decoded = decoder.decode_with_cb(payload, |name, value| {
+                            if &*name != b"sozu-id" {
+                                responses.push([&*name, b" ", &*value].concat());
+                            }
+                        });
+                        decoded.expect("the client reads every field block");
+                    }
+                }
+            } else {
+                let lines = sent.split_inclusive(|byte| *byte == b'\n');
+                let lines = lines.filter(|line| !line.starts_with(b"Sozu-Id: "));
+                responses.push(lines.flatten().copied().collect());
+            }
+            let expected: Vec<&[u8]> = if http2 {
+                [&b":status 200"[..], b"content-length 2", b"ok"].repeat(2)
+            } else {
+                vec![RESPONSE.as_bytes(), RESPONSE.as_bytes()]
+            };
+            assert_eq!(
+                String::from_utf8_lossy(&responses.concat()),
+                String::from_utf8_lossy(&expected.concat()),
+                "over HTTP/2: {http2}, behind {:?}",
+                &stray[..stray.len().min(40)]
+            );
+        }
+    }
+
     /// A transfer that stops at the work limit of a pass, to go on in the next one,
     /// counts once in `http.mux.loop_budget_yield` for each such pass.
     ///
