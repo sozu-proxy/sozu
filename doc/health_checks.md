@@ -1142,9 +1142,10 @@ the bus — is diagrammed in [architecture.md](architecture.md#events).
   episode. Traffic resumes from the first selection after a probe marks one
   backend UP again. A healthy backup still serves, since that is not the
   regime; with `shard_mode = "STRICT"` the fail-open inside the client's shard
-  is skipped too. Connections already open keep their backend (a keep-alive
-  backend connection of the same client connection, an admitted UDP flow):
-  health checks steer new selections only.
+  is skipped too. Each HTTP request is a new selection, also on a client
+  connection that stays open. What has its backend already keeps it: a request in
+  flight, a WebSocket or TCP session, an admitted UDP flow, and a client that
+  authenticated its backend connection with NTLM or Negotiate.
 
   ```toml
   [clusters.vault]

@@ -368,9 +368,11 @@ message Request {
 }
 
 // Selects the sessions `Request.close_sessions` closes: those with a backend
-// connection to `cluster_id`, narrowed to one backend when `backend_id`, or
-// `address`, or both are set (a backend matches only if every set field
-// matches).
+// connection to `cluster_id`, and those that wait for their next request and
+// whose last one this cluster answered. Narrowed to one backend when
+// `backend_id`, or `address`, or both are set (a backend matches only if every
+// set field matches). The backend connections at rest, which no session holds,
+// close with them, and `ClosedSessions` does not count them.
 message CloseSessions {
     required string cluster_id = 1;
     optional string backend_id = 2;
@@ -2293,17 +2295,19 @@ message AddBackend {
     optional string unix_path = 7;
     // The most connections each worker keeps open to this backend at once
     // (sozu-proxy/sozu#1984). A backend at its cap is left out of every
-    // selection until one of its connections closes; when every backend the
-    // selection could use is at its cap, nothing is selected: HTTP answers
-    // `503`, TCP closes the client connection. That is not a health event:
-    // the backend stays up and its retry policy is untouched. Same
-    // three-state semantics as `Cluster.max_connections_per_ip`: `None`
+    // selection until one of its connections closes, except for an HTTP request
+    // that can go on a connection already open: one at rest, or an HTTP/2 one of
+    // its client. When every backend the selection could use is at its cap,
+    // nothing is selected: HTTP answers `503`, TCP closes the client
+    // connection. That is not a health event: the backend stays up and its
+    // retry policy is untouched. Same three-state semantics as
+    // `Cluster.max_connections_per_ip`: `None`
     // (field absent) inherits the cluster's `max_connections_per_backend`,
     // `Some(0)` is explicitly unlimited for this backend, `Some(n > 0)` caps
     // it at `n`. Counted per worker, so the bound across the proxy is
     // `worker_count * n`. Caps connections, not requests: an HTTP/2 backend
-    // connection carrying many streams, or an idle keep-alive connection a
-    // client session holds for reuse, counts once. Not applied to UDP, whose
+    // connection carrying many streams, or a connection at rest, which waits for
+    // the request of any client, counts once. Not applied to UDP, whose
     // flows open no backend connection.
     optional uint32 max_connections = 8;
 }
