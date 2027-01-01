@@ -422,6 +422,12 @@
 
 - A configuration file that loads says which of its keys do nothing. A frontend with a `certificate` and no `key` loaded without a word, then no worker served it: its hostname answered 404. `required_auth = true` on a TCP frontend protected nothing, and nothing said so. `sozu start`, `sozu reload` and `sozu config check` now warn, in one line per cluster or frontend, of a certificate without its key and of a key without its certificate, of the keys about HTTP requests on a TCP cluster and its frontends, of `hostname` and `alpn` on a UDP frontend, of a `udp` table without a UDP frontend, and of `send_proxy` on an HTTP or a UDP cluster. They also name each top-level key that Sōzu does not know, `worker_cout = 4` for instance, or `[answers]` for `[listeners.answers]`, a table that takes the keys written after it away from the listener, `client_auth` included. A file that loaded still does. The error of a TCP cluster on the address of an HTTPS listener names HTTPS, and no longer HTTP.
 
+<!-- changelog-slot:keys-without-effect-refused-later -->
+
+### Deprecated
+
+- A configuration file with a key that does nothing still loads, and the next major version of Sōzu will refuse it. The warning about such a key now ends with that announcement: an unknown key at the top level, a `certificate` without its `key` or the reverse, a key of another protocol, such as `required_auth` on a TCP frontend, `cipher_suites` on a listener, `tls_versions` on a frontend, `expect_proxy = true` on a UDP listener. Run `sozu config check`, then remove each key that it names, or write it where Sōzu reads it.
+
 <!-- changelog-slot:readable-lists -->
 
 ### Fixed
