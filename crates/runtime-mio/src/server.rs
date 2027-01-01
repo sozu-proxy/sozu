@@ -252,14 +252,19 @@ mod tests {
         let network = MioNetwork::of(&poll).expect("the network of the poll");
         // An address of its own: it takes thousands of ports, and other tests need some.
         let any_port = ([127, 0, 0, 2], 0).into();
-        let sockets: Vec<_> = (0..2 * EACH)
-            .map(|token| {
-                let mut socket = network.bind_datagram(any_port, None).expect("a socket");
-                let registered = network.register_datagram(&mut socket, Token(token));
-                registered.expect("the poll watches it");
-                socket
-            })
+        // They may share their ports (`SO_REUSEPORT`), so the kernel can give one of them
+        // twice. Only one of both sockets would then hear what is sent there.
+        let mut addresses = HashSet::new();
+        let bound = std::iter::repeat_with(|| network.bind_datagram(any_port, None));
+        let mut sockets: Vec<_> = bound
+            .map(|socket| socket.expect("a socket"))
+            .filter(|socket| addresses.insert(network.datagram_address(socket).expect("bound")))
+            .take(2 * EACH)
             .collect();
+        for (token, socket) in sockets.iter_mut().enumerate() {
+            let registered = network.register_datagram(socket, Token(token));
+            registered.expect("the poll watches it");
+        }
         let peer = UdpSocket::bind("127.0.0.1:0").expect("the socket of the peers");
         let speak = |token: usize| {
             let address = network.datagram_address(&sockets[token]).expect("bound");
