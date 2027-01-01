@@ -12073,6 +12073,39 @@ mod tests {
         }
     }
 
+    /// A soft stop finds a stream late on a connection that ends on an error, whose client
+    /// has no room for the GOAWAY yet. The pass that writes that GOAWAY releases the stream,
+    /// and logs its request: judging the stream as well would log it a second time.
+    ///
+    /// TO SEE THIS RED: let `ConnectionH2::timed_out_streams` judge a connection that
+    /// lingers. The request is logged as `session close`, then as `H2::IdleTimeout`.
+    #[test]
+    fn a_late_stream_of_a_connection_in_error_is_logged_once() {
+        let output = crate::capture_test_logs(|| {
+            let (mut mux, clock) = memory_stream(b"", false, false);
+            mux.frontend.socket_handler_mut().room = 0;
+            let Connection::H2(h2) = &mut mux.frontend else {
+                unreachable!("the frontend speaks HTTP/2")
+            };
+            let queued = h2.core.goaway(H2Error::EnhanceYourCalm);
+            assert!(matches!(queued, MuxResult::Continue), "{queued:?}");
+            clock.advance(TOO_LATE);
+            assert!(!mux.shutting_down(), "premise: the GOAWAY waits for room");
+            memory_pass(&mut mux, usize::MAX);
+            assert!(mux.frontend.is_lingering(), "{:?}", mux.frontend);
+            let proxy = Rc::new(RefCell::new(RemoveOnlyProxy));
+            mux.close(proxy, &mut SessionMetrics::new(None));
+        });
+        let lines: Vec<&str> = output
+            .split('\n')
+            .filter(|line| line.contains("-ACCESS"))
+            .collect();
+        assert!(
+            matches!(*lines, [line] if line.contains("session close")),
+            "one line: {lines:#?}"
+        );
+    }
+
     /// The pass of [`Mux::needs_ready_pass`]: no socket has an event.
     fn quiet_pass(mux: &mut MemoryMux) -> SessionResult {
         mux.ready(

@@ -5893,6 +5893,12 @@ impl ConnectionH2 {
         {
             return Vec::new();
         }
+        // The streams that the final GOAWAY leaves open are released and logged when the
+        // linger begins (`Mux::release_streams_and_backends_for_error_linger`,
+        // `crates/proto/src/protocol/mux/mod.rs`). The table names them until the close.
+        if !matches!(self.linger, Linger::Off) {
+            return Vec::new();
+        }
         // Two independent per-stream guards — see
         // `H2StreamTable::collect_timed_out`. The liveness one has the grace of
         // its stream (`Self::set_idle_deadline`) on top of this deadline, the

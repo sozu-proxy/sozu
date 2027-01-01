@@ -2514,10 +2514,13 @@ the same `Mux::log_and_recycle_open_streams` and
 `Mux::ready_inner` after the frontend write, before the `pending_links` pass,
 which skips every recycled stream, so nothing is re-linked; and again at the
 top of `Mux::ready_inner`, for a linger started by a timeout or a soft stop,
-neither of which holds the proxy. Recycled slots keep their buffers until the
-session drops, at the latest at the short deadline. With that, lingering after
-an error costs a session slot, two stream buffers per recycled slot and a
-socket for at most 1 s and 256 KiB of reads. The write side is shut by then, so
+neither of which holds the proxy. The stream table still names these streams:
+`ConnectionH2::timed_out_streams` judges none during a linger, or a late one
+is logged twice (`a_late_stream_of_a_connection_in_error_is_logged_once`).
+Recycled slots keep their buffers until the session drops, at the latest at
+the short deadline. With that, lingering after an error costs a session slot,
+two stream buffers per recycled slot and a socket for at most 1 s and 256 KiB
+of reads. The write side is shut by then, so
 what a recycled slot still holds does not delay the close that the client's EOF
 decides (`Mux::delay_close_for_frontend_flush`). A client can reset its
 connection between the last write and `shutdown_write`, which then fails:
