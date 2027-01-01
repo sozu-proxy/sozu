@@ -56,6 +56,14 @@ runtimes = [
 ]
 
 [[behaviour]]
+name = "A response that only the close of the connection ends announces that close, whatever its backend said"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not",
+]
+gap = "The initial state sent such a response as it came, and this test checked that. It checks the close since Florentin Dubois agreed to it."
+runtimes = ["answer_until_the_end_of_the_stream", "answer_in_another_coding"]
+
+[[behaviour]]
 name = "An HTTP/1.0 response with a length and keep-alive keeps its backend connection, and no close is announced to the client"
 tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::an_http10_keep_alive_response_is_forwarded_as_http11",

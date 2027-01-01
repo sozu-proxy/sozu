@@ -30,7 +30,7 @@
 //!
 //! - An answer goes to the request that it answers, once, with every byte of both
 //!   bodies. One that its backend cut is never presented as whole, and its beginning
-//!   comes all the same.
+//!   comes all the same. One that only the close of the connection ends says so.
 //! - A session that can move does: once everybody cooperates, every request ends
 //!   without any time passing ([`Harness::settle`]). It does not run for nothing
 //!   either.
@@ -2068,6 +2068,16 @@ impl World {
                 });
                 let mut connection = head.fields("connection");
                 let closing = connection.any(|value| value.eq_ignore_ascii_case("close"));
+                // Only the close ends an answer without a length nor chunks.
+                let http1 = self.clients[client].version == Version::Http1;
+                let framed = head.field("content-length").is_some();
+                let framed = framed || head.field("transfer-encoding").is_some();
+                let endless = http1 && !framed && !exchange.is_bodiless(head.status());
+                assert!(
+                    closing || !endless,
+                    "{id} ends with a close that nobody told: {head:?}"
+                );
+                assert_sometimes!(endless, "an answer ends with its connection");
                 self.clients[client].closing |= closing;
                 self.notice_shut_windows(client);
             }

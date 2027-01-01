@@ -25,6 +25,14 @@ file to find the command socket and do not repeat them.
 An unknown key in a table refuses the file. At the top level, before the first
 table header or as a header of its own, it gives such a warning instead.
 
+**The next major version of Sōzu will refuse a file with a key that does
+nothing**: an unknown key at the top level, a `certificate` without its `key` or
+the reverse, a key of another protocol, such as `required_auth` on a `tcp`
+frontend, or `cipher_suites` on a listener. Until then such a file loads, and the
+warning about each of these keys ends with that announcement. Before that version,
+run `sozu config check`, then remove each key that it names, or write it where
+Sōzu reads it.
+
 ### Entries that Sōzu leaves out
 
 Some errors do not stop Sōzu. It leaves the entry out, writes one line at `warn` in
@@ -1203,10 +1211,10 @@ it; a listener left without any suite is refused. A list without a `TLS13_…`
 name turns TLS 1.3 off.
 
 `cipher_suites` has no effect: it dates from OpenSSL, which takes the TLS 1.3
-suites apart from the others. The key still loads, with a warning, and `sozu
-listener list` shows its value as `cipher suites (unused)`: move its names to
-`cipher_list`. The signature algorithms are those of the crypto provider, and no
-key chooses them.
+suites apart from the others. The key still loads, with a warning, until the next
+major version. `sozu listener list` shows its value as `cipher suites (unused)`:
+move its names to `cipher_list`. The signature algorithms are those of the crypto
+provider, and no key chooses them.
 
 #### HTTP/2 support and ALPN protocols
 
@@ -2250,7 +2258,7 @@ without a UDP frontend, and for `send_proxy` on an HTTP or a UDP cluster. Sōzu
 warns of them when it loads the file, in one line per cluster or frontend:
 
 ```txt
-warning: TCP frontend 0.0.0.0:9443: required_auth has no effect, a TCP cluster relays bytes and reads no request in them
+warning: TCP frontend 0.0.0.0:9443: required_auth has no effect, a TCP cluster relays bytes and reads no request in them. The next major version of Sōzu will refuse such a file
 ```
 
 A few of these keys are refused instead, such as `path`, `certificate` or

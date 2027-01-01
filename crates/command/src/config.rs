@@ -129,8 +129,18 @@ fn only_certificates(path: &str, mut certificate: String) -> String {
     certificate
 }
 
+/// Warn of a key of the file that does nothing, which `message` names. The file
+/// loads, as it did before the warning: only a major version may refuse one that
+/// loaded, and the next one is to (`RELEASE.md`), so the warning says it.
+fn warn_before_refusal(message: fmt::Arguments) {
+    warn!(
+        "{}. The next major version of Sōzu will refuse such a file",
+        message
+    );
+}
+
 /// Warn, in one line, of the `keys` of `place` that are set and do nothing
-/// there. `reason` ends the line.
+/// there, for that `reason`.
 fn warn_of_idle_keys(place: fmt::Arguments, keys: &[(&str, bool)], reason: &str) {
     let idle: Vec<&str> = keys
         .iter()
@@ -142,13 +152,13 @@ fn warn_of_idle_keys(place: fmt::Arguments, keys: &[(&str, bool)], reason: &str)
         1 => "has",
         _ => "have",
     };
-    warn!(
+    warn_before_refusal(format_args!(
         "{}: {} {} no effect, {}",
         place,
         idle.join(", "),
         verb,
         reason
-    );
+    ));
 }
 
 /// Authoritative list of default cipher suites for all rustls-based TLS providers.
@@ -2084,11 +2094,11 @@ impl ListenerBuilder {
         let cipher_list = self.cipher_list.clone().unwrap_or(default_cipher_list);
 
         if self.cipher_suites.is_some() {
-            warn!(
+            warn_before_refusal(format_args!(
                 "HTTPS listener {}: cipher_suites has no effect, cipher_list alone chooses the \
                  suites of TLS 1.2 and TLS 1.3: name them there",
                 self.address
-            );
+            ));
         }
         let cipher_suites = self
             .cipher_suites
@@ -2481,11 +2491,11 @@ impl ListenerBuilder {
         // Warned about and not refused, unlike the two keys above: files that
         // set it have always been loaded.
         if self.expect_proxy == Some(true) {
-            warn!(
+            warn_before_refusal(format_args!(
                 "UDP listener {}: expect_proxy = true is ignored, a UDP listener reads no PROXY \
                      protocol header. One sent by a client reaches the backend as payload",
                 self.address
-            );
+            ));
         }
 
         let mut max_rx_datagram_size = self
@@ -3065,11 +3075,11 @@ impl FileClusterFrontendConfig {
         }
 
         if !self.tls_versions.is_empty() {
-            warn!(
+            warn_before_refusal(format_args!(
                 "TCP frontend {}: tls_versions has no effect, the client and the backend \
                  choose the TLS version of a TCP connection",
                 self.address
-            );
+            ));
         }
         warn_of_idle_keys(
             format_args!("TCP frontend {}", self.address),
@@ -3160,11 +3170,11 @@ impl FileClusterFrontendConfig {
         };
 
         if !self.tls_versions.is_empty() {
-            warn!(
+            warn_before_refusal(format_args!(
                 "frontend {}/{} on {}: tls_versions has no effect on a frontend, the TLS \
                  versions are those of its HTTPS listener: set tls_versions there",
                 _cluster_id, hostname, self.address
-            );
+            ));
         }
 
         let key_opt = match self.key.as_ref() {
@@ -6354,11 +6364,11 @@ impl FileConfig {
             } else {
                 ""
             };
-            warn!(
+            warn_before_refusal(format_args!(
                 "{}: the top-level key {:?} is unknown, it has no effect and neither has what is \
                  written under it{}",
                 path, key, elsewhere
-            );
+            ));
         }
         // Only the text tells a root `hsts` opened by a table header, the
         // one that takes the listener keys written after it, from one
@@ -6728,12 +6738,12 @@ impl ConfigBuilder {
                         // `HttpFrontendConfig::generate_requests` then asks for
                         // an HTTP frontend, which no HTTPS listener takes.
                         if frontend.certificate.is_some() && frontend.key.is_none() {
-                            warn!(
+                            warn_before_refusal(format_args!(
                                 "{}: its certificate has no key, so no worker serves it: set \
                                  key beside certificate, on the frontend or on its listener, to \
                                  a file that can be read",
                                 place
-                            );
+                            ));
                         }
                     }
                 }
@@ -10037,10 +10047,11 @@ mod tests {
 
     /// A UDP listener reads no PROXY protocol header. `expect_proxy = true`
     /// on it was dropped without a word, while the documentation said that the
-    /// file is refused: it is now warned about, and the file still loads.
+    /// file is refused: it is now warned about, and the file still loads. The
+    /// next major version is to refuse it, and the warning says so.
     ///
-    /// To SEE THIS RED: remove the `warn!` about `expect_proxy` from
-    /// `ListenerBuilder::to_udp`.
+    /// TO SEE THIS RED: remove the warning about `expect_proxy` from
+    /// `ListenerBuilder::to_udp`, or use `warn!` for it.
     #[test]
     fn expect_proxy_on_a_udp_listener_is_warned_about() {
         let warnings_about = |expect_proxy: Option<bool>| {
@@ -10054,10 +10065,14 @@ mod tests {
             });
             logs.lines()
                 .filter(|line| line.contains("WARN") && line.contains("expect_proxy"))
-                .map(|line| line.contains("127.0.0.1:5353"))
+                .map(|line| line.contains("127.0.0.1:5353") && line.contains(REFUSED_LATER))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(warnings_about(Some(true)), [true], "the listener is named");
+        assert_eq!(
+            warnings_about(Some(true)),
+            [true],
+            "the listener is named, and what comes next"
+        );
         assert!(warnings_about(Some(false)).is_empty());
         assert!(warnings_about(None).is_empty());
     }
@@ -15688,12 +15703,17 @@ backends = []
         }
     }
 
+    /// How every warning about a key that does nothing ends. The next major version
+    /// is to do what it says: this text then goes, and so do the warnings.
+    const REFUSED_LATER: &str = ". The next major version of Sōzu will refuse such a file";
+
     /// The TLS settings that load and do nothing are said to, once each, with
     /// the listener or the frontend that holds them. They change nothing to
     /// the listener, and a file without them says nothing.
     ///
-    /// TO SEE THIS RED: remove the `warn!` of `cipher_suites` and the two of
-    /// `tls_versions`. Measured: no warning, where three are expected.
+    /// TO SEE THIS RED: remove the warning of `cipher_suites` and the two of
+    /// `tls_versions`. Measured: no warning, where three are expected. Or use
+    /// `warn!` for one of them.
     #[test]
     fn a_tls_setting_without_effect_is_told() {
         let load = |suites: &str, versions: &str| {
@@ -15744,6 +15764,7 @@ address = "127.0.0.1:9443"
         assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
         for (warning, expected) in warnings.iter().zip(expected) {
             assert!(warning.starts_with(expected), "{warning}");
+            assert!(warning.ends_with(REFUSED_LATER), "{warning}");
         }
 
         let [listener] = config.https_listeners.as_slice() else {
@@ -15764,10 +15785,11 @@ address = "127.0.0.1:9443"
 
     /// The keys of HTTP on a TCP cluster and on its frontends, those of TCP on
     /// an HTTP or a UDP one: they load, and nothing reads them there. Each is
-    /// told, in one line per cluster or frontend.
+    /// told, in one line per cluster or frontend, which says that the next major
+    /// version refuses the file.
     ///
-    /// TO SEE THIS RED: in `warn_of_idle_keys`, return at once, or drop the
-    /// filter; or take any key out of a list.
+    /// TO SEE THIS RED: in `warn_of_idle_keys`, return at once, drop the filter,
+    /// or use `warn!`; or take any key out of a list.
     #[test]
     fn a_key_that_nothing_reads_is_told() {
         let (_, warnings) = warnings_of(
@@ -15847,6 +15869,7 @@ hostname = "web.test"
                  address of the client in the forwarding headers",
                 "cluster web: udp has no effect, an HTTP cluster relays no datagram",
             ]
+            .map(|warning| format!("{warning}{REFUSED_LATER}"))
         );
     }
 
@@ -15979,7 +16002,9 @@ hostname = "app.test"
             let (config, warnings) = warnings_of(&toml);
             let expected: Vec<String> = expected
                 .iter()
-                .map(|warning| format!("frontend app/app.test on 127.0.0.1:8443: {warning}"))
+                .map(|warning| {
+                    format!("frontend app/app.test on 127.0.0.1:8443: {warning}{REFUSED_LATER}")
+                })
                 .collect();
             assert_eq!(warnings, expected, "{toml}");
 
@@ -16025,9 +16050,9 @@ backends = []
     }
 
     /// The file at the top level takes any key, and says which ones it does not
-    /// know. The table of a listener written without its prefix is one of them:
-    /// it takes the keys written after it away from the listener,
-    /// `client_auth` included.
+    /// know, and that the next major version refuses it. The table of a listener
+    /// written without its prefix is one of them: it takes the keys written after
+    /// it away from the listener, `client_auth` included.
     ///
     /// TO SEE THIS RED: in `FileConfig::load_from_path`, drop the loop on
     /// `unknown_top_level_keys`, or its hint.
@@ -16039,6 +16064,7 @@ backends = []
             let prefix = format!("{path}: the top-level key ");
             let warnings = warnings.iter().map(|warning| {
                 let told = warning.strip_prefix(&prefix);
+                let told = told.and_then(|told| told.strip_suffix(REFUSED_LATER));
                 told.unwrap_or_else(|| panic!("{warning}")).to_owned()
             });
             warnings.collect::<Vec<_>>()

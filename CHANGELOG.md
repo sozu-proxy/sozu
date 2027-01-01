@@ -422,6 +422,12 @@
 
 - A configuration file that loads says which of its keys do nothing. A frontend with a `certificate` and no `key` loaded without a word, then no worker served it: its hostname answered 404. `required_auth = true` on a TCP frontend protected nothing, and nothing said so. `sozu start`, `sozu reload` and `sozu config check` now warn, in one line per cluster or frontend, of a certificate without its key and of a key without its certificate, of the keys about HTTP requests on a TCP cluster and its frontends, of `hostname` and `alpn` on a UDP frontend, of a `udp` table without a UDP frontend, and of `send_proxy` on an HTTP or a UDP cluster. They also name each top-level key that Sōzu does not know, `worker_cout = 4` for instance, or `[answers]` for `[listeners.answers]`, a table that takes the keys written after it away from the listener, `client_auth` included. A file that loaded still does. The error of a TCP cluster on the address of an HTTPS listener names HTTPS, and no longer HTTP.
 
+<!-- changelog-slot:keys-without-effect-refused-later -->
+
+### Deprecated
+
+- A configuration file with a key that does nothing still loads, and the next major version of Sōzu will refuse it. The warning about such a key now ends with that announcement: an unknown key at the top level, a `certificate` without its `key` or the reverse, a key of another protocol, such as `required_auth` on a TCP frontend, `cipher_suites` on a listener, `tls_versions` on a frontend, `expect_proxy = true` on a UDP listener. Run `sozu config check`, then remove each key that it names, or write it where Sōzu reads it.
+
 <!-- changelog-slot:readable-lists -->
 
 ### Fixed
@@ -2209,6 +2215,12 @@
   - A response without a length whose status is not a 2xx, or that has a `Content-Encoding`: wget does not wait for the end of the first, and aria2 ends the second with the compressed stream.
 
   An honest backend may see its clients open a new connection behind a 205 with `Transfer-Encoding: chunked`, even an empty one (Node.js writes it for `res.writeHead(205); res.end()`), behind a `206` sent in chunks, and behind an error page with `Content-Range: bytes */1234`. A 205 with `Content-Length: 0`, and a range as long as the `Content-Length`, keep the connection.
+
+<!-- changelog-slot:h1-close-behind-every-unframed-response -->
+
+### Changed
+
+- Every HTTP/1.1 response with neither `Content-Length` nor `Transfer-Encoding: chunked` now reaches an HTTP/1.x client with `Connection: close`. Only the close ends such a response, and Sōzu closes the client connection behind it, as before. It announced that close for some of them only, such as an error page or a compressed one, which some clients end early, and forwarded the others as the backend sent them. RFC 9112 §9.6 asks a sender that intends to close a connection to say so, and a client that would end another of these responses early now knows that it cannot send its next request there. The status, the body and every other field are unchanged, HTTP/2 clients are not affected, and a response to `HEAD`, a 204 or a 304 keeps its connection.
 
 <!-- changelog-slot:h1-ascii-field-names -->
 

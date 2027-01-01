@@ -91,6 +91,15 @@ enforcing and `semodule -DB` run first, so that no refusal is silent:
   the package changes nothing, and that `ausearch -m avc` shows no refusal for Sōzu,
   but those of `/proc/<pid>` when a command connects.
 
+### A new major version
+
+Only a major version may refuse a configuration file that the one before loads.
+Since 2.4.0, Sōzu announces that the next one will refuse a file with a key that
+does nothing. Each warning that says so goes through `warn_before_refusal`
+(`crates/command/src/config.rs`): return an error in its place, with the same
+words, then update `doc/configure.md` and say it in the upgrade notes of
+`CHANGELOG.md`.
+
 ### Update the changelog
 
 Move the contents of `## [Unreleased]` into a new `## X.Y.Z - DATE` release section and reset the unreleased block. Do this **before** pushing the tag — the release workflow's `awk` extractor at `.github/workflows/release.yml` keys off the `## <version>` heading (the `## X.Y.Z - DATE` form used by every released section; a bracketed `## [X.Y.Z]` is also accepted) and reads until the next `## ` heading or an exact `<!-- release-notes:end -->` line. For a long changelog, put a concise release summary and a link to the complete tagged changelog before that boundary, and preserve the detailed entries below it. Do the same move in `crates/client/CHANGELOG.md` and `crates/connectors/prometheus/CHANGELOG.md`, which have an unreleased section of their own. GitHub release bodies are limited to 125000 characters; the workflow fails explicitly above that limit. If the section is missing, the draft release body falls back to a placeholder and the workflow emits a `::warning::`.

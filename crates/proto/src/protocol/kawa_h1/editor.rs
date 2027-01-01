@@ -135,20 +135,6 @@ fn is_chunked_coding(coding: &[u8]) -> bool {
     compare_no_case(name.trim_ascii(), b"chunked")
 }
 
-/// Whether a `Transfer-Encoding` line of `response` names the chunked coding
-/// anywhere, in any case, for a reader that does not judge the field as
-/// RFC 9112 §6.3 does, on the final coding of all its lines. Varnish reads the
-/// first line only, curl takes `identity` for no coding at all, and nginx
-/// before 1.23 looks for the seven letters wherever they are, hence a search
-/// that knows nothing of lists, parameters or quotes.
-fn names_chunked_coding(response: &GenericHttpStream) -> bool {
-    lists_field(response, b"transfer-encoding", |value| {
-        value
-            .windows(b"chunked".len())
-            .any(|letters| compare_no_case(letters, b"chunked"))
-    })
-}
-
 /// Whether some clients take a response of this status for an empty one,
 /// whatever its head says. RFC 9110 §15.3.6 forbids content in a 205, but a
 /// backend can write some, and RFC 9112 §6.3 frames it like any other, as Sōzu
@@ -2354,13 +2340,11 @@ impl HttpContext {
         //   shutting down or not
         // - note a "close" and a "keep-alive" option, and Transfer-Encoding
         //   (HTTP/1.0)
-        // - note Content-Encoding, and a Content-Range that does not name the
-        //   length of the response
+        // - note a Content-Range that does not name the length of the response
         // - flag a line `strip_connection_nominated_fields` must rewrite
         let mut announces_close = false;
         let mut asks_keep_alive = false;
         let mut has_transfer_encoding = false;
-        let mut has_content_encoding = false;
         let mut range_differs = false;
         let mut rewrites_connection_line = false;
         for block in &mut response.blocks {
@@ -2376,8 +2360,6 @@ impl HttpContext {
                         rewrites_connection_line |= !keeps_connection_line(val);
                     } else if compare_no_case(key, b"transfer-encoding") {
                         has_transfer_encoding = true;
-                    } else if compare_no_case(key, b"content-encoding") {
-                        has_content_encoding = true;
                     } else if compare_no_case(key, b"content-range") {
                         range_differs |=
                             content_range_length(header.val.data(buf)).is_none_or(|length| {
@@ -2467,23 +2449,18 @@ impl HttpContext {
         if has_another_end {
             self.keep_alive_frontend = false;
         }
-        // A response that the close ends is ended sooner by wget, at its head
-        // unless its status is a 2xx, by aria2, with the compressed stream of
-        // a `Content-Encoding`, by Varnish, which takes a `keep-alive` option
-        // for an empty body, and by the clients that look for a last chunk
-        // once a `Transfer-Encoding` names `chunked`, even without ending with
-        // it (`names_chunked_coding`).
-        let is_successful = self.status.is_some_and(|code| (200..300).contains(&code));
-        let may_end_before_close = close_delimited
-            && (!is_successful
-                || asks_keep_alive
-                || has_content_encoding
-                || (has_transfer_encoding && names_chunked_coding(response)));
-        let may_end_too_early = has_another_end || may_end_before_close;
+        // A response that the close ends is ended sooner too: at its head by
+        // wget, unless its status is a 2xx, and by Varnish, when it asks for
+        // `keep-alive`; with the compressed stream of a `Content-Encoding` by
+        // aria2; at the last chunk by the clients that look for one once a
+        // `Transfer-Encoding` names `chunked`, even without ending with it.
+        // They all announce the close, not these alone, for the clients that
+        // nobody tried.
+        let ends_the_connection = has_another_end || close_delimited;
         // Post: Sōzu makes the close it is about to announce.
         debug_assert!(
-            !may_end_too_early || !(self.keep_alive_frontend && self.keep_alive_backend),
-            "a client connection is kept behind a response that a client may end too early"
+            !ends_the_connection || !(self.keep_alive_frontend && self.keep_alive_backend),
+            "a client connection is kept behind a response that ends it"
         );
 
         // RFC 9110 §6.2: Sōzu answers in its own version, HTTP/1.1, whatever
@@ -2502,11 +2479,8 @@ impl HttpContext {
         // (`ConnectionH1::terminate_close_delimited`,
         // `crates/proto/src/protocol/mux/h1.rs`) and closes an H1 client connection
         // after the response (`ConnectionH1::handle_write`), and announces that
-        // close (RFC 9112 §9.6). An HTTP/1.1 close-delimited response is
-        // forwarded as the backend sent it: its framing already tells the
-        // client the body ends with the close, so no `Connection` header is
-        // added, unless a client may see an earlier end
-        // (`may_end_too_early`, above).
+        // close (RFC 9112 §9.6), as a close-delimited response of any version
+        // does (`ends_the_connection`, above).
         //
         // A shutting-down Sōzu closes the client connection after the
         // response too (`ConnectionH1::handle_write` keeps none once `closing`
@@ -2549,7 +2523,7 @@ impl HttpContext {
         if !is_interim
             && (self.closing
                 || self.request_has_two_framings
-                || may_end_too_early
+                || ends_the_connection
                 || (is_http10 && !self.keep_alive_backend)
                 || (self.client_is_http10 && !self.keep_alive_frontend))
         {
@@ -6206,18 +6180,19 @@ mod tests {
     /// RFC 9112 §6.3 rule 8: an HTTP/1.1 final response with neither
     /// `Content-Length` nor a chunked `Transfer-Encoding` is delimited by the
     /// close of the backend connection, with or without a `Connection: close`
-    /// of its own, so its backend connection is not kept. Every response
-    /// that has a length, or no body by definition (a 1xx, a 204, a 304, a
-    /// response to HEAD), still keeps it, and the response is forwarded
-    /// without a `Connection` line the backend did not send. An unframed one
-    /// that asks for `keep-alive` is told apart, in
-    /// `an_unframed_response_that_asks_for_keep_alive_announces_the_close`.
+    /// of its own, so its backend connection is not kept and the response
+    /// announces the close (RFC 9112 §9.6). Every response that has a length,
+    /// or no body by definition (a 1xx, a 204, a 304, a response to HEAD),
+    /// still keeps it, and is forwarded without a `Connection` line the
+    /// backend did not send.
     ///
     /// TO SEE THIS RED, restrict the `close_delimited` clearing of
     /// `HttpContext::on_response_headers` to `is_http10`: the unframed
-    /// HTTP/1.1 rows keep `keep_alive_backend`. TO SEE THE OTHER SIDE, drop
-    /// its `ParsingPhase::Body` test and the HEAD row loses its persistence,
-    /// or its `BodySize::Empty` test and every framed row does.
+    /// HTTP/1.1 rows keep `keep_alive_backend`. Or drop `close_delimited`
+    /// from its `ends_the_connection`: those without a `Connection: close` of
+    /// their own no longer announce it. TO SEE THE OTHER SIDE, drop the
+    /// `ParsingPhase::Body` test and the HEAD row loses its persistence, or
+    /// the `BodySize::Empty` test and every framed row does.
     #[test]
     fn an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not() {
         // (label, response head and body, method, keeps the backend)
@@ -6311,9 +6286,15 @@ mod tests {
                 .iter()
                 .map(|line| line.to_ascii_lowercase())
                 .collect();
+            let announced = if keeps {
+                sent
+            } else {
+                vec!["connection: close".to_owned()]
+            };
             assert_eq!(
-                forwarded, sent,
-                "{label}: the Connection lines are forwarded as sent, got {wire:?}"
+                forwarded, announced,
+                "{label}: the close is announced, and any other Connection line is forwarded as \
+                 sent, got {wire:?}"
             );
         }
     }
@@ -6324,7 +6305,7 @@ mod tests {
     /// reuses the connection, so the option gives way to the close that Sōzu
     /// is about to make. It stays on every response that has a length.
     ///
-    /// TO SEE THIS RED, drop `asks_keep_alive` from `may_end_too_early` in
+    /// TO SEE THIS RED, drop `close_delimited` from `ends_the_connection` in
     /// `HttpContext::on_response_headers`.
     #[test]
     fn an_unframed_response_that_asks_for_keep_alive_announces_the_close() {
@@ -6369,14 +6350,16 @@ mod tests {
         }
     }
 
-    /// A `Transfer-Encoding` that names `chunked` without ending with it
-    /// leaves the body to the close (RFC 9112 §6.3 rule 4), and some clients
-    /// still end it at the last chunk (`names_chunked_coding`). Each one is
-    /// told that the connection closes, so none sends its next request where
-    /// this backend can still answer.
+    /// A `Transfer-Encoding` that does not end with `chunked` leaves the body
+    /// to the close (RFC 9112 §6.3 rule 4), and some clients still end it at
+    /// the last chunk when it names `chunked`: Varnish reads the first line
+    /// only, curl takes `identity` for no coding at all, and nginx before 1.23
+    /// looks for the seven letters wherever they are. Each one is told that the
+    /// connection closes, so none sends its next request where this backend can
+    /// still answer.
     ///
-    /// TO SEE THIS RED, drop `names_chunked_coding` from
-    /// `may_end_too_early` in `HttpContext::on_response_headers`.
+    /// TO SEE THIS RED, drop `close_delimited` from `ends_the_connection` in
+    /// `HttpContext::on_response_headers`.
     #[test]
     fn a_response_that_names_chunked_without_being_chunked_announces_the_close() {
         const BODY: &str = "4\r\nabcd\r\n0\r\n\r\n";
@@ -6401,10 +6384,10 @@ mod tests {
                 "Transfer-Encoding: chunked, identity\r\nConnection: keep-alive\r\n",
                 &["Connection: close"],
             ),
-            // Every client reads these as Sōzu does: nothing is added.
+            ("Transfer-Encoding: gzip\r\n", &["Connection: close"]),
+            // These end with their last chunk: nothing is added.
             ("Transfer-Encoding: chunked\r\n", &[]),
             ("Transfer-Encoding: gzip, chunked\r\n", &[]),
-            ("Transfer-Encoding: gzip\r\n", &[]),
         ];
         for (fields, connection) in cases {
             let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
@@ -6419,7 +6402,7 @@ mod tests {
             assert_eq!(
                 connection_lines(&wire),
                 connection,
-                "{fields:?}: the close is announced when a client can end the body before it, got {wire:?}"
+                "{fields:?}: the close is announced when it ends the body, got {wire:?}"
             );
             // The rest goes through as the backend sent it.
             for line in fields.split_inclusive("\r\n") {
@@ -6443,9 +6426,9 @@ mod tests {
     /// is otherwise forwarded as the backend framed it, and the backend's own
     /// connection is judged as before.
     ///
-    /// TO SEE THIS RED, drop `has_another_end` or `may_end_before_close` from
-    /// `may_end_too_early` in `HttpContext::on_response_headers`, or one of
-    /// their conditions, or leave `keep_alive_frontend` alone there.
+    /// TO SEE THIS RED, drop `has_another_end` or `close_delimited` from
+    /// `ends_the_connection` in `HttpContext::on_response_headers`, or one of
+    /// the conditions of the first, or leave `keep_alive_frontend` alone there.
     #[test]
     fn a_response_that_a_client_may_end_early_announces_the_close() {
         // (response head, content, keeps the backend connection)
@@ -6523,6 +6506,9 @@ mod tests {
                 "hello",
                 false,
             ),
+            // No client is known to end these sooner.
+            ("HTTP/1.1 200 OK\r\n", "hello", false),
+            ("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n", "", false),
         ];
         // Every client reads these as Sōzu does.
         // (request method, response head, content)
@@ -6742,7 +6728,8 @@ mod tests {
                 &[CLOSE],
                 &[CLOSE],
             ),
-            ("HTTP/1.1 200 OK\r\n\r\nok", &[], &[CLOSE]),
+            // The close ends this one behind any request.
+            ("HTTP/1.1 200 OK\r\n\r\nok", &[CLOSE], &[CLOSE]),
             // It answers nothing yet.
             ("HTTP/1.1 100 Continue\r\n\r\n", &[], &[]),
         ];
@@ -6809,7 +6796,7 @@ mod tests {
     /// only behind a response whose end shows without the close: by its length,
     /// or because it has no content. The response tells which of the two is
     /// done, and an interim one tells nothing. For an HTTP/1.1 client, the
-    /// response says what its backend says.
+    /// response says what its backend says, or the close that ends it.
     ///
     /// TO SEE THIS RED, leave `HttpContext::client_is_http10` `false`: every
     /// HTTP/1.0 client that lists no `close` is kept.
@@ -6823,41 +6810,49 @@ mod tests {
             ("Connection: keep-alive, close\r\n", false),
             ("Connection: x-keep-alive\r\n", false),
         ];
-        // (the method, the response, whether its end shows without the close)
-        let responses = [
+        const CLOSE: &str = "Connection: close";
+        const KEEP_ALIVE: &str = "Connection: keep-alive";
+        // (the method, the response, whether its end shows without the close,
+        // its `Connection` lines for an HTTP/1.1 client)
+        let responses: [(&str, &str, bool, &[&str]); 8] = [
             (
                 "GET",
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
                 true,
+                &[],
             ),
             (
                 "GET",
                 "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok",
                 true,
+                &[KEEP_ALIVE],
             ),
-            ("GET", "HTTP/1.1 204 No Content\r\n\r\n", true),
-            ("GET", "HTTP/1.1 304 Not Modified\r\n\r\n", true),
+            ("GET", "HTTP/1.1 204 No Content\r\n\r\n", true, &[]),
+            ("GET", "HTTP/1.1 304 Not Modified\r\n\r\n", true, &[]),
             (
                 "HEAD",
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
                 true,
+                &[],
             ),
             // The backend closes: no client is kept behind that.
             (
                 "GET",
                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
                 false,
+                &[CLOSE],
             ),
             (
                 "GET",
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
                 false,
+                &[],
             ),
-            ("GET", "HTTP/1.1 200 OK\r\n\r\nok", false),
+            ("GET", "HTTP/1.1 200 OK\r\n\r\nok", false, &[CLOSE]),
         ];
         const INTERIM: &str = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
         for (option, asks) in options {
-            for (method, response, ends_by_itself) in responses {
+            for (method, response, ends_by_itself, told) in responses {
                 for (version, is_http10) in [("HTTP/1.0", true), ("HTTP/1.1", false)] {
                     let case = format!("{version}, {option:?}, {method}, {response:?}");
                     let mut pool = crate::pool::Pool::with_capacity(3, 3, 4096);
@@ -6883,7 +6878,7 @@ mod tests {
                     let wire = serialized_request(&mut kawa);
                     if is_http10 {
                         let is_kept = asks && ends_by_itself;
-                        let said = ["Connection: close", "Connection: keep-alive"];
+                        let said = [CLOSE, KEEP_ALIVE];
                         assert_eq!(ctx.keep_alive_frontend, is_kept, "{case}: the client");
                         assert_eq!(
                             connection_lines(&wire),
@@ -6892,11 +6887,7 @@ mod tests {
                         );
                     } else {
                         assert_eq!(ctx.keep_alive_frontend, asked, "{case}: the client");
-                        assert_eq!(
-                            connection_lines(&wire),
-                            connection_lines(response),
-                            "{case}: got {wire:?}"
-                        );
+                        assert_eq!(connection_lines(&wire), told, "{case}: got {wire:?}");
                     }
                     ctx.reset(Ulid::generate());
                     assert!(!ctx.client_is_http10, "{case}: the next request");
