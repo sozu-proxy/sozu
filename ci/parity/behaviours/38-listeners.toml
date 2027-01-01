@@ -66,6 +66,22 @@ gap = "The initial state forgot the listeners of a worker at its soft stop, so a
 runtimes = ["tcp_session_that_drains_longer_than_it_had_to", "listener_that_goes_in_a_drain"]
 
 [[behaviour]]
+name = "A soft stop gives a client whose connection is opening two seconds to send its first request, and serves it"
+tests = []
+gap = "The initial state closed such a connection at once, in the middle of its TLS handshake too, so each worker that was replaced cut clients. `a_soft_stop_waits_two_seconds_for_a_first_request`, `a_worker_that_was_held_up_hears_its_clients_before_it_leaves`, `a_soft_stop_answers_the_requests_of_the_accept_queue`, `a_client_queued_before_the_soft_stop_gets_its_session`, `a_client_awaits_its_first_request_until_it_has_sent_it`, `test_a_soft_stop_lets_a_tls_client_ask_its_first_request`, `test_a_soft_stop_lets_an_http1_client_end_its_first_request` and `test_a_drain_waits_for_the_first_request_of_a_client` came with the fix. The simulations `http_session_sim` and `main_process_simulation` ask for it since."
+runtimes = [
+  "request_that_ends_once_the_worker_stops",
+  "first_request_over_tls_once_the_worker_stops",
+  "first_request_in_http2_once_the_worker_stops",
+]
+
+[[behaviour]]
+name = "A client that asks for nothing does not hold a worker that stops: one that went quiet, never spoke, or takes more than two seconds"
+tests = []
+gap = "The initial state waited for none of them. `a_soft_stop_does_not_wait_for_a_client_that_went_quiet`, `a_soft_stop_waits_a_moment_for_the_first_bytes_of_a_client`, `a_silent_client_of_a_soft_stop_leaves_its_buffers_to_a_request` and `test_a_soft_stop_does_not_wait_for_a_stalled_handshake` prove it since, and so do the simulations `http_session_sim` and `main_process_simulation`."
+runtimes = ["half_a_request_when_the_worker_stops", "client_that_went_quiet_when_the_worker_stops"]
+
+[[behaviour]]
 name = "`close sessions` closes what its target names, and nothing else"
 tests = [
   "sozu_lib::session_target_tests::*",

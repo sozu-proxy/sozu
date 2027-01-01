@@ -2028,12 +2028,15 @@ impl World {
         waiting.into_iter().map(|(_, visitor)| visitor).collect()
     }
 
-    /// Whether a worker still has a flow of UDP to end. One that does nothing more ends none.
-    fn has_flows(&self) -> bool {
+    /// Whether a worker still waits for the end of a flow of UDP, or for a visitor who takes
+    /// their time. One that does nothing more sees neither.
+    fn waits_for_time(&self) -> bool {
         let workers = self.machine.workers.borrow();
         let street = self.machine.street.borrow();
         let mut at_work = (workers.iter()).filter(|(_, it)| it.is_running() && !it.is_frozen);
-        at_work.any(|(number, _)| !street.flows_of(*number).is_empty())
+        at_work.any(|(number, _)| {
+            !street.flows_of(*number).is_empty() || street.next_word(*number).is_some()
+        })
     }
 
     /// Every worker that is still there has counted what it had to.
@@ -2179,7 +2182,7 @@ impl World {
             && self.stop.is_none()
             && *unsettled == Unsettled::default()
             && self.left_waiting().is_empty()
-            && !self.has_flows()
+            && !self.waits_for_time()
         {
             Ok(())
         } else {

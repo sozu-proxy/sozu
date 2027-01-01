@@ -143,6 +143,11 @@ impl Heard {
         self.asked_at = Some(now);
     }
 
+    /// The last answer of [`Heard::serve`].
+    pub(crate) fn until(&self) -> Option<Instant> {
+        self.until
+    }
+
     /// Whether it was not told of all the events when it last was served.
     pub(crate) fn is_behind(&self) -> bool {
         !self.unheard.is_empty()

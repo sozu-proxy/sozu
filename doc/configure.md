@@ -550,7 +550,10 @@ A soft stop (`sozu shutdown`, or the old worker of `sozu upgrade`) stops
 accepting at once, then lets each session end where its protocol allows it: an
 HTTP/1.1 session once its response is out, or once `front_timeout` closes a
 client that stopped reading it, an HTTP/2 connection after `GOAWAY`, within
-`h2_graceful_shutdown_deadline_seconds`. A TCP session, or a WebSocket session an
+`h2_graceful_shutdown_deadline_seconds`. An HTTP or HTTPS client whose connection
+is still opening, such as one in the middle of its TLS handshake, has two seconds
+to send its first request, which is then served like the others; one that has gone
+quiet does not hold the worker. A TCP session, or a WebSocket session an
 HTTP or HTTPS listener upgraded, has no such point, and by default the soft stop
 closes it on its first pass. `drain_timeout_seconds` lets it run to its end
 instead, up to a deadline:
@@ -585,7 +588,8 @@ drain_timeout_seconds = 120
 - A worker answers its soft stop, and exits, once its last session is gone, so
   the largest `drain_timeout_seconds` of its listeners bounds how long a
   soft-stopped worker lives (its HTTP/2 connections remain bounded by
-  `h2_graceful_shutdown_deadline_seconds`).
+  `h2_graceful_shutdown_deadline_seconds`, which starts with the `GOAWAY`: two
+  seconds later at most for one that was still opening).
 - A hard stop (`sozu shutdown --hard`) closes every session at once, draining or
   not. `sozu cluster close-sessions` does not drain either: it closes a TCP or
   WebSocket session at once (see `doc/configure_cli.md`).

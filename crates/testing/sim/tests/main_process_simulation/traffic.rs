@@ -277,11 +277,11 @@ impl Street {
         self.counted.entry(worker).or_default().accepts();
     }
 
-    /// The process `worker` is told to leave at the time `now`. It gives no session any more,
-    /// not even to those that it has accepted already.
+    /// The process `worker` is told to leave at the time `now`. It gives no session of TCP any
+    /// more, not even to those that it has accepted already.
     pub fn is_told_to_leave(&mut self, worker: u32, now: Instant) {
         self.leaving.entry(worker).or_insert(now);
-        self.turns_away(worker, |_| true);
+        self.turns_away(worker, TUNNELS);
     }
 
     /// The process `worker` is told what certificates its HTTPS listener has from now on, if it
@@ -307,7 +307,7 @@ impl Street {
     /// `address`. Those that it accepted there and that have no session yet go with it. For the
     /// others, what the listener had stays the rule.
     pub fn is_told_to_remove(&mut self, worker: u32, address: SocketAddr, state: &ConfigState) {
-        self.turns_away(worker, |visitor| visitor.address == address);
+        self.turns_away(worker, address);
         let remains = Remains::of(state, address, self.shown_by(worker));
         for visitor in self.theirs(worker) {
             if visitor.address == address {
@@ -357,11 +357,22 @@ impl Street {
         visitors.filter(move |visitor| visitor.worker == Some(worker))
     }
 
-    fn turns_away(&mut self, worker: u32, which: impl Fn(&Visitor) -> bool) {
+    /// Those that it accepted at its listener at `address`, and that have no session yet, get
+    /// none.
+    fn turns_away(&mut self, worker: u32, address: SocketAddr) {
         for (id, visitor) in &mut self.visitors {
             let is_new = || self.outside.connection(*id).is_outside();
-            visitor.is_turned_away |= visitor.worker == Some(worker) && which(visitor) && is_new();
+            let is_there = visitor.worker == Some(worker) && visitor.address == address;
+            visitor.is_turned_away |= is_there && is_new();
         }
+    }
+
+    /// When the next one of them who takes their time in the middle of a handshake speaks again.
+    pub fn next_word(&self, worker: u32) -> Option<Instant> {
+        let visitors = self.visitors.iter();
+        let theirs = visitors.filter(|(_, visitor)| visitor.worker == Some(worker));
+        let there = theirs.filter(|(id, _)| self.outside.connection(**id).ending.is_none());
+        there.filter_map(|(_, visitor)| visitor.next_word()).min()
     }
 
     /// A worker connects to the server at `address`.
@@ -381,6 +392,7 @@ impl Street {
             state: turn.state,
             shown: self.shown.get(&worker),
             now: turn.now,
+            heard_until: turn.heard_until,
             told: self.leaving.get(&worker).copied(),
         };
         let counted = self.counted.entry(worker).or_default();
@@ -459,12 +471,13 @@ impl Street {
         figures
     }
 
-    /// Those who wait for an answer: the worker that has each, and what to say of it.
+    /// Those who have asked and wait for an answer: the worker that has each, and what to say of
+    /// it.
     pub fn waiting(&self) -> Vec<(Option<u32>, String)> {
         let waiting = self.visitors.iter().flat_map(|(id, visitor)| {
             let connection = self.outside.connection(*id);
             let say = move |question| format!("{question:?} on {connection:?}");
-            let waits = visitor.waits();
+            let waits = visitor.waits().filter(|question| question.is_asked());
             waits.map(move |question| (visitor.worker, say(question)))
         });
         waiting.chain(self.post.waiting()).collect()
@@ -479,15 +492,15 @@ impl Street {
     pub fn settles(&mut self, now: Instant) {
         self.close_doors();
         self.losses.extend(self.post.settles(&self.outside));
-        self.visitors_move(now, false);
+        self.visitors_move(None, now, false);
     }
 
-    /// Everybody around the workers does what it has to at the time `now`. In `haste`, those who
-    /// take their time do as well.
-    pub fn moves(&mut self, now: Instant, haste: bool) {
+    /// Everybody around the workers does what it has to at the time `now` of the process
+    /// `worker`. In `haste`, those who take their time do as well.
+    pub fn moves(&mut self, worker: u32, now: Instant, haste: bool) {
         self.servers_move(now, haste);
         self.post.moves(&self.outside, now, haste);
-        self.visitors_move(now, haste);
+        self.visitors_move(Some(worker), now, haste);
     }
 
     fn servers_move(&mut self, now: Instant, haste: bool) {
@@ -527,7 +540,7 @@ impl Street {
         }
     }
 
-    fn visitors_move(&mut self, now: Instant, haste: bool) {
+    fn visitors_move(&mut self, worker: Option<u32>, now: Instant, haste: bool) {
         self.visitors.retain(|id, visitor| {
             if visitor.has_given_up {
                 let is_held = self.outside.connection(*id).held;
@@ -560,7 +573,11 @@ impl Street {
                     status: question.status,
                 });
             }
-            visitor.goes_on(&self.outside, *id, now, haste);
+            // The others may not be there yet.
+            if visitor.worker == worker {
+                visitor.takes_its_time(now, haste);
+            }
+            visitor.goes_on(&self.outside, *id);
             if !is_over {
                 return true;
             }

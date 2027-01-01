@@ -205,7 +205,8 @@ connection is served throughout. The connections that a replaced worker holds en
 | Connection | What happens |
 |------------|--------------|
 | HTTP/1.1, response under way | The response is sent to its end. `sozu upgrade` waits for it, for 60 seconds at least: after that, or after a longer `-t`, it exits with an error while the old worker finishes alone. |
-| HTTP/1.1, idle or just accepted | It is closed at once. A client that sends a request at that moment gets no answer, and has to send it again. |
+| HTTP/1.1, idle between two requests | It is closed at once. A client that sends a request at that moment gets no answer, and has to send it again. |
+| HTTP or HTTPS, just accepted or in its TLS handshake | A worker of 2.3.8 closes it at once, and its client has to connect again. From this version on, it has two seconds to send its first request, which is served: it counts for the next upgrade. |
 | HTTP/2 | It gets a `GOAWAY`. The requests under way have `h2_graceful_shutdown_deadline_seconds` to end, 5 by default, then they are cut. |
 | TCP, WebSocket | It is closed at once. `drain_timeout_seconds` changes that, but 2.3.8 does not know it. Once upgraded, set it with `sozu listener <protocol> update --drain-timeout-seconds`: it counts for the next upgrade. |
 | UDP | The socket of the listener is kept and the flows start again: a datagram on its way can be lost. |

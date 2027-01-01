@@ -2789,6 +2789,16 @@ RFC 9113 §§5.3, 6.9, 8.1.2.
 
 ### 8.3 Session drain
 
+A soft stop asks nothing of a session whose client has asked for nothing since it
+connected, for two seconds at most (`Worker::first_request_by`,
+`crates/proto/src/server.rs`): its first request is on its way, and no other
+worker can serve it. `Mux::awaits_first_request` (`mod.rs`) is the answer of this
+layer. Over HTTP/1.1 no request head is whole yet, over HTTP/2 the client has
+opened no stream and neither side has sent a GOAWAY
+(`ConnectionH2::awaits_first_stream`, `h2.rs`). Pinned by
+`a_client_awaits_its_first_request_until_it_has_sent_it` (`mod.rs`) and
+`test_a_drain_waits_for_the_first_request_of_a_client`.
+
 `Mux::shutting_down` (`mod.rs`) is called by the server loop during process
 shutdown or listener reload. It:
 

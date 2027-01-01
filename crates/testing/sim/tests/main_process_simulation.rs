@@ -51,9 +51,9 @@
 //!     always open, and a worker accepts on it. Whoever has a session gets an answer to what
 //!     it asked, also when the worker is told to leave meanwhile: the page of a server that
 //!     the configuration of this worker gives, or the page of Sōzu that says why there is
-//!     none. A worker that is told to leave gives no session any more, not even to who it
-//!     has just accepted. One that is told to remove a listener gives none to who has just
-//!     come there.
+//!     none. A worker that is told to leave still gives a session to who it has just
+//!     accepted, but for a TCP one. One that is told to remove a listener gives none to who
+//!     has just come there.
 //! 14. A worker that is told to leave does so once its visitors are served, and no later, and
 //!     tells each of them that it is the last answer. It keeps nothing for a visitor who left
 //!     without waiting. It tells that a server is out of use once nobody uses it, and not
@@ -73,7 +73,8 @@
 //!     worker has for it then, or the default one. From the end of the handshake on, the worker
 //!     answers for the names of the certificate that it has for it at that moment, and refuses
 //!     the others. It says when nothing comes any more, so that nobody takes a page that was
-//!     cut for a whole one. One that is told to leave drops the handshakes that are not over.
+//!     cut for a whole one. One that is told to leave waits for the handshakes that are not
+//!     over: for two seconds, and no longer than that for a word of the visitor.
 //! 18. A visitor over HTTP/2 asks for several pages at once, and has each of them, but for one
 //!     that it said it does not want any more. A worker that is told to leave says so at once,
 //!     then answers all that it was asked, and last says what the last question was that it
@@ -222,6 +223,7 @@ const CUT_OFF: &str = "a TCP session is cut once the time of its listener is ove
 const COUNTED: &str = "a worker that leaves says what it counted";
 const MISDIRECTED: &str = "a visitor asks for a server that its certificate does not name";
 const CUT_IN_HANDSHAKE: &str = "a worker leaves in the middle of the handshake of a visitor";
+const AWAITED: &str = "a worker that leaves waits for the first question of a visitor";
 const ANSWERS_ALL: &str = "a visitor waits for several pages when its worker leaves";
 const READ_BY_HEIR: &str = "a datagram waits for a worker that is yet to start";
 const READ_AT_LAST: &str = "a datagram waits while no worker accepts anything";
@@ -438,6 +440,7 @@ impl Model for World {
             COUNTED,
             MISDIRECTED,
             CUT_IN_HANDSHAKE,
+            AWAITED,
             ANSWERS_ALL,
             READ_BY_HEIR,
             READ_AT_LAST,

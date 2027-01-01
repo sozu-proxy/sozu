@@ -9,6 +9,7 @@ use sozu_differential::{
         Step, backend, client, counts, hard_stop, http, https, order, soft_stop, tcp, wait,
     },
 };
+use sozu_sim::tls::Offer;
 
 use crate::{A_MOMENT, GET, SECOND, asks, exchange, listeners, ok, upgrades};
 
@@ -179,6 +180,17 @@ fn requests() -> Vec<Conversation> {
             client(0).hears_the_end(),
         ]
     };
+    // The worker reads it on the turn behind the one that accepts it. Bytes that it did not read
+    // would make a reset of the end.
+    let begins = || {
+        vec![
+            client(0).sends(&GET[..20]),
+            wait(A_MOMENT),
+            counts(&[("listener.accepted.total", 1)]),
+            counts(&[]),
+        ]
+    };
+    let greets = || client(0).greets(Offer::to("served"));
     vec![
         http(
             "idle_connection_when_the_worker_stops",
@@ -191,16 +203,58 @@ fn requests() -> Vec<Conversation> {
             ]
             .concat(),
         ),
-        // Nobody has begun to serve it.
+        // Nobody has begun to serve it. The worker waits two seconds for the rest.
         http(
             "half_a_request_when_the_worker_stops",
+            [
+                begins(),
+                vec![soft_stop(vec![
+                    client(0).hears_nothing_for(SECOND / 2),
+                    client(0).hears_the_end(),
+                ])],
+            ]
+            .concat(),
+        )
+        .waits_for_a_deadline(),
+        http(
+            "request_that_ends_once_the_worker_stops",
+            [
+                begins(),
+                vec![soft_stop(
+                    [
+                        vec![
+                            client(0).hears_nothing_for(SECOND / 2),
+                            client(0).sends(&GET[20..]),
+                            backend(0).hears_head("GET / HTTP/1.1\r\n"),
+                        ],
+                        last_answer(),
+                    ]
+                    .concat(),
+                )],
+            ]
+            .concat(),
+        ),
+        // The same for a client that has asked for nothing yet.
+        https(
+            "first_request_over_tls_once_the_worker_stops",
             vec![
-                client(0).sends(&GET[..20]),
-                wait(A_MOMENT),
-                // The worker reads it on the turn behind the one that accepts it. Bytes that
-                // it did not read would make a reset of the end.
-                counts(&[("listener.accepted.total", 1)]),
-                counts(&[]),
+                greets(),
+                soft_stop(
+                    [
+                        vec![client(0).hears_nothing_for(SECOND / 2)],
+                        asks(client(0), backend(0)),
+                        last_answer(),
+                    ]
+                    .concat(),
+                ),
+            ],
+        ),
+        // This one had its two seconds before the stop.
+        https(
+            "client_that_went_quiet_when_the_worker_stops",
+            vec![
+                greets(),
+                wait(3 * SECOND),
                 soft_stop(vec![client(0).hears_the_end()]),
             ],
         ),

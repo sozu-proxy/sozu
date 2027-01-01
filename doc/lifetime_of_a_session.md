@@ -80,6 +80,7 @@ judged by the same date (`Timer::polled_at`), not by the clock. The health probe
 streams of an HTTP/2 connection have deadlines of their own, which no timer holds. They are
 read before they are judged too: see "Read before judging" in
 [the lifecycle of the multiplexer](../crates/proto/src/protocol/mux/LIFECYCLE.md).
+A soft stop gives up the clients whose connection is opening by that date too (§12).
 
 `Server` only waits. Steps 2 to 5 are `Worker::turn`, which gets the events and does
 not know what waited for them: `Worker<R>` is generic over a `Runtime`
@@ -1362,12 +1363,29 @@ A soft stop (`sozu shutdown`, a worker upgrade, or `SIGTERM` to the main
 process, [#1555](https://github.com/sozu-proxy/sozu/issues/1555)) stops the
 listeners from accepting — each proxy's `soft_stop` (`HttpProxy::soft_stop`
 and its siblings) deregisters and drops its listener sockets, and keeps its
-listeners. A connection that was accepted and still waits for its session gets
-none: `Worker::create_sessions` closes it. The worker then calls
+listeners. A TCP connection that was accepted and still waits for its session
+gets none: `Worker::create_sessions` closes it. An HTTP or HTTPS one gets its
+session, since its client may have sent a request already. The worker then calls
 `Worker::shut_down_sessions` once per event-loop turn: each session's
 `ProxySession::soft_stop_drain` says whether it may close now. For every session
 but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
+A session whose connection is still opening is not asked yet.
 
+- **A connection that is opening.** No other worker can serve an HTTP or HTTPS
+  client that connected before the stop and has asked for nothing since
+  (`ProxySession::awaits_first_request`): its PROXY header, its TLS handshake,
+  its first request head or its HTTP/2 preface is under way, or nothing came
+  behind them. Closing it would cost the client its request, so it goes on for
+  `FIRST_REQUEST_GRACE` (2 s) after the stop (`Worker::first_request_by`), as long
+  as the session had an event within the last two seconds: a client that went
+  quiet, as the spare connections of a browser are, does not hold the worker. A
+  client that has not sent a byte yet only has `FIRST_BYTES_GRACE` (50 ms) from
+  the start of its session, and nothing when the pool has no buffers to spare.
+  Both times run up to the date by which the worker has heard its peers
+  (`turn::Heard`), so that one that was held up reads what its clients sent
+  before it gives them up. Once the request is there, the session drains as the
+  others do: the client is answered, and told `Connection: close` or `GOAWAY`. A
+  connection that has carried a request is never an opening one.
 - **H2.** The first call sends the advisory `GOAWAY(NO_ERROR, 2^31-1)` at once
   and flushes it (`ConnectionH2::graceful_goaway`), even while a peer header
   block is still being reassembled
@@ -1459,7 +1477,8 @@ once the slab holds no more entries than `Worker::base_sessions_count`, the
 slots that are not client sessions: the channel, timer and metrics slots
 reserved when the worker is built, and one slot per added listener, which the
 drain never closes (`ListenSession` and `UdpListenerSession` both answer `false`
-to `shutting_down`).
+to `shutting_down`). A connection that waits for its session in the accept queue
+counts too.
 A soft stop keeps the listeners of each proxy, and their slots with them.
 `RemoveListener` (`Worker::notify_proxys`) releases a listener's slot and lowers
 the count in the same step, during a drain too, and only when the proxy still

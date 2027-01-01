@@ -2747,6 +2747,19 @@ impl<
             || (self.frontend.readiness().event.is_hup() && !self.frontend_exchange_in_flight())
     }
 
+    /// Whether the client of this connection has sent no request yet: none whose head
+    /// is whole over HTTP/1.1, no stream over HTTP/2. One that made a mistake instead,
+    /// or that said that it leaves, is not waited for.
+    pub fn awaits_first_request(&self) -> bool {
+        match &self.frontend {
+            Connection::H1(h1) => {
+                let is_idle = |stream: &Stream| stream.state == StreamState::Idle;
+                h1.core.requests == 0 && self.context.streams.iter().all(is_idle)
+            }
+            Connection::H2(h2) => h2.core.awaits_first_stream(),
+        }
+    }
+
     /// Whether something waits to be written to a backend whose socket has room. A
     /// pass writes until no backend is in that case, so a timeout left it: the
     /// RST_STREAM of a request that `ConnectionH2::end_stream` ended
@@ -10205,6 +10218,46 @@ mod tests {
             ("chunked", chunked),
             ("until close", until_close),
         ]
+    }
+
+    /// A client awaits its first request until all of its head is there, and never again:
+    /// not while the answer comes, nor behind it. Nor does one that made a mistake, or
+    /// that said that it leaves.
+    ///
+    /// TO SEE THIS RED: in `Mux::awaits_first_request`, leave out the requests that were
+    /// served, or the state of the streams. In `ConnectionH2::awaits_first_stream`
+    /// (`crates/proto/src/protocol/mux/h2.rs`), leave out the drain.
+    #[test]
+    fn a_client_awaits_its_first_request_until_it_has_sent_it() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        for http2 in [false, true] {
+            let awaits = |bytes: &[u8]| memory_client(&pool, http2, bytes).awaits_first_request();
+            let request = memory_request(http2, 1);
+            // A stream begins behind the nine bytes of the header of its first frame.
+            let begun = if http2 { 9 } else { request.len() };
+            assert!(awaits(b""), "http2={http2}");
+            assert!(awaits(&request[..begun - 1]), "http2={http2}");
+            assert!(!awaits(&request[..begun]), "http2={http2}");
+
+            let (mut mux, _) = memory_exchange(&pool, http2, false);
+            assert!(!mux.awaits_first_request(), "in flight, http2={http2}");
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            memory_backend(&mut mux).socket_handler_mut().arrived = answer.to_vec();
+            memory_pass(&mut mux, usize::MAX);
+            let streams = &mux.context.streams;
+            let is_over =
+                |stream: &Stream| matches!(stream.state, StreamState::Idle | StreamState::Recycle);
+            assert!(
+                streams.iter().all(is_over),
+                "premise: answered, http2={http2}"
+            );
+            assert!(!mux.awaits_first_request(), "answered, http2={http2}");
+        }
+
+        let no_host = b"GET / HTTP/1.1\r\n\r\n";
+        assert!(!memory_client(&pool, false, no_host).awaits_first_request());
+        let goaway = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(!memory_client(&pool, true, &goaway).awaits_first_request());
     }
 
     /// A client sends SETTINGS while its socket has no room for its response, whose

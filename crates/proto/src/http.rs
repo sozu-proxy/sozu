@@ -789,6 +789,14 @@ impl<N: Network<Stream: HttpStream> + 'static> ProxySession for HttpSession<N> {
         }
     }
 
+    fn awaits_first_request(&self) -> bool {
+        match &self.state {
+            HttpStateMachine::Expect(_) | HttpStateMachine::Sniff(_) => true,
+            HttpStateMachine::Mux(mux) => mux.awaits_first_request(),
+            HttpStateMachine::WebSocket(_) | HttpStateMachine::FailedUpgrade(_) => false,
+        }
+    }
+
     fn targets(&self, target: &crate::SessionTarget) -> bool {
         self.state.targets(target)
     }

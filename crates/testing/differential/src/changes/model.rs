@@ -97,8 +97,18 @@ struct Client {
     is_told_to_close: bool,
     /// The worker heard something from it.
     has_spoken: bool,
+    /// The worker had a whole request from it.
+    has_asked: bool,
     /// When it did something for the last time.
     acted: usize,
+}
+
+impl Client {
+    /// It said something over HTTP, and no request came with it yet: a worker that stops waits
+    /// for that one.
+    fn is_to_ask_first(&self) -> bool {
+        matches!(self.at, At::Rests | At::AsksHalf(_)) && self.has_spoken && !self.has_asked
+    }
 }
 
 /// A client that the worker did not accept.
@@ -239,10 +249,10 @@ impl Model {
     }
 
     /// The last acts, behind the [`Self::rest`].
-    pub fn end(&mut self, finale: Finale) -> Vec<Act> {
+    pub fn end(&mut self, finale: Finale, rng: &mut Rng) -> Vec<Act> {
         let mut acts = Vec::new();
         if finale != Finale::Quiet {
-            self.stops(finale, &mut acts);
+            self.stops(finale, rng, &mut acts);
             return acts;
         }
         // Who leaves lets others in.
@@ -275,15 +285,24 @@ impl Model {
     }
 
     /// The worker stops while clients are there.
-    fn stops(&mut self, finale: Finale, acts: &mut Vec<Act>) {
-        let clients = std::mem::take(&mut self.clients);
+    fn stops(&mut self, finale: Finale, rng: &mut Rng, acts: &mut Vec<Act>) {
+        // It gives up a client that has been quiet for two seconds, and nobody knows how long
+        // an act takes on a busy machine, or with a health check.
+        let few = if self.has_checks { 0 } else { 5 };
+        let may_be_quiet = |its: &Client| its.is_to_ask_first() && self.now - its.acted >= few;
+        let quiet = self.clients.iter().filter(|(_, its)| may_be_quiet(its));
+        for client in quiet.map(|(client, _)| *client).collect::<Vec<_>>() {
+            acts.push(self.leaves(client, false));
+            self.lets_in();
+            acts.extend(self.next.drain(..).rev());
+        }
         let goes_on = |its: &Client| match its.at {
             At::Waits => true,
             At::Talks => self.listener_of(its).drains,
-            _ => false,
+            _ => its.is_to_ask_first(),
         };
         let at_once = finale == Finale::Hard;
-        let some_go_on = !at_once && clients.values().any(goes_on);
+        let some_go_on = !at_once && self.clients.values().any(goes_on);
         acts.push(Act::Stops {
             at_once,
             goes_on: some_go_on,
@@ -293,19 +312,46 @@ impl Model {
         }
         let outside = self.outside.iter().filter(|its| !its.is_gone);
         acts.extend(outside.map(|its| Act::IsShutOut(its.number)));
-        for (client, its) in clients {
-            match goes_on(&its) {
-                true if finale == Finale::SoftThenHard => {}
-                true => acts.extend(Self::last_words(client, &its, its.at == At::Waits)),
-                false => acts.push(Act::Loses(client)),
-            }
-        }
-        if finale == Finale::SoftThenHard && some_go_on {
-            acts.push(Act::Stops {
+        let over = self.clients.iter().filter(|(_, its)| !goes_on(its));
+        let over: Vec<_> = over.map(|(client, _)| *client).collect();
+        self.clients.retain(|client, _| !over.contains(client));
+        acts.extend(over.into_iter().map(Act::Loses));
+        if finale == Finale::SoftThenHard {
+            acts.extend(some_go_on.then_some(Act::Stops {
                 at_once: true,
                 goes_on: false,
-            });
+            }));
+            return;
         }
+        while let Some((&client, its)) = self.clients.iter().next() {
+            match its.at {
+                At::Rests | At::AsksHalf(_) => acts.extend(self.asks_once(client, rng)),
+                _ => acts.extend(Self::last_words(client, its, its.at == At::Waits)),
+            }
+            self.clients.remove(&client);
+        }
+    }
+
+    /// The first request of `client` is also its last one: the worker stops.
+    fn asks_once(&mut self, client: usize, rng: &mut Rng) -> impl Iterator<Item = Act> + use<> {
+        let its = &self.clients[&client];
+        let act = if let At::AsksHalf(rule) = its.at {
+            let gets = self.ask(client, rule);
+            Act::AsksTheRest { client, gets }
+        } else {
+            let rules = its.kept.as_ref().map_or(&self.rules, |kept| &kept.rules);
+            let rule = self.wanted(rng, its.front, rules);
+            Act::Asks {
+                client,
+                host: rule.host,
+                is_deep: rule.is_deep,
+                hold: Hold::Nothing,
+                gets: self.ask(client, rule),
+            }
+        };
+        // Behind a page of Sōzu, it is gone already.
+        let is_there = self.clients.contains_key(&client);
+        std::iter::once(act).chain(is_there.then_some(Act::Loses(client)))
     }
 
     /// The listener that `client` came through.
@@ -803,6 +849,7 @@ impl Model {
             kept: None,
             is_told_to_close: false,
             has_spoken,
+            has_asked: false,
             acted: self.now,
         };
         self.clients.insert(number, client);
@@ -1050,6 +1097,8 @@ impl Model {
 
     /// What `client` gets for a request to what `rule` says.
     fn ask(&mut self, client: usize, rule: Rule) -> Gets {
+        let its = self.clients.get_mut(&client).expect("it is there");
+        its.has_asked = true;
         let its = &self.clients[&client];
         let rules = its.kept.as_ref().map_or(&self.rules, |kept| &kept.rules);
         let shallow = Rule {

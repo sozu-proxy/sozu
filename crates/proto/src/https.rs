@@ -1259,6 +1259,14 @@ impl<N: Network<Stream: HttpsStream> + 'static> ProxySession for HttpsSession<N>
         }
     }
 
+    fn awaits_first_request(&self) -> bool {
+        match &self.state {
+            HttpsStateMachine::Expect(..) | HttpsStateMachine::Handshake(_) => true,
+            HttpsStateMachine::Mux(mux) => mux.awaits_first_request(),
+            HttpsStateMachine::WebSocket(_) | HttpsStateMachine::FailedUpgrade(_) => false,
+        }
+    }
+
     fn targets(&self, target: &crate::SessionTarget) -> bool {
         self.state.targets(target)
     }

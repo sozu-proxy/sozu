@@ -476,7 +476,7 @@ runtimes = [
 [[behaviour]]
 name = "A soft stop closes an idle kept-alive HTTP/1.1 connection without writing anything to it, then the worker stops"
 tests = ["sozu_e2e::tests::tests::test_msg_close"]
-runtimes = ["idle_connection_when_the_worker_stops", "half_a_request_when_the_worker_stops"]
+runtimes = ["idle_connection_when_the_worker_stops"]
 
 [[behaviour]]
 name = "An HTTP/1.1 client whose next request arrives as the worker stops still receives the end of the response before it"

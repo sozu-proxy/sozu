@@ -210,6 +210,29 @@ fn stops() -> Vec<Conversation> {
         )
         .waits_for_a_deadline()
         .served_in_http2(),
+        // It said nothing but its settings, and the worker waits two seconds for its request.
+        https2(
+            "first_request_in_http2_once_the_worker_stops",
+            vec![
+                client(0).is_read(),
+                soft_stop(
+                    [
+                        vec![client(0).hears_nothing_for(SECOND / 2)],
+                        asks(its, theirs),
+                        vec![client(0).hears_go_away(ANY_STREAM, NO_ERROR)],
+                        answers(theirs, its, b"fine"),
+                        vec![
+                            client(0).hears_go_away(1, NO_ERROR),
+                            client(0).hears_the_end(),
+                            backend(0).hears_a_close(),
+                        ],
+                    ]
+                    .concat(),
+                ),
+            ],
+        )
+        .waits_for_a_deadline()
+        .served_in_http2(),
         // Five seconds is the deadline that holds without a setting.
         http2(
             "backend_that_never_answers_when_the_worker_stops",
