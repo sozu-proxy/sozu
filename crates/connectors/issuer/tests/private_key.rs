@@ -1,4 +1,4 @@
-//! The private keys are in the hands of one module, so that whoever reviews a change of the admin
+//! The private keys are in the hands of one module, so that whoever reviews a change of the issuer
 //! knows where to look.
 
 use std::{collections::BTreeSet, fs, path::Path};

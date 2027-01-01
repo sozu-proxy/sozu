@@ -1,28 +1,30 @@
-# sozu-admin-connector
+# sozu-connector-issuer
 
-What the `admin` connector of Sōzu is made of. **Today it is the issuer alone**: a command that
-signs the tokens and the certificates that the `http` and `admin` connectors will accept, and that
-revokes the tokens. Neither connector exists yet, so nothing uses what it signs, and no published
-package of Sōzu has the command.
+A command that signs the tokens and the certificates that the `http` and `admin` connectors of Sōzu
+will accept, and that revokes the tokens. **Neither connector exists yet**, so nothing uses what it
+signs, and no published package of Sōzu has the command.
 
 The issuer holds the two private keys of a cluster of load balancers. Whoever reads them can do
 anything to every Sōzu of this cluster, so run it on a machine, or at least under an account, that no
 connector uses. It answers and ends: it listens to nothing, and connects to nothing.
 
 ```bash
-cargo build -p sozu --release --locked --features connector-admin
-sozu connector admin issuer init --lb-cluster jardin --address admin.example.com
+cargo build -p sozu --release --locked --features connector-http
+sozu connector issuer init --lb-cluster jardin --address admin.example.com
 ```
 
-The same commands are in a binary of their own, `sozu-admin-connector`, without the rest of Sōzu:
-`cargo build -p sozu-admin-connector --release --locked`, then `sozu-admin-connector issuer …`.
+The features `connector-http` and `connector-admin` each add the command: an `http` connector can be
+used without the admin. It will read the public key of the issuer, and never the private one.
+
+The same commands are in a binary of their own, `sozu-connector-issuer`, without the rest of Sōzu:
+`cargo build -p sozu-connector-issuer --release --locked`, then `sozu-connector-issuer …`.
 
 ## The commands
 
 Each takes `--state`, the directory of the issuer (`/var/lib/sozu-issuer` by default), and `--json`
 for an answer that a program reads. `--help` says the rest.
 
-| `sozu connector admin issuer …` | What it does |
+| `sozu connector issuer …` | What it does |
 |---|---|
 | `init --lb-cluster jardin --address admin.example.com` | creates the root key, the certification authority, and the certificate of the admin |
 | `show` | shows the fingerprints to compare on the other machines, the instances and the clients |
@@ -121,7 +123,7 @@ refuse. Put the copy back, take the newest list that an instance holds, and not 
 which could give an old one. The issuer takes your word that it is the newest:
 
 ```bash
-sozu connector admin issuer restore --revocation-list newest-list
+sozu connector issuer restore --revocation-list newest-list
 ```
 
 It takes back what this list revokes, shows the accounts that are open, and asks. What it cannot know:

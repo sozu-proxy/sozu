@@ -5,7 +5,7 @@ mod common;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 use common::{program::Program, *};
-use sozu_admin_connector::{cli::Expiry, issuer::Issuer};
+use sozu_connector_issuer::{cli::Expiry, issuer::Issuer};
 
 fn mode(path: &Path) -> u32 {
     let metadata = fs::metadata(path).expect("a file");
@@ -146,7 +146,7 @@ fn a_program_reads_json() {
 /// for a yes.
 ///
 /// TO SEE THIS RED: return `Ok(())` first in `Terminal::confirm`
-/// (`crates/connectors/admin/src/cli.rs`).
+/// (`crates/connectors/issuer/src/cli.rs`).
 #[test]
 fn what_stops_an_operator_asks_first() {
     let program = Program::new();
@@ -211,9 +211,9 @@ fn a_restored_journal_is_found_from_the_former_list() {
         said.output.contains("1 revoked"),
         "it has what the former one named: {said:?}"
     );
-    assert!(said.error.contains("issuer restore"), "{said:?}");
-    assert!(program.bad(client).contains("issuer restore"));
-    assert!(program.good("show").output.contains("issuer restore"));
+    assert!(said.error.contains("`restore"), "{said:?}");
+    assert!(program.bad(client).contains("`restore"));
+    assert!(program.good("show").output.contains("`restore"));
 
     let said = program.answer("restore --revocation-list newest", "no\n");
     assert_eq!(said.code, Some(1));
@@ -258,10 +258,10 @@ fn a_journal_that_was_put_back_waits_for_its_restoration() {
         "account add alice --role operator --out alice",
     ] {
         let error = program.bad(line);
-        assert!(error.contains("issuer restore"), "{line}: {error}");
+        assert!(error.contains("`restore"), "{line}: {error}");
     }
     let show = program.good("show").output;
-    assert!(show.contains("issuer restore"), "{show}");
+    assert!(show.contains("`restore"), "{show}");
     let said = program.good("restore --revocation-list lb-03/revocation-list --yes");
     assert!(said.output.contains("knows this list already"), "{said:?}");
     program.good("revocation-list --out list");
@@ -271,7 +271,7 @@ fn a_journal_that_was_put_back_waits_for_its_restoration() {
 /// would be given back. Nobody said that it is, so the issuer signs no list from it.
 ///
 /// TO SEE THIS RED: set `older_copy` to `false` when `RestorationFound` applies
-/// (`crates/connectors/admin/src/issuer/registry.rs`).
+/// (`crates/connectors/issuer/src/issuer/registry.rs`).
 #[test]
 fn the_former_list_of_an_older_copy_signs_nothing() {
     let program = Program::new();
@@ -291,7 +291,7 @@ fn the_former_list_of_an_older_copy_signs_nothing() {
     ];
     for line in commands.iter().chain(&commands) {
         let error = program.bad(line);
-        assert!(error.contains("issuer restore"), "{line}: {error}");
+        assert!(error.contains("`restore"), "{line}: {error}");
     }
     program.good("restore --revocation-list newest --yes");
     let said = program.good("revocation-list --out list");
@@ -302,7 +302,7 @@ fn the_former_list_of_an_older_copy_signs_nothing() {
 /// account is not what somebody decided last: to renew it takes its operations and its limit.
 ///
 /// TO SEE THIS RED: remove `Error::Forgotten` from `Terminal::account`
-/// (`crates/connectors/admin/src/cli.rs`).
+/// (`crates/connectors/issuer/src/cli.rs`).
 #[test]
 fn a_restored_account_takes_back_no_former_right() {
     let program = Program::new();
@@ -325,7 +325,7 @@ fn a_restored_account_takes_back_no_former_right() {
         "--all-backend-clusters",
     ] {
         let error = program.bad(&renew(options));
-        assert!(error.contains("issuer restore"), "{options}: {error}");
+        assert!(error.contains("`restore"), "{options}: {error}");
     }
     program.good(&renew(
         "--allow config:read:backend --backend-cluster shop-web",
@@ -341,7 +341,7 @@ fn a_restored_account_takes_back_no_former_right() {
 
 /// A backend cluster can have the name `all`, which is not the same as no limit.
 ///
-/// TO SEE THIS RED: take the backticks out of `limit_text` (`crates/connectors/admin/src/cli.rs`).
+/// TO SEE THIS RED: take the backticks out of `limit_text` (`crates/connectors/issuer/src/cli.rs`).
 #[test]
 fn a_backend_cluster_called_all_is_a_limit() {
     let program = Program::new();
@@ -361,7 +361,7 @@ fn a_backend_cluster_called_all_is_a_limit() {
 /// the same orders as an escape.
 ///
 /// TO SEE THIS RED: give what `serde_json` writes in `json_text`
-/// (`crates/connectors/admin/src/cli.rs`).
+/// (`crates/connectors/issuer/src/cli.rs`).
 #[test]
 fn the_json_orders_nothing_to_a_terminal() {
     let program = Program::new();
@@ -386,7 +386,7 @@ fn the_json_orders_nothing_to_a_terminal() {
 /// no other file.
 ///
 /// TO SEE THIS RED: give `Delivery::replacing` to every path in `over_a_token`
-/// (`crates/connectors/admin/src/cli.rs`).
+/// (`crates/connectors/issuer/src/cli.rs`).
 #[test]
 fn a_token_takes_the_place_of_a_token_only() {
     let program = Program::new();
@@ -416,7 +416,7 @@ fn a_token_takes_the_place_of_a_token_only() {
 /// where another account could change it.
 ///
 /// TO SEE THIS RED: remove `refuse_inside`, then `create_directory_for_others`, from the commands
-/// (`crates/connectors/admin/src/cli.rs`).
+/// (`crates/connectors/issuer/src/cli.rs`).
 #[test]
 fn what_is_given_goes_elsewhere_and_to_nobody_else() {
     let program = Program::new();
@@ -492,7 +492,7 @@ fn a_late_yes_does_not_undo_what_came_before() {
 /// What it holds for nothing is said before it is signed.
 ///
 /// TO SEE THIS RED: leave the former ones out of `account renew`, then `of_no_use` out of
-/// `operations_text` (`crates/connectors/admin/src/cli.rs`).
+/// `operations_text` (`crates/connectors/issuer/src/cli.rs`).
 #[test]
 fn a_limit_stays_until_somebody_changes_it() {
     let program = Program::new();
@@ -585,7 +585,7 @@ fn something_is_revoked_by_one_name() {
     let said = program.good("revoke --member lb-03");
     assert!(said.output.contains("member:lb-03"), "{said:?}");
     assert!(
-        said.output.contains("issuer revocation-list"),
+        said.output.contains("`revocation-list`"),
         "how the instances know it"
     );
     let said = program.good("revoke --member lb-03");
@@ -628,7 +628,7 @@ fn an_end_is_a_duration_or_a_date() {
 /// the journal as it was.
 ///
 /// TO SEE THIS RED: ignore what `append` answers in `Journal::transaction`
-/// (`crates/connectors/admin/src/issuer/journal.rs`).
+/// (`crates/connectors/issuer/src/issuer/journal.rs`).
 #[test]
 fn no_token_leaves_before_its_line_is_written() {
     let program = Program::new();

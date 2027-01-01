@@ -5908,8 +5908,8 @@ dependencies = [
  "sha2 0.11.3",
  "socket2",
  "sozu-acme-connector",
- "sozu-admin-connector",
  "sozu-command-lib",
+ "sozu-connector-issuer",
  "sozu-lib",
  "sozu-pki-connector",
  "sozu-prometheus-connector",
@@ -5965,29 +5965,6 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "sozu-admin-connector"
-version = "2.3.8"
-dependencies = [
- "biscuit-auth",
- "clap",
- "data-encoding",
- "nix 0.32.0",
- "proc-macro2",
- "rand 0.10.5",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "sozu-connector-contract",
- "tempfile",
- "thiserror 2.0.21",
- "time",
- "x509-parser",
- "zeroize",
 ]
 
 [[package]]
@@ -6053,6 +6030,29 @@ dependencies = [
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "yaml-rust2",
+]
+
+[[package]]
+name = "sozu-connector-issuer"
+version = "2.3.8"
+dependencies = [
+ "biscuit-auth",
+ "clap",
+ "data-encoding",
+ "nix 0.32.0",
+ "proc-macro2",
+ "rand 0.10.5",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sozu-connector-contract",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

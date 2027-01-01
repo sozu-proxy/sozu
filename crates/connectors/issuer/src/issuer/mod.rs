@@ -76,13 +76,13 @@ pub enum Error {
     #[error("'{0}' holds something already, and an issuer never takes the place of another one")]
     NotEmpty(PathBuf),
     #[error(
-        "this journal is an older copy: run `issuer restore --revocation-list <file>` with the \
+        "this journal is an older copy: run `restore --revocation-list <file>` with the \
          newest list of an instance. Until then the issuer signs revocation lists only"
     )]
     Restored,
     #[error(
         "this journal is an older copy: it does not hold what `journal.head` says, or this file is not \
-         there. Run `issuer restore --revocation-list <file>` with the newest list of an instance. \
+         there. Run `restore --revocation-list <file>` with the newest list of an instance. \
          Until then the issuer signs nothing, because its next list would give back what it revoked \
          since"
     )]
@@ -141,7 +141,7 @@ pub enum Error {
     NotOurs(String),
     #[error(
         "this token opens the account `{0}`, whose sessions and mandates would go on: run \
-         `issuer account renew {0}` or `issuer account close {0}`, which stop everything"
+         `account renew {0}` or `account close {0}`, which stop everything"
     )]
     AccountToken(Name),
     #[error("this issuer did not sign this revocation list: {0}")]

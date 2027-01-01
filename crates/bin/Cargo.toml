@@ -39,11 +39,6 @@ path = "tests/connector_acme_log_target.rs"
 required-features = ["connector-acme"]
 
 [[test]]
-name = "connector_admin_issuer"
-path = "tests/connector_admin_issuer.rs"
-required-features = ["connector-admin"]
-
-[[test]]
 name = "connector_pki_log_target"
 path = "tests/connector_pki_log_target.rs"
 required-features = ["connector-pki"]
@@ -73,10 +68,10 @@ thiserror = { workspace = true }
 sozu-command-lib = { workspace = true }
 sozu-lib = { workspace = true }
 # Only for the `connector-*` and `exporter-*` features, which are on by default
-# except `connector-acme` and `connector-admin`. Optional so a build with `--no-default-features` links
-# none of them, nor tokio.
+# except `connector-acme`, `connector-admin` and `connector-http`. Optional so a build with
+# `--no-default-features` links none of them, nor tokio.
 sozu-acme-connector = { workspace = true, optional = true }
-sozu-admin-connector = { workspace = true, optional = true }
+sozu-connector-issuer = { workspace = true, optional = true }
 sozu-pki-connector = { workspace = true, optional = true }
 sozu-prometheus-connector = { workspace = true, optional = true }
 sozu-pulsar-connector = { workspace = true, optional = true }
@@ -203,10 +198,13 @@ connector-pki = ["dep:sozu-pki-connector"]
 # and in no published package: `sozu-acme-connector` is not on crates.io.
 connector-acme = ["dep:sozu-acme-connector"]
 
-# `sozu connector admin issuer`: sign the tokens and the certificates that the `http`
-# and `admin` connectors accept, and revoke the tokens. It answers and ends, without a
-# runtime nor a Sōzu. Off by default, and in no published package, as `connector-acme`.
-connector-admin = ["dep:sozu-admin-connector"]
+# The `http` and `admin` connectors, which are to come. Today each of the two features
+# adds the issuer alone, `sozu connector issuer`, which signs the tokens and the
+# certificates that both connectors accept, and revokes the tokens. It answers and ends,
+# without a runtime nor a Sōzu. Off by default, and in no published package, as
+# `connector-acme`.
+connector-admin = ["dep:sozu-connector-issuer"]
+connector-http = ["dep:sozu-connector-issuer"]
 
 # `sozu exporter prometheus` (#2002): serve the metrics of Sōzu over HTTP to a
 # Prometheus server. An exporter, as it gives something of Sōzu to another

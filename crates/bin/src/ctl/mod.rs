@@ -57,9 +57,9 @@ pub enum CtlError {
     #[cfg(feature = "connector-acme")]
     #[error("the acme connector failed: {0}")]
     AcmeConnector(sozu_acme_connector::Error),
-    #[cfg(feature = "connector-admin")]
+    #[cfg(any(feature = "connector-admin", feature = "connector-http"))]
     #[error("{0}")]
-    AdminConnector(sozu_admin_connector::cli::Error),
+    Issuer(sozu_connector_issuer::cli::Error),
     #[cfg(feature = "exporter-prometheus")]
     #[error("the prometheus exporter failed: {0}")]
     PrometheusExporter(sozu_prometheus_connector::Error),
@@ -197,9 +197,9 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
     }
 
     // The issuer needs neither too: it runs on a machine that may have no Sōzu.
-    #[cfg(feature = "connector-admin")]
+    #[cfg(any(feature = "connector-admin", feature = "connector-http"))]
     if let SubCmd::Connector {
-        cmd: cmd @ cli::ConnectorCmd::Admin { .. },
+        cmd: cmd @ cli::ConnectorCmd::Issuer(_),
     } = args.cmd
     {
         return run_connector(cmd, args.json);
@@ -252,6 +252,7 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
     #[cfg(any(
         feature = "connector-acme",
         feature = "connector-admin",
+        feature = "connector-http",
         feature = "connector-pki",
         feature = "connector-pulsar"
     ))]
@@ -488,6 +489,7 @@ fn runs_as_a_service(command: &SubCmd) -> bool {
         #[cfg(any(
             feature = "connector-acme",
             feature = "connector-admin",
+            feature = "connector-http",
             feature = "connector-pki",
             feature = "connector-pulsar"
         ))]
@@ -692,6 +694,7 @@ pub fn create_channel(config: &Config) -> Result<Channel<Request, Response>, Ctl
 #[cfg(any(
     feature = "connector-acme",
     feature = "connector-admin",
+    feature = "connector-http",
     feature = "connector-pki",
     feature = "connector-pulsar"
 ))]
@@ -704,7 +707,11 @@ pub fn create_channel(config: &Config) -> Result<Channel<Request, Response>, Ctl
 fn run_connector(
     cmd: cli::ConnectorCmd,
     // The issuer alone has an answer to print.
-    #[cfg_attr(not(feature = "connector-admin"), expect(unused_variables))] json: bool,
+    #[cfg_attr(
+        not(any(feature = "connector-admin", feature = "connector-http")),
+        expect(unused_variables)
+    )]
+    json: bool,
 ) -> Result<(), CtlError> {
     match cmd {
         #[cfg(feature = "connector-pulsar")]
@@ -726,9 +733,9 @@ fn run_connector(
             sozu_acme_connector::run(connector_config, Output::Host)
                 .map_err(CtlError::AcmeConnector)
         }
-        #[cfg(feature = "connector-admin")]
-        cli::ConnectorCmd::Admin { cmd } => {
-            sozu_admin_connector::cli::run(cmd, json).map_err(CtlError::AdminConnector)
+        #[cfg(any(feature = "connector-admin", feature = "connector-http"))]
+        cli::ConnectorCmd::Issuer(issuer) => {
+            sozu_connector_issuer::cli::run(issuer, json).map_err(CtlError::Issuer)
         }
     }
 }

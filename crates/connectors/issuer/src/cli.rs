@@ -63,7 +63,7 @@ pub enum Error {
     #[error("'{0}' is there, and it is no token: this command writes over a former token only")]
     NotAFormerToken(PathBuf),
     #[error(
-        "`issuer restore` found that somebody renewed or closed `{0}` after this copy of the journal, or \
+        "`restore` found that somebody renewed or closed `{0}` after this copy of the journal, or \
          could have, and the copy does not know what it holds since: give its operations, with `--role` \
          or `--allow`, and its limit, with `--backend-cluster` or `--all-backend-clusters`"
     )]
@@ -82,20 +82,7 @@ pub enum Error {
 // -----------------------------------------------------------------------------
 // Commands
 
-/// What the admin connector does. Today it is the issuer alone.
-#[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
-pub enum AdminCmd {
-    /// Sign the tokens and the certificates that the connectors accept, and revoke the tokens.
-    ///
-    /// The issuer alone holds the private root key. Run it on a machine, or at least under an
-    /// account, that no connector uses.
-    #[clap(
-        name = "issuer",
-        about = "sign the tokens and the certificates of the connectors, and revoke the tokens"
-    )]
-    Issuer(IssuerArgs),
-}
-
+/// What `sozu connector issuer` and the standalone binary read.
 #[derive(Args, PartialEq, Eq, Clone, Debug)]
 pub struct IssuerArgs {
     /// Directory of the keys and of the journal. No other account may have a right on it.
@@ -412,7 +399,7 @@ fn operation_among(text: &str, known: &BTreeSet<Operation>) -> Result<Operation,
 // Run
 
 /// Runs a command, and prints its answer on the standard output: text, or JSON with `json`.
-pub fn run(cmd: AdminCmd, json: bool) -> Result<(), Error> {
+pub fn run(IssuerArgs { state, cmd }: IssuerArgs, json: bool) -> Result<(), Error> {
     let mut terminal = Terminal {
         json,
         clock,
@@ -420,7 +407,6 @@ pub fn run(cmd: AdminCmd, json: bool) -> Result<(), Error> {
         output: &mut io::stdout(),
         error: &mut io::stderr(),
     };
-    let AdminCmd::Issuer(IssuerArgs { state, cmd }) = cmd;
     let answer = terminal.execute(&state, cmd, clock()?)?;
     terminal.print(&answer)
 }
@@ -760,10 +746,10 @@ impl Terminal<'_> {
     }
 }
 
-const RENEW: &str = "Run `issuer account renew` to sign another one";
+const RENEW: &str = "Run `account renew` to sign another one";
 
 const CARRY_THE_LIST: &str = "The instances still accept what is revoked until they get the next \
-                              list: run `issuer revocation-list`, then give it to each.";
+                              list: run `revocation-list`, then give it to each.";
 
 // -----------------------------------------------------------------------------
 // Answers

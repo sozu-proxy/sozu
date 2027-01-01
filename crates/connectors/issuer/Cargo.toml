@@ -1,5 +1,5 @@
 [package]
-name = "sozu-admin-connector"
+name = "sozu-connector-issuer"
 description = "The issuer of the tokens and of the certificates that the http and admin connectors of Sōzu accept"
 homepage = "https://sozu.io"
 version = "2.3.8"
@@ -12,7 +12,7 @@ authors = ["Florentin Dubois <florentin.dubois@clever-cloud.com>"]
 # `RELEASE.md` says what this asks of the publication of `sozu`.
 publish = false
 
-# Neither `sozu-client` nor `sozu-command-lib`: nothing of the admin has a way to the command
+# Neither `sozu-client` nor `sozu-command-lib`: what holds the root key has no way to the command
 # socket of a Sōzu (`.github/scripts/check_dependencies.sh`).
 [dependencies]
 biscuit-auth = { workspace = true }

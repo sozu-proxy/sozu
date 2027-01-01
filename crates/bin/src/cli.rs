@@ -292,11 +292,13 @@ pub enum SubCmd {
         cmd: ConnectionAttemptsCmd,
     },
     /// Run a companion connector from this binary. Each connector has its
-    /// Cargo feature, on by default except `connector-acme` and
-    /// `connector-admin`; without the feature the subcommand does not exist.
+    /// Cargo feature, on by default except `connector-acme`, `connector-admin`
+    /// and `connector-http`; without the feature the subcommand does not exist.
+    /// `issuer` comes with each of the last two.
     #[cfg(any(
         feature = "connector-acme",
         feature = "connector-admin",
+        feature = "connector-http",
         feature = "connector-pki",
         feature = "connector-pulsar"
     ))]
@@ -3923,7 +3925,10 @@ mod tests {
                 "connector",
                 &[
                     ("acme", cfg!(feature = "connector-acme")),
-                    ("admin", cfg!(feature = "connector-admin")),
+                    (
+                        "issuer",
+                        cfg!(any(feature = "connector-admin", feature = "connector-http")),
+                    ),
                     ("pki", cfg!(feature = "connector-pki")),
                     ("pulsar", cfg!(feature = "connector-pulsar")),
                 ][..],
@@ -4064,10 +4069,12 @@ pub enum ExporterCmd {
     },
 }
 
-/// Connectors available in this build. One variant per `connector-*` feature.
+/// Connectors available in this build. One variant per `connector-*` feature, and the
+/// issuer of the `http` and `admin` connectors, which are to come.
 #[cfg(any(
     feature = "connector-acme",
     feature = "connector-admin",
+    feature = "connector-http",
     feature = "connector-pki",
     feature = "connector-pulsar"
 ))]
@@ -4123,18 +4130,16 @@ pub enum ConnectorCmd {
         connector_config: Option<PathBuf>,
     },
     /// Sign the tokens and the certificates that the `http` and `admin`
-    /// connectors accept, and revoke the tokens. Today the admin connector is this
-    /// issuer alone.
+    /// connectors accept, and revoke the tokens.
     ///
-    /// It reads no configuration of Sōzu, and runs where there is no Sōzu. The
-    /// global `--json` prints its answers in JSON.
-    #[cfg(feature = "connector-admin")]
+    /// The issuer alone holds the private root key. Run it on a machine, or at
+    /// least under an account, that no connector uses. It reads no configuration
+    /// of Sōzu, and runs where there is no Sōzu. The global `--json` prints its
+    /// answers in JSON.
+    #[cfg(any(feature = "connector-admin", feature = "connector-http"))]
     #[clap(
-        name = "admin",
+        name = "issuer",
         about = "sign the tokens and the certificates of the connectors, and revoke the tokens"
     )]
-    Admin {
-        #[clap(subcommand)]
-        cmd: sozu_admin_connector::cli::AdminCmd,
-    },
+    Issuer(sozu_connector_issuer::cli::IssuerArgs),
 }

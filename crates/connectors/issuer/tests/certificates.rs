@@ -15,7 +15,7 @@ use rustls::{
     server::WebPkiClientVerifier,
     time_provider::TimeProvider,
 };
-use sozu_admin_connector::issuer::{
+use sozu_connector_issuer::issuer::{
     Error, Issuer,
     ca::{self, Endpoint, LIFETIME},
 };
@@ -59,7 +59,7 @@ fn read(pem: &str) -> (Vec<String>, bool, bool) {
 /// gets the certificate of an instance, and the answer names what was left out.
 ///
 /// TO SEE THIS RED: start from `request.params.params` instead of `params(…)` in `Authority::sign`
-/// (`crates/connectors/admin/src/issuer/ca.rs`).
+/// (`crates/connectors/issuer/src/issuer/ca.rs`).
 #[test]
 fn a_certificate_holds_what_the_command_says() {
     let lab = lab();
@@ -106,7 +106,7 @@ fn a_certificate_holds_what_the_command_says() {
 /// a terminal would take it for orders.
 ///
 /// TO SEE THIS RED: remove `escape_default` from `ca::Error`, then from `Request::not_signed`
-/// (`crates/connectors/admin/src/issuer/ca.rs`).
+/// (`crates/connectors/issuer/src/issuer/ca.rs`).
 #[test]
 fn a_request_writes_nothing_on_the_terminal() {
     let (_, good) = lab().machine(&["lb-03\x1b[2K\r\n"]);

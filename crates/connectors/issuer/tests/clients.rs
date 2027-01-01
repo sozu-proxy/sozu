@@ -3,8 +3,8 @@
 mod common;
 
 use common::*;
-use sozu_admin_connector::issuer::{Error, Target};
 use sozu_connector_contract::biscuit::Presenter;
+use sozu_connector_issuer::issuer::{Error, Target};
 
 const READ: &str = "config:read:backend";
 const WRITE: &str = "config:apply:backend";
@@ -13,7 +13,7 @@ const WRITE: &str = "config:apply:backend";
 /// copied the token only gets a refusal.
 ///
 /// TO SEE THIS RED: sign `BEARER` as the holder in both branches of `client_contents`
-/// (`crates/connectors/admin/src/issuer/mod.rs`).
+/// (`crates/connectors/issuer/src/issuer/mod.rs`).
 #[test]
 fn a_client_writes_with_its_certificate_only() {
     let lab = lab();
@@ -127,7 +127,7 @@ fn a_client_token_is_for_what_exists() {
         "{refused:?}"
     );
 
-    let request = sozu_admin_connector::issuer::ClientRequest {
+    let request = sozu_connector_issuer::issuer::ClientRequest {
         client: name("ci"),
         member: name("lb-30"),
         operations: operations(&[READ]),

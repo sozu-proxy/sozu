@@ -1,22 +1,25 @@
-//! # Sōzu admin connector
+//! # Sōzu connector issuer
 //!
-//! The work itself lives in the library target ([`sozu_admin_connector::cli::run`]). This file is
+//! The work itself lives in the library target ([`sozu_connector_issuer::cli::run`]). This file is
 //! argument parsing and nothing else.
 
 use std::process::ExitCode;
 
 use clap::Parser;
-use sozu_admin_connector::cli::{AdminCmd, run};
+use sozu_connector_issuer::cli::{IssuerArgs, run};
 
-/// The admin connector of Sōzu. Today it is the issuer of the tokens alone.
+/// Sign the tokens and the certificates that the connectors of Sōzu accept, and revoke the tokens.
+///
+/// The issuer alone holds the private root key. Run it on a machine, or at least under an account,
+/// that no connector uses.
 #[derive(Parser, PartialEq, Eq, Clone, Debug)]
-#[command(author, version, about, long_about = None)]
+#[command(author, version, about)]
 pub struct Args {
     /// Print the answer in JSON
     #[clap(short = 'j', long = "json", global = true)]
     pub json: bool,
-    #[clap(subcommand)]
-    pub cmd: AdminCmd,
+    #[clap(flatten)]
+    pub issuer: IssuerArgs,
 }
 
 fn main() -> ExitCode {
@@ -25,7 +28,7 @@ fn main() -> ExitCode {
         eprintln!("could not keep the memory of this process to itself: {error}");
         return ExitCode::FAILURE;
     }
-    match run(args.cmd, args.json) {
+    match run(args.issuer, args.json) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

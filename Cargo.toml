@@ -10,7 +10,7 @@ members = [
   "crates/poule",
   "crates/runtime-moonpool",
   "crates/connectors/acme",
-  "crates/connectors/admin",
+  "crates/connectors/issuer",
   "crates/connectors/contract",
   "crates/connectors/pki",
   "crates/connectors/prometheus",
@@ -162,12 +162,12 @@ socket2 = "^0.6.7"
 # Library target of the main process, for its simulations in `crates/testing/sim/`.
 sozu = { version = "^2.3.8", path = "crates/bin", default-features = false }
 sozu-client = { version = "^2.3.8", path = "crates/client" }
-# Library targets of the five companion connectors, so `crates/bin/` can run
-# them from a subcommand behind a feature (#2002/#2004) while staying free of
+# Library targets of the four companion connectors and of the issuer, so `crates/bin/`
+# can run them from a subcommand behind a feature (#2002/#2004) while staying free of
 # `async fn`: they expose blocking entry points that own their runtime.
-# `sozu-acme-connector` and `sozu-admin-connector` are not published: see `RELEASE.md`.
+# `sozu-acme-connector` and `sozu-connector-issuer` are not published: see `RELEASE.md`.
 sozu-acme-connector = { version = "^2.3.8", path = "crates/connectors/acme" }
-sozu-admin-connector = { version = "^2.3.8", path = "crates/connectors/admin" }
+sozu-connector-issuer = { version = "^2.3.8", path = "crates/connectors/issuer" }
 sozu-pki-connector = { version = "^2.3.8", path = "crates/connectors/pki" }
 sozu-prometheus-connector = { version = "^2.3.8", path = "crates/connectors/prometheus" }
 sozu-pulsar-connector = { version = "^2.3.8", path = "crates/connectors/pulsar" }
