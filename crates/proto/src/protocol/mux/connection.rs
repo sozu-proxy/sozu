@@ -49,11 +49,16 @@ macro_rules! log_module_context {
     }};
 }
 
+/// A backend connection moves from a session to the pool of its worker and back at each
+/// request ([`super::idle_backends`]). That of HTTP/2 is six times larger, so it stays
+/// where it was made, and every session of HTTP/1.1 is smaller for it. That of HTTP/1.1
+/// is inline: the first connection of a session to a backend allocates nothing
+/// ([`super::router::BackendConnections`]).
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum Connection<Front: transport::Transport> {
     H1(H1Shell<Front>),
-    H2(H2Shell<Front>),
+    H2(Box<H2Shell<Front>>),
 }
 
 // Dispatches a method call or field access to the inner H1/H2 connection.
@@ -141,7 +146,7 @@ impl<Front: transport::Transport> Connection<Front> {
         stream_idle_timeout: std::time::Duration,
         graceful_shutdown_deadline: Option<std::time::Duration>,
     ) -> Option<Connection<Front>> {
-        Some(Connection::H2(H2Shell::new(
+        let shell = H2Shell::new(
             session_ulid,
             front_stream,
             Position::Server,
@@ -154,7 +159,8 @@ impl<Front: transport::Transport> Connection<Front> {
             Some((H2StreamId::Zero, h2::CLIENT_PREFACE_SIZE)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
             clock::now(),
-        )?))
+        )?;
+        Some(Connection::H2(Box::new(shell)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -181,7 +187,7 @@ impl<Front: transport::Transport> Connection<Front> {
             return None;
         }
         let now = clock::now();
-        Some(Connection::H2(H2Shell::new(
+        let shell = H2Shell::new(
             session_ulid,
             front_stream,
             Position::Client(cluster_id, backend, BackendStatus::Connecting(now)),
@@ -194,7 +200,8 @@ impl<Front: transport::Transport> Connection<Front> {
             None,
             Ready::WRITABLE | Ready::HUP | Ready::ERROR,
             now,
-        )?))
+        )?;
+        Some(Connection::H2(Box::new(shell)))
     }
 
     pub fn readiness(&self) -> &Readiness {

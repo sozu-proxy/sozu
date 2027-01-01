@@ -187,6 +187,7 @@ pub(crate) use crate::protocol::mux::answers::{
     forcefully_terminate_answer, set_default_answer, set_default_answer_after,
     set_default_answer_with_retry_after,
 };
+use crate::protocol::mux::buffer_source::OneBuffer;
 use crate::protocol::mux::connection::{EndpointClient, EndpointServer};
 use crate::protocol::mux::idle_backends::IdleBackends;
 pub(crate) use crate::protocol::mux::shared::drain_tls_close_notify;
@@ -2923,7 +2924,7 @@ impl<
     /// `Worker::timeout` then runs the pass.
     pub fn needs_ready_pass(&self) -> bool {
         self.has_pending_backend_failure()
-            || self.has_backend_at_rest()
+            || self.backend_at_rest().is_some()
             || self.abandoned_request().is_some()
             || self.has_backend_to_write()
             || self.timeouts.is_over
@@ -3719,12 +3720,15 @@ impl<
         !self.router.backends.is_empty() || self.backend_registry.last_rested.is_some()
     }
 
-    /// Whether a backend connection of this session waits for a request that may be
-    /// that of any other session: the next pass gives it back ([`Self::rest_backends`]).
-    fn has_backend_at_rest(&self) -> bool {
+    /// A backend connection of this session that waits for a request, which may be that
+    /// of any other session: the next pass gives it back ([`Self::rest_backends`]).
+    fn backend_at_rest(&self) -> Option<Token> {
+        if self.backend_registry.keeps_connections {
+            return None;
+        }
         let mut backends = self.router.backends.iter();
-        !self.backend_registry.keeps_connections
-            && backends.any(|(_, backend)| backend.is_at_rest())
+        let at_rest = backends.find(|(_, backend)| backend.is_at_rest());
+        at_rest.map(|(token, _)| *token)
     }
 
     /// Give the backend connections that this session is done with to the pool of the
@@ -3736,7 +3740,8 @@ impl<
     /// A connection leaves with nothing of this session: neither a stream, nor a timer,
     /// nor a charge on its backend that is still to be applied.
     fn rest_backends(&mut self, proxy: &Rc<RefCell<dyn L7Proxy<Back>>>) {
-        if !self.has_backend_at_rest() {
+        let mut next = self.backend_at_rest();
+        if next.is_none() {
             return;
         }
         let Some(idle_backends) = proxy.borrow().idle_backends() else {
@@ -3744,15 +3749,7 @@ impl<
             return;
         };
         self.apply_backend_deltas();
-        loop {
-            let mut connections = self.router.backends.iter();
-            let at_rest = connections.find(|(_, connection)| connection.is_at_rest());
-            let Some(token) = at_rest.map(|(token, _)| *token) else {
-                break;
-            };
-            let Some(connection) = self.router.backends.remove(&token) else {
-                break;
-            };
+        while let Some(token) = next {
             debug_assert!(
                 (self.context.backend_streams.get(&token)).is_none_or(|ids| ids.is_empty()),
                 "{token:?} leaves a session that still has a stream on it"
@@ -3760,29 +3757,36 @@ impl<
             self.context.backend_streams.remove(&token);
             // Dropping the handle cancels its entry in the wheel.
             drop(self.timeouts.backends.remove(&token));
-            let known = match connection.position() {
-                Position::Client(cluster_id, backend, _) => self
-                    .backend_registry
-                    .handle(backend)
-                    .map(|handle| (cluster_id.clone(), backend.slot(), Rc::clone(handle))),
-                Position::Server => None,
+            let position = self.router.backends.get(&token).map(Connection::position);
+            let known = match position {
+                Some(Position::Client(cluster_id, backend, _)) => {
+                    let handle = self.backend_registry.handle(backend);
+                    handle.map(|handle| (cluster_id, backend.slot(), Rc::clone(handle)))
+                }
+                Some(Position::Server) | None => None,
             };
             let Some((cluster_id, slot, handle)) = known else {
                 debug_assert!(false, "{token:?} leads to a backend that nobody chose");
+                self.router.backends.remove(&token);
+                next = self.backend_at_rest();
                 continue;
             };
+            // A limit is one connection at least: the only one is never above it.
+            let limit = match handle.borrow().active_connections {
+                0 | 1 => None,
+                _ => (self.backends.borrow()).connection_limit(cluster_id, &handle.borrow()),
+            };
             self.backend_registry.last_rested = Some(slot);
-            let limit = (self.backends.borrow()).connection_limit(&cluster_id, &handle.borrow());
-            IdleBackends::check_in(
-                &idle_backends,
-                &handle,
-                limit,
-                token,
-                self.context.now + self.router.configured_backend_timeout,
-                connection,
-            );
+            if let Some(connection) = self.router.backends.remove(&token) {
+                let expires = self.context.now + self.router.configured_backend_timeout;
+                IdleBackends::check_in(&idle_backends, &handle, limit, token, expires, connection);
+            }
+            next = self.backend_at_rest();
         }
-        debug_assert!(!self.has_backend_at_rest(), "each of them went to the pool");
+        debug_assert!(
+            self.backend_at_rest().is_none(),
+            "each of them went to the pool"
+        );
     }
 
     /// Release the streams and backends of an H2 frontend that lingers after
@@ -3958,9 +3962,13 @@ impl<
             return router.attach(stream_id, context, token);
         }
 
-        // Asked before anything is taken: a connection without a buffer would be
-        // closed as soon as it is read.
-        if h2 && context.buffers.checkout().is_none() {
+        // Taken before anything else: a connection without a buffer would be closed as
+        // soon as it is read.
+        let mut buffer = OneBuffer::default();
+        if h2 {
+            buffer.0 = context.buffers.checkout();
+        }
+        if h2 && buffer.0.is_none() {
             // The request may go elsewhere, once there is a buffer.
             let http_context = &mut context.streams[stream_id].context;
             http_context.backend_id = None;
@@ -3974,13 +3982,10 @@ impl<
         if let Some(idle_backends) = idle_backends.filter(|_| has_idle) {
             if context.streams[stream_id].attempts == 1 {
                 let link = SessionLink::new(router, context, backend.clone());
-                let taken = idle_backends.borrow_mut().check_out(
-                    &handle,
-                    session,
-                    h2,
-                    &link,
-                    &mut *context.buffers,
-                );
+                let taken =
+                    idle_backends
+                        .borrow_mut()
+                        .check_out(&handle, session, h2, &link, &mut buffer);
                 if let Some((token, connection)) = taken {
                     router.backends.insert(token, connection);
                     return router.attach(stream_id, context, token);
@@ -4002,6 +4007,8 @@ impl<
         {
             return router.attach(stream_id, context, token);
         }
+        // It was the last one, maybe, and the new connection asks for its own.
+        drop(buffer);
 
         // No open connection serves this request. `backend.pool.hit`, its
         // counterpart (`Router::attach`), and this one give together the ratio of
@@ -6839,7 +6846,7 @@ mod tests {
             .expect("the client may still send after the GOAWAY");
         std::thread::sleep(Duration::from_millis(20));
 
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
         let mut context = test_context(&pool);
         let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
         context.now = Instant::now();
@@ -6940,7 +6947,7 @@ mod tests {
             "the GOAWAY is queued"
         );
 
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
         let mut context = test_context(&pool);
         let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
         let before = Instant::now();
@@ -7092,7 +7099,7 @@ mod tests {
         let mut mux = Mux {
             configured_frontend_timeout: Duration::from_secs(10),
             frontend_token: Token(0),
-            frontend: Connection::H2(h2),
+            frontend: Connection::H2(Box::new(h2)),
             router: Router::new(Duration::from_secs(30), Duration::from_secs(30)),
             context,
             session_ulid: Ulid::generate(),
@@ -7388,7 +7395,7 @@ mod tests {
         let mut mux = Mux {
             configured_frontend_timeout: Duration::from_secs(10),
             frontend_token: Token(0),
-            frontend: Connection::H2(h2),
+            frontend: Connection::H2(Box::new(h2)),
             router: Router::new(Duration::from_secs(30), Duration::from_secs(30)),
             context,
             session_ulid: Ulid::generate(),
@@ -7465,7 +7472,7 @@ mod tests {
             deadline: linger_started + Duration::from_secs(60),
             remaining: shared::LINGER_MAX_BYTES,
         };
-        let frontend = Connection::H2(h2);
+        let frontend = Connection::H2(Box::new(h2));
         assert!(frontend.is_lingering(), "premise: the session lingers");
 
         let mut mux = Mux {
@@ -7549,7 +7556,7 @@ mod tests {
         let armed_at = Instant::now();
         h2.core.state = H2State::Header;
         h2.core.drain.__test_arm_draining(armed_at);
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
 
         let mut context = test_context(&pool);
         context.now = armed_at;
@@ -8150,7 +8157,7 @@ mod tests {
         let armed_at = Instant::now() - Duration::from_secs(60);
         h2.core.state = H2State::Header;
         h2.core.drain.__test_arm_draining(armed_at);
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
 
         let mut context = test_context(&pool);
         // Freeze the snapshot at the instant the budget was armed, as a
@@ -8227,7 +8234,7 @@ mod tests {
         // can keep the session open.
         h2.core.state = H2State::Header;
         h2.core.drain.__test_arm_draining(Instant::now());
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
 
         let mut context = test_context(&pool);
         let stream_id = context
@@ -9668,7 +9675,7 @@ mod tests {
         )
         .expect("a pool with free buffers must yield an H2 connection");
 
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
         let Connection::H2(h2) = &mut frontend else {
             unreachable!("frontend was built as H2")
         };
@@ -12308,7 +12315,7 @@ mod tests {
         )
         .expect("a pool with free buffers must yield an H2 connection");
         h2.core.state = H2State::Header;
-        mux_over(pool, Connection::H2(h2))
+        mux_over(pool, Connection::H2(Box::new(h2)))
     }
 
     /// The same bound on an HTTP/2 connection, for the records TLS holds and,
@@ -13520,7 +13527,7 @@ mod tests {
             Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
-        let mut mux = mux_over(&pool, Connection::H2(h2));
+        let mut mux = mux_over(&pool, Connection::H2(Box::new(h2)));
         let unread = |mux: &Mux<MeteredSocket, _>| {
             mux.frontend
                 .socket()
@@ -14614,7 +14621,7 @@ mod tests {
         let mux = Mux {
             configured_frontend_timeout: STAGED_FRONT_TIMEOUT,
             frontend_token: Token(0),
-            frontend: Connection::H2(h2),
+            frontend: Connection::H2(Box::new(h2)),
             router: Router::new(STAGED_BACK_TIMEOUT, Duration::from_secs(3)),
             context: test_context(pool),
             session_ulid: Ulid::generate(),
@@ -14761,7 +14768,7 @@ mod tests {
         )
         .expect("a pool with free buffers must yield an H2 connection");
         h2.core.state = H2State::Header;
-        Connection::H2(h2)
+        Connection::H2(Box::new(h2))
     }
 
     /// The H1 backend connections of `mux` that still name a stream slot.

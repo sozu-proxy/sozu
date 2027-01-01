@@ -628,10 +628,9 @@ pub(super) enum ConnectPlan {
 /// The backend connections of one session, keyed and iterated by [`Token`].
 ///
 /// A session almost always holds exactly one backend connection, and a
-/// `Connection<SessionTcpStream>` is about 1.7 KiB. A `BTreeMap` stores its
-/// values inline in 11-slot leaves, so the first insertion into one allocated
-/// ~18.8 KiB to hold that single connection (#1610). The lowest-token
-/// connection therefore lives inline in `first`, and only the others reach
+/// `BTreeMap` stores its values inline in 11-slot leaves: the first insertion
+/// into one allocates eleven connections to hold that single one (#1610). The
+/// lowest-token connection therefore lives inline in `first`, and only the others reach
 /// the `BTreeMap`: one backend costs no allocation at all, and every point
 /// operation stays `O(log n)` for the multi-backend sessions the module
 /// header sizes.
@@ -707,7 +706,11 @@ impl<Back: transport::Transport> BackendConnections<Back> {
     pub fn remove(&mut self, token: &Token) -> Option<Connection<Back>> {
         match &self.first {
             Some((first, _)) if first == token => {
-                let removed = std::mem::replace(&mut self.first, self.rest.pop_first());
+                let removed = self.first.take();
+                // Most often there is no other one, and no reason to copy one.
+                if !self.rest.is_empty() {
+                    self.first = self.rest.pop_first();
+                }
                 removed.map(|(_, connection)| connection)
             }
             _ => self.rest.remove(token),
@@ -942,6 +945,7 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
         // copy, moves into `HttpContext::cluster_id`; everything after this
         // borrows or re-counts it, the embedder's gate included (#1583).
         let replaying = stream.front.consumed;
+        let mut cluster = None;
         if !replaying && !retried {
             let (front_ref, stream_context_ref) = {
                 let stream_split = &mut *stream;
@@ -955,7 +959,8 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
             // retry or a replay does not route again and reuses this key, as
             // it reuses the cluster.
             let context = &stream.context;
-            let key = view.cluster(&routed).and_then(|cluster| {
+            cluster = view.cluster(&routed);
+            let key = cluster.and_then(|cluster| {
                 affinity_key(
                     cluster,
                     &stream.front,
@@ -988,8 +993,8 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
             cluster_max_connections_per_ip,
             cluster_retry_after,
             cluster_max_connections_per_subnet,
-        ) = view
-            .cluster(cluster_id)
+        ) = cluster
+            .or_else(|| view.cluster(cluster_id))
             .map(|cluster| {
                 (
                     cluster.sticky_session,
@@ -5394,7 +5399,9 @@ mod backend_selection_order_tests {
                 buffer_source::PoolBufferSource,
                 h2::{self, H2ConnectionConfig},
                 h2_flood_detector::H2FloodConfig,
-                router::{ConnectPlan, ConnectStep, IpGateVerdict, RoutingView},
+                router::{
+                    BackendConnections, ConnectPlan, ConnectStep, IpGateVerdict, RoutingView,
+                },
                 shared::{EndStreamAction, end_stream_decision},
             },
         },
@@ -5614,6 +5621,32 @@ mod backend_selection_order_tests {
             }
         }
         (connection, peer)
+    }
+
+    /// A session that gives one of its connections away keeps the others, in the order
+    /// of their tokens.
+    ///
+    /// TO SEE THIS RED: in `BackendConnections::remove`, leave `first` empty.
+    #[test]
+    fn the_connections_of_a_session_stay_in_order_when_one_leaves() {
+        let fixture = routing_fixture();
+        let mut registry = BackendRegistry::default();
+        let mut connections = BackendConnections::new();
+        let mut peers = Vec::new();
+        for token in [9, 7, 8, 6] {
+            let staged = staged_backend(&fixture.pool, &Staged::KeepAliveH1, &mut registry);
+            assert!(connections.insert(Token(token), staged.0).is_none());
+            peers.push(staged.1);
+        }
+        let mut left = vec![6, 7, 8, 9];
+        for leaves in [6, 8, 7, 9] {
+            assert!(connections.remove(&Token(leaves)).is_some(), "{leaves}");
+            assert!(connections.remove(&Token(leaves)).is_none(), "{leaves}");
+            left.retain(|token| *token != leaves);
+            let tokens: Vec<usize> = connections.keys().map(|token| token.0).collect();
+            assert_eq!(tokens, left, "without {leaves}");
+            assert_eq!(connections.is_empty(), left.is_empty());
+        }
     }
 
     /// Stage [`STAGED_TOKENS`] into a FRESH [`Router`] — a fresh `RandomState`

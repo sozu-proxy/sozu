@@ -10,8 +10,9 @@
 //!    backend that was removed and added again under its name is another one.
 //! 3. The connection that is closed to make room is the one that came back
 //!    first, in the whole pool or for its backend.
-//! 4. A connection leaves when its time is over, and not before. The pool never
-//!    asks to be woken up later than that.
+//! 4. A connection leaves once its time is over, [`PRECISION`] later at most, and not
+//!    before. The pool looks at all of them once in that time at most, and never asks to
+//!    be woken up later than it has to.
 //! 5. After every move, the counts of the pool are exact, and an empty pool holds
 //!    nothing of a backend.
 //!
@@ -40,7 +41,7 @@ use moonpool_walk::{Cx, Model, Phase, Walk, sometimes};
 use sozu_proto::{
     Token,
     backends::Backend,
-    protocol::mux::idle_pool::{BackendKey, IdlePool, Reusable},
+    protocol::mux::idle_pool::{BackendKey, IdlePool, PRECISION, Reusable},
 };
 use sozu_sim::Campaign;
 
@@ -63,6 +64,7 @@ const FOR_NOTHING: &str = "the pool wakes up for a connection that left";
 const SAME_NAME: &str = "a backend comes back under its name, without a connection";
 const SAME_TOKEN: &str = "a token comes back with another connection";
 const ANSWERED: &str = "a connection comes out after it was served at rest";
+const LATE: &str = "a connection waits for the next look at all of them";
 
 /// How many connections the worker can have, in the pool and outside of it.
 const LARGEST: usize = 48;
@@ -165,6 +167,8 @@ struct Worker {
     held: Vec<Held>,
     /// The model: the connections at rest, in the order they came back.
     at_rest: Vec<AtRest>,
+    /// When the pool may look at all of them again.
+    next_look: Option<Duration>,
     /// The number of the last connection of each token.
     numbers: [usize; LARGEST],
     dialed: usize,
@@ -337,7 +341,9 @@ impl Worker {
 
     fn expire(&mut self, cx: &mut Cx<'_, Self>) {
         let now = self.now;
-        let is_over = |at_rest: &AtRest| at_rest.expires <= now;
+        // One that left since may be the reason.
+        let looks = (self.pool.next_deadline()).is_some_and(|at| at <= self.start + now);
+        let is_over = |at_rest: &AtRest| looks && at_rest.expires <= now;
         let expected: Vec<usize> = self
             .at_rest
             .iter()
@@ -355,15 +361,25 @@ impl Worker {
         let first_over = self.at_rest.iter().position(is_over);
         sometimes!(first_over.is_some_and(|first| first > 0), NOT_IN_ORDER);
         self.at_rest.retain(|at_rest| !is_over(at_rest));
-        // It has just looked at all of them.
-        if !expected.is_empty() {
+        if looks {
+            let before = self.next_look.replace(now + PRECISION);
+            assert!(before.is_none_or(|next| next <= now), "two looks in a row");
             assert_eq!(self.pool.next_deadline(), self.first_deadline());
         }
+        let is_late = |at_rest: &AtRest| at_rest.expires <= now;
+        sometimes!(self.at_rest.iter().any(is_late), LATE);
+        let is_forgotten = |at_rest: &AtRest| at_rest.expires + PRECISION <= now;
+        let forgotten = self.at_rest.iter().find(|at_rest| is_forgotten(at_rest));
+        assert!(forgotten.is_none(), "{forgotten:?} stays at rest");
     }
 
+    /// When a connection has to leave next: once its time is over, and not before the next
+    /// look at all of them.
     fn first_deadline(&self) -> Option<Instant> {
         let deadlines = self.at_rest.iter().map(|at_rest| at_rest.expires);
-        deadlines.min().map(|deadline| self.start + deadline)
+        let first = deadlines.min()?;
+        let first = self.next_look.map_or(first, |look| first.max(look));
+        Some(self.start + first)
     }
 
     fn pass(&mut self, time: Duration, cx: &mut Cx<'_, Self>) {
@@ -380,9 +396,6 @@ impl Worker {
         sometimes!(is_early && !time.is_zero(), FOR_NOTHING);
         self.pass(time, cx);
         self.expire(cx);
-        if is_early {
-            assert_eq!(self.pool.next_deadline(), self.first_deadline());
-        }
     }
 }
 
@@ -406,6 +419,7 @@ impl Model for Worker {
             backends: (0..backends).map(new_backend).collect(),
             held: Vec::new(),
             at_rest: Vec::new(),
+            next_look: None,
             numbers: [0; LARGEST],
             dialed: 0,
         }
@@ -540,6 +554,7 @@ impl Model for Worker {
             SAME_NAME,
             SAME_TOKEN,
             ANSWERED,
+            LATE,
         ]
     }
 

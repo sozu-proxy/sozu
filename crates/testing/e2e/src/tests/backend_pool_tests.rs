@@ -23,7 +23,7 @@ use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
         ActivateListener, AddBackend, CloseSessions, Cluster, ListenerType, ObserveMode,
-        RemoveBackend, Status, request::RequestType, response_content::ContentType,
+        RemoveBackend, ServerConfig, Status, request::RequestType, response_content::ContentType,
     },
 };
 use sozu_lib::{metrics::names::backend::PASSIVE_ERRORS_LAYER7, protocol::mux::hpack::Decoder};
@@ -496,8 +496,18 @@ impl Stage {
     }
 
     fn with(name: &str, http: [Http; 2], back_timeout: u32) -> Self {
+        Self::tuned(name, http, back_timeout, |_| ())
+    }
+
+    fn tuned(
+        name: &str,
+        http: [Http; 2],
+        back_timeout: u32,
+        tune: impl FnOnce(&mut ServerConfig),
+    ) -> Self {
         let front = create_local_address();
-        let (config, listeners, state) = Worker::empty_http_config(front);
+        let (mut config, listeners, state) = Worker::empty_http_config(front);
+        tune(&mut config);
         let worker = Worker::start_new_worker_owned(name, config, listeners, state);
         let back = create_local_address();
         let mut stage = Self {
@@ -1117,6 +1127,33 @@ fn connections_at_rest_do_not_fill_a_cap() {
     }
 }
 
+/// An order lowers the cap of a backend while it serves two clients. Both get their
+/// answer. The first connection to come back closes, since the other one fills the cap,
+/// and that one stays.
+///
+/// TO SEE THIS RED: in `Mux::rest_backends` (`crates/proto/src/protocol/mux/mod.rs`),
+/// give no limit to the pool.
+#[test]
+fn a_connection_that_comes_back_above_a_lowered_cap_closes() {
+    for http in PAIRS {
+        let mut stage = Stage::new("POOL-LOWERED-CAP", http);
+        let address = stage.backend.listener.local_addr().expect("an address");
+        let (mut first, mut second) = (stage.client(), stage.client());
+        first.ask("GET /first");
+        let of_first = stage.asked();
+        second.ask("GET /second");
+        let of_second = stage.asked();
+        assert_eq!([of_first.connection, of_second.connection], [0, 1]);
+        stage.order(backend_at(address, Some(1)));
+        stage.answer(&of_first, &mut first);
+        assert!(stage.backend.hears_the_end(0), "{stage}");
+        stage.answer(&of_second, &mut second);
+        assert!(stage.backend.keeps([1]), "{stage}");
+        assert_eq!(stage.serve(&mut first, "GET /again"), 1, "{stage}");
+        stage.stop();
+    }
+}
+
 /// How the backend of a connection at rest goes away.
 #[derive(Clone, Copy, Debug)]
 enum Gone {
@@ -1374,6 +1411,32 @@ fn a_connection_at_rest_holds_no_buffer() {
             assert_eq!(value, Some(wanted), "{stage}: {gauge}");
         }
         assert!(stage.backend.keeps(0..10), "{stage}");
+        stage.stop();
+    }
+}
+
+/// A worker has the buffers of one exchange with an HTTP/2 backend, and no more. The one
+/// that the connection to the backend reads into is free again once the exchange is over,
+/// whether the connection is a new one or was at rest.
+///
+/// TO SEE THIS RED: in `Mux::connect_to_backend` (`crates/proto/src/protocol/mux/mod.rs`),
+/// drop `buffer` behind the dial.
+#[test]
+fn the_last_buffer_serves_a_connection_to_an_http2_backend() {
+    // Two for the exchange, one for the connection behind, and one for the client when it
+    // speaks HTTP/2 too.
+    for (http, buffers) in [([Http::One, Http::Two], 3), ([Http::Two, Http::Two], 4)] {
+        let mut stage = Stage::tuned("POOL-LAST-BUFFER", http, 30, |config| {
+            config.min_buffers = buffers;
+            config.max_buffers = buffers;
+        });
+        for request in ["GET /dialed", "GET /at-rest", "POST /at-rest"] {
+            let mut client = stage.client();
+            assert_eq!(stage.serve(&mut client, request), 0, "{stage}: {request}");
+            drop(client);
+            let in_use = wait_for_proxy_gauge(&mut stage.worker, "buffer.in_use", 0);
+            assert_eq!(in_use, Some(0), "{stage}: {request}");
+        }
         stage.stop();
     }
 }

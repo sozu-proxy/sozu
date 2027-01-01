@@ -2369,6 +2369,9 @@ impl ConnectionH2 {
             self.position,
             Position::Client(_, _, BackendStatus::Connected)
         );
+        if !is_connected || !self.stream_table.is_empty() {
+            return false;
+        }
         let is_between_frames = matches!(self.state, H2State::Header)
             && self.stream_table.expect_read() == Some((H2StreamId::Zero, 9))
             && !self.zero.has_bytes()
@@ -2391,9 +2394,7 @@ impl ConnectionH2 {
         // `Self::start_stream` refuses the next request otherwise.
         let takes_a_stream = self.peer_settings.settings_max_concurrent_streams > 0
             && next_stream_id(self.last_stream_id, true).is_some();
-        is_connected
-            && self.stream_table.is_empty()
-            && takes_a_stream
+        takes_a_stream
             && is_between_frames
             && owes_nothing
             && !is_ending
@@ -20036,7 +20037,7 @@ pub(super) mod tests {
         let mut mux = crate::protocol::mux::Mux {
             configured_frontend_timeout: Duration::from_secs(10),
             frontend_token: Token(0),
-            frontend: Connection::H2(connection),
+            frontend: Connection::H2(Box::new(connection)),
             router,
             context,
             session_ulid: Ulid::generate(),
@@ -27711,7 +27712,7 @@ pub(super) mod tests {
         let mut mux = crate::protocol::mux::Mux {
             configured_frontend_timeout: Duration::from_secs(30),
             frontend_token,
-            frontend: crate::protocol::mux::Connection::H2(connection),
+            frontend: crate::protocol::mux::Connection::H2(Box::new(connection)),
             router: Router::new(Duration::from_secs(30), Duration::from_secs(30)),
             // No streams at all, so the per-stream loop leaves `should_close`
             // true and `should_write` false, which is the only combination
@@ -30504,7 +30505,7 @@ pub(super) mod tests {
     pub(in crate::protocol::mux) fn idle_connection() -> (Connection<PacedSocket>, Rc<RefCell<Pool>>)
     {
         let (connection, pool) = connection_at_rest();
-        (Connection::H2(connection), pool)
+        (Connection::H2(Box::new(connection)), pool)
     }
 
     /// Another session gets the connection as its backend knows it, and under its own

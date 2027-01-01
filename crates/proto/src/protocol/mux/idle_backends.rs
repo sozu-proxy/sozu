@@ -224,7 +224,9 @@ impl<S: Transport + 'static> IdleBackends<S> {
                 let pool: SharedSession = this.clone();
                 let is_there = its.sessions.borrow_mut().rest_backend_slot(token, pool);
                 debug_assert!(is_there, "{token:?} comes to rest without a slab entry");
-                its.settle(backend, limit);
+                if limit.is_some() {
+                    its.settle(backend, limit);
+                }
             }
             Err(refused) => {
                 its.sessions.borrow_mut().slab.try_remove(token.0);

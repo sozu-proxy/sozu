@@ -21,14 +21,23 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, hash_map},
+    hash::{BuildHasherDefault, Hasher},
     mem,
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use slab::Slab;
 
 use crate::{Token, backends::Backend};
+
+/// How long after its time a connection may still be at rest, and the time between two
+/// looks at all of them ([`IdlePool::expire`]).
+///
+/// A burst of requests leaves as many connections, each with its own deadline a moment
+/// after the one before. A look at all of them for each of these would cost the square of
+/// the burst.
+pub const PRECISION: Duration = Duration::from_secs(1);
 
 /// Which backend a connection leads to: the [`Backend`] itself, not its name. A
 /// backend that is removed, then added again under the same name, is another one,
@@ -44,6 +53,34 @@ impl BackendKey {
         BackendKey(Rc::as_ptr(backend).addr())
     }
 }
+
+/// Hashes the two keys of the pool, a [`Token`] and a [`BackendKey`]: one integer each,
+/// which no client chooses. Two lookups at least come with each request, and another one
+/// with each event of the worker.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_usize(usize::from(*byte));
+        }
+    }
+
+    /// An odd factor moves the low bits up, and the rotation brings the best ones back
+    /// down: a map reads both ends.
+    fn write_usize(&mut self, key: usize) {
+        const FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mixed = (self.0 ^ key as u64).wrapping_mul(FACTOR);
+        self.0 = mixed.rotate_left(26);
+    }
+}
+
+type KeyMap<K, V> = HashMap<K, V, BuildHasherDefault<KeyHasher>>;
 
 /// What the pool holds.
 pub trait Reusable {
@@ -130,24 +167,32 @@ impl List {
 pub struct IdlePool<C> {
     entries: Slab<Entry<C>>,
     /// The slot of each connection in `entries`.
-    slots: HashMap<Token, usize>,
+    slots: KeyMap<Token, usize>,
     /// Every connection.
     all: List,
     /// The connections to each backend that has some. A backend without any is
     /// not there, so a removed one leaves nothing behind.
-    backends: HashMap<BackendKey, List>,
-    /// See [`Self::next_deadline`].
+    backends: KeyMap<BackendKey, List>,
+    /// No connection expires before.
     next_deadline: Option<Instant>,
+    /// When [`Self::expire`] may look at the connections again.
+    next_look: Option<Instant>,
+    /// How many connections [`Self::expire`] has looked at.
+    #[cfg(test)]
+    looked_at: usize,
 }
 
 impl<C> Default for IdlePool<C> {
     fn default() -> Self {
         IdlePool {
             entries: Slab::new(),
-            slots: HashMap::new(),
+            slots: KeyMap::default(),
             all: List::default(),
-            backends: HashMap::new(),
+            backends: KeyMap::default(),
             next_deadline: None,
+            next_look: None,
+            #[cfg(test)]
+            looked_at: 0,
         }
     }
 }
@@ -286,18 +331,23 @@ impl<C: Reusable> IdlePool<C> {
 
     /// Move the connections whose time is over at `now` to the end of `expired`,
     /// in the order they came back, to close them. When [`Self::next_deadline`] is
-    /// later than `now`, it looks at none. Otherwise it looks at each one once.
+    /// later than `now`, it looks at none. Otherwise it looks at each one once, which
+    /// it does once in [`PRECISION`] at most.
     pub fn expire(&mut self, now: Instant, expired: &mut Vec<(Token, C)>) {
-        if self.next_deadline.is_none_or(|deadline| deadline > now) {
+        if self.next_deadline().is_none_or(|deadline| deadline > now) {
             debug_assert!(
-                self.entries.iter().all(|(_, entry)| entry.expires > now),
-                "a connection expires before the next deadline"
+                (self.entries.iter()).all(|(_, entry)| entry.expires + PRECISION > now),
+                "a connection stays at rest long after its time"
             );
             return;
         }
         let mut next_deadline: Option<Instant> = None;
         let mut next = self.all.oldest;
         while let Some(slot) = next {
+            #[cfg(test)]
+            {
+                self.looked_at += 1;
+            }
             let entry = &self.entries[slot];
             let expires = entry.expires;
             next = entry.links[Order::Pool as usize].newer;
@@ -308,6 +358,7 @@ impl<C: Reusable> IdlePool<C> {
             }
         }
         self.next_deadline = next_deadline;
+        self.next_look = Some(now + PRECISION);
         debug_assert!(
             next_deadline.is_none_or(|deadline| deadline > now),
             "what has expired left"
@@ -318,7 +369,8 @@ impl<C: Reusable> IdlePool<C> {
     }
 
     /// When [`Self::expire`] has to be called next, or none while the pool is
-    /// empty. No connection expires before that. It may be too early, because a
+    /// empty: no connection expires before that, or less than [`PRECISION`] before. It
+    /// may be too early, because a
     /// connection that leaves does not change it: a client that takes its
     /// connection back at each request would move a timer each time.
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -327,7 +379,8 @@ impl<C: Reusable> IdlePool<C> {
             self.is_empty(),
             "the pool has a deadline when it holds a connection, and only then"
         );
-        self.next_deadline
+        let deadline = self.next_deadline?;
+        Some(self.next_look.map_or(deadline, |look| deadline.max(look)))
     }
 
     pub fn len(&self) -> usize {
@@ -433,7 +486,7 @@ impl<C: Reusable> IdlePool<C> {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, time::Duration};
+    use std::{collections::HashSet, hash::Hash, net::SocketAddr, time::Duration};
 
     use super::*;
     use crate::test_allocations::allocations;
@@ -523,6 +576,45 @@ mod tests {
         assert_eq!(pool.next_deadline(), Some(after(60)));
     }
 
+    /// A burst of requests leaves many connections, and the time of each one is over a
+    /// moment after that of the one before.
+    ///
+    /// TO SEE THIS RED: in [`IdlePool::next_deadline`], leave out the next look.
+    #[test]
+    fn a_burst_is_looked_at_once_a_second() {
+        const BURST: u32 = 1_000;
+        const SPREAD: Duration = Duration::from_secs(3);
+        let backend = backend();
+        let key = BackendKey::of(&backend);
+        let start = Instant::now();
+        let over = |number: u32| start + SPREAD * number / BURST;
+        let mut pool = IdlePool::new();
+        for number in 0..BURST {
+            let kept = pool.check_in(key, Token(number as usize), over(number), fake());
+            assert_eq!(kept, Ok(()));
+        }
+
+        // A busy worker takes a turn for each of them, and more.
+        let mut expired = Vec::new();
+        for turn in 0..2 * BURST {
+            let now = over(turn);
+            expired.clear();
+            pool.expire(now, &mut expired);
+            for (token, _) in &expired {
+                let late = now - over(u32::try_from(token.0).expect("a small burst"));
+                assert!(late <= PRECISION, "{token:?} closes {late:?} late");
+            }
+        }
+        assert!(pool.is_empty(), "the time of each one is over");
+        // The seconds of the spread, and the one behind.
+        let looks = 1 + SPREAD.as_secs() as usize;
+        assert!(
+            pool.looked_at <= looks * BURST as usize,
+            "{} looks at {BURST} connections",
+            pool.looked_at
+        );
+    }
+
     /// A debug build says which rule its caller broke.
     #[test]
     #[cfg(debug_assertions)]
@@ -556,6 +648,28 @@ mod tests {
         let twice = pool.check_in(key, Token(1), expires, fake());
         assert_eq!(twice, Err(fake()), "a token has one connection");
         assert_eq!(pool.len(), 1);
+    }
+
+    /// Tokens follow one another and backends are as far apart as their allocations. A map
+    /// picks a place with the low bits of a hash, and tells the keys of one place apart
+    /// with its seven high bits.
+    ///
+    /// TO SEE THIS RED: in `KeyHasher::write_usize`, leave out the rotation.
+    #[test]
+    fn the_keys_of_the_pool_spread_over_a_map() {
+        for step in [1, 16, 64, 112, 4096] {
+            let hash = |key: usize| {
+                let mut hasher = KeyHasher::default();
+                BackendKey(key * step).hash(&mut hasher);
+                hasher.finish()
+            };
+            let hashes: Vec<u64> = (1..=1024).map(hash).collect();
+            let places: HashSet<u64> = hashes.iter().map(|hash| hash & 1023).collect();
+            let tags: HashSet<u64> = hashes.iter().map(|hash| hash >> 57).collect();
+            // A random hash gives about 650 places.
+            assert!(places.len() > 500, "{step} apart: {} places", places.len());
+            assert!(tags.len() > 100, "{step} apart: {} tags", tags.len());
+        }
     }
 
     /// A client that keeps its connection returns its backend's after each

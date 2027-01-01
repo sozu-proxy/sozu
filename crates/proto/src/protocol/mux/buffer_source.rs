@@ -93,6 +93,21 @@ pub trait BufferSource {
     }
 }
 
+/// One buffer, taken beforehand for whoever needs it next: a request looks for it before
+/// it takes a connection, which could not be read without one.
+#[derive(Default)]
+pub(crate) struct OneBuffer(pub(crate) Option<Checkout>);
+
+impl BufferSource for OneBuffer {
+    fn checkout(&mut self) -> Option<Checkout> {
+        self.0.take()
+    }
+
+    fn scratch(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+}
+
 /// The [`BufferSource`] the proxy itself runs on: the worker's shared
 /// [`Pool`], reached through the same weak handle the core used to hold
 /// directly.

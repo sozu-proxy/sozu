@@ -2056,6 +2056,10 @@ impl BackendMap {
         cluster_id: &str,
         backend: &Rc<RefCell<Backend>>,
     ) -> Result<(), BackendError> {
+        // Re-evaluate on a successful selection, as the connecting path does
+        // on a successful connect, so an AllDown -> Available recovery is
+        // reported the moment a request reaches a backend again.
+        self.record_cluster_availability(cluster_id);
         // No other selection runs between the choice and this reservation:
         // the worker is single-threaded and nothing in between yields. The
         // backend was below its cap when chosen, so the reservation keeps
@@ -2115,10 +2119,6 @@ impl BackendMap {
             );
         }
         let backend = self.select_backend(cluster_id, key, now, exclude, demand, sticky_at_cap)?;
-        // Re-evaluate on a successful selection, as the connecting path does
-        // on a successful connect, so an AllDown -> Available recovery is
-        // reported the moment a request reaches a backend again.
-        self.record_cluster_availability(cluster_id);
         debug_assert_eq!(
             backend.borrow().status,
             BackendStatus::Normal,
@@ -2207,8 +2207,17 @@ impl BackendMap {
         record_shard_outcome(cluster_id, outcome, picked.is_some());
         record_capacity_outcome(cluster_id, capacity, picked.is_some());
         cluster_backends.latch_all_full_warning(cluster_id, capacity, picked.is_some());
+        // A request that finds an open connection reserves none, and is the first to
+        // tell that an outage is over. Otherwise it has nothing new to tell.
+        let ends_outage = matches!(demand, Demand::Request(_))
+            && cluster_backends.availability.get() == ClusterAvailability::AllDown;
         match picked {
-            Some(backend) => Ok(backend),
+            Some(backend) => {
+                if ends_outage {
+                    self.record_cluster_availability(cluster_id);
+                }
+                Ok(backend)
+            }
             None => {
                 // Drop the &mut BackendList before the &self helper call.
                 // The helper observes (available=0, total>0) and emits the
@@ -4713,6 +4722,26 @@ mod backends_test {
             map.backends.get(cluster_id).unwrap().availability.get(),
             "healed backend must flip the cell back to Available"
         );
+    }
+
+    /// The first request behind an outage may go on a connection that is open already. It
+    /// dials nothing, and tells that the cluster is back all the same.
+    ///
+    /// TO SEE THIS RED: leave out `ends_outage` in `BackendMap::select_backend`.
+    #[test]
+    fn a_request_on_an_open_connection_ends_an_outage() {
+        let mut map = BackendMap::new();
+        let cluster_id = "c-recover-open";
+        map.add_backend(cluster_id, unhealthy_backend("b1", 9302));
+        let latched = |map: &BackendMap| map.backends[cluster_id].availability.get();
+        assert_eq!(ClusterAvailability::AllDown, latched(&map));
+        (map.backends[cluster_id].backends[0].borrow_mut())
+            .health
+            .status = HealthStatus::Healthy;
+        let now = Instant::now();
+        let chosen = map.select_for_request(cluster_id, None, None, now, &[], &|_| true);
+        assert!(chosen.is_ok(), "the backend is back: {:?}", chosen.err());
+        assert_eq!(ClusterAvailability::Available, latched(&map));
     }
 
     #[test]
