@@ -1,0 +1,3431 @@
+{
+  "about": [
+    "Cases of the Biscuit contract between the http and admin connectors. `cargo test -p sozu-connector-contract --test cases` plays them.",
+    "The reference instant is 2026-12-31T12:00:00Z. `expires_in`, `at` and `until` are seconds since then.",
+    "`token` and `attenuations` say the right given at first and what each holder narrowed. `request` and `service` say what the service that receives it knows, without reading the token.",
+    "`reasons` is the exact list of the codes of the refusal: a case refused for one reason more or less fails.",
+    "Without `service`: the root key 1 is known, the revocation list is fresh and empty, no privileged action is open, and the journal of the issuer does not know the revision."
+  ],
+  "tokens": {
+    "session-alice": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Session of Alice, an operator: admin, issuer and three instances."
+    },
+    "session-remi": {"template": "session-reader", "expires_in": 900, "about": "Session of Rémi, a reader."},
+    "session-odile": {
+      "template": "session-operations",
+      "expires_in": 900,
+      "about": "Session of Odile, with the explicit privileged rights."
+    },
+    "mandate-r42": {
+      "template": "mandate",
+      "expires_in": 86400,
+      "about": "Mandate of 24 hours that Alice granted: r42 on lb-01 and lb-03."
+    },
+    "service-controller": {
+      "template": "service-controller",
+      "expires_in": 86400,
+      "about": "Service identity of the controller: reads, and the revocation list."
+    },
+    "service-controller-renewed": {
+      "template": "service-controller",
+      "expires_in": 172800,
+      "about": "The same service identity, renewed a day later."
+    },
+    "service-lb-03": {
+      "template": "service-member",
+      "expires_in": 86400,
+      "about": "Service identity of lb-03: its observation."
+    },
+    "client-dashboard": {
+      "template": "client-bearer",
+      "expires_in": 3600,
+      "about": "Direct client of lb-03, without a certificate."
+    },
+    "client-deploy": {
+      "template": "client-mtls",
+      "expires_in": 86400,
+      "about": "Direct client of lb-03, bound to its certificate."
+    },
+    "account-alice": {
+      "template": "account",
+      "expires_in": 2592000,
+      "about": "Account token of Alice, 30 days: her operations, in front of the issuer only."
+    },
+    "account-without-prove": {
+      "template": "account",
+      "expires_in": 2592000,
+      "about": "Mistake of an issuer: an account token without `account:prove`.",
+      "replace": [["right(\"account:prove\", \"account\");\n", ""]]
+    },
+    "account-alice-long": {
+      "template": "account",
+      "expires_in": 7862400,
+      "about": "Mistake of an issuer: an account token of 91 days."
+    },
+    "session-alice-proves": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: a session that holds `account:prove`.",
+      "replace": [
+        [
+          "right(\"member:read\", \"member\");",
+          "right(\"member:read\", \"member\"); right(\"account:prove\", \"account\");"
+        ]
+      ]
+    },
+    "session-alice-key-2": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "The same session, signed by the root key 2.",
+      "root_key": 2
+    },
+    "session-forged": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "The same session, signed by an unknown key that says it is key 1.",
+      "forged": true
+    },
+    "session-long": {"template": "session", "expires_in": 3600, "about": "Mistake of an issuer: a session of one hour."},
+    "client-dashboard-long": {
+      "template": "client-bearer",
+      "expires_in": 86400,
+      "about": "Mistake of an issuer: one day without a proof of possession."
+    },
+    "session-schema-2": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Token of a version 2 that this service does not know.",
+      "replace": [["schema(1);", "schema(2);"]]
+    },
+    "session-verger": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Token of another cluster of load balancers.",
+      "replace": [["lb_cluster(\"jardin\")", "lb_cluster(\"verger\")"]]
+    },
+    "client-for-admin": {
+      "template": "client-mtls",
+      "expires_in": 86400,
+      "about": "Mistake of an issuer: a direct client whose audience is the admin.",
+      "replace": [
+        ["audience(\"http:lb-03\")", "audience(\"admin:jardin\")"],
+        ["right(\"config:read\", \"backend\")", "right(\"desired:read\", \"desired-revision\")"]
+      ]
+    },
+    "session-publishes": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: a session that holds `observation:publish`.",
+      "replace": [["right(\"member:read\", \"member\");", "right(\"observation:publish\", \"observation\");"]]
+    },
+    "mandate-privileged": {
+      "template": "mandate",
+      "expires_in": 86400,
+      "about": "Mistake of an issuer: a mandate that holds a privileged right.",
+      "replace": [
+        [
+          "right(\"config:apply\", \"backend\");",
+          "right(\"lifecycle:manage\", \"instance\"); proved_at(2026-12-31T11:59:00Z);"
+        ]
+      ]
+    },
+    "session-odile-old-proof": {
+      "template": "session-operations",
+      "expires_in": 900,
+      "about": "Session of Odile, who proved her identity an hour ago.",
+      "replace": [["proved_at({proved_at});", "proved_at(2026-12-31T11:00:00Z);"]]
+    },
+    "session-alice-two-proofs": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: a session with two proofs of identity.",
+      "replace": [["proved_at({proved_at});", "proved_at(2026-12-31T11:00:00Z); proved_at({proved_at});"]]
+    },
+    "session-alice-two-account-ends": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: a session with two ends of the account.",
+      "replace": [
+        [
+          "account_expires_at({account_expires_at});",
+          "account_expires_at(2027-01-01T00:00:00Z); account_expires_at({account_expires_at});"
+        ]
+      ]
+    },
+    "mandate-with-account-end": {
+      "template": "mandate",
+      "expires_in": 86400,
+      "about": "Mistake of an issuer: a mandate that holds the end of an account.",
+      "replace": [
+        [
+          "right(\"config:apply\", \"backend\");",
+          "right(\"config:apply\", \"backend\"); account_expires_at(2027-01-15T12:00:00Z);"
+        ]
+      ]
+    },
+    "client-two-holders": {
+      "template": "client-mtls",
+      "expires_in": 1800,
+      "about": "Mistake of an issuer: a named holder and `bearer` at once.",
+      "replace": [["holder(\"client:deploy\");", "holder(\"client:deploy\"); holder(\"bearer\");"]]
+    },
+    "service-lb-03-mute": {
+      "template": "service-member",
+      "expires_in": 86400,
+      "about": "Service identity of lb-03, without the right to publish.",
+      "replace": [["right(\"observation:publish\", \"observation\");", "right(\"member:read\", \"member\");"]]
+    },
+    "session-lb-03": {
+      "template": "service-member",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: a session in the name of an instance.",
+      "replace": [["token_type(\"service\");", "token_type(\"session\");"]]
+    },
+    "session-grants-only": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Session of Alice without the right to revoke a mandate.",
+      "replace": [["right(\"mandate:revoke\", \"mandate\");\n", ""]]
+    },
+    "session-alice-and-stop": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Session of Alice that also holds a privileged right.",
+      "replace": [
+        [
+          "right(\"audit:read\", \"audit\");",
+          "right(\"audit:read\", \"audit\"); right(\"lifecycle:manage\", \"instance\");"
+        ]
+      ]
+    },
+    "session-without-grant": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Session of Alice without the right to grant a mandate.",
+      "replace": [["right(\"mandate:grant\", \"mandate\");\n", ""]]
+    },
+    "session-remi-without-revision": {
+      "template": "session-reader",
+      "expires_in": 900,
+      "about": "Session of Rémi without the right to read the desired state.",
+      "replace": [["right(\"desired:read\", \"desired-revision\");\n", ""]]
+    },
+    "client-export": {
+      "template": "client-mtls",
+      "expires_in": 86400,
+      "about": "Direct client of lb-03 that may export and stop.",
+      "replace": [
+        [
+          "right(\"lifecycle:manage\", \"instance\");",
+          "right(\"lifecycle:manage\", \"instance\"); right(\"state:export\", \"instance\");"
+        ]
+      ]
+    },
+    "session-endless": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: no expiry.",
+      "replace": [["expires_at({expires_at});", ""]]
+    },
+    "session-alice-old-proof": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Session of Alice, who proved her identity an hour ago.",
+      "replace": [["proved_at({proved_at});", "proved_at(2026-12-31T11:00:00Z);"]]
+    },
+    "session-alice-account-ends-soon": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Session of Alice, whose account ends in twelve hours.",
+      "replace": [["account_expires_at({account_expires_at});", "account_expires_at(2027-01-01T00:00:00Z);"]]
+    },
+    "account-alice-ends-soon": {
+      "template": "account",
+      "expires_in": 600,
+      "about": "Account token of Alice, ten minutes before its end."
+    },
+    "session-alice-outlives-the-account": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: a session of 15 minutes, for an account that ends in one.",
+      "replace": [["account_expires_at({account_expires_at});", "account_expires_at(2026-12-31T12:01:00Z);"]]
+    },
+    "session-alice-future-proof": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: a proof of identity one minute ahead.",
+      "replace": [["proved_at({proved_at});", "proved_at(2026-12-31T12:01:00Z);"]]
+    },
+    "session-odile-future-proof": {
+      "template": "session-operations",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: a proof of identity one minute ahead.",
+      "replace": [["proved_at({proved_at});", "proved_at(2026-12-31T12:01:00Z);"]]
+    },
+    "account-with-a-proof": {
+      "template": "account",
+      "expires_in": 2592000,
+      "about": "Mistake of an issuer: an account token that holds a proof of identity.",
+      "replace": [["expires_at({expires_at});", "expires_at({expires_at}); proved_at(2026-12-31T11:59:00Z);"]]
+    },
+    "account-with-an-account-end": {
+      "template": "account",
+      "expires_in": 2592000,
+      "about": "Mistake of an issuer: an account token with a second end, far away.",
+      "replace": [["expires_at({expires_at});", "expires_at({expires_at}); account_expires_at(2099-01-01T00:00:00Z);"]]
+    }
+  },
+  "cases": [
+    {
+      "id": "operator-to-admin",
+      "direction": "browser to admin",
+      "title": "Alice writes the desired revision r43",
+      "token": "session-alice",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:write",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "allow",
+      "why": "The admin itself presents the session that it keeps on its side. The right and the audience are in the authority block."
+    },
+    {
+      "id": "admin-to-lb-03",
+      "direction": "admin to http",
+      "title": "Alice changes a backend of lb-03, by a delegation of 25 seconds",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "The audience http:lb-03 was in the session from the start. The delegation narrows it to one target, one action and one request."
+    },
+    {
+      "id": "sealed-delegation",
+      "direction": "admin to http",
+      "title": "The same delegation, sealed",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "sealed": true,
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "A sealed token takes no more block. That is allowed, and no right depends on it."
+    },
+    {
+      "id": "mandate-to-lb-01",
+      "direction": "admin to http",
+      "title": "The controller carries r42 to lb-01",
+      "token": "mandate-r42",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-01",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/1",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-01",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "revision": "r42",
+        "idempotency_key": "op-9f/1",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "Fan-out: one token for each target, narrowed from the same mandate."
+    },
+    {
+      "id": "mandate-to-lb-03",
+      "direction": "admin to http",
+      "title": "The controller carries r42 to lb-03",
+      "token": "mandate-r42",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1,
+        "revision": "r42"
+      },
+      "expect": "allow",
+      "why": "Same mandate, another target, another token."
+    },
+    {
+      "id": "controller-observes",
+      "direction": "admin to http",
+      "title": "The controller reads the state of lb-02 without a mandate",
+      "token": "service-controller",
+      "attenuations": [{"delegation_state": {"audience": "http:lb-02", "resource": ["instance", "lb-02"], "until": 60}}],
+      "request": {
+        "to": "http:lb-02",
+        "operation": "config:read",
+        "resource": ["instance", "lb-02"],
+        "presenter": "admin:jardin",
+        "affects": ["listener", "frontend", "backend-cluster", "backend", "limit"],
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "To observe depends on no mandate. The whole state needs the right to read on each type that it holds."
+    },
+    {
+      "id": "state-certificates",
+      "direction": "admin to http",
+      "title": "The same read, second question: the certificates",
+      "token": "service-controller",
+      "attenuations": [{"delegation_state": {"audience": "http:lb-02", "resource": ["instance", "lb-02"], "until": 60}}],
+      "request": {
+        "to": "http:lb-02",
+        "operation": "certificate:read",
+        "resource": ["instance", "lb-02"],
+        "presenter": "admin:jardin",
+        "affects": ["certificate"],
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "`GET /v1/state` asks two questions of one token: its delegation names both reads."
+    },
+    {
+      "id": "state-metrics",
+      "direction": "admin to http",
+      "title": "The delegation of the state, used for the metrics",
+      "token": "service-controller",
+      "attenuations": [{"delegation_state": {"audience": "http:lb-02", "resource": ["instance", "lb-02"], "until": 60}}],
+      "request": {
+        "to": "http:lb-02",
+        "operation": "metrics:read",
+        "resource": ["instance", "lb-02"],
+        "presenter": "admin:jardin",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:operation"],
+      "why": "The controller has this right and the resource is the same. The delegation names the two reads of the state only."
+    },
+    {
+      "id": "state-certificates-plain-read",
+      "direction": "admin to http",
+      "title": "The certificates with an ordinary read delegation",
+      "token": "service-controller",
+      "attenuations": [
+        {
+          "delegation_read": {
+            "audience": "http:lb-02",
+            "operation": "config:read",
+            "resource": ["instance", "lb-02"],
+            "until": 60
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-02",
+        "operation": "certificate:read",
+        "resource": ["instance", "lb-02"],
+        "presenter": "admin:jardin",
+        "affects": ["certificate"],
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:operation"],
+      "why": "An ordinary read names one action. The state would come back without its certificates."
+    },
+    {
+      "id": "lb-03-publishes",
+      "direction": "http to admin",
+      "title": "lb-03 publishes its observation",
+      "token": "service-lb-03",
+      "attenuations": [
+        {
+          "publication": {
+            "audience": "admin:jardin",
+            "operation": "observation:publish",
+            "resource": ["observation", "lb-03"],
+            "body": "{}",
+            "until": 60
+          }
+        }
+      ],
+      "request": {
+        "to": "admin:jardin",
+        "operation": "observation:publish",
+        "resource": ["observation", "lb-03"],
+        "presenter": "member:lb-03",
+        "body": "{}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "The way back uses another delegation, made from the service identity of lb-03."
+    },
+    {
+      "id": "client-reads",
+      "direction": "client to http",
+      "title": "A dashboard reads the metrics of lb-03 without the interface",
+      "token": "client-dashboard",
+      "request": {"to": "http:lb-03", "operation": "metrics:read", "resource": ["instance", "lb-03"]},
+      "expect": "allow",
+      "why": "Without a certificate, it can read for one hour."
+    },
+    {
+      "id": "client-writes",
+      "direction": "client to http",
+      "title": "A client bound to its certificate writes to lb-03",
+      "token": "client-deploy",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "client:deploy",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "It proves that it is the holder named."
+    },
+    {
+      "id": "client-narrowed",
+      "direction": "client to http",
+      "title": "The same client, kept to the backend clusters of boutique",
+      "token": "client-deploy",
+      "attenuations": [{"raw": "check if backend_cluster($c), $c.starts_with(\"boutique-\");"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "client:deploy",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1,
+        "backend_clusters": ["boutique-web"]
+      },
+      "expect": "allow",
+      "why": "A restriction by prefix is an attenuation, never a right."
+    },
+    {
+      "id": "transitive-deletion",
+      "direction": "admin to http",
+      "title": "Alice deletes a backend cluster and what depends on it",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:delete",
+            "resource": ["backend-cluster", "boutique-web"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:delete",
+        "resource": ["backend-cluster", "boutique-web"],
+        "presenter": "admin:jardin",
+        "affects": ["backend-cluster", "frontend", "backend"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "She has the right on the three types touched."
+    },
+    {
+      "id": "privileged-explicit",
+      "direction": "admin to http",
+      "title": "Odile stops lb-03, the privileged scope is open",
+      "token": "session-odile",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "lifecycle:manage",
+            "resource": ["instance", "lb-03"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "lifecycle:manage",
+        "resource": ["instance", "lb-03"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"privileged_actions": ["lifecycle:manage"]},
+      "expect": "allow",
+      "why": "It takes the configuration of the connector AND the explicit right."
+    },
+    {
+      "id": "privileged-by-client",
+      "direction": "client to http",
+      "title": "A client bound to its certificate stops lb-03, the scope is open",
+      "token": "client-deploy",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "lifecycle:manage",
+        "resource": ["instance", "lb-03"],
+        "presenter": "client:deploy"
+      },
+      "service": {"privileged_actions": ["lifecycle:manage"]},
+      "expect": "allow",
+      "why": "The way out without the interface stays possible."
+    },
+    {
+      "id": "rotation-new-key",
+      "direction": "browser to admin",
+      "title": "Session signed by key 2, both keys are known",
+      "token": "session-alice-key-2",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin"
+      },
+      "service": {"root_keys": [1, 2]},
+      "expect": "allow",
+      "why": "During the rotation, the services know both keys."
+    },
+    {
+      "id": "rotation-old-key",
+      "direction": "browser to admin",
+      "title": "Session signed by key 1, both keys are known",
+      "token": "session-alice",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin"
+      },
+      "service": {"root_keys": [1, 2]},
+      "expect": "allow",
+      "why": "A token issued before the rotation lives to its end."
+    },
+    {
+      "id": "stale-list-read",
+      "direction": "admin to http",
+      "title": "A read with a stale revocation list",
+      "token": "service-controller",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:read",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin"
+      },
+      "service": {"revocation_list": "stale"},
+      "expect": "allow",
+      "why": "The observation goes on when the distribution of the list is cut."
+    },
+    {
+      "id": "no-list-bootstrap",
+      "direction": "admin to http",
+      "title": "First revocation list that lb-03 receives",
+      "token": "service-controller",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "revocation:publish",
+        "resource": ["revocation-list", "jardin"],
+        "presenter": "admin:jardin"
+      },
+      "service": {"revocation_list": "absent"},
+      "expect": "allow",
+      "why": "Without this exception, a new connector would refuse the list that unlocks it."
+    },
+    {
+      "id": "grant-a-mandate",
+      "direction": "admin to issuer",
+      "title": "Alice grants a mandate within her own rights",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N2"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "frontend"], ["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01", "http:lb-03"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "allow",
+      "why": "The issuer checks each right and each target before it signs."
+    },
+    {
+      "id": "revoke-a-mandate",
+      "direction": "admin to issuer",
+      "title": "Alice revokes the mandate",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:revoke",
+        "resource": ["mandate", "mdt-01KDT0N2"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "allow",
+      "why": "The right to revoke is not the right to grant."
+    },
+    {
+      "id": "wrong-audience",
+      "direction": "admin to http",
+      "title": "Mandate for lb-01 and lb-03, presented to lb-02",
+      "token": "mandate-r42",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-02",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-02",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "revision": "r42",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:audience"],
+      "why": "The authority never named lb-02. The admin may well narrow to lb-02: a check adds nothing."
+    },
+    {
+      "id": "other-instance",
+      "direction": "admin to http",
+      "title": "Delegation for lb-01, presented to lb-03",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-01",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:service_audience"],
+      "why": "The session covers lb-03, but this delegation is for lb-01 only."
+    },
+    {
+      "id": "http-token-to-admin",
+      "direction": "http to admin",
+      "title": "lb-03 sends back to the admin the delegation that it received",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:write",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "member:lb-03",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": [
+        "attenuation:block-1:operation",
+        "attenuation:block-1:request_digest",
+        "attenuation:block-1:resource",
+        "attenuation:block-1:service_audience",
+        "check:bearer",
+        "check:holder"
+      ],
+      "why": "The session it comes from would allow this write. The delegation is narrowed to http:lb-03, and lb-03 is not its holder."
+    },
+    {
+      "id": "http-client-to-admin",
+      "direction": "http to admin",
+      "title": "A token of audience http:lb-03, presented to the admin",
+      "token": "client-dashboard",
+      "request": {"to": "admin:jardin", "operation": "desired:read", "resource": ["desired-revision", "r42"]},
+      "expect": "deny",
+      "reasons": ["check:audience", "check:token-type", "no-right:desired-revision"],
+      "why": "A common root key does not make a common right."
+    },
+    {
+      "id": "observation-to-http",
+      "direction": "admin to http",
+      "title": "The observation token of lb-03, presented to lb-01",
+      "token": "service-lb-03",
+      "request": {
+        "to": "http:lb-01",
+        "operation": "config:read",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "member:lb-03"
+      },
+      "expect": "deny",
+      "reasons": ["check:audience", "no-right:backend"],
+      "why": "It is for the admin only."
+    },
+    {
+      "id": "added-audience",
+      "direction": "http to admin",
+      "title": "lb-03 adds audience(admin) to an http token",
+      "token": "client-deploy",
+      "attenuations": [
+        {"raw": "audience(\"admin:jardin\"); token_type(\"session\"); right(\"desired:read\", \"desired-revision\");"}
+      ],
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "client:deploy"
+      },
+      "service": {"without_token_limits": true},
+      "expect": "deny",
+      "reasons": ["check:audience", "check:token-type", "no-right:desired-revision"],
+      "why": "Even without a limit of shape, the fact of an added block stays invisible to the policies."
+    },
+    {
+      "id": "mandate-to-admin",
+      "direction": "http to admin",
+      "title": "A mandate presented to the admin",
+      "token": "mandate-r42",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["check:audience", "check:token-type", "no-right:mandate"],
+      "why": "A mandate neither extends nor grants a mandate."
+    },
+    {
+      "id": "client-aimed-at-admin",
+      "direction": "browser to admin",
+      "title": "Token of a direct client, issued by mistake for the admin",
+      "token": "client-for-admin",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "client:deploy"
+      },
+      "expect": "deny",
+      "reasons": ["check:token-type", "no-right:desired-revision"],
+      "why": "The admin accepts sessions and service identities only."
+    },
+    {
+      "id": "missing-action",
+      "direction": "admin to http",
+      "title": "Rémi, a reader, changes a backend",
+      "token": "session-remi",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["no-right:backend"],
+      "why": "The admin can write the delegation, which does not create the right."
+    },
+    {
+      "id": "type-out-of-scope",
+      "direction": "admin to http",
+      "title": "Alice changes a listener",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["listener", "lst_1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["listener", "lst_1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["no-right:listener"],
+      "why": "She has `config:apply` on three types, not on listeners."
+    },
+    {
+      "id": "resource-out-of-scope",
+      "direction": "admin to http",
+      "title": "Delegation for one backend, used on another",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique2"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:request_digest", "attenuation:block-1:resource"],
+      "why": "The delegation names the resource, and the digest of the request holds it."
+    },
+    {
+      "id": "client-out-of-prefix",
+      "direction": "client to http",
+      "title": "Client kept to boutique-, on another backend cluster",
+      "token": "client-deploy",
+      "attenuations": [{"raw": "check if backend_cluster($c), $c.starts_with(\"boutique-\");"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "client:deploy",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1,
+        "backend_clusters": ["payment"]
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:backend_cluster"],
+      "why": "The prefix of the attenuation does not match."
+    },
+    {
+      "id": "moved-backend",
+      "direction": "client to http",
+      "title": "Client kept to boutique-, that moves an object from payment to boutique",
+      "token": "client-deploy",
+      "attenuations": [{"raw": "check if backend_cluster($c), $c.starts_with(\"boutique-\");"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "client:deploy",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1,
+        "backend_clusters": ["boutique-web", "payment"]
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:backend_cluster"],
+      "why": "To move touches both backend clusters. Each is evaluated alone: one does not cover the other."
+    },
+    {
+      "id": "moved-frontend",
+      "direction": "client to http",
+      "title": "Client kept to boutique-, that replaces a frontend between two backend clusters of boutique",
+      "token": "client-deploy",
+      "attenuations": [{"raw": "check if backend_cluster($c), $c.starts_with(\"boutique-\");"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["frontend", "fe_x"],
+        "presenter": "client:deploy",
+        "backend_clusters": ["boutique-old", "boutique-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "allow",
+      "why": "The old one and the new one are declared, and each passes the prefix."
+    },
+    {
+      "id": "frontend-old-out-of-prefix",
+      "direction": "client to http",
+      "title": "The same client takes a frontend of payment",
+      "token": "client-deploy",
+      "attenuations": [{"raw": "check if backend_cluster($c), $c.starts_with(\"boutique-\");"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["frontend", "fe_x"],
+        "presenter": "client:deploy",
+        "backend_clusters": ["payment", "boutique-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:backend_cluster"],
+      "why": "The current backend cluster counts as much as the new one, or the client would steal the traffic of somebody else."
+    },
+    {
+      "id": "frontend-new-out-of-prefix",
+      "direction": "client to http",
+      "title": "The same client gives a frontend to payment",
+      "token": "client-deploy",
+      "attenuations": [{"raw": "check if backend_cluster($c), $c.starts_with(\"boutique-\");"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["frontend", "fe_x"],
+        "presenter": "client:deploy",
+        "backend_clusters": ["boutique-web", "payment"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:backend_cluster"],
+      "why": "The order of the two declarations changes nothing."
+    },
+    {
+      "id": "frontend-without-cluster",
+      "direction": "client to http",
+      "title": "The same client takes a frontend without a backend cluster",
+      "token": "client-deploy",
+      "attenuations": [{"raw": "check if backend_cluster($c), $c.starts_with(\"boutique-\");"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["frontend", "fe_x"],
+        "presenter": "client:deploy",
+        "backend_clusters": ["", "boutique-web"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:backend_cluster"],
+      "why": "\"None\" is declared by the empty string, which has no such prefix: a rule that is nobody's is not its own."
+    },
+    {
+      "id": "frontend-cluster-not-declared",
+      "direction": "client to http",
+      "title": "The same client, and a connector that declares no backend cluster",
+      "token": "client-deploy",
+      "attenuations": [{"raw": "check if backend_cluster($c), $c.starts_with(\"boutique-\");"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["frontend", "fe_x"],
+        "presenter": "client:deploy",
+        "backend_clusters": [],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:backend_cluster"],
+      "why": "Without the fact, the check finds nothing. An oversight of the connector refuses, it does not allow."
+    },
+    {
+      "id": "transitive-deletion-incomplete",
+      "direction": "client to http",
+      "title": "To delete a backend cluster without the right on its frontends",
+      "token": "client-deploy",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:delete",
+        "resource": ["backend-cluster", "boutique-web"],
+        "presenter": "client:deploy",
+        "affects": ["backend-cluster", "frontend", "backend"]
+      },
+      "expect": "deny",
+      "reasons": ["no-right:frontend"],
+      "why": "The right is missing on one effect, so the whole request is refused."
+    },
+    {
+      "id": "whole-state-incomplete",
+      "direction": "admin to http",
+      "title": "Rémi reads the whole state with the right on backends only",
+      "token": "session-remi",
+      "attenuations": [
+        {
+          "delegation_read": {
+            "audience": "http:lb-03",
+            "operation": "config:read",
+            "resource": ["instance", "lb-03"],
+            "until": 60
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:read",
+        "resource": ["instance", "lb-03"],
+        "presenter": "admin:jardin",
+        "affects": ["backend", "listener"],
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["no-right:listener"],
+      "why": "A read of several types needs the right on each."
+    },
+    {
+      "id": "added-right",
+      "direction": "admin to http",
+      "title": "Rémi adds right(config:apply) in a block",
+      "token": "session-remi",
+      "attenuations": [{"raw": "right(\"config:apply\", \"backend\");"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["token-limit:block-1:TooManyFacts"],
+      "why": "An added block holds checks only: the token is refused before any evaluation."
+    },
+    {
+      "id": "added-right-without-limit",
+      "direction": "admin to http",
+      "title": "The same block, without a limit of shape",
+      "token": "session-remi",
+      "attenuations": [{"raw": "right(\"config:apply\", \"backend\");"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"without_token_limits": true},
+      "expect": "deny",
+      "reasons": ["no-right:backend"],
+      "why": "The policy holds alone: a right added by the holder does not exist for it."
+    },
+    {
+      "id": "added-rule",
+      "direction": "admin to http",
+      "title": "Rémi adds a rule that makes the right",
+      "token": "session-remi",
+      "attenuations": [{"raw": "right($a, \"backend\") <- operation($a);"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"without_token_limits": true},
+      "expect": "deny",
+      "reasons": ["no-right:backend"],
+      "why": "A fact that a rule produces keeps the origin of its block."
+    },
+    {
+      "id": "unknown-action",
+      "direction": "browser to admin",
+      "title": "Alice uses at the admin an action of the http connector",
+      "token": "session-alice",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "metrics:read",
+        "resource": ["instance", "lb-03"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["check:action-known"],
+      "why": "She has this right, but the action does not exist in this service."
+    },
+    {
+      "id": "reader-writes-state",
+      "direction": "browser to admin",
+      "title": "Rémi, a reader, writes the desired state",
+      "token": "session-remi",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:write",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["no-right:desired-revision"],
+      "why": "The interface does not show this button, and the API refuses all the same."
+    },
+    {
+      "id": "other-type-at-admin",
+      "direction": "browser to admin",
+      "title": "Rémi reads the audit with the right to read the desired state",
+      "token": "session-remi",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["audit", "*"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["no-right:audit"],
+      "why": "A right is for one type of resource."
+    },
+    {
+      "id": "reader-revokes",
+      "direction": "admin to issuer",
+      "title": "Rémi revokes a mandate",
+      "token": "session-remi",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:revoke",
+        "resource": ["mandate", "mdt-01KDT0N2"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["no-right:mandate"],
+      "why": "The issuer checks by itself, without believing the admin."
+    },
+    {
+      "id": "other-type-at-issuer",
+      "direction": "admin to issuer",
+      "title": "Alice uses member:enroll on a mandate",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "member:enroll",
+        "resource": ["mandate", "mdt-01KDT0N2"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["no-right:mandate"],
+      "why": "Same rule at the issuer."
+    },
+    {
+      "id": "grant-is-not-revoke",
+      "direction": "admin to issuer",
+      "title": "Alice revokes with the right to grant only",
+      "token": "session-grants-only",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:revoke",
+        "resource": ["mandate", "mdt-01KDT0N2"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["no-right:mandate"],
+      "why": "The two actions are distinct."
+    },
+    {
+      "id": "revision-route",
+      "direction": "browser to admin",
+      "title": "Rémi opens the revision r42",
+      "token": "session-remi",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "allow",
+      "why": "First question, the one of the route: it gives the number, the author, the counts. Not the content."
+    },
+    {
+      "id": "revision-backends",
+      "direction": "browser to admin",
+      "title": "Rémi sees the backends of r42",
+      "token": "session-remi",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin",
+        "affects": ["backend"]
+      },
+      "expect": "allow",
+      "why": "Second question, once for each type shown. Rémi has this right on backends."
+    },
+    {
+      "id": "revision-changes-backends",
+      "direction": "browser to admin",
+      "title": "The revision r43 of Alice changes backends and frontends",
+      "token": "session-alice",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:apply",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin",
+        "affects": ["backend", "frontend"]
+      },
+      "expect": "allow",
+      "why": "The third question, when a revision is published: once for each type that it changes."
+    },
+    {
+      "id": "revision-changes-a-listener",
+      "direction": "browser to admin",
+      "title": "The revision r43 of Alice changes a listener",
+      "token": "session-alice",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:apply",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin",
+        "affects": ["backend", "listener"]
+      },
+      "expect": "deny",
+      "reasons": ["no-right:listener"],
+      "why": "Alice reads the listeners and may write a revision. She may not change a listener, not even this way."
+    },
+    {
+      "id": "revision-removes-a-listener",
+      "direction": "browser to admin",
+      "title": "The revision r43 of Alice removes a listener",
+      "token": "session-alice",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:delete",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin",
+        "affects": ["listener"]
+      },
+      "expect": "deny",
+      "reasons": ["no-right:listener"],
+      "why": "To remove is another operation than to change, type by type."
+    },
+    {
+      "id": "revision-listeners",
+      "direction": "browser to admin",
+      "title": "Rémi does not see the listeners of r42",
+      "token": "session-remi",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin",
+        "affects": ["listener"]
+      },
+      "expect": "deny",
+      "reasons": ["no-right:listener"],
+      "why": "The admin takes this type out of the answer and names it in `hidden_types`."
+    },
+    {
+      "id": "revision-certificates",
+      "direction": "browser to admin",
+      "title": "Rémi does not see the certificates of r42",
+      "token": "session-remi",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "certificate:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin",
+        "affects": ["certificate"]
+      },
+      "expect": "deny",
+      "reasons": ["no-right:certificate"],
+      "why": "Same rule as at the instance."
+    },
+    {
+      "id": "revision-whole",
+      "direction": "browser to admin",
+      "title": "Rémi asks for the whole content of r42",
+      "token": "session-remi",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin",
+        "affects": ["backend", "listener", "frontend", "backend-cluster", "limit"]
+      },
+      "expect": "deny",
+      "reasons": ["no-right:listener"],
+      "why": "A document that cannot be split, as an export, needs every type at once."
+    },
+    {
+      "id": "revision-without-the-route",
+      "direction": "browser to admin",
+      "title": "Rémi, without `desired:read`, opens the revision r42",
+      "token": "session-remi-without-revision",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["no-right:desired-revision"],
+      "why": "To read backends does not open the revisions: the action of the route is still due."
+    },
+    {
+      "id": "lb-03-reads",
+      "direction": "http to admin",
+      "title": "lb-03 reads a reconciliation under cover of its observation",
+      "token": "service-lb-03",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "reconciliation:read",
+        "resource": ["observation", "lb-03"],
+        "presenter": "member:lb-03"
+      },
+      "expect": "deny",
+      "reasons": ["no-right:observation"],
+      "why": "Its only right is to publish."
+    },
+    {
+      "id": "lb-03-without-right",
+      "direction": "http to admin",
+      "title": "lb-03 publishes without the right",
+      "token": "service-lb-03-mute",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "observation:publish",
+        "resource": ["observation", "lb-03"],
+        "presenter": "member:lb-03"
+      },
+      "expect": "deny",
+      "reasons": ["no-right:observation"],
+      "why": "The identity does not replace the right."
+    },
+    {
+      "id": "session-named-lb-03",
+      "direction": "http to admin",
+      "title": "A session in the name of lb-03 publishes",
+      "token": "session-lb-03",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "observation:publish",
+        "resource": ["observation", "lb-03"],
+        "presenter": "member:lb-03"
+      },
+      "expect": "deny",
+      "reasons": ["no-right:observation"],
+      "why": "Only a service identity publishes."
+    },
+    {
+      "id": "lb-03-publishes-lb-02",
+      "direction": "http to admin",
+      "title": "lb-03 publishes under the identity lb-02",
+      "token": "service-lb-03",
+      "attenuations": [
+        {
+          "publication": {
+            "audience": "admin:jardin",
+            "operation": "observation:publish",
+            "resource": ["observation", "lb-02"],
+            "body": "{}",
+            "until": 60
+          }
+        }
+      ],
+      "request": {
+        "to": "admin:jardin",
+        "operation": "observation:publish",
+        "resource": ["observation", "lb-02"],
+        "presenter": "member:lb-03",
+        "body": "{}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["no-right:observation"],
+      "why": "The subject has to be member:lb-02."
+    },
+    {
+      "id": "observation-to-write",
+      "direction": "http to admin",
+      "title": "lb-03 writes the desired state with its service identity",
+      "token": "service-lb-03",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:write",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "member:lb-03"
+      },
+      "expect": "deny",
+      "reasons": ["no-right:desired-revision"],
+      "why": "To publish an observation is not to write."
+    },
+    {
+      "id": "session-publishes",
+      "direction": "browser to admin",
+      "title": "An operator publishes an observation",
+      "token": "session-publishes",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "observation:publish",
+        "resource": ["observation", "lb-03"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["no-right:observation"],
+      "why": "Even with the right, an observation comes from an instance only."
+    },
+    {
+      "id": "expired-session",
+      "direction": "browser to admin",
+      "title": "Session presented after 15 minutes",
+      "token": "session-alice",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin",
+        "at": 901
+      },
+      "expect": "deny",
+      "reasons": ["check:expired"],
+      "why": "The date comes from the clock of the service."
+    },
+    {
+      "id": "expired-delegation",
+      "direction": "admin to http",
+      "title": "Delegation presented after its deadline of 25 seconds",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 26
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:time"],
+      "why": "The session still lives, the delegation does not."
+    },
+    {
+      "id": "session-too-long",
+      "direction": "browser to admin",
+      "title": "Session of one hour",
+      "token": "session-long",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["check:lifetime"],
+      "why": "The service bounds the life itself, even if the issuer got it wrong."
+    },
+    {
+      "id": "session-endless",
+      "direction": "browser to admin",
+      "title": "Session without an expiry",
+      "token": "session-endless",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["check:expired", "check:lifetime"],
+      "why": "The check is in the service: an issuer that forgets the date makes a token that is refused, not one that lasts forever."
+    },
+    {
+      "id": "bearer-too-long",
+      "direction": "client to http",
+      "title": "Token of one day without a proof of possession",
+      "token": "client-dashboard-long",
+      "request": {"to": "http:lb-03", "operation": "metrics:read", "resource": ["instance", "lb-03"]},
+      "expect": "deny",
+      "reasons": ["check:bearer"],
+      "why": "A bearer token lives one hour at most."
+    },
+    {
+      "id": "mandate-command-0",
+      "direction": "admin to http",
+      "title": "Reconciliation, command 0, one minute before the mandate ends",
+      "token": "mandate-r42",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/0",
+            "body": "{\"weight\":100}",
+            "until": 86365
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/0",
+        "body": "{\"weight\":100}",
+        "at": 86340,
+        "revision": "r42"
+      },
+      "expect": "allow",
+      "why": "The mandate still lives."
+    },
+    {
+      "id": "mandate-command-1",
+      "direction": "admin to http",
+      "title": "Reconciliation, command 1, one minute after the mandate ended",
+      "token": "mandate-r42",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/1",
+            "body": "{\"weight\":100}",
+            "until": 86485
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/1",
+        "body": "{\"weight\":100}",
+        "at": 86460,
+        "revision": "r42"
+      },
+      "expect": "deny",
+      "reasons": ["check:expired"],
+      "why": "The mandate expired during the reconciliation. Nothing goes to the socket."
+    },
+    {
+      "id": "mandate-reread",
+      "direction": "admin to http",
+      "title": "lb-03 read again after the mandate ended",
+      "token": "service-controller-renewed",
+      "attenuations": [
+        {
+          "delegation_read": {
+            "audience": "http:lb-03",
+            "operation": "config:read",
+            "resource": ["backend", "be_boutique1"],
+            "until": 86521
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:read",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "at": 86461
+      },
+      "expect": "allow",
+      "why": "The command whose result is unknown is read again without a mandate."
+    },
+    {
+      "id": "revoked-mandate",
+      "direction": "admin to http",
+      "title": "Mandate revoked during a reconciliation",
+      "token": "mandate-r42",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1,
+        "revision": "r42"
+      },
+      "service": {"revoked": "token"},
+      "expect": "deny",
+      "reasons": ["revoked:block-0"],
+      "why": "To revoke the authority block revokes every delegation made from it."
+    },
+    {
+      "id": "mandate-other-revision",
+      "direction": "admin to http",
+      "title": "The mandate of r42, used for r43",
+      "token": "mandate-r42",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1,
+        "revision": "r43"
+      },
+      "expect": "deny",
+      "reasons": ["check:mandate-revision"],
+      "why": "A new intent needs a new mandate."
+    },
+    {
+      "id": "mandate-without-revision",
+      "direction": "admin to http",
+      "title": "Mandate presented without the header Desired-Revision",
+      "token": "mandate-r42",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:mandate-revision"],
+      "why": "The revision has to be named, and it ends in the audit of the instance."
+    },
+    {
+      "id": "mandate-deletes",
+      "direction": "admin to http",
+      "title": "The mandate allows to apply, not to delete",
+      "token": "mandate-r42",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:delete",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:delete",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "revision": "r42",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["no-right:backend"],
+      "why": "Alice has this right, and did not put it in the mandate."
+    },
+    {
+      "id": "raw-mandate",
+      "direction": "admin to http",
+      "title": "Mandate presented without an attenuation",
+      "token": "mandate-r42",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1,
+        "revision": "r42"
+      },
+      "expect": "deny",
+      "reasons": ["check:attenuated"],
+      "why": "The instance would receive a token that is good elsewhere."
+    },
+    {
+      "id": "raw-session",
+      "direction": "admin to http",
+      "title": "Session of an operator presented as it is to an instance",
+      "token": "session-alice",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:attenuated"],
+      "why": "Same reason."
+    },
+    {
+      "id": "mandate-beyond-rights",
+      "direction": "admin to issuer",
+      "title": "Alice asks for a mandate on listeners",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"], ["config:apply", "listener"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["no-right:mandate"],
+      "why": "She does not have this right, so she cannot give it."
+    },
+    {
+      "id": "mandate-beyond-targets",
+      "direction": "admin to issuer",
+      "title": "Alice asks for a mandate on an instance that she does not have",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01", "http:lb-09"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["no-right:mandate"],
+      "why": "The instance lb-09 is not in her session."
+    },
+    {
+      "id": "mandate-by-a-reader",
+      "direction": "admin to issuer",
+      "title": "Rémi asks for a mandate to read",
+      "token": "session-remi",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:read", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["check:grant-bounds", "no-right:mandate"],
+      "why": "He has no `mandate:grant`, and a mandate holds no read: the controller reads with its service identity."
+    },
+    {
+      "id": "mandate-without-the-right-to-grant",
+      "direction": "admin to issuer",
+      "title": "Alice, without `mandate:grant`, asks for a mandate",
+      "token": "session-without-grant",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["no-right:mandate"],
+      "why": "She has what she asks for, not the right to entrust the controller with it."
+    },
+    {
+      "id": "grant-deletion-and-certificate",
+      "direction": "admin to issuer",
+      "title": "Alice also grants the deletion and the certificates",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"], ["config:delete", "backend"], ["certificate:apply", "certificate"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "allow",
+      "why": "These three actions are the only ones that a mandate can hold."
+    },
+    {
+      "id": "mandate-by-a-narrowed-session",
+      "direction": "admin to issuer",
+      "title": "A narrowed session asks for a mandate wider than itself",
+      "token": "session-alice",
+      "attenuations": [{"raw": "reject if operation(\"config:delete\");"}],
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:delete", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["check:whole-token"],
+      "why": "The mandate would not have kept the prohibition. So the admin shows the whole session."
+    },
+    {
+      "id": "mandate-of-seven-days",
+      "direction": "admin to issuer",
+      "title": "Alice grants seven days, a minute after her proof",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 604800
+      },
+      "expect": "allow",
+      "why": "Beyond 24 hours, the proof has to be younger than five minutes."
+    },
+    {
+      "id": "mandate-of-seven-days-old-proof",
+      "direction": "admin to issuer",
+      "title": "Alice grants seven days, an hour after her proof",
+      "token": "session-alice-old-proof",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 604800
+      },
+      "expect": "deny",
+      "reasons": ["check:recent-proof"],
+      "why": "The admin then asks for the account token again."
+    },
+    {
+      "id": "mandate-of-seven-days-future-proof",
+      "direction": "admin to issuer",
+      "title": "Alice grants seven days, with a proof one minute ahead",
+      "token": "session-alice-future-proof",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 604800
+      },
+      "expect": "deny",
+      "reasons": ["check:recent-proof"],
+      "why": "Such a proof would stay recent for longer than five minutes."
+    },
+    {
+      "id": "mandate-of-one-day-old-proof",
+      "direction": "admin to issuer",
+      "title": "Alice grants 24 hours, an hour after her proof",
+      "token": "session-alice-old-proof",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "allow",
+      "why": "Up to 24 hours, the session is enough."
+    },
+    {
+      "id": "mandate-after-the-account",
+      "direction": "admin to issuer",
+      "title": "The mandate would end after the account of Alice",
+      "token": "session-alice-account-ends-soon",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["check:within-account-end"],
+      "why": "Her account ends in twelve hours, and a mandate of 24 hours would outlive it."
+    },
+    {
+      "id": "mandate-by-a-session-past-its-account",
+      "direction": "admin to issuer",
+      "title": "The session of Alice outlives her account, and the mandate would end with the session",
+      "token": "session-alice-outlives-the-account",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:within-account-end"],
+      "why": "The end of a session says nothing of the one of the account."
+    },
+    {
+      "id": "enroll-old-proof",
+      "direction": "admin to issuer",
+      "title": "Alice enrols an instance, an hour after her proof",
+      "token": "session-alice-old-proof",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "member:enroll",
+        "resource": ["member", "lb-04"],
+        "presenter": "admin:jardin",
+        "granted_for": 3600
+      },
+      "expect": "deny",
+      "reasons": ["check:recent-proof"],
+      "why": "One more instance gets a certificate: the proof has to be recent, whatever the life asked for."
+    },
+    {
+      "id": "mandate-asked-privileged",
+      "direction": "admin to issuer",
+      "title": "Alice asks for a mandate to stop an instance",
+      "token": "session-alice-and-stop",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"], ["lifecycle:manage", "instance"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["check:grant-bounds"],
+      "why": "She has this right and the audience. A mandate never holds a privileged action."
+    },
+    {
+      "id": "mandate-asked-for-admin",
+      "direction": "admin to issuer",
+      "title": "Alice asks for a mandate on the admin",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01", "admin:jardin"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["check:grant-bounds"],
+      "why": "Her session names the admin, a mandate names instances only."
+    },
+    {
+      "id": "mandate-asked-for-issuer",
+      "direction": "admin to issuer",
+      "title": "Alice asks for a mandate on the issuer",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01", "issuer:jardin"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["check:grant-bounds"],
+      "why": "Same rule: a mandate that speaks to the issuer could ask for another one."
+    },
+    {
+      "id": "renewed-mandate",
+      "direction": "admin to issuer",
+      "title": "Alice grants a second mandate for the same r42",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "service": {"signed_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"},
+      "expect": "allow",
+      "why": "Same number, same digest: it is a renewal."
+    },
+    {
+      "id": "mandate-number-used-again",
+      "direction": "admin to issuer",
+      "title": "Alice grants a mandate for another r42",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:05c00eb78c95423e96c6571a8bcd870be3b71072c1e850bf022a6d3de5218519",
+        "granted_for": 86400
+      },
+      "service": {"signed_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"},
+      "expect": "deny",
+      "reasons": ["check:revision-digest"],
+      "why": "The issuer already signed r42 with another digest: the database of the admin was restored, and the number names another content."
+    },
+    {
+      "id": "mandate-without-digest",
+      "direction": "admin to issuer",
+      "title": "A mandate asked for without the digest of the revision",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["check:revision-digest"],
+      "why": "Without it, the issuer could no longer tell a number that is used again."
+    },
+    {
+      "id": "mandate-by-a-stranger-on-the-socket",
+      "direction": "admin to issuer",
+      "title": "Another Unix user presents the session of Alice",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["check:bearer", "check:holder"],
+      "why": "Only the UID of the admin becomes `admin:jardin`. The issuer closes the connection before that, and the policy refuses too."
+    },
+    {
+      "id": "privileged-without-right",
+      "direction": "admin to http",
+      "title": "Alice stops lb-03, the scope is open",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "lifecycle:manage",
+            "resource": ["instance", "lb-03"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "lifecycle:manage",
+        "resource": ["instance", "lb-03"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"privileged_actions": ["lifecycle:manage"]},
+      "expect": "deny",
+      "reasons": ["no-right:instance"],
+      "why": "To open the scope gives the right to nobody."
+    },
+    {
+      "id": "privileged-closed",
+      "direction": "admin to http",
+      "title": "Odile stops lb-03, the scope is closed",
+      "token": "session-odile",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "lifecycle:manage",
+            "resource": ["instance", "lb-03"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "lifecycle:manage",
+        "resource": ["instance", "lb-03"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:privileged"],
+      "why": "The explicit right is not enough either."
+    },
+    {
+      "id": "privileged-other-action",
+      "direction": "admin to http",
+      "title": "Odile stops lb-03, only `state:export` is open",
+      "token": "session-odile",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "lifecycle:manage",
+            "resource": ["instance", "lb-03"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "lifecycle:manage",
+        "resource": ["instance", "lb-03"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"privileged_actions": ["state:export"]},
+      "expect": "deny",
+      "reasons": ["check:privileged"],
+      "why": "The configuration opens each action by its name. Odile has both rights."
+    },
+    {
+      "id": "privileged-other-action-by-client",
+      "direction": "client to http",
+      "title": "A client stops lb-03, only `state:export` is open",
+      "token": "client-export",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "lifecycle:manage",
+        "resource": ["instance", "lb-03"],
+        "presenter": "client:deploy"
+      },
+      "service": {"privileged_actions": ["state:export"]},
+      "expect": "deny",
+      "reasons": ["check:privileged"],
+      "why": "Same rule for a client bound to its certificate."
+    },
+    {
+      "id": "privileged-open-action",
+      "direction": "client to http",
+      "title": "The same client exports the state, only `state:export` is open",
+      "token": "client-export",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "state:export",
+        "resource": ["instance", "lb-03"],
+        "presenter": "client:deploy"
+      },
+      "service": {"privileged_actions": ["state:export"]},
+      "expect": "allow",
+      "why": "The action that is open is the one asked for."
+    },
+    {
+      "id": "privileged-by-mandate",
+      "direction": "admin to http",
+      "title": "A mandate that holds a privileged right",
+      "token": "mandate-privileged",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "lifecycle:manage",
+            "resource": ["instance", "lb-03"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "lifecycle:manage",
+        "resource": ["instance", "lb-03"],
+        "presenter": "admin:jardin",
+        "revision": "r42",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"privileged_actions": ["lifecycle:manage"]},
+      "expect": "deny",
+      "reasons": ["check:privileged", "check:session-facts"],
+      "why": "The controller never stops an instance, even if the issuer got it wrong."
+    },
+    {
+      "id": "stolen-delegation",
+      "direction": "admin to http",
+      "title": "A stolen delegation, presented by lb-02 with its certificate",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "member:lb-02",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:bearer", "check:holder"],
+      "why": "All the rest is exact. Only the proof of possession is missing: `bearer` falls too, because lb-02 proves nothing."
+    },
+    {
+      "id": "stolen-delegation-without-certificate",
+      "direction": "admin to http",
+      "title": "The same one, without a certificate",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:bearer", "check:holder"],
+      "why": "A bound token is not presented as a bearer token."
+    },
+    {
+      "id": "stolen-read",
+      "direction": "admin to http",
+      "title": "A stolen read delegation, presented by lb-02",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation_read": {
+            "audience": "http:lb-03",
+            "operation": "config:read",
+            "resource": ["backend", "be_boutique1"],
+            "until": 60
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:read",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "member:lb-02",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:holder"],
+      "why": "A stolen read is refused too: the binding to the certificate is for every token that names a holder."
+    },
+    {
+      "id": "replay-other-body",
+      "direction": "admin to http",
+      "title": "The same delegation, another body",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":0}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:request_digest"],
+      "why": "The digest of the request is in the delegation."
+    },
+    {
+      "id": "replay-other-key",
+      "direction": "admin to http",
+      "title": "The same delegation, another idempotency key",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/4",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:idempotency_key"],
+      "why": "The exact replay finds the known result again. A replay under another key is refused."
+    },
+    {
+      "id": "bearer-client-writes",
+      "direction": "client to http",
+      "title": "Client without a certificate that writes",
+      "token": "client-dashboard",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:bearer"],
+      "why": "It holds the right, and proves nothing."
+    },
+    {
+      "id": "two-holders",
+      "direction": "client to http",
+      "title": "Token with two holders, a write without a certificate",
+      "token": "client-two-holders",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:bearer"],
+      "why": "The holder `bearer` passes, but a write needs a proven identity."
+    },
+    {
+      "id": "wrong-root-key",
+      "direction": "browser to admin",
+      "title": "Session signed by an unknown key",
+      "token": "session-forged",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["signature"],
+      "why": "It says that key 1 signed it. The signature says otherwise."
+    },
+    {
+      "id": "retired-key",
+      "direction": "browser to admin",
+      "title": "Session signed by key 1, which the service retired",
+      "token": "session-alice",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin"
+      },
+      "service": {"root_keys": [2]},
+      "expect": "deny",
+      "reasons": ["root-key-unknown"],
+      "why": "After the rotation, the old key is worth nothing."
+    },
+    {
+      "id": "other-cluster",
+      "direction": "browser to admin",
+      "title": "Session of the cluster of load balancers verger",
+      "token": "session-verger",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["check:lb-cluster"],
+      "why": "Two installations that would share a key by mistake stay apart."
+    },
+    {
+      "id": "unknown-schema",
+      "direction": "browser to admin",
+      "title": "Token of version 2 of the schema",
+      "token": "session-schema-2",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["check:schema"],
+      "why": "A service refuses a version that it does not know."
+    },
+    {
+      "id": "revoked-delegation",
+      "direction": "admin to http",
+      "title": "Only the delegation is revoked",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"revoked": "token/1"},
+      "expect": "deny",
+      "reasons": ["revoked:block-1"],
+      "why": "Block 1 is revoked, the session of Alice goes on."
+    },
+    {
+      "id": "stale-list-write",
+      "direction": "admin to http",
+      "title": "A write with a stale revocation list",
+      "token": "session-alice",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"revocation_list": "stale"},
+      "expect": "deny",
+      "reasons": ["check:revocation-list"],
+      "why": "In doubt, nothing is written."
+    },
+    {
+      "id": "no-list-read",
+      "direction": "admin to http",
+      "title": "A read without any revocation list",
+      "token": "service-controller",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:read",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin"
+      },
+      "service": {"revocation_list": "absent"},
+      "expect": "deny",
+      "reasons": ["check:revocation-list"],
+      "why": "Without a list for a day, the connector no longer knows whom to believe."
+    },
+    {
+      "id": "too-many-blocks",
+      "direction": "admin to http",
+      "title": "Four attenuations on a session",
+      "token": "session-alice",
+      "attenuations": [{"repeat": [4, "check if operation(\"config:apply\");"]}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["token-limit:TooManyBlocks"],
+      "why": "The authority and three blocks are enough for every path planned."
+    },
+    {
+      "id": "token-too-large",
+      "direction": "client to http",
+      "title": "A block of 6,000 characters",
+      "token": "client-deploy",
+      "attenuations": [
+        {
+          "raw": "check if operation($a), $a !== \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\";"
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "client:deploy",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["token-limit:TokenTooLarge"],
+      "why": "The size is checked before any signature."
+    },
+    {
+      "id": "block-too-large",
+      "direction": "client to http",
+      "title": "A block full of text",
+      "token": "client-deploy",
+      "attenuations": [
+        {
+          "raw": "check if operation($a), $a !== \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\";"
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "client:deploy",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["token-limit:block-1:BlockTooLarge"],
+      "why": "An added block fits in 1 KiB."
+    },
+    {
+      "id": "evaluation-too-costly",
+      "direction": "admin to http",
+      "title": "A check that crosses all the rights of the session",
+      "token": "session-alice",
+      "attenuations": [{"raw": "check if right($a, $b), right($c, $d), right($e, $f), $a === \"x\";"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["evaluation-too-costly:TooManySteps"],
+      "why": "It keeps within the limits of shape: the step counter stops it."
+    },
+    {
+      "id": "regular-expression",
+      "direction": "client to http",
+      "title": "A regular expression in a block",
+      "token": "client-deploy",
+      "attenuations": [{"raw": "check if operation($a), $a.matches(\"^(a+)+$\");"}],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "client:deploy",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["token-limit:block-1:BinaryOperationNotAllowed"],
+      "why": "Its cost escapes the step counter, so the operator is forbidden."
+    },
+    {
+      "id": "account-signs-in",
+      "direction": "operator to issuer",
+      "title": "Alice signs in with her account token",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "allow",
+      "why": "The issuer checks each operation of the session before it signs it."
+    },
+    {
+      "id": "account-with-a-proof",
+      "direction": "operator to issuer",
+      "title": "Alice signs in with an account token that holds a proof of identity",
+      "token": "account-with-a-proof",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:session-facts"],
+      "why": "The session gets its proof from the sign-in, never from the token."
+    },
+    {
+      "id": "account-with-an-account-end",
+      "direction": "operator to issuer",
+      "title": "Alice signs in with an account token that holds the end of an account",
+      "token": "account-with-an-account-end",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:session-facts"],
+      "why": "The token ends with `expires_at`, and a second end could be the later one."
+    },
+    {
+      "id": "account-missing-operation",
+      "direction": "operator to issuer",
+      "title": "The session asks to delete backends",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [
+          ["config:read", "backend"],
+          ["config:apply", "backend"],
+          ["desired:write", "desired-revision"],
+          ["config:delete", "backend"]
+        ],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["no-right:account"],
+      "why": "This operation is not in the token of Alice: the session is not signed."
+    },
+    {
+      "id": "account-other-type",
+      "direction": "operator to issuer",
+      "title": "The session asks to change a listener",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:apply", "listener"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["no-right:account"],
+      "why": "Alice changes backends, not listeners: an operation is an action on a type of resource."
+    },
+    {
+      "id": "account-session-that-proves",
+      "direction": "operator to issuer",
+      "title": "The session asks for `account:prove` itself",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["account:prove", "account"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["no-right:account"],
+      "why": "Otherwise the next session would do without the account token."
+    },
+    {
+      "id": "account-no-operation-asked",
+      "direction": "operator to issuer",
+      "title": "The issuer forgets to say what the session will hold",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["no-right:account"],
+      "why": "Mistake of an issuer gives a refusal, not a session."
+    },
+    {
+      "id": "account-without-prove",
+      "direction": "operator to issuer",
+      "title": "An account token signed without `account:prove`",
+      "token": "account-without-prove",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["no-right:account"],
+      "why": "This right is what makes an account token a proof of identity."
+    },
+    {
+      "id": "session-proves-and-grants",
+      "direction": "admin to issuer",
+      "title": "A session that holds `account:prove` asks for a mandate beyond its targets",
+      "token": "session-alice-proves",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01", "http:lb-09"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["no-right:mandate"],
+      "why": "The rule of the sign-in serves the sign-in only."
+    },
+    {
+      "id": "account-proves-again",
+      "direction": "operator to issuer",
+      "title": "Alice proves her identity again during her session",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "alice"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "allow",
+      "why": "The issuer names the account of the session: `account` `alice`."
+    },
+    {
+      "id": "account-proves-for-another",
+      "direction": "operator to issuer",
+      "title": "Alice shows her token in the session of Rémi",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "remi"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:own-account"],
+      "why": "The proof has to come from the account of the session."
+    },
+    {
+      "id": "account-proves-for-the-end-of-its-name",
+      "direction": "operator to issuer",
+      "title": "Alice shows her token in the session of `lice`",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "lice"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:own-account"],
+      "why": "The whole name has to be the same."
+    },
+    {
+      "id": "account-proves-for-the-start-of-its-name",
+      "direction": "operator to issuer",
+      "title": "Alice shows her token in the session of `ali`",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "ali"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:own-account"],
+      "why": "The whole name has to be the same."
+    },
+    {
+      "id": "account-narrowed",
+      "direction": "operator to issuer",
+      "title": "Alice narrowed her token before she pasted it",
+      "token": "account-alice",
+      "attenuations": [{"raw": "reject if operation(\"config:delete\");"}],
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:whole-token"],
+      "why": "A check on `operation(\"config:delete\")` says nothing of the sign-in, and the session signed next would have lost it. So a narrowed token is refused, whatever narrows it."
+    },
+    {
+      "id": "account-narrowed-by-exclusion",
+      "direction": "operator to issuer",
+      "title": "The same narrowing, written with `!==`",
+      "token": "account-alice",
+      "attenuations": [{"raw": "check if operation($a), $a !== \"config:delete\";"}],
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:whole-token"],
+      "why": "The same loss, in another form."
+    },
+    {
+      "id": "account-revokes-a-mandate",
+      "direction": "operator to issuer",
+      "title": "An account token revokes a mandate",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:revoke",
+        "resource": ["mandate", "mdt-01KDT0N2"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["check:account-use"],
+      "why": "The token does hold this right, for the session. By itself it only opens one."
+    },
+    {
+      "id": "session-proves-an-identity",
+      "direction": "admin to issuer",
+      "title": "The admin uses a session to renew the proof",
+      "token": "session-alice-proves",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "alice"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:account-use"],
+      "why": "Otherwise a compromised admin would give itself a recent proof."
+    },
+    {
+      "id": "account-too-long",
+      "direction": "operator to issuer",
+      "title": "An account token of 91 days",
+      "token": "account-alice-long",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:lifetime"],
+      "why": "90 days at most, even if the issuer got it wrong."
+    },
+    {
+      "id": "account-ends-before-the-session",
+      "direction": "operator to issuer",
+      "title": "The token ends in ten minutes, and the session would last a quarter of an hour",
+      "token": "account-alice-ends-soon",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:within-account-end"],
+      "why": "The issuer has to ask for a shorter session: it does not outlive the account."
+    },
+    {
+      "id": "expired-account",
+      "direction": "operator to issuer",
+      "title": "The account token is 30 days and a minute old",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 2592061,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:expired", "check:within-account-end"],
+      "why": "The operator asks whoever runs the issuer for a new token."
+    },
+    {
+      "id": "closed-account",
+      "direction": "operator to issuer",
+      "title": "The account of Alice is closed",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "service": {"revoked": "token"},
+      "expect": "deny",
+      "reasons": ["revoked:block-0"],
+      "why": "To close an account revokes its token."
+    },
+    {
+      "id": "stolen-account-on-the-socket",
+      "direction": "operator to issuer",
+      "title": "Another program shows the token to the issuer",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "uid:1000",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:bearer", "check:holder"],
+      "why": "Only the admin opens this socket."
+    },
+    {
+      "id": "account-to-admin",
+      "direction": "operator to admin",
+      "title": "The account token is used as an access to the admin",
+      "token": "account-alice",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["check:audience", "check:token-type", "no-right:desired-revision"],
+      "why": "It names the issuer only, and the admin does not take this type."
+    },
+    {
+      "id": "account-to-an-instance",
+      "direction": "operator to http",
+      "title": "The account token aims at lb-03",
+      "token": "account-alice",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:read",
+        "resource": ["backend", "*"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["check:attenuated", "check:audience", "check:token-type"],
+      "why": "It does hold this read, but the session is what goes to the instances, narrowed to one call."
+    },
+    {
+      "id": "privileged-old-proof",
+      "direction": "admin to http",
+      "title": "Odile stops lb-03, and she proved her identity an hour ago",
+      "token": "session-odile-old-proof",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "lifecycle:manage",
+            "resource": ["instance", "lb-03"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "lifecycle:manage",
+        "resource": ["instance", "lb-03"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"privileged_actions": ["lifecycle:manage"]},
+      "expect": "deny",
+      "reasons": ["check:recent-proof"],
+      "why": "A privileged action asks for a proof younger than 5 minutes, and the instance checks it itself."
+    },
+    {
+      "id": "privileged-future-proof",
+      "direction": "admin to http",
+      "title": "Odile stops lb-03, with a proof one minute ahead",
+      "token": "session-odile-future-proof",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "lifecycle:manage",
+            "resource": ["instance", "lb-03"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "lifecycle:manage",
+        "resource": ["instance", "lb-03"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"privileged_actions": ["lifecycle:manage"]},
+      "expect": "deny",
+      "reasons": ["check:recent-proof"],
+      "why": "Such a proof would stay recent for longer than five minutes."
+    },
+    {
+      "id": "mandate-two-proofs",
+      "direction": "admin to issuer",
+      "title": "A mandate of seven days, by a session with two proofs of identity",
+      "token": "session-alice-two-proofs",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 604800
+      },
+      "expect": "deny",
+      "reasons": ["malformed"],
+      "why": "One fact that suits is enough for a check: it would take the better of the two values."
+    },
+    {
+      "id": "mandate-two-account-ends",
+      "direction": "admin to issuer",
+      "title": "A mandate of seven days, by a session with two ends of the account",
+      "token": "session-alice-two-account-ends",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 604800
+      },
+      "expect": "deny",
+      "reasons": ["malformed"],
+      "why": "One fact that suits is enough for a check: it would take the better of the two values."
+    },
+    {
+      "id": "mandate-with-account-end",
+      "direction": "admin to http",
+      "title": "A mandate that holds the end of an account",
+      "token": "mandate-with-account-end",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-01",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/1",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-01",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "revision": "r42",
+        "idempotency_key": "op-9f/1",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:session-facts"],
+      "why": "The end of an account and a proof of identity are about a session only: the issuer took the wrong token."
+    }
+  ]
+}

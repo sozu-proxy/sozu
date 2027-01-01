@@ -1,0 +1,25 @@
+// The revocation list is a Biscuit of the issuer: same root key, same rotation, same library. The
+// admin carries it, and can neither write it nor go back to an older one.
+// Used alone, without common.datalog.
+
+// @id schema
+check if schema(1);
+
+// @id lb-cluster
+check if lb_cluster($c), service_lb_cluster($c);
+
+// @id not-a-list
+check if token_type("revocation_list");
+
+// @id expired
+check if expires_at($e), time($t), $t < $e;
+
+// A list dated in the future would stay fresh for too long. 30 seconds are left to the clocks.
+// @id issued-at
+check if issued_at($at), latest_issue($l), $at <= $l;
+
+// @id rollback
+check if serial($n), known_serial($known), $n >= $known;
+
+// @id list
+allow if revoked($ids);

@@ -1,0 +1,6 @@
+// The admin adds this block to `GET /v1/state`, and to no other route: the answer holds the
+// certificates, so the connector asks two questions of the same token.
+check if service_audience({audience});
+check if operation("config:read") or operation("certificate:read");
+check if resource({kind}, {id});
+check if time($t), $t < {deadline};

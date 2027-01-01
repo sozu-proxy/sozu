@@ -97,14 +97,14 @@ Move the contents of `## [Unreleased]` into a new `## X.Y.Z - DATE` release sect
 
 ## Publish the new version
 
-Update `version` in each per-crate `[package]` table, keeping all seventeen in lockstep — the sixteen workspace members plus the out-of-workspace `crates/testing/fuzz/` crate:
+Update `version` in each per-crate `[package]` table, keeping all eighteen in lockstep — the seventeen workspace members plus the out-of-workspace `crates/testing/fuzz/` crate:
 
 - `crates/bin/Cargo.toml`, `crates/lib/Cargo.toml`, `crates/proto/Cargo.toml`, `crates/runtime-mio/Cargo.toml`, `crates/command/Cargo.toml`, `crates/testing/e2e/Cargo.toml`
 - `crates/testing/sim/Cargo.toml`, `crates/testing/differential/Cargo.toml` and `crates/runtime-moonpool/Cargo.toml` (workspace members) and `crates/testing/fuzz/Cargo.toml` (excluded from the workspace by its own `[workspace]` table, but version-locked to the release)
 - the crates that had their own repository, whose version histories were abandoned when they moved into this one: `crates/kawa/Cargo.toml` (Apache-2.0, was 0.7.3), `crates/poule/Cargo.toml` (MIT, was 0.3.2), `crates/client/Cargo.toml` (was 0.7.2), and the three connectors `crates/connectors/prometheus/Cargo.toml` (was 0.5.4), `crates/connectors/pulsar/Cargo.toml` (was 0.3.0), `crates/connectors/pki/Cargo.toml` (was 0.3.0)
-- `crates/connectors/acme/Cargo.toml` (Apache-2.0), the connector written in this repository
+- `crates/connectors/acme/Cargo.toml` (Apache-2.0), the connector written in this repository, and `crates/connectors/contract/Cargo.toml` (Apache-2.0), what the `http` and `admin` connectors will share
 
-The release workflow's preflight job (`.github/workflows/release.yml`) validates that all seventeen match the pushed tag and aborts the release if any drift remains. It covered only the first four until 2.2.0, which is why 2.1.1 shipped and then needed a follow-up commit to align `crates/testing/fuzz/`.
+The release workflow's preflight job (`.github/workflows/release.yml`) validates that all eighteen match the pushed tag and aborts the release if any drift remains. It covered only the first four until 2.2.0, which is why 2.1.1 shipped and then needed a follow-up commit to align `crates/testing/fuzz/`.
 
 Also bump `Version:` in `os-build/linux-rpm/sozu.spec` — its `Source0` resolves `…/archive/%{version}.tar.gz`, so a stale value fetches the wrong source tarball. (`os-build/archlinux/PKGBUILD` needs no bump: `pkgname` is `sozu-git` and its `pkgver()` derives the real version from `git describe --tags`.)
 
@@ -126,7 +126,7 @@ The crates published from this repository, in mandatory dependency order, are:
 
 `crates/testing/e2e/` (`sozu-e2e`), `crates/testing/sim/` (`sozu-sim`), `crates/runtime-moonpool/` (`sozu-runtime-moonpool`), `crates/testing/differential/` (`sozu-differential`) and `crates/testing/fuzz/` (`sozu-fuzz`) all carry `publish = false` and are never published.
 
-`crates/connectors/acme/` (`sozu-acme-connector`) carries `publish = false` too: it is new, and no published package has it.
+`crates/connectors/acme/` (`sozu-acme-connector`) carries `publish = false` too: it is new, and no published package has it. So does `crates/connectors/contract/` (`sozu-connector-contract`), which no crate depends on yet: once a feature of `sozu` needs it, the choice below is its own too.
 
 > **Before the next release, decide what step 9 does with `connector-acme`.** This feature of `sozu` has an optional dependency on `sozu-acme-connector`, which is not on crates.io, so `cargo publish -p sozu` stops with `no matching package named `sozu-acme-connector` found`. There are two ways out:
 >

@@ -1,0 +1,24 @@
+// Service identity of the controller: to observe, and to hand out the revocation list.
+// It allows no write of configuration.
+schema(1);
+lb_cluster("jardin");
+token_type("service");
+subject("controller:jardin");
+holder("admin:jardin");
+expires_at({expires_at});
+
+audience("http:lb-01");
+audience("http:lb-02");
+audience("http:lb-03");
+
+right("instance:read", "instance");
+right("metrics:read", "instance");
+right("event:read", "instance");
+right("operation:read", "instance");
+right("config:read", "listener");
+right("config:read", "frontend");
+right("config:read", "backend-cluster");
+right("config:read", "backend");
+right("config:read", "limit");
+right("certificate:read", "certificate");
+right("revocation:publish", "revocation-list");

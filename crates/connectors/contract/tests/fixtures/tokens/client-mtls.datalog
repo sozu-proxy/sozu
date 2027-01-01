@@ -1,0 +1,15 @@
+// Direct client of lb-03 bound to its certificate: it can write.
+schema(1);
+lb_cluster("jardin");
+token_type("client");
+subject("client:deploy");
+holder("client:deploy");
+expires_at({expires_at});
+
+audience("http:lb-03");
+
+right("config:read", "backend");
+right("config:apply", "backend");
+right("config:apply", "frontend");
+right("config:delete", "backend-cluster");
+right("lifecycle:manage", "instance");

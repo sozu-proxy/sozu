@@ -944,8 +944,11 @@ jobs:
   # own steps, at the end of the job, which run what the CI of its repository
   # ran, plus clippy and the tests without its default features.
   #
+  # `sozu-connector-contract` joined them as what the `http` and `admin`
+  # connectors will share. It links none of the other crates.
+  #
   # It is its own job rather than a `pipeline` step because nothing in these
-  # seven crates varies by crypto provider or by the cells' feature flags, so
+  # eight crates varies by crypto provider or by the cells' feature flags, so
   # nine cells would re-run one identical result nine times. The flags are
   # not merely redundant but rejected: `cargo clippy -p sozu-pki-connector
   # --no-default-features --features crypto-ring,opentelemetry,splice,simd`
@@ -973,19 +976,20 @@ jobs:
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 20
     env:
-      # Every package here is reached through `sozu-command-lib`, whose
-      # `build.rs` runs `prost-build`: no Rust file compiles before `protoc`
-      # succeeds. `cmake` is a fallback of `aws-lc-sys`, which all four
+      # Every package here but `sozu-connector-contract` and `poule` is reached
+      # through `sozu-command-lib`, whose `build.rs` runs `prost-build`: no Rust
+      # file compiles before `protoc` succeeds. `cmake` is a fallback of `aws-lc-sys`, which all four
       # connectors reach — the pulsar one through `magnetar`'s
       # `crypto-aws-lc-rs`, the other three through the TLS of their Sentry
-      # client. `sozu-client` alone would need `protoc` only, and `poule`
-      # neither.
+      # client. `sozu-client` alone would need `protoc` only, and the two
+      # others neither.
       PACKAGES: >-
         -p sozu-client
         -p sozu-prometheus-connector
         -p sozu-pki-connector
         -p sozu-pulsar-connector
         -p sozu-acme-connector
+        -p sozu-connector-contract
         -p poule
     steps:
       # The self-hosted image carries these and a job there has no `sudo`, so
@@ -1031,7 +1035,7 @@ jobs:
       # `test_unpooled_client_failure_preserves_response`,
       # `test_unpooled_connect_retry_uses_its_deadline` and
       # `test_unpooled_timeout_discards_the_ambiguous_connection`. The
-      # connectors and `poule` declare no features at all, so over this
+      # connectors, their contract and `poule` declare no features at all, so over this
       # package set `--all-features` is exactly "the default cell plus
       # `unpooled`" and costs one extra check of one crate.
       - name: Lint and test (--all-features)
