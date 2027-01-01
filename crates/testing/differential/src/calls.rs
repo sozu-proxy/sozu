@@ -7,6 +7,8 @@
 //!   a call before each call of the wave is there. So the worker needs as many streams, or
 //!   connections, as the wave has calls;
 //! - who gives up on a call waits until nothing of it is on its way;
+//! - a client of HTTP/1.1 goes on once the worker knows that the stream of its backend is
+//!   over, which may come behind the last byte of the answer;
 //! - who tells the worker that a connection takes no more streams does it before the end of
 //!   the last answer.
 
@@ -246,6 +248,14 @@ impl Call {
             Some(Mishap::ClientLeaves(_) | Mishap::BackendLeaves(_) | Mishap::Silence)
         );
         is_bare && self.host == Host::Served && !has_none
+    }
+
+    /// Whether a client of HTTP/1.1 may have all of its answer before a backend of HTTP/2
+    /// ends the stream: the head says how long the answer is.
+    pub(crate) fn may_be_whole_early(&self) -> bool {
+        let is_whole = !self.mishap.is_some_and(Mishap::ends_http1);
+        let is_measured = self.reply.body.is_measured && self.host == Host::Served && is_whole;
+        is_measured || self.has_a_bare_answer()
     }
 
     /// Whether its backend stops at the half of the answer.

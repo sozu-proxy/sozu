@@ -2700,7 +2700,8 @@ impl World {
             let link = self.link(id);
             (link.dead, link.mute) = (true, true);
         }
-        if let Some(ending) = self.link(id).doomed.take() {
+        // It reads what came meanwhile once more, and answers nothing of it either.
+        if let Some(ending) = self.link(id).doomed {
             self.backend_ends(id, ending);
         }
         true
@@ -4071,17 +4072,17 @@ impl World {
             let ends = ends.map(|(it, id)| self.exchanges[id].whole_at(client.peer.end_of(it)));
             let mut whole = ends.flatten().filter(|end| *end <= client.sent);
             let full = self.has_no_room(number);
-            let waits = connection.unread > 0
-                || whole.next().is_some()
-                || self.awaits_an_end(number)
-                || full;
+            let awaits = self.awaits_an_end(number);
+            let waits = connection.unread > 0 || whole.next().is_some() || awaits || full;
             assert!(
                 !client.mute || client.ended || client.left || waits,
                 "client {number} ended its stream, and waits for the end of the connection"
             );
             let gone = client.left && connection.unread == 0 && client.owed.is_empty();
+            // One that closes its connection looks like one that only ended its stream.
+            let looks_there = awaits && connection.phase == Phase::Established;
             assert!(
-                !gone || !connection.held || full,
+                !gone || !connection.held || full || looks_there,
                 "client {number} went away, nobody owes it anything, and its session stays"
             );
         }

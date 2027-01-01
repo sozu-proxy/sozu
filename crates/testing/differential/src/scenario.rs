@@ -30,7 +30,8 @@ use crate::{
 /// - nobody counts what came of an answer that its backend cut: the worker closes at once,
 ///   and drops what a slow client had not made room for. Its head may be in there, so the
 ///   backend waits until the client has it, unless there is room for it for sure;
-/// - a peer resets a connection that has nothing on its way;
+/// - a peer resets a connection that has nothing on its way, and nobody compares how the worker
+///   finds it out, which depends on whether it is done with the last answer;
 /// - who ends a raw stream behind its last byte leaves the other one nothing to say: a
 ///   worker does not pass on a half-close (`crates/proto/src/protocol/pipe.rs`), and ends
 ///   the connection once what came is delivered;
@@ -49,6 +50,10 @@ pub struct Scenario {
 
 /// What a socket of the worker holds at least, when no client naps.
 pub(crate) const LEAST_ROOM: usize = 4_096;
+
+/// What one may hold of what the worker sends: as much as Linux gives at first to a connection
+/// over a network, or less.
+pub(crate) const ROOMS: [usize; 3] = [87_040, 16_384, LEAST_ROOM];
 
 /// The deadlines of the listener, in seconds.
 #[derive(Clone, Copy, Debug)]
@@ -558,6 +563,12 @@ impl Scenario {
             let fault = exchange.answer.fault;
             matches!(fault, Some(Fault::Cut { .. } | Fault::Silence(1..)))
         })
+    }
+
+    /// Whether a client without TLS resets its connection behind its last answer.
+    pub(crate) fn resets_behind_an_answer(&self) -> bool {
+        let mut clients = self.clients().iter();
+        clients.any(|client| client.leave == Leave::Reset && client.tls.is_none())
     }
 
     /// Whether a backend never answers a connection.

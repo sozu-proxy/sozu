@@ -32,7 +32,7 @@ use crate::{
     logs::AccessLog,
     orders::{initial_state, server_config},
     play::{self, Shared, Sites, play, play_losses},
-    scenario::{LEAST_ROOM, Traffic},
+    scenario::{ROOMS, Traffic},
 };
 
 const WORKER: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
@@ -213,7 +213,7 @@ impl Room {
     /// is just enough for what it leaves and a few bytes more: the next head finds no room.
     fn draw(rng: &mut Rng, scenario: &Scenario) -> Self {
         let mut room = Room {
-            sent: [87_040, 16_384, LEAST_ROOM][rng.below(3) as usize],
+            sent: ROOMS[rng.below(3) as usize],
             received: [131_072, 16_384, 4_096][rng.below(3) as usize],
             window: [65_536, 16_384, 2_000][rng.below(3) as usize],
         };
