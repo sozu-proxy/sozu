@@ -1,0 +1,8 @@
+// Revocation list: no audience, no holder and no right, so it cannot serve as a token.
+schema(1);
+lb_cluster("jardin");
+token_type("revocation_list");
+issued_at({issued_at});
+expires_at({expires_at});
+serial({serial});
+revoked({revoked});

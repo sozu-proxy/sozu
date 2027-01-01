@@ -1,0 +1,47 @@
+// Authorizer of the `http` connector, version 1. Comes after common.datalog.
+
+accepted_type("session");
+accepted_type("mandate");
+accepted_type("service");
+accepted_type("client");
+
+// action(name, class, scope): the closed list of the contract.
+action("instance:read", "read", "ordinary");
+action("config:read", "read", "ordinary");
+action("certificate:read", "read", "ordinary");
+action("metrics:read", "read", "ordinary");
+action("event:read", "read", "ordinary");
+action("operation:read", "read", "ordinary");
+action("config:apply", "write", "ordinary");
+action("config:delete", "write", "ordinary");
+action("certificate:apply", "write", "ordinary");
+action("revocation:publish", "write", "ordinary");
+action("lifecycle:manage", "write", "privileged");
+action("state:export", "write", "privileged");
+action("state:import", "write", "privileged");
+action("config:reload", "write", "privileged");
+action("session:close", "write", "privileged");
+
+// The session of an operator or a mandate never comes as it is to an instance: the admin has to
+// narrow it to the target and the action first.
+// @id attenuated
+check if token_type("service")
+      or token_type("client")
+      or attenuation_blocks($n), $n >= 1;
+
+// A mandate is good for one desired revision, which the request names.
+// @id mandate-revision
+check if token_type($k), $k !== "mandate"
+      or mandate_revision($r), request_revision($r);
+
+// Privileged scope: the configuration of the connector opens each action by its name, and never for
+// a mandate nor for the identity of a service. The explicit right is due below.
+// @id privileged
+check if operation($a), action($a, $class, "ordinary")
+      or operation($a), privileged_action($a), token_type("session")
+      or operation($a), privileged_action($a), token_type("client");
+
+// No wildcard: a right names the action and the type of resource. The service evaluates once for
+// each type touched: to delete a backend cluster also needs the right on its frontends.
+// @id right
+allow if operation($a), affects($kind), right($a, $kind);

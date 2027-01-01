@@ -1,0 +1,35 @@
+// Authorizer of the issuer, version 1. Comes after common.datalog.
+// The issuer is no connector: it listens on a Unix socket and serves the admin only.
+
+accepted_type("session");
+
+action("mandate:grant", "write", "ordinary");
+action("mandate:revoke", "write", "ordinary");
+action("member:enroll", "write", "ordinary");
+
+// What a mandate may hold, even when its author has more.
+grantable("config:apply");
+grantable("config:delete");
+grantable("certificate:apply");
+
+// A mandate holds no read, no privileged right and no right on the admin, and names instances only.
+// @id grant-bounds
+check if operation($a), $a !== "mandate:grant"
+      or granted_right($a, $kind), grantable($a), granted_audience($t), $t.starts_with("http:");
+
+// The number of a revision names one content only. `signed_digest` is the digest that the journal
+// of the issuer holds for this number, or "none" when it signed nothing for it yet.
+// @id revision-digest
+check if operation($a), $a !== "mandate:grant"
+      or granted_digest($d), signed_digest("none")
+      or granted_digest($d), signed_digest($d);
+
+// A mandate holds only what its author has. The issuer evaluates as many times as it takes for each
+// pair (action, type) and each instance asked for to pass at least once.
+// @id grant-within-own-rights
+allow if operation("mandate:grant"), right("mandate:grant", "mandate"),
+         granted_right($a, $kind), right($a, $kind),
+         granted_audience($t), audience($t);
+
+// @id right
+allow if operation($a), $a !== "mandate:grant", affects($kind), right($a, $kind);

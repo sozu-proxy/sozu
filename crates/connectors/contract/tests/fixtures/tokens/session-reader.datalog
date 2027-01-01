@@ -1,0 +1,19 @@
+// Session of Rémi, a reader: no write, no mandate.
+schema(1);
+lb_cluster("jardin");
+token_type("session");
+subject("user:remi");
+holder("admin:jardin");
+expires_at({expires_at});
+
+audience("admin:jardin");
+audience("issuer:jardin");
+audience("http:lb-01");
+audience("http:lb-02");
+audience("http:lb-03");
+
+right("member:read", "member");
+right("desired:read", "desired-revision");
+right("reconciliation:read", "reconciliation");
+right("instance:read", "instance");
+right("config:read", "backend");

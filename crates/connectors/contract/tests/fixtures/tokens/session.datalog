@@ -1,0 +1,42 @@
+// Session of Alice, an operator. The whole path (admin, issuer, three instances) is allowed here,
+// at the origin: no attenuation can add an audience.
+schema(1);
+lb_cluster("jardin");
+token_type("session");
+subject("user:alice");
+holder("admin:jardin");
+expires_at({expires_at});
+
+audience("admin:jardin");
+audience("issuer:jardin");
+audience("http:lb-01");
+audience("http:lb-02");
+audience("http:lb-03");
+
+right("member:read", "member");
+right("member:enroll", "member");
+right("desired:read", "desired-revision");
+right("desired:write", "desired-revision");
+right("reconciliation:read", "reconciliation");
+right("reconciliation:start", "reconciliation");
+right("reconciliation:cancel", "reconciliation");
+right("mandate:grant", "mandate");
+right("mandate:revoke", "mandate");
+right("audit:read", "audit");
+right("instance:read", "instance");
+right("metrics:read", "instance");
+right("event:read", "instance");
+right("operation:read", "instance");
+right("config:read", "listener");
+right("config:read", "frontend");
+right("config:read", "backend-cluster");
+right("config:read", "backend");
+right("config:read", "limit");
+right("certificate:read", "certificate");
+right("config:apply", "frontend");
+right("config:apply", "backend-cluster");
+right("config:apply", "backend");
+right("config:delete", "frontend");
+right("config:delete", "backend-cluster");
+right("config:delete", "backend");
+right("certificate:apply", "certificate");

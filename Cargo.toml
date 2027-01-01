@@ -10,6 +10,7 @@ members = [
   "crates/poule",
   "crates/runtime-moonpool",
   "crates/connectors/acme",
+  "crates/connectors/contract",
   "crates/connectors/pki",
   "crates/connectors/prometheus",
   "crates/connectors/pulsar",
@@ -69,8 +70,13 @@ aws-lc-rs = { version = "^1.20.0", default-features = false }
 axum = "^0.8.9"
 base64 = "^0.23.1"
 bb8 = "^0.9.1"
+# The tokens of the connectors (`sozu-connector-contract`). Without its default features:
+# `datalog-macro` parses policies at compile time and `regex-full` brings the tables of
+# Unicode, and the contract uses neither. `pem` stays, for the root keys.
+biscuit-auth = { version = "^7.1.0", default-features = false, features = ["pem"] }
 clap = "^4.6.10"
 config = "^0.15.27"
+data-encoding = "^2.11.1"
 flate2 = "^1.1.11"
 futures = "^0.3.34"
 getrandom = "^0.4.4"
@@ -164,6 +170,8 @@ sozu-pki-connector = { version = "^2.3.8", path = "crates/connectors/pki" }
 sozu-prometheus-connector = { version = "^2.3.8", path = "crates/connectors/prometheus" }
 sozu-pulsar-connector = { version = "^2.3.8", path = "crates/connectors/pulsar" }
 sozu-command-lib = { version = "^2.3.8", path = "crates/command" }
+# What the `http` and `admin` connectors share. Not published, as `sozu-acme-connector`.
+sozu-connector-contract = { version = "^2.3.8", path = "crates/connectors/contract" }
 sozu-lib = { version = "^2.3.8", path = "crates/lib", default-features = false }
 # The other runtime of a worker, for `sozu-sim` and `sozu-differential`. None of the three
 # is ever published.
@@ -193,6 +201,9 @@ urlencoding = "^2.1.3"
 # its deps through the workspace, so it is declared here too.
 windows-sys = { version = "^0.101.0", features = ["Win32_System_Memory"] }
 x509-parser = "^0.18.1"
+# Reads the OpenAPI documents of `sozu-connector-contract` in its tests. Already in the
+# tree of `config`.
+yaml-rust2 = { version = "^0.11.1", default-features = false }
 zeroize = "^1.9.2"
 
 # Dependencies for the `sozu top` TUI subcommand. All gated behind the

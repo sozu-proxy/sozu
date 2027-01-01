@@ -1,0 +1,17 @@
+// Session of Odile, an operator, with the explicit privileged rights.
+schema(1);
+lb_cluster("jardin");
+token_type("session");
+subject("user:odile");
+holder("admin:jardin");
+expires_at({expires_at});
+
+audience("admin:jardin");
+audience("http:lb-03");
+
+right("instance:read", "instance");
+right("lifecycle:manage", "instance");
+right("state:export", "instance");
+right("state:import", "instance");
+right("config:reload", "instance");
+right("session:close", "backend-cluster");

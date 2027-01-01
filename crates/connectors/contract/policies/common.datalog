@@ -1,0 +1,55 @@
+// Biscuit schema of the connectors of Sōzu, version 1. Checks that every service makes.
+//
+// AUTHORITY facts, which the issuer writes in the first block and signs:
+//   schema, lb_cluster, token_type, subject, holder, expires_at, audience, right,
+//   mandate, mandate_revision
+// AMBIENT facts, which the service writes from its identity, the connection, the route and the
+// validated parameters, never from the token:
+//   service_audience, service_lb_cluster, time, latest_expiry, presenter, operation,
+//   resource(type, id)   the target of the request, which the attenuations look at
+//   affects(type)        the type on which the right is due: one evaluation for each type touched
+//   backend_cluster(id)  the backend cluster that the target depends on, one for each evaluation
+//   attenuation_blocks, request_revision, idempotency_key, request_digest,
+//   revocation_list,
+//   privileged_action(a) a privileged action that the configuration opens, one fact for each
+//   granted_right, granted_audience, granted_digest, signed_digest   at the issuer only
+// No rule says `trusting previous`: a fact of an added block stays invisible here.
+//
+// `// @id name` gives the code of the refusal. The order of the lines means nothing.
+
+// @id schema
+check if schema(1);
+
+// @id lb-cluster
+check if lb_cluster($c), service_lb_cluster($c);
+
+// @id token-type
+check if token_type($k), accepted_type($k);
+
+// @id audience
+check if audience($a), service_audience($a);
+
+// The holder that the authority names is the one that the connection authenticated (mTLS).
+// @id holder
+check if holder($p), presenter($p);
+
+// @id expired
+check if expires_at($e), time($t), $t < $e;
+
+// Bounds the life that is left, even if the issuer got it wrong.
+// @id lifetime
+check if token_type($k), expires_at($e), latest_expiry($k, $l), $e <= $l;
+
+// Without a proof of possession: reads only, and not for long.
+// @id bearer
+check if holder($p), presenter($p), $p !== "bearer"
+      or operation($a), action($a, "read", $s), expires_at($e), latest_expiry("bearer", $l), $e <= $l;
+
+// @id action-known
+check if operation($a), action($a, $class, $scope);
+
+// A stale revocation list: reads only. None: nothing, except to receive one.
+// @id revocation-list
+check if revocation_list("fresh")
+      or revocation_list("stale"), operation($a), action($a, "read", $s)
+      or operation("revocation:publish");

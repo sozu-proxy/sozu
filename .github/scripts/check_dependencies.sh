@@ -4,7 +4,8 @@
 # The core of a worker, `sozu-proto`, runs on any runtime, so it depends on none: not on
 # mio, nor on what calls the kernel. Only its tests do. No crate that ships links
 # moonpool, the runtime of the simulations. And tokio stays with the four commands of
-# `sozu` that run a connector or an exporter.
+# `sozu` that run a connector or an exporter. What the connectors share, `sozu-connector-contract`,
+# links nothing of Sōzu and nothing that does I/O.
 #
 # `crates/proto/tests/sans_io.rs` checks what the sources name, and this what Cargo links.
 #
@@ -36,4 +37,6 @@ refuse 'sozu-lib links neither tokio nor moonpool' 'tokio|moonpool-.*|sozu-sim' 
 refuse 'sozu links no moonpool' 'moonpool-.*|sozu-sim|sozu-runtime-moonpool' -p sozu --all-features
 refuse 'sozu links tokio for its connector and exporter commands only' tokio \
   -p sozu --no-default-features --features jemallocator,crypto-aws-lc-rs,simd,splice,opentelemetry,tui
+refuse 'sozu-connector-contract links no runtime and nothing of Sōzu' \
+  'tokio|mio|socket2|sozu|sozu-(client|command-lib|lib|proto|runtime-.*)|kawa|poule' -p sozu-connector-contract
 exit $failed
