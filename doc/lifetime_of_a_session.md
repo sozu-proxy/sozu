@@ -241,7 +241,8 @@ share of its connections. The sockets are therefore in a table of the proxy,
 `ListenSockets` (`crates/proto/src/listen_socket.rs`), and each proxy's
 `remove_listener` deregisters and closes the one of its listener
 (`ListenSockets::close`), as the soft stop does for all of them. The sessions in flight keep running on their own sockets; only the
-listening socket goes. The UDP proxy already closes its flows on removal.
+listening socket goes. The UDP proxy closes its flows on removal, then deregisters and
+closes the socket of the listener.
 
 `remove-listener` also closes the connections the listener accepted that have
 not yet become sessions. `Admission::accept_queue` (§3.2) identifies the listener

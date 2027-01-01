@@ -894,17 +894,12 @@ impl<N: UdpNetwork> UdpProxy<N> {
 
     pub fn remove_listener(&mut self, address: &ListenerKey) -> SessionIsToBeClosed {
         let len = self.listeners.len();
-        let mut removed_tokens = Vec::new();
-        self.listeners.retain(|token, l| {
-            if l.borrow().is(address) {
-                removed_tokens.push(*token);
-                false
-            } else {
-                true
-            }
-        });
+        let removed: Vec<_> = self
+            .listeners
+            .extract_if(|_, listener| listener.borrow().is(address))
+            .collect();
         let now = clock::now();
-        for token in removed_tokens {
+        for (token, listener) in removed {
             self.cluster_for_listener.remove(&token);
             // Drive per-flow teardown THROUGH the manager (emits FlowEvicted +
             // CloseFlow per flow) BEFORE dropping the manager, so the
@@ -915,6 +910,19 @@ impl<N: UdpNetwork> UdpProxy<N> {
                 session.borrow_mut().close_all_flows(now);
             }
             self.managers.remove(&token);
+            // Closing the socket is not enough. During an upgrade another worker has
+            // it too, and epoll would go on watching it here for as long, under a
+            // token that the next listener or session is given.
+            if let Some(mut socket) = listener.borrow_mut().socket.take()
+                && let Err(error) = self.network.deregister_datagram(&mut socket)
+            {
+                error!(
+                    "{} could not deregister the UDP socket of {}, which is removed: {}",
+                    log_module_context!(),
+                    address,
+                    error
+                );
+            }
         }
         self.listeners.len() < len
     }
@@ -5878,6 +5886,21 @@ mod network_tests {
         );
         drop(socket);
         assert!(wires.with(0, |wire| wire.closed && wire.watched.is_none()));
+        assert_eq!(session.borrow().upstream_sockets.len(), 0);
+    }
+
+    /// The same when it is removed. Another worker may have its socket too, and closing it
+    /// here would leave it watched.
+    ///
+    /// To SEE THIS RED: in `UdpProxy::remove_listener`, drop the call to
+    /// `deregister_datagram`.
+    #[test]
+    fn a_listener_that_is_removed_leaves_no_socket() {
+        let (wires, mut proxy, _, session) = one_flow();
+        assert!(proxy.remove_listener(&LISTENER.into()));
+        for socket in 0..2 {
+            assert!(wires.with(socket, |wire| wire.closed && wire.watched.is_none()));
+        }
         assert_eq!(session.borrow().upstream_sockets.len(), 0);
     }
 }
