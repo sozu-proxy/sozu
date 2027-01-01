@@ -13,8 +13,9 @@ action("member:enroll", "write", "ordinary");
 // some of these: the issuer names, as `backend_cluster`, those that the session or the mandate to sign
 // is kept to. It names those of a mandate to revoke too. What is kept to none names none.
 
-// An account token can name several clusters of load balancers, and the admin of each as a holder. An
-// admin signs in to its own cluster only.
+// An account token can name several clusters of load balancers, and the admin of each as a holder. A
+// session is for one of them, and goes to the admin that will hold it. This does not keep an admin that
+// was taken over from showing the same token to the other one, as its operator does.
 // @id own-admin
 reject if presenter($p), $p.starts_with("admin:"), service_lb_cluster($c), $p !== "admin:" + $c;
 

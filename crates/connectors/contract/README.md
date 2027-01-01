@@ -102,12 +102,19 @@ frontends, the backends and the settings of these backend clusters, within its r
   certificates, the events, the whole state, to stop or to enrol an instance, the audit.
   `possible_within_backend_clusters` says it for an operation, before somebody signs an account.
 - **What it makes is no wider.** The issuer names, in `Request::backend_clusters`, those of the
-  session or of the mandate that it is about to sign. If it forgets, it gets a refusal.
-- **A mistake is refused.** A limit that is not one identifier makes the token `malformed`.
-- **It is about backend clusters, not about host names.** A client kept to `shop-web` can send any
-  host name that is still free to `shop-web`.
-- **A token has a size.** The session of an operator with every right holds about 75 identifiers of
-  36 characters, or 100 of 24.
+  session or of the mandate that it is about to sign, and gets a refusal if it names none. It writes
+  them in the token too, as it does when it renews a session: no policy looks at what it signs.
+- **A mistake is refused.** A limit that is not one identifier makes the token `malformed`, and so
+  does a fact with a name that this version does not know.
+- **It is about backend clusters, not about host names.** A client kept to `shop-web` can add a
+  frontend for any route that is still free, and send it to `shop-web`. That is a new host name, and
+  also a path, a method or a header of a host that another team already uses, as `/login` of
+  `pay.example.com`.
+- **The revision is common.** An operator kept to `shop-web` who publishes a revision does not change
+  the other backend clusters. But the mandate of the previous revision ends with it: what drifts in
+  the others is shown, and not corrected, until somebody grants a mandate for the new one.
+- **A token has a size.** The session of an operator with every right holds 70 identifiers of 36
+  characters on 3 instances, and 40 on 64 instances. With 24 characters, that is 95 and 55.
 
 A service that shows a collection reads `Verified::only_backend_clusters`, asks for the right on
 these, and answers with what belongs to them.
@@ -125,10 +132,15 @@ audience("http:lb-03");
 
 - **Each name holds in each cluster.** This token reaches `lb-03` of `jardin` and `lb-03` of `verger`.
   To give other instances, operations or backend clusters in each, sign two tokens.
+- **They have the same issuer.** A service takes all that is signed with a key that it knows: every
+  type of token, and the revocation list. So do not give `verger` the key of an issuer that should not
+  rule it.
+- **It is revoked in each.** A revocation list is for one cluster of load balancers, so the issuer
+  writes the token in the list of both.
 - **An account opens one session in each.** It names the issuer and the admin of both, as `audience`
-  and as `holder`. A session and a mandate are for one admin, so they name one cluster.
-- **Both have to know the public key of its issuer**, and to receive its revocation: each cluster has
-  its own list.
+  and as `holder`. A session and a mandate are for one admin, so they name one cluster. Whoever takes
+  over one of these admins can sign in to the other with the token that an operator pastes in it. Two
+  accounts keep them apart.
 
 ## To change it
 

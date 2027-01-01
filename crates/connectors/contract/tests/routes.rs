@@ -151,9 +151,7 @@ fn what_needs_no_backend_cluster_is_listed_twice() {
         for (action, on) in listed {
             assert!(service.actions().contains(action), "{service}: {action}");
             assert!(
-                *action == Action::ReconciliationStart
-                    || *action == Action::DesiredWrite
-                    || action.is_read(),
+                *action == Action::DesiredWrite || action.is_read(),
                 "{service}: {action} writes"
             );
             assert!(
@@ -640,6 +638,9 @@ fn what_the_admin_hides_is_said() {
         objects(&json!(document.object(part)), &mut found);
     }
     assert_eq!(found, 7);
+    // A mandate has no content to hide, and the list leaves some out.
+    let list = "/paths/~1api~1mandates/get/responses/200/content/application~1json/schema";
+    assert!(strings(&document.object(list)["required"]).contains(&"only_backend_clusters"));
 }
 
 fn operations(of: &[(Action, ResourceType)]) -> BTreeSet<Operation> {

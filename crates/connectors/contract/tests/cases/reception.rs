@@ -130,6 +130,9 @@ fn a_limit_to_some_backend_clusters_is_read_or_refused() {
             "only_backend_cluster(\"\");",
             "only_backend_cluster(7);",
             "only_backend_cluster(\"shop-web\", \"shop-api\");",
+            // Nothing reads these names, so the token would be kept to nothing.
+            "only_backend_clusters(\"shop-web\");",
+            "only_cluster(\"shop-web\");",
         ] {
             let refusal = Err(refused(&["malformed"]));
             assert_eq!(clusters(&format!("{source}\n{wrong}")), refusal, "{wrong}");

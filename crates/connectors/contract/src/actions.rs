@@ -203,7 +203,6 @@ impl Service {
                 (DesiredRead, DesiredRevision),
                 (DesiredWrite, DesiredRevision),
                 (ReconciliationRead, Reconciliation),
-                (ReconciliationStart, Reconciliation),
                 (ConfigRead, Listener),
                 (ConfigRead, Limit),
             ],
@@ -458,9 +457,10 @@ pub fn account_operations() -> BTreeSet<Operation> {
 }
 
 /// What the admin does on a mandate or a reconciliation, whose backend clusters it names.
-const ON_NAMED_CLUSTERS: [Operation; 3] = [
+const ON_NAMED_CLUSTERS: [Operation; 4] = [
     (Action::MandateGrant, ResourceType::Mandate),
     (Action::MandateRevoke, ResourceType::Mandate),
+    (Action::ReconciliationStart, ResourceType::Reconciliation),
     (Action::ReconciliationCancel, ResourceType::Reconciliation),
 ];
 

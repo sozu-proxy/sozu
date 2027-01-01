@@ -66,6 +66,24 @@ pub const MAX_ROUNDS: usize = MAX_AUTHORITY_FACTS;
 const MAX_AUTHORITY_FACTS: usize = 192;
 const MAX_AUTHORITY_TERMS: usize = 2;
 
+/// What the authority block of a token can say. The issuer that misspells a limit has to find out, and
+/// a service does not act on a token that says more than it understands.
+const AUTHORITY: [&str; 13] = [
+    "schema",
+    "lb_cluster",
+    "token_type",
+    "subject",
+    "holder",
+    "expires_at",
+    "audience",
+    "right",
+    "mandate",
+    "mandate_revision",
+    "account_expires_at",
+    "proved_at",
+    ONLY_BACKEND_CLUSTER,
+];
+
 /// The tokens that are good for each cluster of load balancers that they name. The others are made for
 /// one admin, or for one instance.
 const OF_SEVERAL_LB_CLUSTERS: [&str; 2] = ["account", "client"];
@@ -148,8 +166,12 @@ pub struct Request {
     ///
     /// At the issuer, those that the session or the mandate to sign will be kept to, or that the
     /// mandate to revoke is kept to. None says that it is kept to none, and a token that is kept to
-    /// some neither signs nor revokes such a one. The admin says the same about a mandate, and names
-    /// those that a reconciliation still changes before it cancels it.
+    /// some neither signs nor revokes such a one.
+    ///
+    /// At the admin, the same about a mandate, and those that a reconciliation changes, to start it,
+    /// to cancel it, or to end it by a new revision. The empty string stands for what all of them
+    /// share, as a listener. The number of evaluations has a bound, so the admin names them only for a
+    /// token that is kept to some: see [`Verified::only_backend_clusters`].
     pub backend_clusters: Vec<String>,
     pub presenter: Presenter,
     /// The header `Desired-Revision`.
@@ -691,6 +713,12 @@ fn authority(token: &Biscuit) -> Result<(Identity, BTreeSet<String>), Refusal> {
     };
     let subject = one_text(values("subject")?, "subject")?;
     let token_type = one_text(values("token_type")?, "check:token-type")?;
+    // Each fact starts a line. A name that no policy reads would be a limit that nobody applies.
+    let source = token.print_block_source(0).map_err(refused_token)?;
+    let mut names = source.lines().filter_map(|line| line.split('(').next());
+    if !names.all(|name| AUTHORITY.contains(&name)) {
+        return Err(Refusal::one("malformed"));
+    }
     // None at all is left to the checks, which have a code for it.
     let mut one_at_most = vec!["expires_at", "account_expires_at", "proved_at"];
     if !OF_SEVERAL_LB_CLUSTERS.contains(&token_type.as_str()) {
@@ -773,8 +801,8 @@ impl Verified {
         let freshness = list.and_then(|list| list.freshness(request.now));
         let blocks = self.token.block_count();
         let mut common = ambient_facts(policy.service, request, freshness, blocks);
-        let limits = i64::try_from(self.backend_clusters.len()).unwrap_or(i64::MAX);
-        common.push(fact("backend_cluster_limits", [Term::Integer(limits)]));
+        let limits = count(self.backend_clusters.len());
+        common.push(fact("backend_cluster_limits", [limits]));
         let mut decision: Option<Decision> = None;
         for round in request.rounds()? {
             let facts = common.iter().cloned().chain(round_facts(&round));
@@ -810,6 +838,10 @@ fn text(value: impl AsRef<str>) -> Term {
     Term::Str(value.as_ref().to_owned())
 }
 
+fn count(items: usize) -> Term {
+    Term::Integer(i64::try_from(items).unwrap_or(i64::MAX))
+}
+
 /// What the service knows, for every round.
 fn ambient_facts(
     service: Service,
@@ -818,7 +850,7 @@ fn ambient_facts(
     blocks: usize,
 ) -> Vec<Fact> {
     debug_assert!(blocks >= 1, "a token has an authority block");
-    let added = i64::try_from(blocks - 1).unwrap_or(i64::MAX);
+    let added = count(blocks - 1);
     let audience = format!("{service}:{}", request.service_name);
     let mut facts = vec![
         fact("service_audience", [text(audience)]),
@@ -831,7 +863,11 @@ fn ambient_facts(
         ),
         // Anyone may present a token whose holder is `bearer`.
         fact("presenter", [text("bearer")]),
-        fact("attenuation_blocks", [Term::Integer(added)]),
+        fact("attenuation_blocks", [added]),
+        fact(
+            "named_backend_clusters",
+            [count(request.backend_clusters.len())],
+        ),
         fact(
             "request_digest",
             [Term::Bytes(request.request_digest.to_vec())],
