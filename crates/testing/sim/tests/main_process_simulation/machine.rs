@@ -181,8 +181,7 @@ pub enum Fault {
     KeepsQuiet,
     /// It neither does it nor answers.
     Forgets,
-    /// It gives its answer twice, with its sockets if it was asked for them, then once
-    /// more in the name of another worker.
+    /// It gives its answer twice, then once more in the name of another worker.
     Repeats,
     /// It says that it is at work, and answers later.
     Dawdles,

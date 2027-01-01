@@ -28,7 +28,7 @@ behaviour says why.
 | [Configuration state](#configuration-state) | 16 | 176 | 12 | 6 | 5 |  |  | 16 |  |
 | [Protected health-check headers](#protected-health-check-headers) | 10 | 180 | 3 |  | 1 |  |  | 9 | 1 |
 | [Main process](#main-process) | 38 | 232 | 32 |  | 18 |  | 22 | 12 | 4 |
-| [Hot upgrade](#hot-upgrade) | 12 | 106 | 40 |  | 5 |  | 10 | 1 | 1 |
+| [Hot upgrade](#hot-upgrade) | 13 | 106 | 40 |  | 6 |  | 11 | 1 | 1 |
 | [Command line](#command-line) | 14 | 49 | 13 |  | 5 |  |  | 14 |  |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |  |  | 8 | 1 |
 | [`sozu-client`](#sozu-client) | 11 | 16 |  |  | 6 |  |  | 11 |  |
@@ -83,7 +83,7 @@ behaviour says why.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 | 28 |  | 25 | 2 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |  |  |  | 3 |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |  |  | 4 |  |
-| **Distinct tests** | 1385 | 3458 | 955 | 45 | | 442 | 39 | 888 | 16 |
+| **Distinct tests** | 1386 | 3458 | 955 | 45 | | 442 | 40 | 888 | 16 |
 
 ## Configuration file
 
@@ -235,6 +235,7 @@ Replacing a worker, or the main process itself, without closing a listener or lo
 | Listeners are handed over in batches, reconciled when a batch is late or wrong<br><sub>`sozu::command::server::tests::listener_*`</sub><br><sub>`sozu::command::server::tests::candidate_preparation_*`</sub><br><sub>`sozu::command::upgrade::tests::*handoff*`</sub><br><sub>`sozu::command::upgrade::tests::legacy_reconciliation_*`</sub><br><sub>`sozu::command::upgrade::tests::dropping_staged_*`</sub><br><sub>`sozu_lib::server::scm_listener_handoff_tests::*`</sub><br><sub>`upgrade_fd_inheritance_e2e::*`</sub><br><sub>On Moonpool: main_process_simulation</sub> | 18 | 5 |  |  | simulated |
 | A worker that says nothing during its upgrade listens again once it answers<br><sub>**Gap:** The initial state left it without a listening socket until someone asked for another upgrade of it, and did not say so. `a_worker_that_answers_after_its_upgrade_was_given_up_listens_again` and `a_worker_that_wakes_up_after_its_upgrade_was_given_up_serves_again` came with the fix, and the simulation `main_process_simulation` asks for it since.</sub><br><sub>On Moonpool: main_process_simulation</sub> |  |  |  |  | simulated |
 | The copies of listening sockets that come after an upgrade was given up are closed<br><sub>**Gap:** The initial state left them unread until someone asked for another upgrade of the worker: the port of a listener that was removed stayed open, and nobody accepted its connections. `a_batch_that_comes_after_its_upgrade_was_given_up_is_closed` came with the fix, and the simulation `main_process_simulation` asks for it since.</sub><br><sub>On Moonpool: main_process_simulation</sub> |  |  |  |  | simulated |
+| The listening sockets that a worker hands over during a stop, or as it dies, are closed<br><sub>**Gap:** The initial state left them unread, and nobody accepted the connections of new clients until the last session of the worker was over. `a_stop_closes_the_listening_sockets_that_wait_unread`, `the_listening_sockets_of_a_dead_worker_do_not_outlive_it` and `a_stop_during_a_worker_upgrade_refuses_new_clients_at_once` came with the fix, and the simulation `main_process_simulation` asks for it since.</sub><br><sub>On Moonpool: main_process_simulation</sub> |  |  |  |  | simulated |
 | An order that nobody acknowledged is undone without ending a handoff of listeners<br><sub>**Gap:** No test of the initial state, which told no worker to undo an order. `an_order_that_is_undone_does_not_end_a_handoff_of_listening_sockets` passes there as it is, and proves it since. The simulation `main_process_simulation` asks for it too.</sub><br><sub>On Moonpool: main_process_simulation</sub> |  |  |  |  | simulated |
 | The main process is replaced with its clients, tasks, routes and pending bytes<br><sub>`sozu::command::server::tests::hub_snapshot_*`</sub><br><sub>`sozu::command::server::tests::re*tored_*`</sub><br><sub>`sozu::command::server::tests::retained_*`</sub><br><sub>`sozu::command::server::tests::prepare_from_upgrade_data_*`</sub><br><sub>`sozu::command::server::tests::inherited_*`</sub><br><sub>`sozu::command::server::tests::worker_exit_handle_*`</sub><br><sub>`sozu::command::server::tests::main_upgrade_*`</sub><br><sub>`sozu::command::sessions::tests::*worker*`</sub><br><sub>`sozu::command::sessions::tests::main_upgrade_*`</sub><br><sub>`sozu::command::requests::upgrade_task_snapshot_tests::*`</sub><br><sub>`sozu::command::upgrade::tests::*`</sub><br><sub>`main_upgrade_notify_e2e::*`</sub><br><sub>`upgrade_keeps_draining_worker_e2e::*`</sub><br><sub>On Moonpool: main_process_simulation, command_channel_walk</sub> | 41 | 2 |  |  | simulated |
 | The main process sleeps while the workers that an upgrade replaced exit<br><sub>**Gap:** The initial state kept a core busy until each one had exited. `the_loop_sleeps_while_a_worker_that_closed_its_channel_exits` came with the fix, and the simulation `main_process_simulation` after it.</sub><br><sub>On Moonpool: main_process_simulation</sub> |  |  |  |  | simulated |

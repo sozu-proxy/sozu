@@ -240,8 +240,6 @@ pub struct Worker {
     pub returned: Option<Identities>,
     /// Every socket that it sent to the main process.
     pub given: BTreeSet<u64>,
-    /// It sent some of them twice, which the main process cannot expect.
-    pub has_sent_twice: bool,
     /// The last task by which the main process has it listen.
     pub told_to_listen: Option<usize>,
     /// The handoff that gave it its sockets, if they came in several messages.
@@ -343,7 +341,6 @@ impl Worker {
             sockets: Identities::new(),
             returned: None,
             given: BTreeSet::new(),
-            has_sent_twice: false,
             told_to_listen: None,
             heir_of: handoff.to_owned(),
             awaited: handoff.as_ref().map(|_| Sockets::new()),
@@ -651,33 +648,50 @@ impl Worker {
         }
     }
 
-    /// Pass a message of listening sockets on to the main process, or do so twice. Returns
-    /// what the one of production put there.
-    fn pass_on(&mut self, is_repeated: bool) -> Identities {
-        let real = self.real.as_ref().expect("a worker at work");
-        let message = own(real.sent().expect("a message of listening sockets"));
-        for _ in 0..1 + u32::from(is_repeated) {
-            let sent = self
-                .scm()
-                .send_listeners(&by_type(&message, |socket| socket.as_raw_fd()));
-            sent.expect("room for the sockets of a message");
+    /// Whether the main process has closed its end of the socket that the listening sockets
+    /// go through. It sends nothing there once the worker has started. If it closed its end
+    /// with a message unread, Linux says so once by a reset, and by an end from then on.
+    pub fn has_no_taker(&self) -> bool {
+        let scm = ScmSocket {
+            blocking: false,
+            ..self.scm()
+        };
+        match scm.receive_msg_and_fds(&mut [0]) {
+            Ok((length, _)) => length == 0,
+            Err(ScmSocketError::ReceiveIo(error)) => error.kind() == ErrorKind::ConnectionReset,
+            Err(error) => panic!("worker {} cannot look: {error}", self.id),
         }
+    }
+
+    /// Pass a message of listening sockets on to the main process. Returns what the one of
+    /// production put there, unless it could not send it.
+    fn pass_on(&mut self) -> Result<Identities, String> {
+        let real = self.real.as_ref().expect("a worker at work");
+        let message = real.sent();
+        if self.has_no_taker() {
+            assert!(message.is_none(), "worker {} gives to nobody", self.id);
+            return Err("nobody takes its sockets".to_owned());
+        }
+        let message = own(message.expect("a message of listening sockets"));
+        let sent = self
+            .scm()
+            .send_listeners(&by_type(&message, |socket| socket.as_raw_fd()));
+        sent.expect("room for the sockets of a message");
         let given = identities(&message);
         self.given.extend(given.values());
-        self.has_sent_twice |= is_repeated;
-        given
+        Ok(given)
     }
 
     /// The rule for a worker that gives its listening sockets to the main process in one
-    /// message (`Worker::return_listen_sockets`, `crates/proto/src/server.rs`), or does so
-    /// twice.
-    fn return_sockets(&mut self, is_repeated: bool) -> Result<(), String> {
+    /// message (`Worker::return_listen_sockets`, `crates/proto/src/server.rs`). It keeps them
+    /// if nobody takes them.
+    fn return_sockets(&mut self) -> Result<(), String> {
         if self.paused.is_some() {
             return Err("it accepts nothing".to_owned());
         }
         self.handoff = None;
         validate_listener_batch(&by_type(&self.sockets, |_| 0)).map_err(|e| e.to_string())?;
-        let given = self.pass_on(is_repeated);
+        let given = self.pass_on()?;
         assert_eq!(
             given, self.sockets,
             "worker {} gives other sockets",
@@ -688,9 +702,8 @@ impl Worker {
     }
 
     /// The rule for one `step` of a handoff in several messages
-    /// (`Worker::handle_listener_handoff`, `crates/proto/src/server.rs`). The message of this
-    /// step may come twice.
-    fn hand_over(&mut self, step: &ListenerHandoff, is_repeated: bool) -> Result<(), String> {
+    /// (`Worker::handle_listener_handoff`, `crates/proto/src/server.rs`).
+    fn hand_over(&mut self, step: &ListenerHandoff) -> Result<(), String> {
         let id = &step.transfer_id;
         match (step.prepare, step.batch, step.resume()) {
             (Some(false), None, false) => {
@@ -709,7 +722,7 @@ impl Worker {
                     handoff.id == *id && handoff.sent == message && !handoff.is_whole
                 });
                 let mut handoff = under_way.ok_or("it is not at this message")?;
-                let given = self.pass_on(is_repeated);
+                let given = self.pass_on()?;
                 for (listener, socket) in &given {
                     let left = handoff.left.remove(listener);
                     assert_eq!(left, Some(*socket), "worker {} gives {listener:?}", self.id);
@@ -890,17 +903,20 @@ impl Worker {
     }
 
     /// Do `order` at the time `now`, as the one of production does, and hold that one to the
-    /// rule. If it gives listening sockets, they may come twice.
-    pub fn obey(&mut self, order: &WorkerRequest, is_repeated: bool, now: Instant) -> Outcome {
+    /// rule.
+    pub fn obey(&mut self, order: &WorkerRequest, now: Instant) -> Outcome {
         let request = order.content.request_type.as_ref().expect("an order");
         self.live(now, Some(0));
         if let RequestType::QueryMetrics(options) = request {
             return self.count(order, options, now);
         }
         self.owe(request);
+        if let Some(real) = self.real.as_ref().filter(|_| self.has_no_taker()) {
+            real.has_no_taker();
+        }
         let answer = self.ask(order, now).expect("an answer at once");
         let who = format!("worker {} behind {}", self.id, label(request));
-        let expected = self.rule(request, is_repeated);
+        let expected = self.rule(request);
         match (&answer, &expected) {
             (Ok(answer), Ok(expected)) => assert_eq!(answer, expected, "the answer of {who}"),
             (Err(_), Err(_)) => {}
@@ -1040,7 +1056,7 @@ impl Worker {
     }
 
     /// The rule: what a worker answers to an order that it just did, and what it makes of it.
-    fn rule(&mut self, order: &RequestType, is_repeated: bool) -> Outcome {
+    fn rule(&mut self, order: &RequestType) -> Outcome {
         match order {
             RequestType::Status(_) => Ok(None),
             RequestType::QueryClustersHashes(_) => {
@@ -1069,8 +1085,8 @@ impl Worker {
                 };
                 Ok(Some(ContentType::WorkerMetricDetailStatus(status).into()))
             }
-            RequestType::ReturnListenSockets(_) => self.return_sockets(is_repeated).map(|()| None),
-            RequestType::ListenerHandoff(step) => self.hand_over(step, is_repeated).map(|()| None),
+            RequestType::ReturnListenSockets(_) => self.return_sockets().map(|()| None),
+            RequestType::ListenerHandoff(step) => self.hand_over(step).map(|()| None),
             _ => self.apply(order).map(|()| None),
         }
     }

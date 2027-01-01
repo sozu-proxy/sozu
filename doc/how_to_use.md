@@ -400,6 +400,13 @@ On Linux a transferred worker pidfd can also confirm exit after a main
 upgrade. Retry once the main has observed it. When the main has no way to
 verify exit, use a controlled service restart through its supervisor.
 
+A main that stays up after such a failure does not go back to normal: every
+worker that it can reach was told to leave and stops listening, and `sozu
+upgrade` is refused, with or without `--worker`. A worker whose exit is
+unconfirmed can hold its own listening sockets until its process ends. A
+shutdown also ends a worker upgrade that is under way. New clients are then
+refused, whether or not the worker had begun to hand its listening sockets over.
+
 Once the workers are gone, the main process still sends each command client
 the responses it was owed, but waits for
 them at most one `worker_timeout` (10 s by default): a client that holds unread bytes after that is
