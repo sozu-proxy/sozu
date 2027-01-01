@@ -414,6 +414,18 @@ pub static HTTP_ROUTES: &[Route] = {
 /// What an account allows: an action on a type of resource.
 pub type Operation = (Action, ResourceType);
 
+/// An operation as a command, an answer and a [reduction](crate::reduction) write it:
+/// `config:apply:backend`.
+pub fn operation_text((action, on): &Operation) -> String {
+    format!("{action}:{on}")
+}
+
+/// Reads an operation: an action, whose name holds a colon, then a type of resource.
+pub fn parse_operation(text: &str) -> Option<Operation> {
+    let (action, on) = text.rsplit_once(':')?;
+    Some((action.parse().ok()?, on.parse().ok()?))
+}
+
 /// An operation that no account holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0} on {1} is no operation of an account")]

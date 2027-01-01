@@ -12,7 +12,7 @@ use data_encoding::HEXLOWER;
 use rcgen::{CertificateParams, KeyPair};
 use sha2::{Digest as _, Sha256};
 use sozu_connector_contract::{
-    actions::{Action, Operation, ResourceType, Service, account_operations},
+    actions::{Action, Operation, ResourceType, Service, account_operations, operation_text},
     biscuit::{
         Attenuation, Policy, Presenter, PrivateKey, PublicKey, RefusedList, Request,
         RevocationListPolicy, Token, Trust, attenuate, open_revocation_list, verify,
@@ -24,7 +24,7 @@ use sozu_connector_issuer::issuer::{
     AccountRequest, ClientRequest, Error, Issuer, MemberIdentity,
     ca::{self, Certificate, Endpoint},
     grants::{MandateGiven, MandateRequest, SessionRequest},
-    names::{Name, operation_text},
+    names::Name,
 };
 use tempfile::TempDir;
 
@@ -113,8 +113,7 @@ impl Lab {
     }
 
     pub fn public_key(&self) -> PublicKey {
-        let registry = self.issuer.registry().expect("the registry");
-        registry.root_keys[&registry.root_key]
+        public_key(&self.issuer)
     }
 
     pub fn member(&self, member: &str, now: u64) -> Result<MemberIdentity, Error> {
@@ -145,7 +144,7 @@ impl Lab {
     ) -> Result<Given, Error> {
         let request = ClientRequest {
             client: name(client),
-            member: name("lb-03"),
+            members: [name("lb-03")].into(),
             operations: operations(rights),
             only_backend_clusters: BTreeSet::new(),
             bearer,
@@ -180,17 +179,24 @@ impl Lab {
 
     /// An instance that was just installed.
     pub fn instance(&self) -> Instance {
-        Instance {
-            trust: self.trust(),
-        }
+        Instance::of(&self.issuer)
     }
 
     /// The public root key, as every service gets it, and no list yet.
     pub fn trust(&self) -> Trust {
-        Trust {
-            keys: [(1, self.public_key())].into(),
-            revocation_list: None,
-        }
+        trust(&self.issuer)
+    }
+}
+
+fn public_key(issuer: &Issuer) -> PublicKey {
+    let registry = issuer.registry().expect("the registry");
+    registry.root_keys[&registry.root_key]
+}
+
+fn trust(issuer: &Issuer) -> Trust {
+    Trust {
+        keys: [(1, public_key(issuer))].into(),
+        revocation_list: None,
     }
 }
 
@@ -201,6 +207,13 @@ pub struct Instance {
 }
 
 impl Instance {
+    /// An instance of this issuer that was just installed.
+    pub fn of(issuer: &Issuer) -> Self {
+        Self {
+            trust: trust(issuer),
+        }
+    }
+
     /// `PUT /v1/revocation-list`
     pub fn take(&mut self, list: &SignedList, now: u64) -> Result<(), RefusedList> {
         let policy = RevocationListPolicy::new();

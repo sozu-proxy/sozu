@@ -12,6 +12,7 @@
 ### Added
 
 - `sozu connector issuer` signs the tokens and the certificates that two connectors to come will accept, and revokes the tokens: one connector serves a protected HTTP API for a Sōzu, and the other keeps the configuration of a cluster of load balancers. Neither exists yet. An account or a client can be kept to some clusters of Sōzu (`--backend-cluster`). The command needs the Cargo feature `connector-http` or `connector-admin`, which are off by default: no published package has it. The new crate `sozu-connector-issuer` is Apache-2.0, and its binary of the same name runs the same commands. See [its README](crates/connectors/issuer/README.md).
+- `sozu connector token attenuate` makes, from the token of a client, one that does less: some of its instances, operations or backend clusters, or a shorter life. It needs neither a key nor the issuer. `sozu connector token show` says what a token allows, and checks its signature with the public root key. They come with the same Cargo features as `sozu connector issuer`.
 
 <!-- changelog-slot:connector-acme -->
 

@@ -18,7 +18,7 @@ use std::{
 use sozu_connector_contract::{
     actions::{
         Action, NotOfAnAccount, Operation, ResourceType, Service,
-        account_operations as every_operation,
+        account_operations as every_operation, operation_text,
     },
     biscuit::{Policy, RefusedList, RevocationList, Token, verify},
     types::{BackendClusterId, SignedList},
@@ -119,6 +119,8 @@ pub enum Error {
     NotOfAnAccount(#[from] NotOfAnAccount),
     #[error("an account without an operation opens nothing")]
     NoOperation,
+    #[error("a token that names no instance opens nothing")]
+    NoMember,
     #[error("no instance `{name}`. {}", known("The known ones are", members))]
     UnknownMember { name: Name, members: Vec<String> },
     #[error(
@@ -126,9 +128,9 @@ pub enum Error {
          for a token that anyone may show, to read only, with `--bearer`"
     )]
     NoCertificate(Name),
-    #[error("{} is no operation of an instance", names::operation_text(.0))]
+    #[error("{} is no operation of an instance", operation_text(.0))]
     NotOfAnInstance(Operation),
-    #[error("{} is no read, and a token that anyone may show only reads", names::operation_text(.0))]
+    #[error("{} is no read, and a token that anyone may show only reads", operation_text(.0))]
     NotARead(Operation),
     #[error("the account `{0}` changed while this command waited: run it again")]
     Changed(Name),
@@ -203,11 +205,11 @@ pub struct MemberIdentity {
     pub given: Given,
 }
 
-/// What a client may do on one instance.
+/// What a client may do on some instances.
 #[derive(Clone, Debug)]
 pub struct ClientRequest {
     pub client: Name,
-    pub member: Name,
+    pub members: BTreeSet<Name>,
     pub operations: BTreeSet<Operation>,
     /// The backend clusters that the token is kept to. None means no limit.
     pub only_backend_clusters: BTreeSet<BackendClusterId>,
@@ -579,7 +581,7 @@ impl Issuer {
         Ok(authority.sign(key, request, holder, lb_cluster, endpoints, now)?)
     }
 
-    /// Signs the token of a client, for one instance. It belongs to the certificate of this client,
+    /// Signs the token of a client, for some instances. It belongs to the certificate of this client,
     /// unless anyone may show it.
     pub fn sign_client_token(&self, request: &ClientRequest, now: u64) -> Result<Given, Error> {
         self.transaction(now, |registry| {
@@ -688,7 +690,7 @@ impl Issuer {
 }
 
 /// `http:lb-03`
-fn audience(service: Service, name: &Name) -> String {
+pub(crate) fn audience(service: Service, name: &Name) -> String {
     format!("{service}:{name}")
 }
 
@@ -785,11 +787,16 @@ fn client_contents(
     request: &ClientRequest,
     now: u64,
 ) -> Result<Contents, Error> {
-    if !registry.members.contains_key(&request.member) {
-        return Err(Error::UnknownMember {
-            name: request.member.to_owned(),
-            members: registry.members.keys().map(Name::to_string).collect(),
-        });
+    if request.members.is_empty() {
+        return Err(Error::NoMember);
+    }
+    for member in &request.members {
+        if !registry.members.contains_key(member) {
+            return Err(Error::UnknownMember {
+                name: member.to_owned(),
+                members: registry.members.keys().map(Name::to_string).collect(),
+            });
+        }
     }
     let certificate = (registry.clients.get(&request.client))
         .and_then(|known| known.certificate.as_ref())
@@ -819,7 +826,9 @@ fn client_contents(
         kind: Kind::Client,
         subject: identity,
         holder,
-        audiences: [audience(Service::Http, &request.member)].into(),
+        audiences: (request.members.iter())
+            .map(|member| audience(Service::Http, member))
+            .collect(),
         rights: request.operations.to_owned(),
         only_backend_clusters: request.only_backend_clusters.to_owned(),
         expires_at: now.saturating_add(request.lasts.unwrap_or(longest)),

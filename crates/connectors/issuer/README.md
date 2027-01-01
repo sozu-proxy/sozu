@@ -30,7 +30,7 @@ for an answer that a program reads. `--help` says the rest.
 | `show` | shows the fingerprints to compare on the other machines, the instances and the clients |
 | `member-certificate --member lb-03 --request lb-03.csr --address lb-03.example.com --out lb-03` | signs the certificate of an instance for 30 days, and its token for 24 hours. The same command renews them |
 | `client-certificate --client ci --request ci.csr --out ci` | signs the certificate of a client for 30 days |
-| `client-token --client ci --member lb-03 --allow config:read:backend --out ci.biscuit` | signs the token of a client for one instance, for 24 hours at most. `--backend-cluster shop-web` keeps it to this cluster of Sōzu |
+| `client-token --client ci --member lb-03 --allow config:read:backend --out ci.biscuit` | signs the token of a client for some instances, `--member` for each, for 24 hours at most. `--backend-cluster shop-web` keeps it to this cluster of Sōzu |
 | `account add alice --role operator --expires 30d --out alice.biscuit` | opens the account of an operator, and signs its token, for 90 days at most |
 | `account list`, `account show alice` | shows the accounts, their operations, their backend clusters, and what they granted |
 | `account renew alice --out alice.biscuit` | signs another token, and stops the former one, its sessions and its mandates |
@@ -92,6 +92,49 @@ can change, and shows it before it signs.
 shows what the account did with the former one, then stops all that came from it. With
 `--keep-mandates`, the mandates that the account could still grant go on: do not use it after a theft.
 The name of a closed account is never given again, because the audits name it.
+
+## To give less than one holds
+
+The holder of a token needs neither the issuer nor a key to read it, or to make another that does
+less. The features of the issuer add these commands too, and the standalone binary has them
+(`sozu-connector-issuer token …`, which takes `--state` and does nothing with it):
+
+| `sozu connector token …` | What it does |
+|---|---|
+| `attenuate --token-file ci.biscuit --allow config:read:backend --expires 10m --out script.biscuit` | makes a token that does less from the one of a client |
+| `show --token-file script.biscuit --root-key lb-03/jardin-1.pub` | says what a token allows, to whom and until when, once its signature is checked |
+
+`attenuate` keeps the new token to what it names: `--member`, `--allow`, `--backend-cluster`, each as
+many times as needed, and `--expires`. It takes one of them at least, and what is not named stays as
+it was. It refuses what the token does not hold, rather than write a token that opens nothing.
+
+`--out` takes the place of a token that this command made for the same client, and not of one with
+fewer reductions, which could be the first token. The command does not know the directory of the
+issuer, so do not give it a file there.
+
+- **The first token does not change**, and nobody gets back to it from the new one.
+- **The same client shows it.** When the first token asks for the certificate of `ci`, the new one
+  does too, so the script needs the certificate and its key. A `--bearer` token needs none: it lasts an
+  hour at most, and only reads.
+- **Each instance and each backend cluster can be named.** So a token for three instances gives one
+  for each, and a script that goes wrong on one cannot reach the others.
+- **They are revoked together.** The issuer does not know of the new token, and the audits give both
+  the same reference: `revoke --token-file script.biscuit` stops the first one too. To let a script go
+  wrong without this, give it a short life, or sign another token for it.
+- **Three times at most**, and each time has a limit of size. All the operations of an instance fit in
+  one, or about twenty backend clusters with names of 36 characters.
+- **Simple names only.** The backend clusters that it takes have names made of words of letters, digits
+  and `_ - . : @ /`, without two slashes in a row. Any other could pass for something else in the text
+  of the token.
+- **Only for a client.** The issuer signs no session from a reduced token, so the one of an account
+  would open nothing: renew the account with fewer operations instead.
+
+`show` reads the tokens of the issuer, unless the name of a backend cluster there has a quote, a
+backslash or a control character. Without `--root-key`, whoever wrote the token could have written
+anything, and the answer says that the signature is not checked. It never knows whether the token is
+revoked. What it shows is the most that the token allows. When the token holds a restriction that
+somebody wrote in another way, `show` says so, and that the token allows less. It says the same of any
+restriction that comes after a name which is not a simple one.
 
 ## What it keeps
 

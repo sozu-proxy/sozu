@@ -33,7 +33,8 @@ use data_encoding::{BASE64URL, BASE64URL_NOPAD, HEXLOWER};
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    actions::{Action, ResourceType, Service},
+    actions::{Action, ResourceType, Service, operation_text},
+    reduction::{self, REDUCED_TYPE},
     types::{Digest, Freshness, Malformed, SignedList},
 };
 
@@ -68,7 +69,7 @@ const MAX_AUTHORITY_TERMS: usize = 2;
 
 /// What the authority block of a token can say. The issuer that misspells a limit has to find out, and
 /// a service does not act on a token that says more than it understands.
-const AUTHORITY: [&str; 13] = [
+pub(crate) const AUTHORITY: [&str; 13] = [
     "schema",
     "lb_cluster",
     "token_type",
@@ -89,17 +90,18 @@ const AUTHORITY: [&str; 13] = [
 const OF_SEVERAL_LB_CLUSTERS: [&str; 2] = ["account", "client"];
 
 /// The optional fact that keeps a token to a backend cluster: one fact for each.
-const ONLY_BACKEND_CLUSTER: &str = "only_backend_cluster";
+pub(crate) const ONLY_BACKEND_CLUSTER: &str = "only_backend_cluster";
 
 /// The facts that a service writes, and that a holder can restrict. They are the only names that a
 /// refusal takes from a block that a holder wrote.
-const RESTRICTED: [&str; 11] = [
+const RESTRICTED: [&str; 12] = [
     "service_audience",
     "time",
     "presenter",
     "operation",
     "resource",
     "affects",
+    "right_due",
     "backend_cluster",
     "request_revision",
     "idempotency_key",
@@ -507,6 +509,15 @@ fn compiled_in(files: &[(&str, &str)]) -> Vec<Statement> {
     statements.collect()
 }
 
+/// The checks of a file of `attenuations/`, each with its `@id`.
+pub(crate) fn checks_of(file: &str, text: &str) -> impl Iterator<Item = (String, Check)> {
+    let statements = compiled_in(&[(file, text)]).into_iter();
+    statements.filter_map(|statement| match statement.parsed {
+        Parsed::Check(check) => Some((statement.id, check)),
+        Parsed::Fact(_) | Parsed::Allow(_) => None,
+    })
+}
+
 /// Splits a file on the `;` that end its statements. Comments and strings may hold one.
 fn split(file: &str, text: &str) -> Result<Vec<Statement>, PolicyError> {
     let mut statements = Vec::new();
@@ -640,7 +651,10 @@ pub fn run_limits() -> AuthorizerLimits {
 pub struct Verified {
     token: Biscuit,
     identity: Identity,
+    /// Those that the issuer keeps the token to. None says that it keeps it to none.
     backend_clusters: BTreeSet<String>,
+    /// What is left of them after the reductions of the holder.
+    within: Option<BTreeSet<String>>,
 }
 
 /// The token stays out: the library would display its facts and its checks.
@@ -669,11 +683,32 @@ pub fn verify_with_limits(
     let token = open(token.as_bytes(), trust, limits)?;
     not_revoked(&token, trust)?;
     let (identity, backend_clusters) = authority(&token)?;
+    let within = kept_within(&token, &identity, &backend_clusters);
     Ok(Verified {
         token,
         identity,
         backend_clusters,
+        within,
     })
+}
+
+/// The backend clusters that a token is kept to by its issuer and by its holder. It is for the answer
+/// of a service, and decides on nothing: the checks of the holder do, read here or not.
+fn kept_within(
+    token: &Biscuit,
+    identity: &Identity,
+    of_the_issuer: &BTreeSet<String>,
+) -> Option<BTreeSet<String>> {
+    let clusters = Some(of_the_issuer.to_owned()).filter(|clusters| !clusters.is_empty());
+    if identity.token_type != REDUCED_TYPE {
+        return clusters;
+    }
+    let added = reduction::added(
+        token.block_count(),
+        |block| token.block_symbols(block).ok(),
+        |block| token.print_block_source(block).ok(),
+    );
+    (added.iter().flatten()).fold(clusters, reduction::within)
 }
 
 fn not_revoked(token: &Biscuit, trust: &Trust) -> Result<(), Refusal> {
@@ -760,9 +795,16 @@ fn authority(token: &Biscuit) -> Result<(Identity, BTreeSet<String>), Refusal> {
         token_type,
         root_key: root_key.unwrap_or_default(),
         mandate,
-        token_ref: HEXLOWER.encode(&Sha256::digest(&token.revocation_identifiers()[0])[..8]),
+        token_ref: token_ref(&token.revocation_identifiers()),
     };
     Ok((identity, backend_clusters))
+}
+
+/// A short digest of the identifier of the first block, which every token has. The identifier itself
+/// names what to revoke, so it stays out of an audit.
+pub(crate) fn token_ref(revocation_identifiers: &[Vec<u8>]) -> String {
+    let first = revocation_identifiers.first().map(Vec::as_slice);
+    HEXLOWER.encode(&Sha256::digest(first.unwrap_or_default())[..8])
 }
 
 /// The query for the facts of this name that have this many terms.
@@ -779,11 +821,15 @@ impl Verified {
         &self.identity
     }
 
-    /// The backend clusters that the issuer keeps this token to, or nothing when it is not kept to
-    /// some. A service that answers with a part of a collection asks for the right on these, and shows
-    /// what belongs to them. The issuer copies them in what it signs for this token.
+    /// The backend clusters that this token is kept to, or nothing when it is not kept to some. A
+    /// service that answers with a part of a collection asks for the right on these, and shows what
+    /// belongs to them. The issuer copies them in what it signs for this token.
+    ///
+    /// The issuer chose them, or the holder of a client token who [reduced](crate::reduction) it. When
+    /// the two have none in common, the set is empty: the token reaches none. A block that
+    /// [`claims`](crate::reduction::claims) does not read is not counted, and refuses what it refuses.
     pub fn only_backend_clusters(&self) -> Option<&BTreeSet<String>> {
-        Some(&self.backend_clusters).filter(|clusters| !clusters.is_empty())
+        self.within.as_ref()
     }
 
     /// The second step: decides on one request. The refusal never says more than codes.
@@ -805,7 +851,8 @@ impl Verified {
         common.push(fact("backend_cluster_limits", [limits]));
         let mut decision: Option<Decision> = None;
         for round in request.rounds()? {
-            let facts = common.iter().cloned().chain(round_facts(&round));
+            let facts = common.iter().cloned();
+            let facts = facts.chain(round_facts(request.operation, &round));
             let (mut authorizer, names) = with_statements(facts, &policy.statements, &self.token)?;
             let allowed = authorizer.authorize();
             let allowed = allowed.map_err(|e| names.refused(e, round.affects.as_str()))?;
@@ -906,8 +953,12 @@ fn ambient_facts(
     facts
 }
 
-fn round_facts(round: &Round<'_>) -> Vec<Fact> {
-    let mut facts = vec![fact("affects", [text(round.affects.as_str())])];
+fn round_facts(operation: Action, round: &Round<'_>) -> Vec<Fact> {
+    let right_due = operation_text(&(operation, round.affects));
+    let mut facts = vec![
+        fact("affects", [text(round.affects.as_str())]),
+        fact("right_due", [text(right_due)]),
+    ];
     facts.extend((round.backend_cluster).map(|id| fact("backend_cluster", [text(id)])));
     if let Some(grant) = &round.grant {
         facts.extend(grant.right.map(|(action, kind)| {
@@ -1265,6 +1316,15 @@ pub fn attenuate(
     let block = BlockBuilder::new()
         .code_with_params(template, params, HashMap::new())
         .expect("a template of this crate parses, and its parameters have a value");
+    append(token, block, next_key)
+}
+
+/// Adds a block to a token, unless every service would refuse what comes out.
+pub(crate) fn append(
+    token: &Token,
+    block: BlockBuilder,
+    next_key: &PrivateKey,
+) -> Result<Token, NotAttenuated> {
     let token = UnverifiedBiscuit::from_with_limits(token.as_bytes(), &token_limits())
         .map_err(|_| NotAttenuated::Malformed)?;
     let token = (token.append_with_key(next_key, block)).map_err(|_| NotAttenuated::Closed)?;

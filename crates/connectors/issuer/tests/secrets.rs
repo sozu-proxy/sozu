@@ -81,6 +81,10 @@ fn no_command_prints_what_it_signs() {
         "client-token --client ci --member lb-03 --allow config:read:backend --out ci.token";
     run(client, Some("ci.token"));
     run(
+        "token attenuate --token-file ci.token --expires 10m --out script",
+        Some("script"),
+    );
+    run(
         "member-certificate --member lb-03 --request machine.csr --out lb-03",
         Some("lb-03/token.biscuit"),
     );
@@ -107,6 +111,12 @@ fn no_command_prints_what_it_signs() {
         "revoke --token-file ci.token",
         "revocation-list --out list",
         "account close alice --yes",
+        "token show --token-file ci.token --root-key lb-03/jardin-1.pub",
+        "token show --token-file script",
+        "token show --token-file alice --root-key state/root-1.key",
+        "token show --token-file state/root-1.key",
+        "token attenuate --token-file alice --expires 10m --out script",
+        "token attenuate --token-file ci.token --member lb-30 --out script",
     ] {
         run(line, None);
     }
@@ -120,6 +130,16 @@ fn no_command_prints_what_it_signs() {
         "--token-file",
     ] {
         run(&format!("revoke {option} {}", pasted.trim()), None);
+    }
+    for line in [
+        format!("token show --token-file {}", pasted.trim()),
+        format!("token show --token-file alice --root-key {}", pasted.trim()),
+        format!(
+            "token attenuate --expires 1m --out script --token-file {}",
+            pasted.trim()
+        ),
+    ] {
+        run(&line, None);
     }
     let pasted = program.read("list");
     run(

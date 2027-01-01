@@ -2,7 +2,7 @@
 //! each case. No key is on disk.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::Path,
 };
@@ -19,6 +19,7 @@ use sozu_connector_contract::{
         self, Decision, Grant, Policy, Presenter, PrivateKey, Refusal, Request, RevocationList,
         Token, Trust, Verified, token_limits, verify_with_limits,
     },
+    reduction::{Reduction, reduce},
     types::Digest,
 };
 
@@ -94,6 +95,7 @@ pub enum Attenuation {
     DelegationRead(Narrowing),
     DelegationState(Narrowing),
     Publication(Narrowing),
+    Reduction(Reduced),
     /// What a holder writes by hand.
     Raw(String),
     /// The same block, this many times.
@@ -114,6 +116,17 @@ pub struct Narrowing {
     pub body: String,
     /// Seconds from `NOW`, of the end of the delegation.
     pub until: u64,
+}
+
+/// What the holder of a client token keeps it to. What is absent stays as it was.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reduced {
+    pub audiences: Option<BTreeSet<String>>,
+    pub operations: Option<BTreeSet<(Action, ResourceType)>>,
+    pub backend_clusters: Option<BTreeSet<String>>,
+    /// Seconds from `NOW`.
+    pub until: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -283,7 +296,7 @@ pub fn sign_list_of<'a>(
         .expect("a list")
 }
 
-fn unverified(token: &Token) -> UnverifiedBiscuit {
+pub fn unverified(token: &Token) -> UnverifiedBiscuit {
     UnverifiedBiscuit::from(token.as_bytes()).expect("a token")
 }
 
@@ -333,6 +346,15 @@ fn attenuate(token: Token, attenuation: &Attenuation) -> Token {
             request_digest: digest_of(n),
             deadline: NOW + n.until,
         },
+        Attenuation::Reduction(to) => {
+            let reduction = Reduction {
+                audiences: to.audiences.clone(),
+                operations: to.operations.clone(),
+                backend_clusters: to.backend_clusters.clone(),
+                until: to.until.map(|until| NOW + until),
+            };
+            return reduce(&token, &reduction, &PrivateKey::new()).expect("reduce");
+        }
         Attenuation::Raw(source) => return append_source(&token, source),
         Attenuation::Repeat(times, source) => {
             return (0..*times).fold(token, |token, _| append_source(&token, source));

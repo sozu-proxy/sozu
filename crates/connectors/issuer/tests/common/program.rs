@@ -130,6 +130,15 @@ impl Program {
         said
     }
 
+    /// Runs a command that has to succeed, whose first `words` can hold a blank.
+    pub fn good_with(&self, words: &[&str], line: &str) -> Said {
+        let mut command = Command::new(PROGRAM);
+        command.args(words);
+        let said = self.start(command, line, "");
+        assert_eq!(said.code, Some(0), "{words:?} {line}: {said:?}");
+        said
+    }
+
     /// Runs a command that has to fail, and gives its error.
     pub fn bad(&self, line: &str) -> String {
         let said = self.run(line);

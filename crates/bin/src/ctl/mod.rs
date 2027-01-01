@@ -196,10 +196,11 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
         return Ok(());
     }
 
-    // The issuer needs neither too: it runs on a machine that may have no Sōzu.
+    // The issuer needs neither too, nor does the holder of a token: they are on machines that may
+    // have no Sōzu.
     #[cfg(any(feature = "connector-admin", feature = "connector-http"))]
     if let SubCmd::Connector {
-        cmd: cmd @ cli::ConnectorCmd::Issuer(_),
+        cmd: cmd @ (cli::ConnectorCmd::Issuer(_) | cli::ConnectorCmd::Token { .. }),
     } = args.cmd
     {
         return run_connector(cmd, args.json);
@@ -699,14 +700,14 @@ pub fn create_channel(config: &Config) -> Result<Channel<Request, Response>, Ctl
     feature = "connector-pulsar"
 ))]
 /// Run a companion connector in the foreground, until it is interrupted or, for
-/// the issuer, until it has answered.
+/// the commands on tokens, until they have answered.
 ///
 /// As for the exporter, `crates/bin/` only parses arguments: the connector crate owns
 /// its tokio runtime behind a blocking entry point, so the
 /// no-`async fn`-in-`crates/bin/` rule holds.
 fn run_connector(
     cmd: cli::ConnectorCmd,
-    // The issuer alone has an answer to print.
+    // The commands on tokens alone have an answer to print.
     #[cfg_attr(
         not(any(feature = "connector-admin", feature = "connector-http")),
         expect(unused_variables)
@@ -736,6 +737,10 @@ fn run_connector(
         #[cfg(any(feature = "connector-admin", feature = "connector-http"))]
         cli::ConnectorCmd::Issuer(issuer) => {
             sozu_connector_issuer::cli::run(issuer, json).map_err(CtlError::Issuer)
+        }
+        #[cfg(any(feature = "connector-admin", feature = "connector-http"))]
+        cli::ConnectorCmd::Token { cmd } => {
+            sozu_connector_issuer::cli::token::run(cmd, json).map_err(CtlError::Issuer)
         }
     }
 }

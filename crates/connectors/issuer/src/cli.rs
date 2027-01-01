@@ -15,7 +15,10 @@ use clap::{ArgGroup, Args, Subcommand};
 use data_encoding::BASE64URL_NOPAD;
 use serde_json::{Value, json};
 use sozu_connector_contract::{
-    actions::{Operation, account_operations, possible_within_backend_clusters},
+    actions::{
+        Operation, account_operations, operation_text, parse_operation,
+        possible_within_backend_clusters,
+    },
     biscuit::Token,
     types::{BackendClusterId, SignedList},
 };
@@ -23,13 +26,15 @@ use time::{
     Date, OffsetDateTime, PrimitiveDateTime, Time, format_description::well_known::Rfc3339,
 };
 
+pub mod token;
+
 use crate::issuer::{
     self, AccountRequest, ClientRequest, Issuer, Restoration, Target,
     accounts::{self, Role, Stops},
     ca::{self, Endpoint},
     client_operations,
     files::{self, Delivery},
-    names::{Name, NotAName, operation_text, parse_operation},
+    names::{Name, NotAName},
     public_keys,
     registry::{Account, Issued, Mandate, Registry},
 };
@@ -44,6 +49,8 @@ pub const STATE: &str = "/var/lib/sozu-issuer";
 pub enum Error {
     #[error(transparent)]
     Issuer(#[from] issuer::Error),
+    #[error(transparent)]
+    Token(#[from] token::Error),
     #[error(transparent)]
     File(#[from] files::Error),
     #[error("the clock of this machine is before 1970")]
@@ -131,15 +138,17 @@ pub enum IssuerCmd {
         #[clap(long = "out")]
         out: PathBuf,
     },
-    /// Sign the token of a client, for one instance.
+    /// Sign the token of a client, for some instances.
+    ///
+    /// The client can keep it to less by itself, with `sozu connector token attenuate`.
     #[clap(name = "client-token", about = "sign the token of a client")]
     ClientToken {
         /// Name of the client
         #[clap(long = "client")]
         client: Name,
-        /// Instance that the token is for
-        #[clap(long = "member")]
-        member: Name,
+        /// Instance that the token is for. Repeat it for each
+        #[clap(long = "member", required = true)]
+        members: Vec<Name>,
         /// Operation that the token allows, `config:read:backend` for example. Repeat it for each
         #[clap(long = "allow", required = true, value_parser = client_operation)]
         allow: Vec<Operation>,
@@ -408,7 +417,19 @@ pub fn run(IssuerArgs { state, cmd }: IssuerArgs, json: bool) -> Result<(), Erro
         error: &mut io::stderr(),
     };
     let answer = terminal.execute(&state, cmd, clock()?)?;
-    terminal.print(&answer)
+    print(&answer, json)
+}
+
+fn print(answer: &Answer, json: bool) -> Result<(), Error> {
+    let text = if json {
+        json_text(&answer.json)
+    } else {
+        answer.text.to_owned()
+    };
+    let mut output = io::stdout().lock();
+    writeln!(output, "{}", text.trim_end())
+        .and_then(|()| output.flush())
+        .map_err(Error::Print)
 }
 
 fn clock() -> Result<u64, Error> {
@@ -433,17 +454,6 @@ struct Answer {
 }
 
 impl Terminal<'_> {
-    fn print(&mut self, answer: &Answer) -> Result<(), Error> {
-        let text = if self.json {
-            json_text(&answer.json)
-        } else {
-            answer.text.to_owned()
-        };
-        writeln!(self.output, "{}", text.trim_end())
-            .and_then(|()| self.output.flush())
-            .map_err(Error::Print)
-    }
-
     /// What somebody has to read before the command does anything. It leaves the standard output to
     /// the JSON.
     fn announce(&mut self, text: &str) -> Result<(), Error> {
@@ -494,7 +504,7 @@ impl Terminal<'_> {
             } => client_certificate(&issuer, &client, &request, &out, now),
             IssuerCmd::ClientToken {
                 client,
-                member,
+                members,
                 allow,
                 backend_clusters,
                 expires,
@@ -503,7 +513,7 @@ impl Terminal<'_> {
             } => {
                 let request = ClientRequest {
                     client,
-                    member,
+                    members: members.into_iter().collect(),
                     operations: allow.into_iter().collect(),
                     only_backend_clusters: backend_clusters.into_iter().collect(),
                     bearer,
@@ -924,7 +934,10 @@ fn client_token(
             request.client,
             out.display(),
             tokens_text(std::slice::from_ref(&given.issued))
-                + &of_no_use(&given.issued.rights, &given.issued.only_backend_clusters),
+                + &of_no_use(
+                    &given.issued.rights,
+                    !given.issued.only_backend_clusters.is_empty()
+                ),
         ),
     })
 }
@@ -1084,17 +1097,17 @@ fn operations_text(request: &AccountRequest) -> Result<String, Error> {
         listed(&request.asked),
         listed(&added),
         limit_text(&request.only_backend_clusters),
-        of_no_use(&held, &request.only_backend_clusters),
+        of_no_use(&held, !request.only_backend_clusters.is_empty()),
     ))
 }
 
 /// What a token holds for nothing, once it is kept to some backend clusters.
-fn of_no_use(held: &BTreeSet<Operation>, only: &BTreeSet<BackendClusterId>) -> String {
+fn of_no_use(held: &BTreeSet<Operation>, is_kept: bool) -> String {
     let useless = held.iter().copied();
     let useless: BTreeSet<_> = useless
         .filter(|operation| !possible_within_backend_clusters(*operation))
         .collect();
-    if only.is_empty() || useless.is_empty() {
+    if !is_kept || useless.is_empty() {
         return String::new();
     }
     format!(
@@ -1227,14 +1240,24 @@ fn kept_to(token: &Issued) -> String {
     )
 }
 
-/// Sōzu takes any character in the name of a cluster, and a terminal does not. A cluster can be called
-/// `all`, so each name has its quotes.
 fn limit_text(only: &BTreeSet<BackendClusterId>) -> String {
     if only.is_empty() {
         return "no limit".to_owned();
     }
-    let names = (only.iter()).map(|id| format!("`{}`", id.as_str().escape_debug()));
-    names.collect::<Vec<_>>().join(", ")
+    quoted(only.iter().map(BackendClusterId::as_str))
+}
+
+/// Sōzu takes any character in the name of a cluster, and a terminal does not. A cluster can be called
+/// `all`, so each name has its quotes, and one name cannot be taken for two.
+fn quoted<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let escaped = |name: &str| name.escape_debug().to_string().replace('`', "\\`");
+    let names = names.into_iter().map(|name| format!("`{}`", escaped(name)));
+    let names = names.collect::<Vec<_>>();
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    }
 }
 
 /// `null` for no limit, as the contract says it.
@@ -1298,16 +1321,22 @@ fn certificate_note(
 
 /// The file of a token that is renewed. Nothing else there is replaced: it could be a key.
 fn over_a_token(path: &Path) -> Result<Delivery, Error> {
+    refuse_pasted(path)?;
     let delivery = Delivery::replacing(path)?;
     if path.exists() {
-        let former = files::read_input(path).ok();
-        let former = former.and_then(|text| Token::from_base64(text.trim()).ok());
         let is_empty = || path.metadata().is_ok_and(|found| found.len() == 0);
-        if !former.is_some_and(|token| issuer::is_a_token(&token)) && !is_empty() {
+        if !former_token(path).is_some_and(|token| issuer::is_a_token(&token)) && !is_empty() {
             return Err(Error::NotAFormerToken(path.to_owned()));
         }
     }
     Ok(delivery)
+}
+
+/// What is in the file that a token goes to, when it can be a token.
+fn former_token(path: &Path) -> Option<Token> {
+    let text = files::read_input(path).ok()?;
+    let token = Token::from_base64(text.trim()).ok();
+    token.filter(|token| !token.as_bytes().is_empty())
 }
 
 /// Writes a token or a list, which is one line.
@@ -1319,15 +1348,20 @@ fn deliver_as_it_is(delivery: Delivery, text: &str, hint: &'static str) -> Resul
     (delivery.deliver(text.as_bytes())).map_err(|error| Error::Lost(error, hint))
 }
 
-/// Reads a file that somebody gives by its path. Whoever pastes what it holds instead does not get it
-/// back on the screen.
-fn read_given(path: &Path) -> Result<String, Error> {
+/// Whoever pastes a token in the place of a path does not get it back on the screen.
+fn refuse_pasted(path: &Path) -> Result<(), Error> {
     // No path is so long without a `/` nor a dot.
     let pasted = |text: &str| text.len() > 128 && BASE64URL_NOPAD.decode(text.as_bytes()).is_ok();
     let text = path.to_str().map(|text| text.trim_end_matches('='));
     if text.is_some_and(pasted) {
         return Err(Error::NotAPath);
     }
+    Ok(())
+}
+
+/// Reads a file that somebody gives by its path.
+fn read_given(path: &Path) -> Result<String, Error> {
+    refuse_pasted(path)?;
     Ok(files::read_input(path)?)
 }
 

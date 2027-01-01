@@ -602,8 +602,9 @@ packages as their recipes build them by default. The `-crypto-ring` and
 `-crypto-openssl` archives have neither, nor does an image or a package built with
 ring or OpenSSL: take another one, or run the program of the connector.
 `sozu connector acme` is in none of them: build Sōzu from source with
-`--features connector-acme`. `sozu connector issuer` is in none of them either, and is
-no service: see [below](#sign-the-tokens-of-the-http-and-admin-connectors).
+`--features connector-acme`. `sozu connector issuer` and `sozu connector token` are in
+none of them either, and are no services: see
+[below](#sign-the-tokens-of-the-http-and-admin-connectors).
 `sozu --version` names each feature, with `+` when the binary has it. A build with
 `--no-default-features` has to name those it wants:
 
@@ -682,8 +683,9 @@ Two connectors are to come: `http`, which will serve a protected HTTP API for on
 and `admin`, which will keep the configuration of a cluster of load balancers. Both will
 take [Biscuit](https://www.biscuitsec.org) tokens and certificates of one authority.
 `sozu connector issuer` signs them, and revokes the tokens. It is the only part that
-exists today. The features of the two connectors, `connector-http` and `connector-admin`,
-each add it, and no build has them by default:
+exists today, with `sozu connector token`. The features of the two connectors,
+`connector-http` and `connector-admin`, each add both commands, and no build has them by
+default:
 
 ```bash
 cargo build -p sozu --release --locked --features connector-http
@@ -707,6 +709,21 @@ default, and the issuer does not start when another account has a right on it.
 `--backend-cluster` keeps an account or a client to some clusters of Sōzu. A token that is
 revoked is refused by the instances once they have the next list, which
 `sozu connector issuer revocation-list` signs.
+
+A client can give a script less than it holds, without the issuer and without a key.
+`sozu connector token attenuate` makes, from the token of a client, one that is good for
+some of its instances, operations or backend clusters, or for a shorter time. At least one
+of these options is needed, and what they do not name stays as it was. The first token does
+not change, and nobody can get back to it from the new one:
+
+```bash
+sozu connector issuer client-token --client ci --member lb-03 --allow config:read:backend --allow config:apply:backend --out ci.biscuit
+sozu connector token attenuate --token-file ci.biscuit --allow config:read:backend --backend-cluster shop-web --expires 10m --out script.biscuit
+sozu connector token show --token-file script.biscuit --root-key lb-03/jardin-1.pub
+```
+
+`sozu connector token show` says what a token allows, to whom and until when. Without
+`--root-key`, nobody checked that it is true, and the answer says so.
 
 [Its README](../crates/connectors/issuer/README.md) has the other commands, what each
 file is, how to restore a copy of the journal, and what the issuer does not do.

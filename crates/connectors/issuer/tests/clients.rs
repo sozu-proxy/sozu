@@ -129,7 +129,7 @@ fn a_client_token_is_for_what_exists() {
 
     let request = sozu_connector_issuer::issuer::ClientRequest {
         client: name("ci"),
-        member: name("lb-30"),
+        members: [name("lb-30")].into(),
         operations: operations(&[READ]),
         only_backend_clusters: Default::default(),
         bearer: false,
@@ -143,6 +143,12 @@ fn a_client_token_is_for_what_exists() {
         refused.to_string(),
         "no instance `lb-30`. The known ones are lb-03"
     );
+    let nowhere = sozu_connector_issuer::issuer::ClientRequest {
+        members: Default::default(),
+        ..request
+    };
+    let refused = lab.issuer.sign_client_token(&nowhere, NOW);
+    assert!(matches!(refused, Err(Error::NoMember)), "{refused:?}");
 }
 
 /// Somebody found a token: it is enough to revoke it, even narrowed, or when the journal is an

@@ -6,6 +6,8 @@
 //!
 //! A key is read for the signature that needs it. The root key is erased after. Copies of the one of
 //! the authority stay in the memory of the process until it ends, because its library keeps them.
+//!
+//! `of_a_block` is not one of them. It is here so that no other module has to name a private key.
 
 use std::path::{Path, PathBuf};
 
@@ -38,6 +40,12 @@ pub enum Error {
     Create,
     #[error("failed to sign")]
     Sign,
+}
+
+/// The key that the next block of a token is signed with. The token that comes out holds it, so that
+/// whoever has this token can add one more. It opens nothing.
+pub(crate) fn of_a_block() -> PrivateKey {
+    PrivateKey::new()
 }
 
 /// Where the private keys are.

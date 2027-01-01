@@ -11,6 +11,8 @@
 //   service_audience, service_lb_cluster, time, latest_expiry, presenter, operation,
 //   resource(type, id)   the target of the request, which the attenuations look at
 //   affects(type)        the type on which the right is due: one evaluation for each type touched
+//   right_due(text)      the action and this type in one text, `config:read:backend`, for the holder
+//                        who keeps a token to some operations. No policy reads it
 //   backend_cluster(id)  the backend cluster that the target depends on, one for each evaluation
 //   named_backend_clusters(n)  how many the request names, over its evaluations
 //   backend_cluster_limits(n)  how many backend clusters the token is kept to, 0 when it is to none

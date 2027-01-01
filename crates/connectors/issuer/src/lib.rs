@@ -10,6 +10,9 @@
 //!
 //! What a service decides alike is in `sozu-connector-contract`, and this crate holds what the
 //! issuer alone does. It depends on nothing that opens the command socket of a Sōzu.
+//!
+//! [`cli::token`] is for the holders of the tokens, who have no key of the issuer: it reads a token,
+//! and makes one that does less.
 
 pub mod cli;
 pub mod issuer;

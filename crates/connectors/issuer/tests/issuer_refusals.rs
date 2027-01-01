@@ -432,7 +432,7 @@ fn no_command_signs_for_longer_than_a_service_accepts() {
         let ask = |lasts: u64| {
             let request = sozu_connector_issuer::issuer::ClientRequest {
                 client: name("ci"),
-                member: name("lb-03"),
+                members: [name("lb-03")].into(),
                 operations: operations(&["config:read:backend"]),
                 only_backend_clusters: Default::default(),
                 bearer,
