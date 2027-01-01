@@ -75,7 +75,7 @@ fn acts(seed: u64, changes: &Changes) -> Vec<Act> {
         acts.push(act);
     }
     acts.extend(model.rest());
-    acts.extend(model.end(changes.finale));
+    acts.extend(model.end(changes.finale, &mut rng));
     acts
 }
 
@@ -149,6 +149,20 @@ fn the_seeds_draw_what_is_rare() {
         let missing: Vec<_> = rare.iter().filter(|kind| !drawn.contains(**kind)).collect();
         assert!(missing.is_empty(), "{missing:?} never come among {drawn:?}");
     }
+}
+
+/// A worker that was told to stop serves who was about to ask for the first time.
+#[test]
+fn some_ask_for_the_first_time_behind_the_stop() {
+    let asks_behind_it = |seed: &u64| {
+        let acts = acts(*seed, &Changes::draw(&mut Rng::new(*seed)));
+        let mut behind = acts
+            .iter()
+            .skip_while(|act| !matches!(act, Act::Stops { .. }));
+        behind.any(|act| matches!(act, Act::Asks { .. } | Act::AsksTheRest { .. }))
+    };
+    let count = (0..1000).filter(asks_behind_it).count();
+    assert!(count > 20, "{count} of 1000 seeds");
 }
 
 /// Why these seeds never give `order` to a worker. An order that is new has to be in one

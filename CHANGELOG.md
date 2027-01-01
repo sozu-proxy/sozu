@@ -61,6 +61,12 @@
 
 - A request that Sōzu sends to another backend no longer gets a part of what the first one said. When an HTTP/1.1 backend resets a connection that was kept open, behind the start of a response that nobody asked for, and the next request was about to leave on it, Sōzu sends that request elsewhere. It kept these bytes though, and read the new response behind them: the client got the status and the first headers of one with the rest of the other, or a `502` or a `507`.
 
+<!-- changelog-slot:first-request-at-a-stop -->
+
+### Fixed
+
+- Replacing a worker (`sozu upgrade`, or `sozu upgrade --worker`) no longer cuts the HTTP and HTTPS clients that have just connected. The worker that leaves closed every connection that had not asked for anything yet, in the middle of its TLS handshake too, and the client got an error: with 200 new HTTPS connections per second from clients 100 ms away, 19 of them for each worker replaced. It now gives them two seconds to send their first request, and answers it. A client that has been quiet for two seconds does not hold it, nor does one that never sent a byte. `sozu shutdown` and `SIGTERM` do the same, and `sozu shutdown --hard` still closes everything at once. A worker of 2.3.8 or earlier cuts them as before: the upgrade that leaves such a version does not gain this.
+
 <!-- changelog-slot:draining-worker-keeps-its-listeners -->
 
 ### Fixed

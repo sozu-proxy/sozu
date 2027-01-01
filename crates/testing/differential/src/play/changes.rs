@@ -184,7 +184,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
         }
         // A worker that is told to stop has to know who is there.
         self.settles(&model).await?;
-        for act in model.end(finale) {
+        for act in model.end(finale, &mut rng) {
             let number = numbers.next().expect("no end");
             self.act(number, act, &mut model).await?;
         }

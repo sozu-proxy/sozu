@@ -120,6 +120,8 @@ pub struct Turn<'a> {
     pub network: &'a SimNetwork,
     pub state: &'a ConfigState,
     pub now: Instant,
+    /// The worker knows all that was sent to it by then.
+    pub heard_until: Instant,
 }
 
 impl Post {

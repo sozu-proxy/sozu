@@ -111,6 +111,7 @@ mod shuffle_sharding_tests;
 mod silent_connection_tests;
 mod slow_request_tests;
 mod socket_log_context_tests;
+mod soft_stop_opening_tests;
 mod stalled_client_tests;
 mod state_replay_regex_hostname_order_tests;
 mod state_replay_rule_order_tests;

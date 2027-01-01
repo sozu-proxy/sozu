@@ -30,9 +30,9 @@ use sozu_sim::{
 };
 
 use crate::{
-    ANSWERS_ALL, CUT_IN_HANDSHAKE, CUT_OFF, MISDIRECTED,
+    ANSWERS_ALL, AWAITED, CUT_IN_HANDSHAKE, CUT_OFF, MISDIRECTED,
     files::{HOSTNAMES, LETTERS, SECURED, TUNNELS},
-    machine::Event,
+    machine::{Event, TICK},
     metrics::Figures,
     secured::Handshake,
 };
@@ -42,6 +42,9 @@ const STREAMS: usize = 3;
 /// How long any listener lets a visitor keep quiet: 20 seconds (`front_timeout`), but for half
 /// a tick, as a timer may be that early.
 const QUIET: Duration = Duration::from_millis(20_000 - 50);
+/// How long a worker that is told to leave waits for the end of a handshake, and for a word of
+/// the visitor at a time.
+pub const PATIENCE: Duration = Duration::from_secs(2);
 /// The last stream of a GOAWAY that only says that another one comes (RFC 9113, section 6.8).
 const SOON: u32 = (1 << 31) - 1;
 /// Why somebody resets a stream: the page is of no use any more (section 7).
@@ -162,6 +165,11 @@ impl Question {
         self.dropped.is_none()
     }
 
+    /// Whether the visitor has said all of it.
+    pub fn is_asked(&self) -> bool {
+        self.sent.is_some()
+    }
+
     /// The visitor has the whole answer. Returns the server whose page it is.
     pub fn is_answered(&self) -> Option<SocketAddr> {
         let page = String::from_utf8_lossy(&self.page);
@@ -259,8 +267,10 @@ pub struct Served<'a> {
     pub state: &'a ConfigState,
     /// The certificates of its HTTPS listener.
     pub shown: Option<&'a Present>,
-    /// What time it is, and since when it was told to leave, if it was.
+    /// What time it is, by when it has heard everybody, and since when it was told to leave, if
+    /// it was.
     pub now: Instant,
+    pub heard_until: Instant,
     pub told: Option<Instant>,
 }
 
@@ -270,17 +280,22 @@ pub struct Visitor {
     pub last_launch: u32,
     /// The worker that accepted it.
     pub worker: Option<u32>,
-    /// That one was told to leave, or to remove the listener, before it gave it a session.
+    /// That one was told to remove the listener before it gave it a session, or to leave if this
+    /// is the one of TCP.
     pub is_turned_away: bool,
     /// Its listener is no more.
     remains: Option<Rc<Remains>>,
     /// What it says and hears goes through TLS, if it came to the HTTPS listener.
     tls: Option<Handshake>,
+    /// How much its worker has read there, and when it read the last of it.
+    heard: Option<(usize, Instant)>,
+    /// That one was told to leave, and waits for the end of the handshake.
+    is_awaited: bool,
     /// Its session, if it came to the TCP listener and has one.
     pub tunnel: Option<Tunnel>,
     /// The worker has to end that session, or to give it none: there is no server for it, or
-    /// the time of those who are there when the worker leaves is over. There is none for a
-    /// handshake.
+    /// the time of those who are there when the worker leaves is over ([`PATIENCE`] for a
+    /// handshake).
     pub is_sent_away: bool,
     voice: Box<dyn Endpoint>,
     is_http2: bool,
@@ -326,6 +341,8 @@ impl Visitor {
             is_turned_away: false,
             remains: None,
             tls: is_secured.then(|| Handshake::draw(rng, is_http2)),
+            heard: None,
+            is_awaited: false,
             tunnel: None,
             is_sent_away: false,
             voice,
@@ -503,10 +520,22 @@ impl Visitor {
                 let shown = kept.unwrap_or(served.shown);
                 tls.is_read(shown.expect("an HTTPS listener"));
             }
+            // Its session has just begun if there is nothing yet.
+            let quiet = self.heard.filter(|(read, _)| *read == connection.read);
+            let (_, last_word) = *self
+                .heard
+                .insert(quiet.unwrap_or((connection.read, served.now)));
             if !tls.is_over() {
-                self.is_sent_away = is_leaving;
-                self.is_done |= is_leaving;
-                sometimes!(is_leaving, CUT_IN_HANDSHAKE);
+                if let Some(told) = served.told {
+                    // The order came before its turn, and a word is read in one.
+                    let heard_until = served.heard_until;
+                    let is_late = heard_until - told >= PATIENCE + TICK
+                        || heard_until - last_word >= PATIENCE;
+                    self.is_awaited |= !is_late;
+                    self.is_sent_away = is_late;
+                    self.is_done |= is_late;
+                    sometimes!(is_late, CUT_IN_HANDSHAKE);
+                }
                 return;
             }
         }
@@ -549,6 +578,7 @@ impl Visitor {
                 question.due = Some(due);
                 self.last_read = question.stream;
                 counted.reads();
+                sometimes!(self.is_awaited, AWAITED);
             }
             question.is_last |= is_leaving && !question.is_served;
         }
@@ -700,11 +730,22 @@ impl Visitor {
         }
     }
 
-    /// It does what it has to at the time `now`. In `haste`, it does not take its time.
-    pub fn goes_on(&mut self, network: &SimNetwork, id: ConnectionId, now: Instant, haste: bool) {
+    /// Its worker lives at the time `now`. In `haste`, it does not take its time
+    /// ([`Handshake::goes_on`]).
+    pub fn takes_its_time(&mut self, now: Instant, haste: bool) {
         if let Some(tls) = &mut self.tls {
             tls.goes_on(now, haste);
         }
+    }
+
+    /// When it says the last word of its handshake, if it takes its time.
+    pub fn next_word(&self) -> Option<Instant> {
+        let tls = self.tls.as_ref().filter(|_| !self.has_given_up);
+        tls.and_then(|tls| tls.hesitates)
+    }
+
+    /// It does what it has to.
+    pub fn goes_on(&mut self, network: &SimNetwork, id: ConnectionId) {
         self.speaks(network, id);
         // Once it knows that the worker leaves, it waits for the end.
         if self.questions.is_empty() && !self.stays && self.farewell.is_none() {

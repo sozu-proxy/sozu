@@ -14,6 +14,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     rc::Rc,
+    time::Instant,
 };
 
 use sozu_command_lib::{
@@ -136,20 +137,28 @@ impl Doors {
         self.sim.epoll_wait()
     }
 
-    /// The worker ended a turn with the configuration `state`, and does what `after` says. The
-    /// world around goes on, in `haste` or not ([`Street::moves`]).
-    pub fn ends_a_turn(&self, state: &ConfigState, after: AfterTurn, haste: bool) {
+    /// The worker ended a turn with the configuration `state`, and does what `after` says. It
+    /// has heard all that was sent by `heard_until`. The world around goes on, in `haste` or
+    /// not ([`Street::moves`]).
+    pub fn ends_a_turn(
+        &self,
+        state: &ConfigState,
+        after: AfterTurn,
+        heard_until: Instant,
+        haste: bool,
+    ) {
         let mut street = self.street.borrow_mut();
         street.is_served(&Turn {
             worker: self.worker,
             network: &self.sim,
             state,
             now: clock::now(),
+            heard_until,
         });
         if after == AfterTurn::Wait {
             street.keeps_nobody(self.worker, &self.sim);
         }
-        street.moves(clock::now(), haste);
+        street.moves(self.worker, clock::now(), haste);
     }
 
     /// The worker, whose configuration is `state`, is about to do `order`.

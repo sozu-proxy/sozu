@@ -229,6 +229,15 @@ pub trait ProxySession {
     fn yielded(&mut self) -> bool {
         false
     }
+    /// Whether the client of this session has asked for nothing since it connected,
+    /// and may be about to: its PROXY header, its TLS handshake or its HTTP/2 preface
+    /// is under way, or no request came behind them.
+    ///
+    /// `Worker::first_request_by` (`crates/proto/src/server.rs`) has a soft stop wait for
+    /// it. Always `false` for a TCP session, which has no requests.
+    fn awaits_first_request(&self) -> bool {
+        false
+    }
     /// Whether this session holds a backend connection `target` names, which
     /// makes it one of the sessions a `CloseSessions` request closes.
     ///

@@ -6818,6 +6818,11 @@ impl ConnectionH2 {
             && matches!(self.state, H2State::ClientPreface | H2State::ClientSettings)
     }
 
+    /// True until the client opens a stream, or until one side says that it leaves.
+    pub(super) fn awaits_first_stream(&self) -> bool {
+        self.stream_table.highest_peer_stream_id() == 0 && !self.drain.draining()
+    }
+
     /// Queue the SETTINGS of this side, and wait for their acknowledgement from now on
     /// (RFC 9113 §6.5). `false` when they do not serialize: the caller disconnects.
     fn queue_settings(&mut self) -> bool {

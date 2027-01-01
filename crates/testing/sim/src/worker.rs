@@ -88,7 +88,9 @@ pub struct Running<R: Runtime<Channel = Socket>> {
     worker: server::Worker<R>,
     /// The descriptor of its end of the channel that its poller watches.
     channel: Socket,
-    /// When its wait ends if no event does it before. `None` when only an event can.
+    /// When its wait began, and when it ends if no event does it before. `None` when only an
+    /// event can.
+    waits_since: Instant,
     wakes_at: Option<Instant>,
     /// The last field, since the others read it.
     clock: GivenClock,
@@ -141,6 +143,7 @@ impl<R: Runtime<Channel = Socket>> Running<R> {
         let mut running = Running {
             worker,
             channel,
+            waits_since: clock::now(),
             wakes_at: None,
             clock,
         };
@@ -155,7 +158,14 @@ impl<R: Runtime<Channel = Socket>> Running<R> {
 
     fn begin_to_wait(&mut self) {
         let wait = self.worker.before_wait();
-        self.wakes_at = wait.map(|wait| clock::now() + wait);
+        self.waits_since = clock::now();
+        self.wakes_at = wait.map(|wait| self.waits_since + wait);
+    }
+
+    /// When its wait began. The turn that ends it has heard all that was sent by then, and
+    /// judges by this date those who said nothing.
+    pub fn waits_since(&self) -> Instant {
+        self.waits_since
     }
 
     /// Let `time` pass.

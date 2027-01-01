@@ -6,7 +6,7 @@
 //! configuration of the worker says: one that refused a certificate shows the one that takes its
 //! place all the same.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use moonpool_walk::Rng;
 use rustls::pki_types::CertificateDer;
@@ -65,6 +65,10 @@ pub fn changed(
     Some(present)
 }
 
+/// How long somebody takes who forgets the handshake for a while. A worker that leaves does not
+/// wait that long ([`PATIENCE`](crate::visitor::PATIENCE)), but any other one does.
+const STALL: Duration = Duration::from_secs(3);
+
 /// The TLS of a visitor.
 pub struct Handshake {
     client: TlsClient,
@@ -72,9 +76,9 @@ pub struct Handshake {
     pub name: &'static str,
     /// What it speaks once the handshake is over.
     protocol: &'static str,
-    /// It takes its time for the last word, which it has been ready to say since then.
-    is_slow: bool,
-    hesitates: Option<Instant>,
+    /// How long it takes for the last word, if it takes its time, and until when it does.
+    pause: Option<Duration>,
+    pub hesitates: Option<Instant>,
     /// It has said it.
     is_settled: bool,
     /// What it says as soon as it can.
@@ -98,11 +102,16 @@ impl Handshake {
             protocols,
             ..tls::Offer::to(name)
         };
+        let pause = match rng.below(8) {
+            0 | 1 => Some(SLOWNESS),
+            2 => Some(STALL),
+            _ => None,
+        };
         Handshake {
             client: TlsClient::hello(&offer),
             name,
             protocol: offer.protocols[0],
-            is_slow: rng.chance(1, 4),
+            pause,
             hesitates: None,
             is_settled: false,
             waiting: Vec::new(),
@@ -137,10 +146,10 @@ impl Handshake {
         self.client.end();
     }
 
-    /// The time is `now`. In `haste`, nobody takes their time.
+    /// The time is `now`. In `haste`, nobody takes their time, but for those who stall.
     pub fn goes_on(&mut self, now: Instant, haste: bool) {
-        let is_ready = |since: &mut Instant| haste || *since + SLOWNESS <= now;
-        self.hesitates.take_if(is_ready);
+        let is_hurried = haste && self.pause == Some(SLOWNESS);
+        self.hesitates.take_if(|until| is_hurried || *until <= now);
     }
 
     /// Whether the worker said that nothing comes behind.
@@ -158,7 +167,7 @@ impl Handshake {
             assert_eq!(Some(shown), self.due, "what {} shows", self.name);
             let chosen = self.client.protocol();
             assert_eq!(chosen, Some(self.protocol.as_bytes()), "the best one");
-            self.hesitates = self.is_slow.then_some(now);
+            self.hesitates = self.pause.map(|pause| now + pause);
         }
         bytes
     }

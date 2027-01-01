@@ -197,9 +197,25 @@ impl Real {
     pub fn live(&mut self, now: Instant, few: Option<usize>) {
         let is_far = now.saturating_duration_since(self.now()) >= SLOWNESS;
         let few = few.filter(|_| !is_far);
-        let haste = few.is_none();
         self.starts();
-        self.network.street.borrow_mut().moves(now, haste);
+        // Somebody who takes their time does not speak before, and the worker may not wait.
+        while let Some(word) = self.next_word().filter(|word| *word <= now) {
+            self.live_until(word - TICK, few);
+            self.live_until(word, few);
+        }
+        self.live_until(now, few);
+    }
+
+    /// See [`Street::next_word`](crate::traffic::Street::next_word).
+    fn next_word(&self) -> Option<Instant> {
+        let street = self.network.street.borrow();
+        street.next_word(self.network.worker)
+    }
+
+    fn live_until(&mut self, now: Instant, few: Option<usize>) {
+        let haste = few.is_none();
+        let worker = self.network.worker;
+        self.network.street.borrow_mut().moves(worker, now, haste);
         for turn in 0..TURNS {
             let has_time = few.is_none_or(|few| turn < few);
             let network = &self.network;
@@ -216,8 +232,9 @@ impl Real {
                 if !has_time || events.is_empty() {
                     its.advance(its.wait(left));
                 }
+                let heard_until = its.waits_since();
                 let after = its.turn(events)?;
-                network.ends_a_turn(its.worker().config_state(), after, haste);
+                network.ends_a_turn(its.worker().config_state(), after, heard_until, haste);
                 Some(after)
             });
             match after {
@@ -249,8 +266,9 @@ impl Real {
         let network = &self.network;
         let events = event.into_iter().chain(network.begins_a_turn()).collect();
         let after = self.its.enter(|its| {
+            let heard_until = its.waits_since();
             let after = its.turn(events).expect("something ends its wait");
-            network.ends_a_turn(its.worker().config_state(), after, false);
+            network.ends_a_turn(its.worker().config_state(), after, heard_until, false);
             after
         });
         self.is_over = after == AfterTurn::Stop;
