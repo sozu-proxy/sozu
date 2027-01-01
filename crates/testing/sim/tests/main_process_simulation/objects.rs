@@ -296,6 +296,18 @@ pub fn subject(request: &RequestType, is_replayed: bool) -> Option<(String, Undo
     Some((whole(&object(request)?).to_owned(), undo))
 }
 
+/// Whether `request` removes a frontend of `cluster`.
+pub fn removes_a_frontend_of(request: &RequestType, cluster: &str) -> bool {
+    match request {
+        RequestType::RemoveHttpFrontend(front) | RequestType::RemoveHttpsFrontend(front) => {
+            front.cluster_id.as_deref() == Some(cluster)
+        }
+        RequestType::RemoveTcpFrontend(front) => front.cluster_id == cluster,
+        RequestType::RemoveUdpFrontend(front) => front.cluster_id == cluster,
+        _ => false,
+    }
+}
+
 /// The listener that the activity `name` belongs to, or the object `name` itself.
 pub fn whole(name: &str) -> &str {
     name.trim_start_matches("activity of the ")
