@@ -384,3 +384,12 @@ moonpool = "0.9.0"
 commit = "4ff923b94"
 issue = "https://github.com/sozu-proxy/sozu/pull/2324"
 note = "a client closed its connection behind a 304 whose HTTP/2 stream went on: the model wanted its session closed at once"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0xcc1652d"
+steps = 400
+moonpool = "0.9.0"
+commit = "4ff923b94"
+issue = "https://github.com/sozu-proxy/sozu/pull/2324"
+note = "a backend died of a request with the next one in its socket: the model answered that one"

@@ -2700,7 +2700,8 @@ impl World {
             let link = self.link(id);
             (link.dead, link.mute) = (true, true);
         }
-        if let Some(ending) = self.link(id).doomed.take() {
+        // It reads what came meanwhile once more, and answers nothing of it either.
+        if let Some(ending) = self.link(id).doomed {
             self.backend_ends(id, ending);
         }
         true
