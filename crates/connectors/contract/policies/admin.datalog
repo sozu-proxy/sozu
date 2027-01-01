@@ -21,6 +21,12 @@ action("audit:read", "read", "ordinary");
 action("config:read", "read", "ordinary");
 action("certificate:read", "read", "ordinary");
 
+// The same when a revision is published: once for each type that it changes or removes. Otherwise
+// `desired:write` would prepare a change that its author cannot make on an instance.
+action("config:apply", "write", "ordinary");
+action("config:delete", "write", "ordinary");
+action("certificate:apply", "write", "ordinary");
+
 // An instance publishes under its own identity only, and does nothing else here.
 // @id own-observation
 allow if operation("observation:publish"), token_type("service"),

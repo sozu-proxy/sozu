@@ -12,7 +12,7 @@ use sozu_connector_contract::{
 
 use crate::{
     refused,
-    table::{Built, Case, DAY, Expect, Keys, Table, append_source, sign, template, token_of},
+    table::{Built, Case, DAY, Expect, Keys, NOW, Table, append_source, sign, template, token_of},
 };
 
 /// What a limit opens: the fields that differ from `allow_nothing`, with their lists sorted.
@@ -144,6 +144,13 @@ fn a_token_lives_no_longer_than_its_type() {
             60 * MINUTE,
             "check:bearer",
         ),
+        (
+            Service::Issuer,
+            "account",
+            "account-signs-in",
+            90 * DAY,
+            "check:lifetime",
+        ),
     ] {
         let mut built = keys.build(&table, table.case(case));
         if template_name == "client-bearer" {
@@ -152,8 +159,11 @@ fn a_token_lives_no_longer_than_its_type() {
         let now = built.request.now;
         let mut decide = |expires_at: u64| {
             let token = token_of(&sign(&template(template_name), expires_at, 1, keys.first()));
-            // The one thing that a mandate needs here: to be narrowed.
-            built.token = append_source(&token, "check if operation($any);");
+            // An instance takes no whole mandate, and the issuer takes whole tokens only.
+            built.token = match service {
+                Service::Issuer => token,
+                _ => append_source(&token, "check if operation($any);"),
+            };
             built.decide(&Policy::of(service))
         };
         let latest = now + life + 30;
@@ -161,6 +171,88 @@ fn a_token_lives_no_longer_than_its_type() {
         assert!(decided.is_ok(), "{template_name}: {decided:?}");
         assert_eq!(decide(latest + 1), Err(refused(&[code])), "{template_name}");
     }
+}
+
+/// A proof of identity is recent for five minutes, the last second included, at an instance as at the
+/// issuer. A mandate of 24 hours does without, and not one second more.
+#[test]
+fn a_proof_of_identity_is_recent_for_five_minutes() {
+    let (table, keys) = (Table::read(), Keys::default());
+    let too_old = Err(refused(&["check:recent-proof"]));
+    for (service, case) in [
+        (Service::Http, "privileged-explicit"),
+        (Service::Issuer, "mandate-of-seven-days"),
+    ] {
+        let mut built = keys.build(&table, table.case(case));
+        let policy = Policy::of(service);
+        // The tokens of the cases were proved one minute before `NOW`.
+        built.request.now = NOW + 4 * 60;
+        let source = template(&table.tokens[&built.case.token].template);
+        let token = sign(&source, built.request.now + 600, 1, keys.first());
+        built.token = match service {
+            Service::Issuer => token_of(&token),
+            _ => append_source(&token_of(&token), "check if operation($any);"),
+        };
+        assert!(built.decide(&policy).is_ok(), "{case}");
+        built.request.now += 1;
+        assert_eq!(built.decide(&policy), too_old, "{case}");
+
+        if let Some(grant) = &mut built.request.grant {
+            grant.until = built.request.now + DAY;
+            assert!(built.decide(&policy).is_ok(), "a mandate of 24 hours");
+            built.request.grant.as_mut().expect("a grant").until += 1;
+            assert_eq!(built.decide(&policy), too_old, "one second more");
+        }
+    }
+}
+
+/// What the issuer signs ends with the account at the latest, in the same second.
+#[test]
+fn nothing_outlives_the_account() {
+    let (table, keys) = (Table::read(), Keys::default());
+    let policy = Policy::of(Service::Issuer);
+    for (case, end) in [
+        ("account-signs-in", NOW + 30 * DAY),
+        ("mandate-of-seven-days", NOW + 22 * DAY),
+    ] {
+        let mut built = keys.build(&table, table.case(case));
+        let mut decide = |until: u64| {
+            built.request.grant.as_mut().expect("a grant").until = until;
+            built.decide(&policy)
+        };
+        assert!(decide(end).is_ok(), "{case}");
+        let too_late = Err(refused(&["check:within-account-end"]));
+        assert_eq!(decide(end + 1), too_late, "{case}");
+    }
+}
+
+/// The issuer learns what it signs in two lists, and neither hides that the other is empty.
+#[test]
+fn a_grant_for_nothing_or_for_nobody() {
+    let (table, keys) = (Table::read(), Keys::default());
+    let policy = Policy::of(Service::Issuer);
+    let decide = |case: &str, rights: bool, audiences: bool| {
+        let mut built = keys.build(&table, table.case(case));
+        let grant = built.request.grant.as_mut().expect("a grant");
+        if !rights {
+            grant.rights.clear();
+        }
+        if !audiences {
+            grant.audiences.clear();
+        }
+        built.decide(&policy).map(|_| ())
+    };
+    let no_mandate = Err(refused(&["check:grant-bounds", "no-right:mandate"]));
+    for (rights, audiences) in [(false, true), (true, false), (false, false)] {
+        assert_eq!(
+            decide("mandate-of-seven-days", rights, audiences),
+            no_mandate
+        );
+    }
+    // The first operator signs in before the first instance is enrolled.
+    assert_eq!(decide("account-signs-in", true, false), Ok(()));
+    let no_session = Err(refused(&["no-right:account"]));
+    assert_eq!(decide("account-signs-in", false, true), no_session);
 }
 
 fn mandate<'a>(keys: &Keys, table: &'a Table) -> Built<'a> {
@@ -238,7 +330,9 @@ fn a_grant_hides_nothing_of_another_operation() {
     built.request.grant = Some(Grant {
         rights: vec![(Action::ConfigDelete, on)],
         audiences: vec!["http:lb-03".to_owned()],
-        ..Grant::default()
+        until: built.request.now + DAY,
+        digest: None,
+        signed_digest: None,
     });
     assert_eq!(built.decide(&policy), refusal);
 }

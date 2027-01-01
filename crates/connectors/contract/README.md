@@ -6,7 +6,7 @@ balancers, and bring each of them to it. Neither exists yet, and no crate depend
 
 | Where | What |
 |---|---|
-| [`src/actions.rs`](src/actions.rs) | the closed lists: services, actions, types of resources, and what each route asks for |
+| [`src/actions.rs`](src/actions.rs) | the closed lists: services, actions, types of resources, what each route asks for, and what the account of an operator can hold |
 | [`src/biscuit.rs`](src/biscuit.rs) | what a service does with a [Biscuit](https://www.biscuitsec.org) that it receives, and the blocks that a holder adds before it passes one on |
 | [`src/types.rs`](src/types.rs) | the JSON of the API of the `http` connector |
 | [`src/canonical.rs`](src/canonical.rs) | the one way to write a value, its digest, and the identifiers made from it |
@@ -38,7 +38,10 @@ In two steps: a caller whose token is worth nothing gets its 401 before the conn
 on which the decision depends.
 
 ```rust
-use sozu_connector_contract::biscuit::{self, Policy, Request, Token, Trust};
+use sozu_connector_contract::{
+    actions::Service,
+    biscuit::{self, Policy, Request, Token, Trust},
+};
 
 /// `policy` is made once, by `Policy::of(Service::Http)`.
 fn decide(
@@ -48,16 +51,34 @@ fn decide(
     read_body: impl FnOnce() -> Request,
 ) -> Result<(), u16> {
     let token = Token::from_base64(bearer).map_err(|_| 401_u16)?;
-    let verified = biscuit::verify(&token, trust).map_err(|refusal| refusal.status())?;
+    let verified = biscuit::verify(&token, trust);
+    let verified = verified.map_err(|refusal| refusal.status(Service::Http))?;
     let decided = verified.authorize(trust, policy, &read_body());
     // For the audit, whatever the decision: who, with which kind of token, and why.
     let _ = (verified.identity(), &decided);
-    decided.map(|_| ()).map_err(|refusal| refusal.status())
+    decided.map(|_| ()).map_err(|refusal| refusal.status(Service::Http))
 }
 ```
 
 A route can ask several questions of one token: `HTTP_ROUTES` says which, and the connector calls
 `authorize` once for each.
+
+## The account of an operator
+
+An operator has a token of type `account`, which says who they are, until when (90 days at most), and
+which operations they may do. An operation is an action on a type of resource of the `http`
+connector; `with_the_console` adds those that the console needs to carry it out.
+
+The operator pastes this token in the sign-in page. The admin shows it to the issuer, which takes it
+for one thing, `account:prove`, and signs a session of a quarter of an hour. The session holds no
+other operation, and ends with the account at the latest. An instance never sees an account token,
+and refuses one.
+
+The session says when the account token was last shown. An operator who takes a privileged action,
+enrols an instance or grants a mandate of more than 24 hours showed it less than five minutes before.
+The instance checks it again before a privileged action, in case the admin forgot.
+
+Connectors only have the public key: it verifies, and signs nothing.
 
 ## To change it
 

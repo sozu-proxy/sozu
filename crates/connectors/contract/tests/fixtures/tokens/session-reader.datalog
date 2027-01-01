@@ -5,6 +5,8 @@ token_type("session");
 subject("user:remi");
 holder("admin:jardin");
 expires_at({expires_at});
+account_expires_at({account_expires_at});
+proved_at({proved_at});
 
 audience("admin:jardin");
 audience("issuer:jardin");

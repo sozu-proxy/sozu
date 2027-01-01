@@ -143,6 +143,8 @@ pub struct RequestSpec {
     pub granted_audiences: Vec<String>,
     /// The digest of the revision that a mandate is asked for.
     pub granted_digest: Option<Digest>,
+    /// Seconds from the instant of the request to the end of what it asks for.
+    pub granted_for: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -213,11 +215,23 @@ fn digest(operation: Option<Action>, resource: &(ResourceType, String), body: &s
     biscuit::request_digest(operation, &target, body.as_bytes())
 }
 
+/// The dates that a template leaves to the issuer. The account of the cases ends in 22 days, and its
+/// token was shown one minute ago.
+pub fn dates(expires_at: u64) -> HashMap<String, Term> {
+    let dates = [
+        ("expires_at", expires_at),
+        ("account_expires_at", NOW + 22 * DAY),
+        ("proved_at", NOW - 60),
+    ];
+    (dates.into_iter())
+        .map(|(name, date)| (name.to_owned(), Term::Date(date)))
+        .collect()
+}
+
 /// Signs the authority block that `source` says. Only the issuer does this.
 pub fn sign(source: &str, expires_at: u64, root_key: u32, key: &PrivateKey) -> Biscuit {
-    let params = HashMap::from([("expires_at".to_owned(), Term::Date(expires_at))]);
     Biscuit::builder()
-        .code_with_params(source, params, HashMap::new())
+        .code_with_params(source, dates(expires_at), HashMap::new())
         .unwrap_or_else(|e| panic!("{source}: {e}"))
         .root_key_id(root_key)
         // `build` would give the next block the algorithm of the root key. The blocks stay in
@@ -377,6 +391,12 @@ impl Keys {
         }
 
         let (request, service) = (&case.request, &case.service);
+        assert!(
+            request.granted_for.is_some()
+                || request.operation != Action::MandateGrant && request.granted_rights.is_empty(),
+            "{}: what it asks for has no end",
+            case.id
+        );
         let now = NOW + request.at;
         let revoked = service.revoked.iter().map(|which| {
             let block = (which.split_once('/')).map_or(0, |(_, n)| n.parse().expect("a block"));
@@ -388,9 +408,6 @@ impl Keys {
             "absent" => None,
             other => panic!("{}: no list is {other}", case.id),
         };
-        // A request that asks for a mandate under the name of another operation is a case too.
-        let asks_for_a_grant =
-            request.operation == Action::MandateGrant || !request.granted_rights.is_empty();
         Built {
             case,
             trust: Trust {
@@ -421,9 +438,11 @@ impl Keys {
                 idempotency_key: request.idempotency_key.clone(),
                 request_digest: digest(Some(request.operation), &request.resource, &request.body),
                 privileged_actions: service.privileged_actions.clone(),
-                grant: asks_for_a_grant.then(|| Grant {
+                // A request that asks for a grant under the name of another operation is a case too.
+                grant: request.granted_for.map(|granted_for| Grant {
                     rights: request.granted_rights.clone(),
                     audiences: request.granted_audiences.clone(),
+                    until: now + granted_for,
                     digest: request.granted_digest.clone(),
                     signed_digest: service.signed_digest.clone(),
                 }),

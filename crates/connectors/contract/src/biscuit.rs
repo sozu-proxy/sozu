@@ -35,7 +35,8 @@ use crate::{
 };
 
 /// Longest life that a service accepts to be left in a token, by type of token, in seconds.
-pub const MAX_LIFETIMES: [(&str, u64); 5] = [
+pub const MAX_LIFETIMES: [(&str, u64); 6] = [
+    ("account", 90 * 24 * 3600),
     ("session", 15 * 60),
     ("mandate", 7 * 24 * 3600),
     ("service", 24 * 3600),
@@ -46,6 +47,13 @@ pub const MAX_LIFETIMES: [(&str, u64); 5] = [
 
 /// How far apart the clocks of the issuer and of a service may be, in seconds.
 pub const CLOCK_SKEW: u64 = 30;
+
+/// How long a proof of identity is recent, in seconds. A privileged action, an enrolment and a
+/// mandate longer than [`LONG_GRANT`] ask for a recent one.
+pub const RECENT_PROOF: u64 = 5 * 60;
+
+/// The longest mandate that an operator grants without a recent proof of identity, in seconds.
+pub const LONG_GRANT: u64 = 24 * 3600;
 
 /// The most evaluations that one request can ask for. A mandate with more rights or more audiences
 /// than an authority block has facts would be refused by every service.
@@ -134,7 +142,7 @@ pub struct Request {
     pub request_digest: [u8; 32],
     /// The privileged actions that the configuration of the connector opens.
     pub privileged_actions: Vec<Action>,
-    /// The mandate asked for, at the issuer only.
+    /// What the caller asks the issuer to sign, at the issuer only.
     pub grant: Option<Grant>,
     /// Seconds since the Unix epoch.
     pub now: u64,
@@ -151,11 +159,19 @@ pub enum Presenter {
     Anyone,
 }
 
-/// A mandate that somebody asks the issuer for.
-#[derive(Clone, Debug, Default)]
+/// What somebody asks the issuer to sign: a mandate, or the session of an operator who proves who
+/// they are.
+#[derive(Clone, Debug)]
 pub struct Grant {
+    /// Every right that it would hold. Without one, nothing is granted.
     pub rights: Vec<(Action, ResourceType)>,
+    /// The instances that a mandate would reach, which its author has to reach too. Those of a session
+    /// come from the members that the issuer knows, and no rule reads them.
     pub audiences: Vec<String>,
+    /// When it would end, in seconds since the Unix epoch. The rules hold it to the end of the account.
+    /// They do not hold it to [`MAX_LIFETIMES`], which is about the life left in a token that is shown:
+    /// a longer mandate would sleep until it has seven days left. So the issuer caps it first.
+    pub until: u64,
     /// The digest of the revision that the mandate is for.
     pub digest: Option<Digest>,
     /// The digest that the journal of the issuer holds for this number of revision, if any. The
@@ -171,8 +187,8 @@ struct Round<'a> {
 }
 
 struct GrantRound<'a> {
-    right: (Action, ResourceType),
-    audience: &'a str,
+    right: Option<(Action, ResourceType)>,
+    audience: Option<&'a str>,
     digest: Option<&'a Digest>,
     signed_digest: Option<&'a Digest>,
 }
@@ -193,11 +209,8 @@ impl Request {
         if targets == 0 {
             return Ok(Vec::new());
         }
-        // A mandate for nothing or for nobody has no fact, and the checks of the issuer want some.
-        let grant = self.grant.as_ref().and_then(|grant| {
-            let (rights, audiences) = (unique(&grant.rights), unique(&grant.audiences));
-            (!rights.is_empty() && !audiences.is_empty()).then_some((grant, rights, audiences))
-        });
+        let grant = (self.grant.as_ref())
+            .map(|grant| (grant, unique(&grant.rights), unique(&grant.audiences)));
         let of_grant = grant.as_ref().map_or(0, |(_, rights, audiences)| {
             rights.len().max(audiences.len())
         });
@@ -211,9 +224,10 @@ impl Request {
             Round {
                 affects: *affects[target / clusters.len()],
                 backend_cluster: clusters[target % clusters.len()],
+                // A mandate for nothing or for nobody misses a fact that the rules want.
                 grant: grant.as_ref().map(|(grant, rights, audiences)| GrantRound {
-                    right: *rights[turn % rights.len()],
-                    audience: audiences[turn % audiences.len()],
+                    right: in_turn(rights, turn).copied(),
+                    audience: in_turn(audiences, turn).map(String::as_str),
                     digest: grant.digest.as_ref(),
                     signed_digest: grant.signed_digest.as_ref(),
                 }),
@@ -227,6 +241,11 @@ impl Request {
 fn unique<T: Ord>(items: &[T]) -> Vec<&T> {
     let mut seen = BTreeSet::new();
     items.iter().filter(|item| seen.insert(*item)).collect()
+}
+
+/// The item whose turn it is. Each gets one in as many turns as there are items.
+fn in_turn<'a, T>(items: &[&'a T], turn: usize) -> Option<&'a T> {
+    items.get(turn.checked_rem(items.len())?).copied()
 }
 
 /// Whom a service believes.
@@ -244,7 +263,7 @@ pub struct Trust {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub subject: String,
-    /// `session`, `mandate`, `service` or `client`.
+    /// `session`, `mandate`, `service` or `client`, and `account` at the issuer.
     pub token_type: String,
     /// The number of the root key that signed the token.
     pub root_key: u32,
@@ -265,9 +284,9 @@ pub struct Decision {
 
 /// Why a request is refused: the codes of everything that failed, sorted.
 ///
-/// The codes are those of `x-biscuit-refusals` in `openapi/http.yaml`, and three that are not for
-/// a client of the `http` connector: `check:grant-bounds` and `check:revision-digest`, which only
-/// the issuer gives, and `nothing-to-decide`, a mistake of the service.
+/// The codes are those of `x-biscuit-refusals` in `openapi/http.yaml`, and some that are not for a
+/// client of the `http` connector: the checks of the issuer, and `nothing-to-decide`, a mistake of
+/// the service.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal(pub Vec<String>);
 
@@ -276,11 +295,15 @@ impl Refusal {
         Self(vec![code.into()])
     }
 
-    /// The HTTP status of the answer: 401 when the token is worth nothing here, 403 when it is not
-    /// enough for this request, 503 when the service cannot decide. The first that applies wins.
-    /// A code that is on no list is a mistake of the service: 500.
-    pub fn status(&self) -> u16 {
-        let statuses = self.0.iter().map(|code| status_of(code));
+    /// The HTTP status of the answer that a service gives: 401 when the token is worth nothing here,
+    /// 403 when it is not enough for this request, 503 when the service cannot decide. The first that
+    /// applies wins. A code that is on no list is a mistake of the service: 500.
+    ///
+    /// `check:recent-proof` is a 403 at an instance, where nobody can prove who they are. The admin,
+    /// which hands on the refusals of the issuer, answers 401 `step-up-required`: the operator shows
+    /// the token of their account again.
+    pub fn status(&self, service: Service) -> u16 {
+        let statuses = self.0.iter().map(|code| status_of(code, service));
         // The contract has them in the order of their numbers, and a mistake comes last.
         statuses
             .min_by_key(|status| (*status == 500, *status))
@@ -288,11 +311,27 @@ impl Refusal {
     }
 }
 
-fn status_of(code: &str) -> u16 {
+fn status_of(code: &str, service: Service) -> u16 {
     match code {
-        "malformed" | "root-key-unknown" | "signature" | "subject" | "check:schema"
-        | "check:lb-cluster" | "check:token-type" | "check:audience" | "check:holder"
-        | "check:expired" | "check:lifetime" => 401,
+        "malformed"
+        | "root-key-unknown"
+        | "signature"
+        | "subject"
+        | "check:schema"
+        | "check:lb-cluster"
+        | "check:token-type"
+        | "check:audience"
+        | "check:holder"
+        | "check:expired"
+        | "check:lifetime"
+        | "check:session-facts"
+        | "check:whole-token"
+        | "check:account-use"
+        | "check:own-account" => 401,
+        "check:recent-proof" => match service {
+            Service::Http => 403,
+            Service::Admin | Service::Issuer => 401,
+        },
         "check:bearer"
         | "check:attenuated"
         | "check:mandate-revision"
@@ -300,6 +339,7 @@ fn status_of(code: &str) -> u16 {
         | "check:action-known"
         | "check:grant-bounds"
         | "check:revision-digest"
+        | "check:within-account-end"
         | "evaluation-failed" => 403,
         "check:revocation-list" | "evaluation-timeout" => 503,
         _ => match code.split_once(':') {
@@ -606,8 +646,8 @@ fn not_revoked(token: &Biscuit, trust: &Trust) -> Result<(), Refusal> {
     Err(Refusal::one(format!("revoked:block-{block}")))
 }
 
-/// Reads who the authority block is about. An audit that names one of two subjects lies, and with
-/// two ends of life, one could pass a check and the other the next.
+/// Reads who the authority block is about. An audit that names one of two subjects lies, and a
+/// `check if` is content with the better of two dates.
 fn identity(token: &Biscuit) -> Result<Identity, Refusal> {
     let builder = AuthorizerBuilder::new().set_limits(run_limits());
     let mut authorizer = builder.build(token).map_err(refused_token)?;
@@ -626,7 +666,12 @@ fn identity(token: &Biscuit) -> Result<Identity, Refusal> {
     let subject = one_text(values("subject")?, "subject")?;
     let token_type = one_text(values("token_type")?, "check:token-type")?;
     // None at all is left to the checks, which have a code for it.
-    for name in ["lb_cluster", "expires_at"] {
+    for name in [
+        "lb_cluster",
+        "expires_at",
+        "account_expires_at",
+        "proved_at",
+    ] {
         if values(name)?.len() > 1 {
             return Err(Refusal::one("malformed"));
         }
@@ -753,6 +798,14 @@ fn ambient_facts(
             [text(token_type), Term::Date(latest)],
         ));
     }
+    let recent = request.now.saturating_sub(RECENT_PROOF);
+    facts.push(fact("recent_proof", [Term::Date(recent)]));
+    if service == Service::Issuer {
+        let long = request.now.saturating_add(LONG_GRANT);
+        facts.push(fact("long_grant", [Term::Date(long)]));
+        let until = request.grant.iter().map(|grant| Term::Date(grant.until));
+        facts.extend(until.map(|until| fact("granted_until", [until])));
+    }
     facts
 }
 
@@ -760,12 +813,11 @@ fn round_facts(round: &Round<'_>) -> Vec<Fact> {
     let mut facts = vec![fact("affects", [text(round.affects.as_str())])];
     facts.extend((round.backend_cluster).map(|id| fact("backend_cluster", [text(id)])));
     if let Some(grant) = &round.grant {
-        let (action, kind) = grant.right;
-        facts.push(fact(
-            "granted_right",
-            [text(action.as_str()), text(kind.as_str())],
-        ));
-        facts.push(fact("granted_audience", [text(grant.audience)]));
+        facts.extend(grant.right.map(|(action, kind)| {
+            let terms = [text(action.as_str()), text(kind.as_str())];
+            fact("granted_right", terms)
+        }));
+        facts.extend((grant.audience).map(|name| fact("granted_audience", [text(name)])));
         facts.extend((grant.digest).map(|digest| fact("granted_digest", [text(digest.as_str())])));
         // No digest reads `none`, so no revision can pass for one that was never signed.
         let signed = grant.signed_digest.map_or("none", Digest::as_str);
@@ -1217,7 +1269,7 @@ mod tests {
         ] {
             let refusal = stopped(error::Token::RunLimit(limit));
             assert_eq!(refusal, Refusal::one(code));
-            assert_eq!(refusal.status(), status);
+            assert_eq!(refusal.status(Service::Http), status);
         }
     }
 }

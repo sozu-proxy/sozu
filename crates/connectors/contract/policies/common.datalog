@@ -2,7 +2,7 @@
 //
 // AUTHORITY facts, which the issuer writes in the first block and signs:
 //   schema, lb_cluster, token_type, subject, holder, expires_at, audience, right,
-//   mandate, mandate_revision
+//   mandate, mandate_revision, account_expires_at, proved_at
 // AMBIENT facts, which the service writes from its identity, the connection, the route and the
 // validated parameters, never from the token:
 //   service_audience, service_lb_cluster, time, latest_expiry, presenter, operation,
@@ -12,7 +12,11 @@
 //   attenuation_blocks, request_revision, idempotency_key, request_digest,
 //   revocation_list,
 //   privileged_action(a) a privileged action that the configuration opens, one fact for each
-//   granted_right, granted_audience, granted_digest, signed_digest   at the issuer only
+//   recent_proof         five minutes ago: a proof of identity made since then is recent
+//   granted_right, granted_audience, granted_digest, granted_until, signed_digest, long_grant
+//                        at the issuer only
+// Two values of `expires_at`, of `account_expires_at` or of `proved_at` make a malformed token, which
+// is refused before these rules: a `check if` would take the better of the two.
 // No rule says `trusting previous`: a fact of an added block stays invisible here.
 //
 // `// @id name` gives the code of the refusal. The order of the lines means nothing.
@@ -35,6 +39,11 @@ check if holder($p), presenter($p);
 
 // @id expired
 check if expires_at($e), time($t), $t < $e;
+
+// Only a session says when the operator proved who they are, and when their account ends.
+// @id session-facts
+reject if token_type($k), $k !== "session", proved_at($p)
+       or token_type($k), $k !== "session", account_expires_at($e);
 
 // Bounds the life that is left, even if the issuer got it wrong.
 // @id lifetime

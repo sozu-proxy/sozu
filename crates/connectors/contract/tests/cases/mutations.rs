@@ -7,7 +7,7 @@ use sozu_connector_contract::biscuit::Statement;
 pub fn mutations(statement: &Statement) -> Vec<(String, Option<Statement>)> {
     let id = &statement.id;
     let mut mutations = vec![(format!("without {id}"), None)];
-    let Some(kind) = ["check if ", "allow if "]
+    let Some(kind) = ["check if ", "reject if ", "allow if "]
         .iter()
         .find(|kind| statement.source.starts_with(**kind))
     else {

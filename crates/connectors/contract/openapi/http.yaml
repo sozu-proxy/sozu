@@ -62,6 +62,7 @@ x-biscuit-refusals:
   - check:holder
   - check:expired
   - check:lifetime
+  - check:session-facts
   '403':
   - no-right:*
   - attenuation:*
@@ -71,6 +72,7 @@ x-biscuit-refusals:
   - check:attenuated
   - check:mandate-revision
   - check:privileged
+  - check:recent-proof
   - check:action-known
   '503': ['check:revocation-list', evaluation-timeout]
 paths:
@@ -2592,7 +2594,7 @@ paths:
       tags: [privileged]
       summary: Stop or upgrade Sōzu, or one worker
       description: 'Always answers 202: a soft stop waits for the last session. There is no `start`: a stopped Sōzu cannot be reached. 403 `privileged-disabled` unless the
-        configuration of the connector enables this action.'
+        configuration of the connector enables this action. From a session, 403 `forbidden` with `check:recent-proof` unless the operator proved their identity less than 5 minutes ago.'
       security:
       - {biscuit: ['lifecycle:manage']}
       x-biscuit:
@@ -2637,7 +2639,7 @@ paths:
       tags: [privileged]
       summary: Write the state of Sōzu in a local file
       description: The file holds every TLS private key and every password hash. This API never returns its content. 403 `privileged-disabled` unless the configuration of the
-        connector enables this action.
+        connector enables this action. From a session, 403 `forbidden` with `check:recent-proof` unless the operator proved their identity less than 5 minutes ago.
       security:
       - {biscuit: ['state:export']}
       x-biscuit:
@@ -2686,7 +2688,7 @@ paths:
       tags: [privileged]
       summary: Load a local state file
       description: 'Not atomic: Sōzu can finish `ok` after it skipped entries. The connector reads the state before and after, and answers `applied: unknown` when it cannot
-        account for every entry. 403 `privileged-disabled` unless the configuration of the connector enables this action.'
+        account for every entry. 403 `privileged-disabled` unless the configuration of the connector enables this action. From a session, 403 `forbidden` with `check:recent-proof` unless the operator proved their identity less than 5 minutes ago.'
       security:
       - {biscuit: ['state:import']}
       x-biscuit:
@@ -2734,7 +2736,7 @@ paths:
       operationId: reloadConfiguration
       tags: [privileged]
       summary: Reload the configuration file of Sōzu
-      description: The file wins over the changes made by this API. 403 `privileged-disabled` unless the configuration of the connector enables this action.
+      description: The file wins over the changes made by this API. 403 `privileged-disabled` unless the configuration of the connector enables this action. From a session, 403 `forbidden` with `check:recent-proof` unless the operator proved their identity less than 5 minutes ago.
       security:
       - {biscuit: ['config:reload']}
       x-biscuit:
@@ -2782,7 +2784,7 @@ paths:
       operationId: closeSessions
       tags: [privileged]
       summary: Close the sessions of a backend cluster or of one backend
-      description: 403 `privileged-disabled` unless the configuration of the connector enables this action.
+      description: 403 `privileged-disabled` unless the configuration of the connector enables this action. From a session, 403 `forbidden` with `check:recent-proof` unless the operator proved their identity less than 5 minutes ago.
       security:
       - {biscuit: ['session:close']}
       x-biscuit:
@@ -4535,6 +4537,16 @@ components:
                 request_id: req-01KDT0Q7
                 retry: {allowed: false, how: never}
                 authorization_code: check:privileged
+            recent_proof:
+              value:
+                type: urn:problem-type:sozu:forbidden
+                title: The operator has to prove their identity again
+                status: 403
+                instance: urn:sozu:request:req-01KDT0Q7
+                code: forbidden
+                request_id: req-01KDT0Q7
+                retry: {allowed: false, how: never}
+                authorization_code: check:recent-proof
     NotFound:
       description: No such object in the state of Sōzu, or in the memory of the connector.
       headers: {Request-Id: {$ref: '#/components/headers/RequestId'}}

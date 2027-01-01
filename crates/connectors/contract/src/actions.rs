@@ -4,7 +4,7 @@
 //! The same lists are in the policies, which decide, and in the OpenAPI documents, which the
 //! clients read. `tests/routes.rs` fails when the three differ.
 
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 /// A name that is on none of the lists of the contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -101,6 +101,8 @@ names! {
         MandateGrant = "mandate:grant",
         MandateRevoke = "mandate:revoke",
         AuditRead = "audit:read",
+        /// Proves who an operator is, to open a session or to go on with one.
+        AccountProve = "account:prove",
     }
 }
 
@@ -122,6 +124,8 @@ names! {
         Observation = "observation",
         Mandate = "mandate",
         Audit = "audit",
+        /// The account of an operator, at the issuer.
+        Account = "account",
     }
 }
 
@@ -171,8 +175,12 @@ impl Service {
                 AuditRead,
                 ConfigRead,
                 CertificateRead,
+                // Asked when a revision is published, for each type that it changes or removes.
+                ConfigApply,
+                ConfigDelete,
+                CertificateApply,
             ],
-            Self::Issuer => &[MandateGrant, MandateRevoke, MemberEnroll],
+            Self::Issuer => &[AccountProve, MandateGrant, MandateRevoke, MemberEnroll],
         }
     }
 }
@@ -376,3 +384,80 @@ pub static HTTP_ROUTES: &[Route] = {
         route(Put, "/v1/revocation-list", &[right(RevocationPublish, RevocationList, Collection, &[RevocationList], &[])]),
     ]
 };
+
+/// What an account allows: an action on a type of resource.
+pub type Operation = (Action, ResourceType);
+
+/// An operation that no account holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0} on {1} is no operation of an account")]
+pub struct NotOfAnAccount(pub Action, pub ResourceType);
+
+/// What the console reads, whatever the operator came for.
+const CONSOLE_READS: [Operation; 3] = [
+    (Action::MemberRead, ResourceType::Member),
+    (Action::DesiredRead, ResourceType::DesiredRevision),
+    (Action::ReconciliationRead, ResourceType::Reconciliation),
+];
+
+/// What it takes to bring a change to the instances: to publish it, then to carry it there.
+const CONSOLE_WRITES: [Operation; 5] = [
+    (Action::DesiredWrite, ResourceType::DesiredRevision),
+    (Action::MandateGrant, ResourceType::Mandate),
+    (Action::MandateRevoke, ResourceType::Mandate),
+    (Action::ReconciliationStart, ResourceType::Reconciliation),
+    (Action::ReconciliationCancel, ResourceType::Reconciliation),
+];
+
+/// What the admin knows and nothing else brings with it: somebody has to ask for it by its name.
+const ONLY_BY_NAME: [Operation; 2] = [
+    (Action::MemberEnroll, ResourceType::Member),
+    (Action::AuditRead, ResourceType::Audit),
+];
+
+/// Every operation that an account can hold: those of the routes of the `http` connector, and those
+/// of the console.
+///
+/// Three are left out. An instance publishes its observations and the controller the revocation list,
+/// each with a token of its own. The issuer adds `account:prove` to an account by itself, and to no
+/// session.
+pub fn account_operations() -> BTreeSet<Operation> {
+    let of_routes = (HTTP_ROUTES.iter())
+        .flat_map(|route| route.rights)
+        .flat_map(|right| right.affects.iter().map(|on| (right.action, *on)))
+        .filter(|(action, _)| *action != Action::RevocationPublish);
+    let of_the_console = [&CONSOLE_READS[..], &CONSOLE_WRITES, &ONLY_BY_NAME].concat();
+    of_routes.chain(of_the_console).collect()
+}
+
+/// The operations asked for, and those of the console that go with them. An account with
+/// `config:apply` on `backend` alone could neither see an instance, nor publish its change.
+///
+/// Nothing is implied later: the token holds what this returns, and whoever signs it shows the
+/// operations that were added. They open nothing more on an instance, because a mandate never
+/// exceeds its author, and to publish takes the operation on each type that changes.
+pub fn with_the_console(
+    asked: impl IntoIterator<Item = Operation>,
+) -> Result<BTreeSet<Operation>, NotOfAnAccount> {
+    use Action::{CertificateApply, CertificateRead, ConfigApply, ConfigDelete, ConfigRead};
+    let known = account_operations();
+    let mut held = BTreeSet::new();
+    for (action, on) in asked {
+        if !known.contains(&(action, on)) {
+            return Err(NotOfAnAccount(action, on));
+        }
+        held.insert((action, on));
+        held.extend(CONSOLE_READS);
+        if matches!(action, ConfigApply | ConfigDelete | CertificateApply) {
+            held.extend(CONSOLE_WRITES);
+            // A certificate goes by `config:delete`, and is read by an action of its own.
+            let read = match on {
+                ResourceType::Certificate => CertificateRead,
+                _ => ConfigRead,
+            };
+            held.insert((read, on));
+        }
+    }
+    debug_assert!(held.is_subset(&known), "the console asks for what it knows");
+    Ok(held)
+}

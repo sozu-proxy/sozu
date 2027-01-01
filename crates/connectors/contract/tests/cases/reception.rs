@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use biscuit_auth::{Algorithm, Biscuit, UnverifiedBiscuit, builder::Term};
+use biscuit_auth::{Algorithm, Biscuit, UnverifiedBiscuit};
 use data_encoding::HEXLOWER;
 use sozu_connector_contract::{
     actions::Service,
@@ -11,7 +11,7 @@ use sozu_connector_contract::{
 
 use crate::{
     refused,
-    table::{Keys, NOW, Table, append_source, block_ids, sign, template, token_of},
+    table::{Keys, NOW, Table, append_source, block_ids, dates, sign, template, token_of},
 };
 
 /// What the audit needs is known before the decision, so a refusal is logged with it too.
@@ -64,6 +64,12 @@ fn an_authority_says_one_thing_only() {
         (&session, "token_type(\"service\");", "check:token-type"),
         (&session, "lb_cluster(\"verger\");", "malformed"),
         (&session, "expires_at(2020-01-01T00:00:00Z);", "malformed"),
+        (
+            &session,
+            "account_expires_at(2020-01-01T00:00:00Z);",
+            "malformed",
+        ),
+        (&session, "proved_at(2020-01-01T00:00:00Z);", "malformed"),
         (&session, "mandate(\"mdt-1\");", "malformed"),
         (&session, "mandate_revision(\"r42\");", "malformed"),
         (&mandate, "mandate(\"mdt-1\");", "malformed"),
@@ -115,8 +121,8 @@ fn a_shape_that_no_issuer_makes_is_refused() {
     }
 
     // Without the number of its key, a token that a known key signed.
-    let params = HashMap::from([("expires_at".to_owned(), Term::Date(NOW + 600))]);
-    let unnumbered = (Biscuit::builder().code_with_params(&session, params, HashMap::new()))
+    let dates = dates(NOW + 600);
+    let unnumbered = (Biscuit::builder().code_with_params(&session, dates, HashMap::new()))
         .and_then(|builder| builder.build(keys.first()))
         .expect("a token");
     let refusal = Err(refused(&["root-key-unknown"]));
@@ -132,7 +138,7 @@ fn a_shape_that_no_issuer_makes_is_refused() {
         .expect("a token");
     let refusal = verified(&Token::from(appended)).expect_err("refused");
     println!("{refusal}");
-    assert_eq!(refusal.status(), 401);
+    assert_eq!(refusal.status(Service::Http), 401);
     assert!(refusal.0[0].starts_with("token-limit:"), "{refusal}");
 }
 

@@ -41,6 +41,13 @@ check if operation($a), action($a, $class, "ordinary")
       or operation($a), privileged_action($a), token_type("session")
       or operation($a), privileged_action($a), token_type("client");
 
+// A privileged action asks an operator for a proof of identity younger than five minutes, which the
+// issuer signed in their session. A direct client has no session: its certificate is enough.
+// @id recent-proof
+check if operation($a), action($a, $class, "ordinary")
+      or token_type("client")
+      or proved_at($p), recent_proof($r), $p >= $r;
+
 // No wildcard: a right names the action and the type of resource. The service evaluates once for
 // each type touched: to delete a backend cluster also needs the right on its frontends.
 // @id right

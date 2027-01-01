@@ -48,6 +48,33 @@
       "expires_in": 86400,
       "about": "Direct client of lb-03, bound to its certificate."
     },
+    "account-alice": {
+      "template": "account",
+      "expires_in": 2592000,
+      "about": "Account token of Alice, 30 days: her operations, in front of the issuer only."
+    },
+    "account-without-prove": {
+      "template": "account",
+      "expires_in": 2592000,
+      "about": "Mistake of an issuer: an account token without `account:prove`.",
+      "replace": [["right(\"account:prove\", \"account\");\n", ""]]
+    },
+    "account-alice-long": {
+      "template": "account",
+      "expires_in": 7862400,
+      "about": "Mistake of an issuer: an account token of 91 days."
+    },
+    "session-alice-proves": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: a session that holds `account:prove`.",
+      "replace": [
+        [
+          "right(\"member:read\", \"member\");",
+          "right(\"member:read\", \"member\"); right(\"account:prove\", \"account\");"
+        ]
+      ]
+    },
     "session-alice-key-2": {
       "template": "session",
       "expires_in": 900,
@@ -97,7 +124,46 @@
       "template": "mandate",
       "expires_in": 86400,
       "about": "Mistake of an issuer: a mandate that holds a privileged right.",
-      "replace": [["right(\"config:apply\", \"backend\");", "right(\"lifecycle:manage\", \"instance\");"]]
+      "replace": [
+        [
+          "right(\"config:apply\", \"backend\");",
+          "right(\"lifecycle:manage\", \"instance\"); proved_at(2026-12-31T11:59:00Z);"
+        ]
+      ]
+    },
+    "session-odile-old-proof": {
+      "template": "session-operations",
+      "expires_in": 900,
+      "about": "Session of Odile, who proved her identity an hour ago.",
+      "replace": [["proved_at({proved_at});", "proved_at(2026-12-31T11:00:00Z);"]]
+    },
+    "session-alice-two-proofs": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: a session with two proofs of identity.",
+      "replace": [["proved_at({proved_at});", "proved_at(2026-12-31T11:00:00Z); proved_at({proved_at});"]]
+    },
+    "session-alice-two-account-ends": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Mistake of an issuer: a session with two ends of the account.",
+      "replace": [
+        [
+          "account_expires_at({account_expires_at});",
+          "account_expires_at(2027-01-01T00:00:00Z); account_expires_at({account_expires_at});"
+        ]
+      ]
+    },
+    "mandate-with-account-end": {
+      "template": "mandate",
+      "expires_in": 86400,
+      "about": "Mistake of an issuer: a mandate that holds the end of an account.",
+      "replace": [
+        [
+          "right(\"config:apply\", \"backend\");",
+          "right(\"config:apply\", \"backend\"); account_expires_at(2027-01-15T12:00:00Z);"
+        ]
+      ]
     },
     "client-two-holders": {
       "template": "client-mtls",
@@ -162,6 +228,23 @@
       "expires_in": 900,
       "about": "Mistake of an issuer: no expiry.",
       "replace": [["expires_at({expires_at});", ""]]
+    },
+    "session-alice-old-proof": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Session of Alice, who proved her identity an hour ago.",
+      "replace": [["proved_at({proved_at});", "proved_at(2026-12-31T11:00:00Z);"]]
+    },
+    "session-alice-account-ends-soon": {
+      "template": "session",
+      "expires_in": 900,
+      "about": "Session of Alice, whose account ends in twelve hours.",
+      "replace": [["account_expires_at({account_expires_at});", "account_expires_at(2027-01-01T00:00:00Z);"]]
+    },
+    "account-alice-ends-soon": {
+      "template": "account",
+      "expires_in": 600,
+      "about": "Account token of Alice, ten minutes before its end."
     }
   },
   "cases": [
@@ -588,7 +671,6 @@
       "direction": "admin to issuer",
       "title": "Alice grants a mandate within her own rights",
       "token": "session-alice",
-      "attenuations": [{"raw": "check if service_audience(\"issuer:jardin\"); check if operation(\"mandate:grant\");"}],
       "request": {
         "to": "issuer:jardin",
         "operation": "mandate:grant",
@@ -596,7 +678,8 @@
         "presenter": "admin:jardin",
         "granted_rights": [["config:apply", "frontend"], ["config:apply", "backend"]],
         "granted_audiences": ["http:lb-01", "http:lb-03"],
-        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
       },
       "expect": "allow",
       "why": "The issuer checks each right and each target before it signs."
@@ -744,9 +827,7 @@
       "title": "lb-03 adds audience(admin) to an http token",
       "token": "client-deploy",
       "attenuations": [
-        {
-          "raw": "audience(\"admin:jardin\"); token_type(\"session\"); right(\"desired:read\", \"desired-revision\");"
-        }
+        {"raw": "audience(\"admin:jardin\"); token_type(\"session\"); right(\"desired:read\", \"desired-revision\");"}
       ],
       "request": {
         "to": "admin:jardin",
@@ -768,7 +849,8 @@
         "to": "admin:jardin",
         "operation": "mandate:grant",
         "resource": ["mandate", "mdt-01KDT0N8"],
-        "presenter": "admin:jardin"
+        "presenter": "admin:jardin",
+        "granted_for": 86400
       },
       "expect": "deny",
       "reasons": ["check:audience", "check:token-type", "no-right:mandate"],
@@ -1127,8 +1209,8 @@
       "token": "session-alice",
       "request": {
         "to": "admin:jardin",
-        "operation": "config:apply",
-        "resource": ["backend", "be_boutique1"],
+        "operation": "metrics:read",
+        "resource": ["instance", "lb-03"],
         "presenter": "admin:jardin"
       },
       "expect": "deny",
@@ -1206,7 +1288,8 @@
         "resource": ["mandate", "mdt-01KDT0N2"],
         "presenter": "admin:jardin",
         "granted_rights": [["config:apply", "backend"]],
-        "granted_audiences": ["http:lb-01"]
+        "granted_audiences": ["http:lb-01"],
+        "granted_for": 86400
       },
       "expect": "deny",
       "reasons": ["no-right:mandate"],
@@ -1240,6 +1323,53 @@
       },
       "expect": "allow",
       "why": "Second question, once for each type shown. Rémi has this right on backends."
+    },
+    {
+      "id": "revision-changes-backends",
+      "direction": "browser to admin",
+      "title": "The revision r43 of Alice changes backends and frontends",
+      "token": "session-alice",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:apply",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin",
+        "affects": ["backend", "frontend"]
+      },
+      "expect": "allow",
+      "why": "The third question, when a revision is published: once for each type that it changes."
+    },
+    {
+      "id": "revision-changes-a-listener",
+      "direction": "browser to admin",
+      "title": "The revision r43 of Alice changes a listener",
+      "token": "session-alice",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:apply",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin",
+        "affects": ["backend", "listener"]
+      },
+      "expect": "deny",
+      "reasons": ["no-right:listener"],
+      "why": "Alice reads the listeners and may write a revision. She may not change a listener, not even this way."
+    },
+    {
+      "id": "revision-removes-a-listener",
+      "direction": "browser to admin",
+      "title": "The revision r43 of Alice removes a listener",
+      "token": "session-alice",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "config:delete",
+        "resource": ["desired-revision", "r43"],
+        "presenter": "admin:jardin",
+        "affects": ["listener"]
+      },
+      "expect": "deny",
+      "reasons": ["no-right:listener"],
+      "why": "To remove is another operation than to change, type by type."
     },
     {
       "id": "revision-listeners",
@@ -1752,7 +1882,8 @@
         "presenter": "admin:jardin",
         "granted_rights": [["config:apply", "backend"], ["config:apply", "listener"]],
         "granted_audiences": ["http:lb-01"],
-        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
       },
       "expect": "deny",
       "reasons": ["no-right:mandate"],
@@ -1770,7 +1901,8 @@
         "presenter": "admin:jardin",
         "granted_rights": [["config:apply", "backend"]],
         "granted_audiences": ["http:lb-01", "http:lb-09"],
-        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
       },
       "expect": "deny",
       "reasons": ["no-right:mandate"],
@@ -1788,7 +1920,8 @@
         "presenter": "admin:jardin",
         "granted_rights": [["config:read", "backend"]],
         "granted_audiences": ["http:lb-01"],
-        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
       },
       "expect": "deny",
       "reasons": ["check:grant-bounds", "no-right:mandate"],
@@ -1806,7 +1939,8 @@
         "presenter": "admin:jardin",
         "granted_rights": [["config:apply", "backend"]],
         "granted_audiences": ["http:lb-01"],
-        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
       },
       "expect": "deny",
       "reasons": ["no-right:mandate"],
@@ -1824,10 +1958,121 @@
         "presenter": "admin:jardin",
         "granted_rights": [["config:apply", "backend"], ["config:delete", "backend"], ["certificate:apply", "certificate"]],
         "granted_audiences": ["http:lb-01"],
-        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
       },
       "expect": "allow",
       "why": "These three actions are the only ones that a mandate can hold."
+    },
+    {
+      "id": "mandate-by-a-narrowed-session",
+      "direction": "admin to issuer",
+      "title": "A narrowed session asks for a mandate wider than itself",
+      "token": "session-alice",
+      "attenuations": [{"raw": "reject if operation(\"config:delete\");"}],
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:delete", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["check:whole-token"],
+      "why": "The mandate would not have kept the prohibition. So the admin shows the whole session."
+    },
+    {
+      "id": "mandate-of-seven-days",
+      "direction": "admin to issuer",
+      "title": "Alice grants seven days, a minute after her proof",
+      "token": "session-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 604800
+      },
+      "expect": "allow",
+      "why": "Beyond 24 hours, the proof has to be younger than five minutes."
+    },
+    {
+      "id": "mandate-of-seven-days-old-proof",
+      "direction": "admin to issuer",
+      "title": "Alice grants seven days, an hour after her proof",
+      "token": "session-alice-old-proof",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 604800
+      },
+      "expect": "deny",
+      "reasons": ["check:recent-proof"],
+      "why": "The admin then asks for the account token again."
+    },
+    {
+      "id": "mandate-of-one-day-old-proof",
+      "direction": "admin to issuer",
+      "title": "Alice grants 24 hours, an hour after her proof",
+      "token": "session-alice-old-proof",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "allow",
+      "why": "Up to 24 hours, the session is enough."
+    },
+    {
+      "id": "mandate-after-the-account",
+      "direction": "admin to issuer",
+      "title": "The mandate would end after the account of Alice",
+      "token": "session-alice-account-ends-soon",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["check:within-account-end"],
+      "why": "Her account ends in twelve hours, and a mandate of 24 hours would outlive it."
+    },
+    {
+      "id": "enroll-old-proof",
+      "direction": "admin to issuer",
+      "title": "Alice enrols an instance, an hour after her proof",
+      "token": "session-alice-old-proof",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "member:enroll",
+        "resource": ["member", "lb-04"],
+        "presenter": "admin:jardin",
+        "granted_for": 3600
+      },
+      "expect": "deny",
+      "reasons": ["check:recent-proof"],
+      "why": "One more instance gets a certificate: the proof has to be recent, whatever the life asked for."
     },
     {
       "id": "mandate-asked-privileged",
@@ -1841,7 +2086,8 @@
         "presenter": "admin:jardin",
         "granted_rights": [["config:apply", "backend"], ["lifecycle:manage", "instance"]],
         "granted_audiences": ["http:lb-01"],
-        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
       },
       "expect": "deny",
       "reasons": ["check:grant-bounds"],
@@ -1859,7 +2105,8 @@
         "presenter": "admin:jardin",
         "granted_rights": [["config:apply", "backend"]],
         "granted_audiences": ["http:lb-01", "admin:jardin"],
-        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
       },
       "expect": "deny",
       "reasons": ["check:grant-bounds"],
@@ -1877,7 +2124,8 @@
         "presenter": "admin:jardin",
         "granted_rights": [["config:apply", "backend"]],
         "granted_audiences": ["http:lb-01", "issuer:jardin"],
-        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
       },
       "expect": "deny",
       "reasons": ["check:grant-bounds"],
@@ -1895,7 +2143,8 @@
         "presenter": "admin:jardin",
         "granted_rights": [["config:apply", "backend"]],
         "granted_audiences": ["http:lb-01"],
-        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
       },
       "service": {"signed_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"},
       "expect": "allow",
@@ -1913,7 +2162,8 @@
         "presenter": "admin:jardin",
         "granted_rights": [["config:apply", "backend"]],
         "granted_audiences": ["http:lb-01"],
-        "granted_digest": "sha256:05c00eb78c95423e96c6571a8bcd870be3b71072c1e850bf022a6d3de5218519"
+        "granted_digest": "sha256:05c00eb78c95423e96c6571a8bcd870be3b71072c1e850bf022a6d3de5218519",
+        "granted_for": 86400
       },
       "service": {"signed_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"},
       "expect": "deny",
@@ -1931,7 +2181,8 @@
         "resource": ["mandate", "mdt-01KDT0N8"],
         "presenter": "admin:jardin",
         "granted_rights": [["config:apply", "backend"]],
-        "granted_audiences": ["http:lb-01"]
+        "granted_audiences": ["http:lb-01"],
+        "granted_for": 86400
       },
       "expect": "deny",
       "reasons": ["check:revision-digest"],
@@ -1948,7 +2199,8 @@
         "resource": ["mandate", "mdt-01KDT0N8"],
         "granted_rights": [["config:apply", "backend"]],
         "granted_audiences": ["http:lb-01"],
-        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a"
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
       },
       "expect": "deny",
       "reasons": ["check:bearer", "check:holder"],
@@ -2106,7 +2358,7 @@
       },
       "service": {"privileged_actions": ["lifecycle:manage"]},
       "expect": "deny",
-      "reasons": ["check:privileged"],
+      "reasons": ["check:privileged", "check:session-facts"],
       "why": "The controller never stops an instance, even if the issuer got it wrong."
     },
     {
@@ -2529,6 +2781,476 @@
       "expect": "deny",
       "reasons": ["token-limit:block-1:BinaryOperationNotAllowed"],
       "why": "Its cost escapes the step counter, so the operator is forbidden."
+    },
+    {
+      "id": "account-signs-in",
+      "direction": "operator to issuer",
+      "title": "Alice signs in with her account token",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "allow",
+      "why": "The issuer checks each operation of the session before it signs it."
+    },
+    {
+      "id": "account-missing-operation",
+      "direction": "operator to issuer",
+      "title": "The session asks to delete backends",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [
+          ["config:read", "backend"],
+          ["config:apply", "backend"],
+          ["desired:write", "desired-revision"],
+          ["config:delete", "backend"]
+        ],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["no-right:account"],
+      "why": "This operation is not in the token of Alice: the session is not signed."
+    },
+    {
+      "id": "account-other-type",
+      "direction": "operator to issuer",
+      "title": "The session asks to change a listener",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:apply", "listener"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["no-right:account"],
+      "why": "Alice changes backends, not listeners: an operation is an action on a type of resource."
+    },
+    {
+      "id": "account-session-that-proves",
+      "direction": "operator to issuer",
+      "title": "The session asks for `account:prove` itself",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["account:prove", "account"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["no-right:account"],
+      "why": "Otherwise the next session would do without the account token."
+    },
+    {
+      "id": "account-no-operation-asked",
+      "direction": "operator to issuer",
+      "title": "The issuer forgets to say what the session will hold",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["no-right:account"],
+      "why": "Mistake of an issuer gives a refusal, not a session."
+    },
+    {
+      "id": "account-without-prove",
+      "direction": "operator to issuer",
+      "title": "An account token signed without `account:prove`",
+      "token": "account-without-prove",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["no-right:account"],
+      "why": "This right is what makes an account token a proof of identity."
+    },
+    {
+      "id": "session-proves-and-grants",
+      "direction": "admin to issuer",
+      "title": "A session that holds `account:prove` asks for a mandate beyond its targets",
+      "token": "session-alice-proves",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01", "http:lb-09"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 86400
+      },
+      "expect": "deny",
+      "reasons": ["no-right:mandate"],
+      "why": "The rule of the sign-in serves the sign-in only."
+    },
+    {
+      "id": "account-proves-again",
+      "direction": "operator to issuer",
+      "title": "Alice proves her identity again during her session",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "alice"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "allow",
+      "why": "The issuer names the account of the session: `account` `alice`."
+    },
+    {
+      "id": "account-proves-for-another",
+      "direction": "operator to issuer",
+      "title": "Alice shows her token in the session of Rémi",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "remi"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:own-account"],
+      "why": "The proof has to come from the account of the session."
+    },
+    {
+      "id": "account-narrowed",
+      "direction": "operator to issuer",
+      "title": "Alice narrowed her token before she pasted it",
+      "token": "account-alice",
+      "attenuations": [{"raw": "reject if operation(\"config:delete\");"}],
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:whole-token"],
+      "why": "A check on `operation(\"config:delete\")` says nothing of the sign-in, and the session signed next would have lost it. So a narrowed token is refused, whatever narrows it."
+    },
+    {
+      "id": "account-narrowed-by-exclusion",
+      "direction": "operator to issuer",
+      "title": "The same narrowing, written with `!==`",
+      "token": "account-alice",
+      "attenuations": [{"raw": "check if operation($a), $a !== \"config:delete\";"}],
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:whole-token"],
+      "why": "The same loss, in another form."
+    },
+    {
+      "id": "account-revokes-a-mandate",
+      "direction": "operator to issuer",
+      "title": "An account token revokes a mandate",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:revoke",
+        "resource": ["mandate", "mdt-01KDT0N2"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["check:account-use"],
+      "why": "The token does hold this right, for the session. By itself it only opens one."
+    },
+    {
+      "id": "session-proves-an-identity",
+      "direction": "admin to issuer",
+      "title": "The admin uses a session to renew the proof",
+      "token": "session-alice-proves",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "alice"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:account-use"],
+      "why": "Otherwise a compromised admin would give itself a recent proof."
+    },
+    {
+      "id": "account-too-long",
+      "direction": "operator to issuer",
+      "title": "An account token of 91 days",
+      "token": "account-alice-long",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:lifetime"],
+      "why": "90 days at most, even if the issuer got it wrong."
+    },
+    {
+      "id": "account-ends-before-the-session",
+      "direction": "operator to issuer",
+      "title": "The token ends in ten minutes, and the session would last a quarter of an hour",
+      "token": "account-alice-ends-soon",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:within-account-end"],
+      "why": "The issuer has to ask for a shorter session: it does not outlive the account."
+    },
+    {
+      "id": "expired-account",
+      "direction": "operator to issuer",
+      "title": "The account token is 30 days and a minute old",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 2592061,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:expired", "check:within-account-end"],
+      "why": "The operator asks whoever runs the issuer for a new token."
+    },
+    {
+      "id": "closed-account",
+      "direction": "operator to issuer",
+      "title": "The account of Alice is closed",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "admin:jardin",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "service": {"revoked": "token"},
+      "expect": "deny",
+      "reasons": ["revoked:block-0"],
+      "why": "To close an account revokes its token."
+    },
+    {
+      "id": "stolen-account-on-the-socket",
+      "direction": "operator to issuer",
+      "title": "Another program shows the token to the issuer",
+      "token": "account-alice",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "account:prove",
+        "resource": ["account", "*"],
+        "presenter": "uid:1000",
+        "at": 5,
+        "granted_rights": [["config:read", "backend"], ["config:apply", "backend"], ["desired:write", "desired-revision"]],
+        "granted_audiences": ["http:lb-01", "http:lb-02", "http:lb-03"],
+        "granted_for": 900
+      },
+      "expect": "deny",
+      "reasons": ["check:bearer", "check:holder"],
+      "why": "Only the admin opens this socket."
+    },
+    {
+      "id": "account-to-admin",
+      "direction": "operator to admin",
+      "title": "The account token is used as an access to the admin",
+      "token": "account-alice",
+      "request": {
+        "to": "admin:jardin",
+        "operation": "desired:read",
+        "resource": ["desired-revision", "r42"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["check:audience", "check:token-type", "no-right:desired-revision"],
+      "why": "It names the issuer only, and the admin does not take this type."
+    },
+    {
+      "id": "account-to-an-instance",
+      "direction": "operator to http",
+      "title": "The account token aims at lb-03",
+      "token": "account-alice",
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:read",
+        "resource": ["backend", "*"],
+        "presenter": "admin:jardin"
+      },
+      "expect": "deny",
+      "reasons": ["check:attenuated", "check:audience", "check:token-type"],
+      "why": "It does hold this read, but the session is what goes to the instances, narrowed to one call."
+    },
+    {
+      "id": "privileged-old-proof",
+      "direction": "admin to http",
+      "title": "Odile stops lb-03, and she proved her identity an hour ago",
+      "token": "session-odile-old-proof",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-03",
+            "operation": "lifecycle:manage",
+            "resource": ["instance", "lb-03"],
+            "idempotency_key": "op-9f/3",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "lifecycle:manage",
+        "resource": ["instance", "lb-03"],
+        "presenter": "admin:jardin",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "service": {"privileged_actions": ["lifecycle:manage"]},
+      "expect": "deny",
+      "reasons": ["check:recent-proof"],
+      "why": "A privileged action asks for a proof younger than 5 minutes, and the instance checks it itself."
+    },
+    {
+      "id": "mandate-two-proofs",
+      "direction": "admin to issuer",
+      "title": "A mandate of seven days, by a session with two proofs of identity",
+      "token": "session-alice-two-proofs",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 604800
+      },
+      "expect": "deny",
+      "reasons": ["malformed"],
+      "why": "One fact that suits is enough for a check: it would take the better of the two values."
+    },
+    {
+      "id": "mandate-two-account-ends",
+      "direction": "admin to issuer",
+      "title": "A mandate of seven days, by a session with two ends of the account",
+      "token": "session-alice-two-account-ends",
+      "request": {
+        "to": "issuer:jardin",
+        "operation": "mandate:grant",
+        "resource": ["mandate", "mdt-01KDT0N8"],
+        "presenter": "admin:jardin",
+        "granted_rights": [["config:apply", "backend"]],
+        "granted_audiences": ["http:lb-01"],
+        "granted_digest": "sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a",
+        "granted_for": 604800
+      },
+      "expect": "deny",
+      "reasons": ["malformed"],
+      "why": "One fact that suits is enough for a check: it would take the better of the two values."
+    },
+    {
+      "id": "mandate-with-account-end",
+      "direction": "admin to http",
+      "title": "A mandate that holds the end of an account",
+      "token": "mandate-with-account-end",
+      "attenuations": [
+        {
+          "delegation": {
+            "audience": "http:lb-01",
+            "operation": "config:apply",
+            "resource": ["backend", "be_boutique1"],
+            "idempotency_key": "op-9f/1",
+            "body": "{\"weight\":100}",
+            "until": 25
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-01",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "admin:jardin",
+        "revision": "r42",
+        "idempotency_key": "op-9f/1",
+        "body": "{\"weight\":100}",
+        "at": 1
+      },
+      "expect": "deny",
+      "reasons": ["check:session-facts"],
+      "why": "The end of an account and a proof of identity are about a session only: the issuer took the wrong token."
     }
   ]
 }

@@ -137,8 +137,8 @@ fn every_action_needs_its_right() {
         .sum();
     assert_eq!(
         actions,
-        listed - 3,
-        "all but `mandate:grant`, twice, and `observation:publish`"
+        listed - 4,
+        "all but `mandate:grant`, twice, `observation:publish` and `account:prove`"
     );
 }
 
@@ -248,8 +248,13 @@ fn action_cases<'a>(service: Service, keys: &Keys, table: &'a Table) -> Vec<(Act
     };
     let case = table.case(model);
     (service.actions().iter())
-        // These two have policies of their own, and cases in `cases.json`.
-        .filter(|action| !matches!(action, Action::ObservationPublish | Action::MandateGrant))
+        // These three have policies of their own, and cases in `cases.json`.
+        .filter(|action| {
+            !matches!(
+                action,
+                Action::ObservationPublish | Action::MandateGrant | Action::AccountProve
+            )
+        })
         .map(|action| {
             let mut built = keys.build(table, case);
             let on = ResourceType::Limit;
@@ -458,7 +463,10 @@ fn authority_and_ambient_names_are_disjoint() {
             "granted_right",
             "granted_audience",
             "granted_digest",
+            "granted_until",
             "signed_digest",
+            "long_grant",
+            "recent_proof",
             "grantable",
             "action",
             "accepted_type",

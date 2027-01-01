@@ -12,7 +12,10 @@ use std::{
 use common::{Document, strings};
 use serde_json::{Value, json};
 use sozu_connector_contract::{
-    actions::{Action, HTTP_ROUTES, OnRefusal, ResourceType, Right, Service, Source},
+    actions::{
+        Action, HTTP_ROUTES, NotOfAnAccount, OnRefusal, Operation, ResourceType, Right, Service,
+        Source, account_operations, with_the_console,
+    },
     biscuit::{Policy, Refusal},
     types::{PrivilegedAction, Verb},
 };
@@ -383,8 +386,10 @@ fn status_of(document: &Document, code: &str) -> Option<u16> {
 #[test]
 fn a_refusal_has_the_status_of_the_document() {
     let document = Document::read("http");
-    let status =
-        |codes: &[&str]| Refusal(codes.iter().map(|code| (*code).to_owned()).collect()).status();
+    let status_at = |service: Service, codes: &[&str]| {
+        Refusal(codes.iter().map(|code| (*code).to_owned()).collect()).status(service)
+    };
+    let status = |codes: &[&str]| status_at(Service::Http, codes);
     for (expected, patterns) in document.object("/x-biscuit-refusals") {
         let expected: u16 = expected.parse().expect("a status");
         for pattern in strings(patterns) {
@@ -409,17 +414,32 @@ fn a_refusal_has_the_status_of_the_document() {
         assert_eq!(status(mistake), 500, "{mistake:?}");
     }
     assert_eq!(status(&["new-code", "check:revocation-list"]), 503);
-    // These two are for the client of the issuer.
-    assert_eq!(status(&["check:grant-bounds"]), 403);
-    assert_eq!(status(&["check:revision-digest"]), 403);
+    // These are for the client of the issuer, and the admin hands them on.
+    let of_the_issuer = BTreeMap::from([
+        ("check:grant-bounds", 403),
+        ("check:revision-digest", 403),
+        ("check:within-account-end", 403),
+        ("check:whole-token", 401),
+        ("check:account-use", 401),
+        ("check:own-account", 401),
+    ]);
+    for service in [Service::Admin, Service::Issuer] {
+        for (code, expected) in &of_the_issuer {
+            assert_eq!(status_at(service, &[code]), *expected, "{service}: {code}");
+        }
+        // The operator can prove who they are there, and not at an instance.
+        assert_eq!(status_at(service, &["check:recent-proof"]), 401);
+    }
+    assert_eq!(status(&["check:recent-proof"]), 403);
 
     // The names of the checks are in the policies, and the status of each is in the document.
     for service in Service::ALL {
         for statement in Policy::of(*service).statements {
-            if statement.source.starts_with("check ") {
+            if statement.source.starts_with("check ") || statement.source.starts_with("reject ") {
                 let code = format!("check:{}", statement.id);
-                let of_issuer = matches!(statement.id.as_str(), "grant-bounds" | "revision-digest");
+                let of_issuer = of_the_issuer.contains_key(code.as_str());
                 assert_eq!(status_of(&document, &code).is_none(), of_issuer, "{code}");
+                assert!(!of_issuer || *service == Service::Issuer, "{code}");
             }
         }
     }
@@ -441,7 +461,7 @@ fn a_refusal_has_the_status_of_the_document() {
 /// The admin asks for rights that its policy knows, and hides only what has a type of resource.
 #[test]
 fn the_rights_of_the_admin_are_known() {
-    let (document, http) = (Document::read("admin"), Document::read("http"));
+    let document = Document::read("admin");
     let mut used = BTreeSet::new();
     for (path, method, operation) in document.operations() {
         for right in operation["x-rights"].as_array().expect("rights") {
@@ -453,20 +473,44 @@ fn the_rights_of_the_admin_are_known() {
                 Service::Admin.actions().contains(&action),
                 "{method} {path}: {action}"
             );
-            let of_an_instance = matches!(action, Action::ConfigRead | Action::CertificateRead);
-            let hides = right.get(2) == Some(&"hides");
-            assert!(hides || right.len() == 2, "{method} {path}: {right:?}");
-            assert_eq!(hides, of_an_instance, "{method} {path}: {right:?}");
+            // What the operator cannot read is hidden, and what a revision changes takes its right.
+            let (effect, of_an_instance) = match action {
+                Action::ConfigRead | Action::CertificateRead => (Some("hides"), true),
+                Action::ConfigApply | Action::ConfigDelete | Action::CertificateApply => {
+                    (Some("changes"), true)
+                }
+                _ => (None, false),
+            };
+            assert!(right.len() <= 3, "{method} {path}: {right:?}");
+            assert_eq!(right.get(2).copied(), effect, "{method} {path}: {right:?}");
             assert!(
-                !hides || types_of(action).contains(&on),
+                !of_an_instance || types_of(action).contains(&on),
                 "{method} {path}: {right:?}"
             );
-            used.insert(action);
+            used.insert((action, on));
         }
     }
-    assert_eq!(used, Service::Admin.actions().iter().copied().collect());
+    let actions: BTreeSet<_> = used.iter().map(|(action, _)| *action).collect();
+    assert_eq!(actions, Service::Admin.actions().iter().copied().collect());
+
+    // An account can hold each of them, and some route asks for each that the admin knows: a type
+    // that no route names would be published without its right. An instance publishes the rest.
+    let observation = (Action::ObservationPublish, ResourceType::Observation);
+    assert!(used.remove(&observation));
+    let of_an_account = account_operations();
+    let missing: Vec<_> = used.difference(&of_an_account).collect();
+    assert!(missing.is_empty(), "no account can hold {missing:?}");
+    let known = Service::Admin.actions();
+    let unused: Vec<_> = (of_an_account.difference(&used))
+        .filter(|(action, _)| known.contains(action))
+        .collect();
+    assert!(
+        unused.is_empty(),
+        "no route of the admin asks for {unused:?}"
+    );
 
     // The admin keeps a resource with the fields that the `http` connector takes.
+    let http = Document::read("http");
     let (kept, sent) = (
         document.object("/components/schemas"),
         http.object("/components/schemas"),
@@ -482,4 +526,131 @@ fn the_rights_of_the_admin_are_known() {
             "the http connector has no {source}"
         );
     }
+}
+
+fn operations(of: &[(Action, ResourceType)]) -> BTreeSet<Operation> {
+    of.iter().copied().collect()
+}
+
+/// The table "operations of the console" of the contract, written a second time.
+#[test]
+fn an_account_gets_the_operations_of_the_console() {
+    use ResourceType::{
+        Audit, Backend, Certificate, DesiredRevision, Instance, Limit, Mandate, Member,
+        Reconciliation,
+    };
+    let reads = operations(&[
+        (Action::MemberRead, Member),
+        (Action::DesiredRead, DesiredRevision),
+        (Action::ReconciliationRead, Reconciliation),
+    ]);
+    let writes = operations(&[
+        (Action::DesiredWrite, DesiredRevision),
+        (Action::MandateGrant, Mandate),
+        (Action::MandateRevoke, Mandate),
+        (Action::ReconciliationStart, Reconciliation),
+        (Action::ReconciliationCancel, Reconciliation),
+    ]);
+    for (asked, read, is_write) in [
+        (
+            (Action::ConfigApply, Backend),
+            (Action::ConfigRead, Backend),
+            true,
+        ),
+        (
+            (Action::ConfigDelete, Backend),
+            (Action::ConfigRead, Backend),
+            true,
+        ),
+        (
+            (Action::ConfigApply, Limit),
+            (Action::ConfigRead, Limit),
+            true,
+        ),
+        (
+            (Action::CertificateApply, Certificate),
+            (Action::CertificateRead, Certificate),
+            true,
+        ),
+        // No route reads a certificate by `config:read`.
+        (
+            (Action::ConfigDelete, Certificate),
+            (Action::CertificateRead, Certificate),
+            true,
+        ),
+        (
+            (Action::ConfigRead, Backend),
+            (Action::ConfigRead, Backend),
+            false,
+        ),
+        // Each opens more than what it is asked for would say: nothing brings it.
+        (
+            (Action::LifecycleManage, Instance),
+            (Action::LifecycleManage, Instance),
+            false,
+        ),
+        (
+            (Action::MemberEnroll, Member),
+            (Action::MemberEnroll, Member),
+            false,
+        ),
+        (
+            (Action::AuditRead, Audit),
+            (Action::AuditRead, Audit),
+            false,
+        ),
+    ] {
+        let mut expected = &reads | &operations(&[asked, read]);
+        if is_write {
+            expected.extend(&writes);
+        }
+        let held = with_the_console([asked]).expect("known");
+        assert_eq!(held, expected, "{asked:?}");
+        // To renew an account with what it holds changes nothing.
+        assert_eq!(with_the_console(held), Ok(expected), "{asked:?}");
+    }
+    assert_eq!(with_the_console([]), Ok(BTreeSet::new()));
+
+    // Two operations bring what each of them does.
+    let (one, other) = (
+        (Action::ConfigApply, Backend),
+        (Action::MetricsRead, Instance),
+    );
+    let of = |asked: &[Operation]| with_the_console(asked.iter().copied()).expect("known");
+    assert_eq!(of(&[one, other]), &of(&[one]) | &of(&[other]));
+}
+
+/// What no route of the `http` connector and no screen asks for is refused by its name.
+#[test]
+fn an_account_gets_nothing_else() {
+    let known = account_operations();
+    let of_routes = HTTP_ROUTES.iter().flat_map(|route| route.rights);
+    let of_routes = of_routes.flat_map(|right| right.affects.iter().map(|on| (right.action, *on)));
+    let revocation = (Action::RevocationPublish, ResourceType::RevocationList);
+    let left_out: Vec<_> = of_routes.filter(|o| !known.contains(o)).collect();
+    assert_eq!(left_out, [revocation]);
+
+    let pairs = (Action::ALL.iter()).flat_map(|a| ResourceType::ALL.iter().map(|on| (*a, *on)));
+    for asked in pairs.filter(|pair| !known.contains(pair)) {
+        let refusal = Err(NotOfAnAccount(asked.0, asked.1));
+        assert_eq!(with_the_console([asked]), refusal);
+        // Behind one that is known too.
+        let first = (Action::ConfigRead, ResourceType::Backend);
+        assert_eq!(with_the_console([first, asked]), refusal);
+    }
+    for refused in [
+        revocation,
+        (Action::ObservationPublish, ResourceType::Observation),
+        (Action::AccountProve, ResourceType::Account),
+        (Action::ConfigRead, ResourceType::Certificate),
+        (Action::CertificateRead, ResourceType::Backend),
+        (Action::ConfigDelete, ResourceType::Limit),
+    ] {
+        assert!(!known.contains(&refused), "{refused:?}");
+    }
+    let refused = with_the_console([revocation]).expect_err("refused");
+    assert_eq!(
+        refused.to_string(),
+        "revocation:publish on revocation-list is no operation of an account"
+    );
 }

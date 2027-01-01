@@ -8,12 +8,14 @@ info:
     with a session cookie. The service port takes mutual TLS and a Biscuit. Neither accepts the credential of the other.
 
     Rules that hold for every operation:
-    - A `GET` changes nothing, except the return of the identity provider, which works once with its `state`.
+    - A `GET` changes nothing.
+    - The only Biscuit that a browser handles is the account token, when the operator signs in or proves their identity again. The page sends it in a body, empties the field and never stores it.
     - On the browser port no answer holds a secret value, a private key or a Biscuit. On the service port a member receives its own service token, and nothing of another.
     - A state that was not proved is shown as `unknown`, with the age of the last observation. `ok` never means converged.
     - Each write names its precondition: `If-Match` for an edit, `Idempotency-Key` for a creation.
-    - `x-rights` lists the `right(action, type)` pairs the operator needs. Every pair is required, except those that end in `hides`.
-      These are evaluated type by type: without one, the answer leaves the content of that type out and names it in `hidden_types`. It is never an empty list that would read as "there is none".
+    - `x-rights` lists the `right(action, type)` pairs the operator needs. Every pair is required, except those that end in `hides` or `changes`.
+      `changes`: required on each type that the draft adds, edits or removes. Without one, the answer is 403 and nothing is written.
+      `hides`: evaluated type by type. Without one, the answer leaves the content of that type out and names it in `hidden_types`. It is never an empty list that would read as "there is none".
     - States, counts, dates, digests and member names need no such pair. No `label`, `detail` or `text` names a resource of a hidden type, or its value.
     - Cursors are opaque and lists are newest first. Every list, body and stream has a bound.
   license: {name: Apache-2.0, identifier: Apache-2.0}
@@ -41,6 +43,22 @@ paths:
       responses:
         '200': {description: The session, content: {application/json: {schema: {$ref: '#/components/schemas/Session'}}}}
         '401': {$ref: '#/components/responses/Problem'}
+    post:
+      tags: [session]
+      operationId: signIn
+      summary: Show an account token to sign in
+      description: |
+        `token` is the account token of the operator: a Biscuit signed by the issuer, with an end and the operations of this account. The admin only carries it: the issuer checks it, then signs a session of 15 minutes that holds no other operation and never outlives it.
+        No session exists yet, so no CSRF token either: the origin and the JSON body protect this call.
+        A refusal is 401 `login-refused`. Its `authorization_code` says `account-expired` or `account-closed` when the issuer signed this token, and `refused` in every other case. 10 calls per minute and per address (429 beyond).
+      security: []
+      x-rights: []
+      requestBody: {$ref: '#/components/requestBodies/AccountToken'}
+      responses:
+        '200':
+          description: Signed in. The page reads `GET /api/session` next.
+          headers: {Set-Cookie: {$ref: '#/components/headers/SessionCookie'}}
+        default: {$ref: '#/components/responses/Problem'}
     delete:
       tags: [session]
       operationId: endSession
@@ -64,131 +82,20 @@ paths:
         '200': {$ref: '#/components/responses/SignedOut'}
         default: {$ref: '#/components/responses/Problem'}
 
-  /api/session/login:
-    post:
-      tags: [session]
-      operationId: beginLogin
-      summary: Start a sign-in with the identity provider
-      description: |
-        The issuer gives a one-time nonce. The answer sets `__Host-sozu_login` for 10 minutes, and the page goes to the URL itself.
-        No session exists yet, so no CSRF token either: the origin and the JSON body protect this call. 10 calls per minute and per address (429 beyond).
-      security: []
-      x-rights: []
-      requestBody: {$ref: '#/components/requestBodies/Empty'}
-      responses:
-        '200':
-          description: Where the page goes
-          headers: {Set-Cookie: {$ref: '#/components/headers/LoginCookie'}}
-          content:
-            application/json:
-              schema: {type: object, required: [authorization_url], properties: {authorization_url: {$ref: '#/components/schemas/AuthorizationUrl'}}}
-              example: {authorization_url: 'https://idp.example.com/authorize?client_id=sozu-admin&state=example-without-value'}
-        default: {$ref: '#/components/responses/Problem'}
-
-  /api/session/callback:
-    get:
-      tags: [session]
-      operationId: finishLogin
-      summary: The return of the identity provider
-      description: |
-        The only `GET` that changes something. It works once, with the `state` of `__Host-sozu_login`. The issuer checks the identity token, never the admin alone.
-        It opens a session, or renews the proof of identity of the one that asked for it, for the same subject only. It is logged without its query, and always answers with a redirection.
-      security: [{login: []}]
-      x-rights: []
-      parameters:
-        - {name: state, in: query, required: true, schema: {type: string, maxLength: 512}}
-        - {name: code, in: query, schema: {type: string, maxLength: 2048}, description: Absent when the provider refused}
-        - {name: error, in: query, schema: {type: string, maxLength: 128}}
-      responses:
-        '303':
-          description: To the interface. A failure says nothing more than `login=failed`.
-          headers:
-            Location: {schema: {type: string, enum: [/, '/?login=failed']}}
-            Set-Cookie: {$ref: '#/components/headers/SessionCookie'}
-        default: {$ref: '#/components/responses/Problem'}
-
   /api/session/step-up:
     post:
       tags: [session]
-      operationId: beginStepUp
-      summary: Prove the identity of the operator again
+      operationId: proveIdentity
+      summary: Show the account token again, to prove the identity during a session
       description: |
-        What lifts 401 `step-up-required`. By the identity provider: the page goes to the URL, and the return passes by `/api/session/callback`. For the rescue account: the page calls `/api/session/rescue/options`.
-        A new proof changes the session cookie and the CSRF token, so the page reads `/api/session` again, then sends its request with the same `Idempotency-Key`. It does not extend the session.
+        What lifts 401 `step-up-required`. The token must be of the same account as the session, or the answer is 401 `login-refused` with `other-account`. Same limits as the sign-in.
+        The proof changes the session cookie and the CSRF token, so the page reads `/api/session` again, then sends its request with the same `Idempotency-Key`. It does not extend the session.
       x-rights: []
       parameters: [{$ref: '#/components/parameters/Csrf'}]
+      requestBody: {$ref: '#/components/requestBodies/AccountToken'}
       responses:
         '200':
-          description: How to prove it
-          headers: {Set-Cookie: {$ref: '#/components/headers/LoginCookie'}}
-          content:
-            application/json:
-              schema:
-                oneOf:
-                  - {type: object, required: [kind, authorization_url], properties: {kind: {const: redirect}, authorization_url: {$ref: '#/components/schemas/AuthorizationUrl'}}}
-                  - {type: object, required: [kind], properties: {kind: {const: passkey}}}
-              examples:
-                provider: {value: {kind: redirect, authorization_url: 'https://idp.example.com/authorize?client_id=sozu-admin&prompt=login&max_age=0&state=example-without-value'}}
-                rescue: {value: {kind: passkey}}
-        default: {$ref: '#/components/responses/Problem'}
-
-  /api/session/rescue/options:
-    post:
-      tags: [session]
-      operationId: beginRescue
-      summary: A challenge for the passkey of the rescue account
-      description: |
-        For the day the identity provider is down. The challenge serves once, within 2 minutes. The answer is the same whether the account exists or not. 10 calls per minute and per address (429 beyond).
-      security: []
-      x-rights: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              properties: {setup_code: {type: string, maxLength: 128, description: 'The code of the installation, to create the passkey the first time'}}
-            example: {}
-      responses:
-        '200':
-          description: Options for the browser
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [kind, public_key]
-                properties:
-                  kind: {type: string, enum: [create, get]}
-                  public_key: {type: object, maxProperties: 16, additionalProperties: true, description: '`PublicKeyCredentialCreationOptionsJSON` or `PublicKeyCredentialRequestOptionsJSON` of WebAuthn'}
-              example: {kind: get, public_key: {challenge: example-without-value, rpId: admin.example.com, timeout: 120000, userVerification: required}}
-        default: {$ref: '#/components/responses/Problem'}
-
-  /api/session/rescue:
-    post:
-      tags: [session]
-      operationId: finishRescue
-      summary: Sign in with the passkey of the rescue account
-      description: |
-        The issuer checks the signed challenge. The first time, with the code of the installation, it records the passkey and destroys the code. Then it opens a rescue session, or renews its proof of identity.
-        Each use is in the audit and is shown to every operator. A refusal is 401 `rescue-refused` and gives no reason.
-      security: []
-      x-rights: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [credential]
-              additionalProperties: false
-              properties:
-                credential: {type: object, maxProperties: 16, additionalProperties: true, description: '`PublicKeyCredential.toJSON()` of the browser'}
-                setup_code: {type: string, maxLength: 128}
-            example: {credential: {id: example-without-value, type: public-key, response: {signature: example-without-value}}}
-      responses:
-        '200':
-          description: Signed in. The page reads `GET /api/session` next.
+          description: Proved. The page reads `GET /api/session` next.
           headers: {Set-Cookie: {$ref: '#/components/headers/SessionCookie'}}
         default: {$ref: '#/components/responses/Problem'}
 
@@ -420,8 +327,8 @@ paths:
       description: |
         `If-Match` is the ETag of the revision the author read. If another one is in force, the answer is 412 `revision-conflict` with both sets of changes, and nothing is written.
         Publishing sends nothing to any member, and ends the running reconciliation as `superseded`. The new revision needs its own mandate.
-        A rollback is a new revision with the content of an old one. A draft that changes a type its author may not read is refused with 403.
-      x-rights: [['desired:write', desired-revision], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
+        A rollback is a new revision with the content of an old one. A draft that changes a type its author may not read is refused with 403. So is one that adds, edits or removes a resource of a type on which the author lacks this operation: the admin is no way around an account.
+      x-rights: [['desired:write', desired-revision], ['config:apply', listener, changes], ['config:apply', frontend, changes], ['config:apply', backend-cluster, changes], ['config:apply', backend, changes], ['config:apply', limit, changes], ['certificate:apply', certificate, changes], ['config:delete', listener, changes], ['config:delete', frontend, changes], ['config:delete', backend-cluster, changes], ['config:delete', backend, changes], ['config:delete', certificate, changes], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
       parameters:
         - {$ref: '#/components/parameters/Csrf'}
         - {$ref: '#/components/parameters/IfMatchRevision'}
@@ -832,7 +739,6 @@ paths:
 components:
   securitySchemes:
     session: {type: apiKey, in: cookie, name: __Host-sozu_admin, description: 'Opaque. `Secure; HttpOnly; SameSite=Strict; Path=/`.'}
-    login: {type: apiKey, in: cookie, name: __Host-sozu_login, description: 'Holds `state`, the nonce and the PKCE secret during a sign-in. `Secure; HttpOnly; SameSite=Lax; Path=/`, 10 minutes.'}
     mutualTls: {type: mutualTLS, description: Certificate of the member}
     biscuit: {type: http, scheme: bearer, bearerFormat: Biscuit}
 
@@ -859,13 +765,18 @@ components:
   headers:
     RevisionEtag: {description: The quoted revision, schema: {type: string, pattern: '^"r[0-9]{1,12}"$'}}
     SessionCookie: {description: '`__Host-sozu_admin`, a new value at each sign-in and at each new proof of identity', schema: {type: string, maxLength: 512}}
-    LoginCookie: {description: '`__Host-sozu_login`', schema: {type: string, maxLength: 4096}}
 
   requestBodies:
-    Empty:
+    AccountToken:
       required: true
-      description: An empty JSON object. A form of another site cannot send this media type.
-      content: {application/json: {schema: {type: object, maxProperties: 0}, example: {}}}
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [token]
+            additionalProperties: false
+            properties: {token: {type: string, minLength: 1, maxLength: 4096, writeOnly: true, description: 'A Biscuit in base64url, about 1100 characters. Never logged, never stored'}}
+          example: {token: example-without-value}
     RevisionDraft:
       required: true
       description: 4 MiB at most (413 beyond).
@@ -896,6 +807,7 @@ components:
           schema: {$ref: '#/components/schemas/Problem'}
           examples:
             session: {value: {type: 'urn:problem-type:sozu-admin:unauthenticated', title: The session ended, status: 401, code: unauthenticated, request_id: req-01KDT1ZA, retry: {allowed: false, how: sign_in}, authorization_code: session-expired}}
+            login: {value: {type: 'urn:problem-type:sozu-admin:login-refused', title: Sign-in refused, status: 401, code: login-refused, request_id: req-01KDT1ZE, retry: {allowed: false, how: sign_in}, authorization_code: account-expired}}
             running: {value: {type: 'urn:problem-type:sozu-admin:reconciliation-running', title: Another reconciliation is running, status: 409, code: reconciliation-running, request_id: req-01KDT1ZB, retry: {allowed: true, how: after_change}, conflicting_id: rec-7f3a}}
     StepUpRequired:
       description: The session ended, or the proof of identity is older than 5 minutes. `step_up_url` names the call that lifts the second one.
@@ -935,7 +847,6 @@ components:
       uniqueItems: true
       items: {$ref: '#/components/schemas/ResourceType'}
       description: The types whose content this operator may not read. They are named whether there was something to hide or not, and nothing of them is in the answer. Empty when all is shown.
-    AuthorizationUrl: {type: string, format: uri, maxLength: 4096, pattern: '^https://'}
     CertificateRequest: {type: string, maxLength: 8192, description: PKCS#10 in PEM. The key stays on the machine of the member.}
     CertificateChain: {type: string, maxLength: 32768, description: X.509 in PEM}
     ServiceToken: {type: string, maxLength: 8192, description: 'A Biscuit of the member, useless without its certificate'}
@@ -961,15 +872,22 @@ components:
 
     Session:
       type: object
-      required: [subject, display_name, expires_at, idle_expires_at, proved_at, csrf_token, rights, instance_rights, instance_members]
+      required: [subject, display_name, expires_at, idle_expires_at, proved_at, account_expires_at, previous_sign_in, csrf_token, rights, instance_rights, instance_members]
       properties:
         subject: {$ref: '#/components/schemas/Subject'}
         display_name: {type: string, maxLength: 200}
         expires_at: {$ref: '#/components/schemas/Timestamp'}
         idle_expires_at: {$ref: '#/components/schemas/Timestamp'}
         proved_at: {$ref: '#/components/schemas/Timestamp', description: The last proof of identity. Some calls want one of less than 5 minutes.}
+        account_expires_at: {$ref: '#/components/schemas/Timestamp', description: The end of the account token that opened this session. The page warns 7 days before.}
+        previous_sign_in:
+          type: [object, 'null']
+          description: The sign-in of this account before this one, so that its operator notices a copied token. Null the first time.
+          required: [at, address]
+          additionalProperties: false
+          properties: {at: {$ref: '#/components/schemas/Timestamp'}, address: {type: string, maxLength: 45}}
         csrf_token: {type: string, maxLength: 256}
-        rights: {type: array, maxItems: 64, items: {$ref: '#/components/schemas/Right'}, description: What this server will accept now. The page hides the rest and the server still refuses it.}
+        rights: {type: array, maxItems: 64, items: {$ref: '#/components/schemas/Right'}, description: What this server will accept now. The page shows the rest disabled and names the right that is missing. The server still refuses it.}
         instance_rights: {type: array, maxItems: 64, items: {$ref: '#/components/schemas/Right'}, description: 'What this operator holds on the members below. A mandate gets no more than its `config:apply`, `config:delete` and `certificate:apply` pairs. `config:read` and `certificate:read` decide which types this API shows.'}
         instance_members: {type: array, maxItems: 64, uniqueItems: true, items: {$ref: '#/components/schemas/MemberId'}, description: The members where `instance_rights` hold}
 
@@ -1034,6 +952,7 @@ components:
             next_tick_at: {$ref: '#/components/schemas/Timestamp'}
             on_drift:
               type: object
+              description: What the controller does alone, while a mandate covers it. `correct` is the default of both.
               required: [restart, other_writer]
               properties: {restart: {type: string, enum: [correct, report]}, other_writer: {type: string, enum: [correct, report]}}
         revocation_list_age_seconds: {type: [integer, 'null'], minimum: 0, maximum: 9007199254740991, description: The members refuse writes beyond 600}
@@ -1165,7 +1084,7 @@ components:
             properties: {capability: {type: string, maxLength: 64}, status: {type: string, enum: [unsupported, unknown]}, workers: {type: array, minItems: 1, maxItems: 1024, items: {type: integer, minimum: 0}, description: The `worker_id` of each worker that does not prove it. One is enough to hold the member back.}, resources: {type: array, maxItems: 100, items: {$ref: '#/components/schemas/ResourceRef'}}}
         blockedReason: {anyOf: [{$ref: '#/components/schemas/BlockedReason'}, {type: 'null'}], description: 'Set when `state` is `blocked` and only then. `adoption_required` also covers a resource of ours that must go and that somebody changed since our last proof.'}
         blockedNextSteps: {type: array, maxItems: 8, items: {$ref: '#/components/schemas/NextStep'}}
-        available_actions: {type: array, maxItems: 16, uniqueItems: true, items: {type: string, enum: [refresh_member, show_diff, 'desired:write', 'mandate:grant', 'reconciliation:start', 'reconciliation:cancel']}, description: What this operator may do here now. The two without a colon are gestures that need no right of their own.}
+        available_actions: {type: array, maxItems: 16, uniqueItems: true, items: {type: string, enum: [refresh_member, show_diff, 'desired:write', 'mandate:grant', 'reconciliation:start', 'reconciliation:cancel']}, description: 'What the state of this member allows now, whoever asks. The page shows an action disabled when the session lacks its right, and names that right. The two without a colon are gestures that need none.'}
 
     RevisionSummary:
       type: object
@@ -1509,7 +1428,7 @@ components:
         code:
           type: string
           enum:
-            [invalid-request, unauthenticated, step-up-required, rescue-refused, enrollment-refused, forbidden, csrf-rejected, origin-rejected, not-found, method-not-allowed, revision-not-current, reconciliation-running, outcome-unresolved, member-exists,
+            [invalid-request, unauthenticated, step-up-required, login-refused, enrollment-refused, forbidden, csrf-rejected, origin-rejected, not-found, method-not-allowed, revision-not-current, reconciliation-running, outcome-unresolved, member-exists,
              adoption-changed, confirmation-required, precondition-required, invalid-revision, idempotency-key-reused, body-too-large, unsupported-media-type, too-many-requests, issuer-unavailable, storage-unavailable, internal-error]
         request_id: {type: string, maxLength: 128}
         retry: {type: object, required: [allowed, how], properties: {allowed: {type: boolean}, how: {type: string, enum: [never, same_key, after_change, sign_in, step_up, later]}, after_seconds: {type: [integer, 'null'], minimum: 0, maximum: 3600}}}
