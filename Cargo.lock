@@ -5974,6 +5974,7 @@ dependencies = [
  "bb8",
  "config",
  "mio",
+ "prost",
  "serde_json",
  "sozu-command-lib",
  "tempfile",

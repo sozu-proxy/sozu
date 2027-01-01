@@ -4,20 +4,14 @@
 //! every `BackendEvent` to a Pulsar topic (#2004). The opposite direction to
 //! [`crate::svc::messaging`], which consumes a topic to reconfigure Sōzu.
 //!
-//! The socket's consumer contract, which this module implements:
+//! [`sozu_client::events`] reads the socket, and says what its readers have to
+//! deal with: lost events, connections that end, a publisher that restarts.
+//! This module says each of them in the log, rather than hide it:
 //!
-//! - **At-most-once per reader.** Sōzu drops events rather than stall its
-//!   control plane when a reader stops draining, so a gap in `sequence` means
-//!   events were lost. This exporter reports a gap rather than hiding it.
-//! - **Reconnect on EOF.** A main upgrade drops every reader at COMMIT, so the
-//!   reader sees EOF. The listener itself is inherited by the replacement
-//!   main, so the path does not disappear and the reconnect succeeds at once;
-//!   a `connect(2)` failure only happens against a proxy that is not up, or
-//!   that has no `events_socket`, and is logged once until it is over.
-//! - **A partial trailing frame followed by EOF is a clean reconnect signal**,
-//!   not a protocol error: a short write at handoff can truncate mid-frame.
-//! - **A `sequence` that goes backwards means the publisher restarted**, as
-//!   opposed to a gap.
+//! - **A gap in `sequence` is a warning**: events were lost.
+//! - **The end of a connection is not an error**, even in the middle of a frame.
+//!   A main upgrade causes it routinely, and the exporter connects again.
+//! - **A socket that is not there is logged once**, until it is.
 //!
 //! The Pulsar message key is the cluster id, so every event of one cluster
 //! keeps its relative order on the topic.
@@ -32,34 +26,24 @@ use magnetar::{
     send_with_interceptors,
 };
 use prost::Message as _;
-use sozu_command_lib::proto::command::{
-    BackendEvent, Response, ResponseContent, response_content::ContentType,
-};
+use sozu_client::events::{self, Continuity, End, decode};
+use sozu_command_lib::proto::command::BackendEvent;
 use tokio::{
-    io::AsyncReadExt,
     net::UnixStream,
     time::{Instant, sleep},
 };
 use tracing::{debug, error, info, warn};
+#[cfg(test)]
+use {
+    sozu_client::events::{LENGTH_PREFIX, MAX_FRAME_BYTES},
+    sozu_command_lib::proto::command::{Response, response_content::ContentType},
+};
 
 use crate::svc::{
     config::Pulsar,
     logging::{self, Output, SentryContext},
     messaging::connector::{client_retry_tuning, configure_tls},
 };
-
-/// The events socket frames a message as an 8-byte little-endian total size
-/// that **includes** the prefix itself, then the protobuf payload. Same framing
-/// as the command channel (`sozu_command_lib::channel`).
-const LENGTH_PREFIX: usize = size_of::<u64>();
-
-/// Refuse a frame whose declared size is absurd rather than allocating on it.
-/// Sōzu's own ceiling is `max_command_buffer_size`; this is a standalone bound
-/// so a corrupted prefix cannot make the exporter allocate without limit.
-const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-
-/// How much is read from the events socket at a time.
-const READ_BYTES: usize = 16 * 1024;
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -177,33 +161,24 @@ async fn export(config: ExporterConfiguration) -> Result<(), Error> {
 
 /// Connect to the events socket, however long Sōzu takes to open it.
 async fn connect(socket: &Path, min_backoff: Duration, max_backoff: Duration) -> UnixStream {
-    let mut backoff = min_backoff;
     let mut absent = false;
 
-    loop {
-        match UnixStream::connect(socket).await {
-            Ok(stream) => {
-                if absent {
-                    info!("Connected to the events socket");
-                }
-                return stream;
-            }
-            // Once, not at each attempt: the line says why nothing is exported,
-            // and stays true until the one above.
-            Err(error) if !absent => {
-                absent = true;
-                warn!(
-                    error = error.to_string(),
-                    socket = socket.display().to_string(),
-                    "Could not connect to the events socket, trying again until it is there"
-                );
-            }
-            Err(_) => {}
-        }
+    let stream = events::connect(socket, min_backoff, max_backoff, |error| {
+        absent = true;
+        // Once, not at each attempt: the line says why nothing is exported,
+        // and stays true until the one below.
+        warn!(
+            error = error.to_string(),
+            socket = socket.display().to_string(),
+            "Could not connect to the events socket, trying again until it is there"
+        );
+    })
+    .await;
 
-        sleep(backoff).await;
-        backoff = (backoff * 2).min(max_backoff);
+    if absent {
+        info!("Connected to the events socket");
     }
+    stream
 }
 
 /// Read frames off one connection and publish each, until it is over.
@@ -244,105 +219,48 @@ struct Read {
     over: bool,
 }
 
-/// Wait for bytes on `stream` and split the frames they complete off `buffer`,
-/// where the start of the next one stays.
+/// Read the frames that are now complete, and log why the connection is over when
+/// it is.
 async fn read_frames(stream: &mut UnixStream, buffer: &mut Vec<u8>) -> Result<Read, Error> {
-    let mut read = Read::default();
+    let events::Frames { payloads, end } = events::read_frames(stream, buffer).await;
 
-    buffer.reserve(READ_BYTES);
-    match stream.read_buf(buffer).await {
-        Ok(0) => {
-            if !buffer.is_empty() {
-                // A short write at the upgrade COMMIT can truncate the
-                // last frame. Per the contract this is a reconnect
-                // signal, not corruption — logging it as an error on every
-                // `sozu upgrade` would train operators to ignore it.
-                debug!(
-                    bytes = buffer.len(),
-                    "events socket closed mid-frame, discarding the partial frame"
-                );
-            }
-            read.over = true;
-            return Ok(read);
+    match &end {
+        None | Some(End::Closed { partial: 0 }) => {}
+        // A short write at the upgrade COMMIT can truncate the last frame. This is
+        // a reconnect signal, not corruption: logging it as an error on every
+        // `sozu upgrade` would train operators to ignore it.
+        Some(End::Closed { partial }) => debug!(
+            bytes = partial,
+            "events socket closed mid-frame, discarding the partial frame"
+        ),
+        Some(End::Read(error)) => {
+            warn!(error = error.to_string(), "events socket read failed")
         }
-        Ok(_) => {}
-        Err(error) => {
-            warn!(error = error.to_string(), "events socket read failed");
-            read.over = true;
-            return Ok(read);
-        }
-    }
-
-    loop {
-        let pending = buffer.len();
-        match next_frame(buffer)? {
-            Some(payload) => read.frames.push(payload),
-            None => {
-                // `next_frame` keeps the bytes of an incomplete frame and
-                // drops those of one it refuses. Where the next frame starts
-                // is then unknown, and so is the length of everything after.
-                read.over = buffer.len() < pending;
-                return Ok(read);
-            }
-        }
-    }
-}
-
-/// Split one whole frame off the front of `buffer`, if there is one.
-fn next_frame(buffer: &mut Vec<u8>) -> Result<Option<Vec<u8>>, Error> {
-    if buffer.len() < LENGTH_PREFIX {
-        return Ok(None);
-    }
-    let total = u64::from_le_bytes(
-        buffer[..LENGTH_PREFIX]
-            .try_into()
-            .expect("the prefix is exactly u64-sized"),
-    ) as usize;
-
-    // Never allocate on a declared length without checking it first.
-    if !(LENGTH_PREFIX..=MAX_FRAME_BYTES).contains(&total) {
-        error!(
-            declared = total,
+        Some(End::ImpossibleFrame { declared }) => error!(
+            declared,
             "the events socket declared an impossible frame size, dropping the connection"
-        );
-        buffer.clear();
-        return Ok(None);
-    }
-    if buffer.len() < total {
-        return Ok(None);
+        ),
     }
 
-    let payload = buffer[LENGTH_PREFIX..total].to_vec();
-    buffer.drain(..total);
-    Ok(Some(payload))
-}
-
-fn decode(payload: &[u8]) -> Option<BackendEvent> {
-    match Response::decode(payload).ok()?.content {
-        Some(ResponseContent {
-            content_type: Some(ContentType::BackendEvent(event)),
-        }) => Some(event),
-        _ => None,
-    }
+    Ok(Read {
+        frames: payloads,
+        over: end.is_some(),
+    })
 }
 
 /// Report a gap or a restart, so loss is visible rather than silent.
 fn note_sequence(event: &BackendEvent, last_sequence: &mut Option<u64>) {
-    if let Some(previous) = *last_sequence {
-        if event.sequence < previous {
-            info!(
-                previous,
-                current = event.sequence,
-                "the events publisher restarted"
-            );
-        } else if event.sequence > previous + 1 {
-            warn!(
-                missed = event.sequence - previous - 1,
-                "the events socket dropped events for this reader"
-            );
+    match events::note_sequence(event.sequence, last_sequence) {
+        Continuity::Next => {}
+        Continuity::Restarted { previous } => info!(
+            previous,
+            current = event.sequence,
+            "the events publisher restarted"
+        ),
+        Continuity::Missed(missed) => {
+            warn!(missed, "the events socket dropped events for this reader")
         }
     }
-    *last_sequence = Some(event.sequence);
 }
 
 async fn publish(producer: &Producer, event: &BackendEvent) -> Result<(), Error> {
@@ -367,6 +285,13 @@ async fn publish(producer: &Producer, event: &BackendEvent) -> Result<(), Error>
         "Published a backend event"
     );
     Ok(())
+}
+
+/// [`events::next_frame`] as the tests below call it: a refused size gives no
+/// frame, and [`read_frames`] says so from [`End::ImpossibleFrame`].
+#[cfg(test)]
+fn next_frame(buffer: &mut Vec<u8>) -> Result<Option<Vec<u8>>, Error> {
+    Ok(events::next_frame(buffer).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -554,5 +479,102 @@ mod tests {
         // event is judged against the new run rather than the old one.
         note_sequence(&at(1), &mut last);
         assert_eq!(last, Some(1));
+    }
+
+    /// The reader of the socket logs nothing itself: these lines are all that
+    /// tells an operator why events are missing from the topic.
+    ///
+    /// TO SEE THIS RED: in `read_frames` or `note_sequence`, leave out a line, or
+    /// change its level.
+    #[tokio::test]
+    async fn each_end_and_each_loss_is_logged_for_what_it_is() {
+        capture::start();
+        let mut said = 0;
+        let mut logged = || {
+            let log = capture::logged();
+            let new = log.lines().skip(said).map(str::to_owned).collect();
+            said = log.lines().count();
+            new
+        };
+        let check = |lines: Vec<String>, level: &str, text: &str| {
+            assert_eq!(lines.len(), 1, "one line for {text:?}, got {lines:?}");
+            let line = format!("{level} sozu_pulsar_connector::exporter: {text}");
+            assert!(lines[0].contains(&line), "{line:?} in {lines:?}");
+        };
+
+        for (bytes, line) in [
+            (Vec::new(), None),
+            (
+                frame(b"cut short")[..12].to_vec(),
+                Some((
+                    "DEBUG",
+                    "events socket closed mid-frame, discarding the partial frame bytes=12",
+                )),
+            ),
+            (
+                u64::MAX.to_le_bytes().to_vec(),
+                Some((
+                    "ERROR",
+                    "the events socket declared an impossible frame size, \
+                     dropping the connection declared=18446744073709551615",
+                )),
+            ),
+        ] {
+            let (mut reader, mut writer) = UnixStream::pair().expect("a pair of sockets");
+            let mut buffer = Vec::new();
+            writer.write_all(&bytes).await.expect("to write");
+            drop(writer);
+            while !read_frames(&mut reader, &mut buffer)
+                .await
+                .expect("bytes, or an end")
+                .over
+            {}
+            match line {
+                Some((level, text)) => check(logged(), level, text),
+                None => assert_eq!(logged(), Vec::<String>::new(), "an end is routine"),
+            }
+        }
+
+        // Linux resets a connection whose other end is closed with bytes left to
+        // read.
+        #[cfg(target_os = "linux")]
+        {
+            let (mut reader, writer) = UnixStream::pair().expect("a pair of sockets");
+            reader.write_all(b"?").await.expect("to write");
+            drop(writer);
+            let read = read_frames(&mut reader, &mut Vec::new()).await;
+            assert!(read.expect("an end").over);
+            check(logged(), "WARN", "events socket read failed error=");
+        }
+
+        let mut last = None;
+        for (sequence, line) in [
+            (1, None),
+            (2, None),
+            (
+                9,
+                Some((
+                    "WARN",
+                    "the events socket dropped events for this reader missed=6",
+                )),
+            ),
+            (
+                1,
+                Some((
+                    "INFO",
+                    "the events publisher restarted previous=9 current=1",
+                )),
+            ),
+        ] {
+            let event = BackendEvent {
+                sequence,
+                ..Default::default()
+            };
+            note_sequence(&event, &mut last);
+            match line {
+                Some((level, text)) => check(logged(), level, text),
+                None => assert_eq!(logged(), Vec::<String>::new(), "nothing is missing"),
+            }
+        }
     }
 }

@@ -88,6 +88,35 @@ place until every controller that can emit cluster state has been upgraded.
 
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
+# Events
+
+Sōzu publishes each change of state of a backend on a socket of its own, if its
+configuration has `events_socket`. The module `events` reads it: it connects,
+waits for a Sōzu that is not up yet, splits the frames, and says why a connection
+is over and how many events Sōzu dropped because the reader was too slow. It needs
+no `Client`, and logs nothing.
+
+```Rust
+let mut last_sequence = None;
+let mut stream = events::connect(&socket, min_backoff, max_backoff, |error| {
+    eprintln!("waiting for the events socket, {error}");
+})
+.await;
+let mut buffer = Vec::new();
+
+let frames = events::read_frames(&mut stream, &mut buffer).await;
+for event in frames.payloads.iter().filter_map(|payload| events::decode(payload)) {
+    if let Continuity::Missed(count) = events::note_sequence(event.sequence, &mut last_sequence) {
+        eprintln!("{count} events were lost");
+    }
+}
+```
+
+An upgrade of Sōzu closes the connection, and `frames.end` is then `Some`: connect
+again, after a pause, and keep `last_sequence`. Sōzu numbers no event while nobody
+reads the socket, so an end is a loss in itself, which the sequence may not show.
+The documentation of the module has the whole loop.
+
 # Contributing
 
 See the [CONTRIBUTING.md](../../CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) files of Sōzu.
