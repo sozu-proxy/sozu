@@ -15,15 +15,16 @@ use futures::{
 };
 use moonpool_core::{LocalNetworkProvider, LocalProviders, LocalTcpListener, LocalTimeProvider};
 use sozu_command_lib::proto::command::{
-    Event, EventKind, HardStop, ResponseStatus, SoftStop, request::RequestType,
+    CloseSessions, ClosedSessions, Event, EventKind, HardStop, ResponseStatus, SoftStop,
+    request::RequestType, response_content::ContentType,
 };
 
 use self::datagrams::Sockets;
 use super::talk::read_proxy_header;
 use super::{
-    BACKENDS, Ear, Ending, LAST_ACCEPT, Listener, Mouth, Side, Stream, Udp, Worker, World,
+    BACKENDS, Ear, Ending, LAST_ACCEPT, Listener, Mouth, SERVED, Side, Stream, Udp, Worker, World,
     frames::Frames,
-    metrics,
+    is_quiet, last_counters, metrics, refused,
     wire::{self, Refusal},
 };
 use crate::{
@@ -56,6 +57,8 @@ struct Stage<'a, P: LocalProviders, U: Udp, W> {
     was_cut: Cell<bool>,
     /// Whether some step hears what it tells.
     is_heard: Cell<bool>,
+    /// Whether a connection to a backend may outlive the client that it served.
+    may_keep_connections: bool,
     ears: RefCell<BTreeMap<Who, Listens<'a, P>>>,
     mouths: RefCell<BTreeMap<Who, Mouth<P>>>,
 }
@@ -113,6 +116,7 @@ pub async fn play<P: LocalProviders, U: Udp, W: Worker>(
         worker: RefCell::new(Some(worker)),
         was_cut: Cell::new(false),
         is_heard: Cell::new(false),
+        may_keep_connections: !matches!(conversation.front, Front::Tcp(_)),
         ears: RefCell::default(),
         mouths: RefCell::default(),
     };
@@ -208,6 +212,35 @@ impl<'a, P: LocalProviders, U: Udp, W: Worker> Stage<'a, P, U, W> {
             Ok(())
         }
         .boxed_local()
+    }
+
+    /// Have the worker, which knows of no client any more, close the sessions of the clusters
+    /// that have a backend.
+    async fn close_sessions(&self) -> Result<(), Failure> {
+        let Some(mut worker) = self.worker.take() else {
+            return Ok(());
+        };
+        // A session whose client already heard the end may still wait for its deadline.
+        let time = self.world.providers.time();
+        let since = time.now();
+        while !is_quiet(&last_counters(self.world, &mut worker).await)
+            && time.now() - since < self.world.patience
+        {}
+        let mut wrong = None;
+        for cluster_id in [SERVED.to_owned(), refused(0)] {
+            let answer = worker.ask(RequestType::CloseSessions(CloseSessions {
+                cluster_id,
+                ..Default::default()
+            }));
+            let answer = answer.await;
+            let content = answer.content.as_ref();
+            let content = content.and_then(|its| its.content_type.as_ref());
+            if !content.is_some_and(closed_nobody) {
+                wrong = Some(format!("the worker has sessions of nobody: {answer:?}"));
+            }
+        }
+        self.worker.replace(Some(worker));
+        wrong.map_or(Ok(()), Err)
     }
 
     /// Hear of so many of what the worker counts.
@@ -439,7 +472,9 @@ impl<'a, P: LocalProviders, U: Udp, W: Worker> Stage<'a, P, U, W> {
         listens.ok_or_else(|| "is gone".to_owned())
     }
 
-    /// Have every connection end, clients first, with nothing that nobody expected.
+    /// Have every connection end, clients first, with nothing that nobody expected. The worker
+    /// may keep those that serve nobody any more, for whoever comes next, until it closes the
+    /// sessions of their clusters. There is no session left then.
     async fn finish(&self) -> Result<(), Failure> {
         if self.was_cut.get() {
             return Ok(());
@@ -448,11 +483,17 @@ impl<'a, P: LocalProviders, U: Udp, W: Worker> Stage<'a, P, U, W> {
             let open = ears.iter().filter(|(_, listens)| listens.ending.is_none());
             open.map(|(who, _)| *who).collect()
         };
-        let open = open(&self.ears.borrow());
-        for who in open {
-            if matches!(who, Who::Client(_)) {
-                self.patiently(who, &Does::Ends).await?;
-            }
+        let (clients, backends): (Vec<Who>, Vec<Who>) = open(&self.ears.borrow())
+            .into_iter()
+            .partition(|who| matches!(who, Who::Client(_)));
+        for who in clients {
+            self.patiently(who, &Does::Ends).await?;
+            self.patiently(who, &Does::HearsAClose).await?;
+        }
+        if !backends.is_empty() && self.may_keep_connections {
+            self.close_sessions().await?;
+        }
+        for who in backends {
             self.patiently(who, &Does::HearsAClose).await?;
         }
         let time = self.world.providers.time();
@@ -470,6 +511,15 @@ impl<'a, P: LocalProviders, U: Udp, W: Worker> Stage<'a, P, U, W> {
         }
         Ok(())
     }
+}
+
+/// Whether the answer to an order to close sessions says that there was none.
+fn closed_nobody(content: &ContentType) -> bool {
+    let nobody = ClosedSessions {
+        closed: 0,
+        draining: 0,
+    };
+    matches!(content, ContentType::ClosedSessions(closed) if *closed == nobody)
 }
 
 impl<P: LocalProviders> Listens<'_, P> {

@@ -2028,6 +2028,22 @@ impl BackendMap {
         self.choose(cluster_id, sticky_session, key, now, exclude, demand)
     }
 
+    /// How many connections `backend`, of `cluster_id`, may have
+    /// ([`Backend::connection_limit`]); `None` for as many as it needs.
+    pub fn connection_limit(&self, cluster_id: &str, backend: &Backend) -> Option<usize> {
+        let default =
+            (self.backends.get(cluster_id)).and_then(BackendList::max_connections_per_backend);
+        backend.connection_limit(default)
+    }
+
+    /// Whether `backend`, of `cluster_id`, may have one more connection
+    /// ([`Backend::has_connection_room`]).
+    pub fn has_connection_room(&self, cluster_id: &str, backend: &Backend) -> bool {
+        let default =
+            (self.backends.get(cluster_id)).and_then(BackendList::max_connections_per_backend);
+        backend.has_connection_room(default)
+    }
+
     /// Reserve, on the `backend` of `cluster_id` that a selection has just
     /// chosen, the connection that its caller is about to dial: see
     /// [`Self::reserve_backend`] for what releases it.
@@ -2045,13 +2061,7 @@ impl BackendMap {
         // backend was below its cap when chosen, so the reservation keeps
         // `active_connections` within it.
         debug_assert!(
-            {
-                let cluster_default = self
-                    .backends
-                    .get(cluster_id)
-                    .and_then(BackendList::max_connections_per_backend);
-                backend.borrow().has_connection_room(cluster_default)
-            },
+            self.has_connection_room(cluster_id, &backend.borrow()),
             "a backend reserved by selection must be below its connection cap"
         );
         debug_assert!(

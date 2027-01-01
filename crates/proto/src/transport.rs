@@ -364,8 +364,9 @@ pub trait SpliceCalls {
 /// `SessionTcpStream`. A connection that logs
 /// nothing can stay what it is.
 pub trait HttpStream: Transport + fmt::Debug + Sized {
-    /// This connection, as the multiplexer has it.
-    type Named: Transport + fmt::Debug + AsRef<Self> + AsMut<Self> + Into<Self>;
+    /// This connection, as the multiplexer has it. It owns what it holds: the pool of the
+    /// worker (`IdleBackends`) keeps one for longer than its session.
+    type Named: Transport + fmt::Debug + AsRef<Self> + AsMut<Self> + Into<Self> + 'static;
 
     /// Name this connection after its `session`, and its other end after `peer`: an
     /// address that stays known when the connection does not tell it any more.

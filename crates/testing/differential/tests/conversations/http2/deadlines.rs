@@ -33,8 +33,8 @@ pub fn all() -> Vec<Conversation> {
                     client(0).hears_nothing_for(2 * SECOND),
                     client(0).hears_go_away(1, NO_ERROR),
                     client(0).hears_the_end(),
-                    backend(0).hears_a_close(),
                 ],
+                exchange(client(1).on(1), backend(0).on(3)),
             ]
             .concat(),
         )
@@ -161,7 +161,8 @@ pub fn all() -> Vec<Conversation> {
             "idle_connection_that_a_worker_looks_for",
             [
                 exchange(first, backend(0).on(1)),
-                vec![client(0).hears_anything(), backend(0).hears_anything()],
+                vec![client(0).hears_anything()],
+                exchange(client(1).on(1), backend(0).on(3)),
             ]
             .concat(),
         )
@@ -259,7 +260,8 @@ fn idle_streams() -> Vec<Conversation> {
         )
         .served_in_http2()
         .within(3, 30, 3),
-        // The deadline of a backend where nothing happens is not the one of another.
+        // The deadline of a backend where nothing happens is not the one of another. Its
+        // connection is at rest, and closes.
         http2(
             "idle_backend_beside_another",
             [
@@ -271,8 +273,9 @@ fn idle_streams() -> Vec<Conversation> {
                     backend(1).on(1).hears_the_end(),
                     client(0).hears_nothing_for(2 * SECOND),
                 ],
+                vec![backend(0).hears_the_end()],
                 answers(backend(1).on(1), client(0).on(3), b"other"),
-                exchange(client(0).on(5), backend(0).on(3)),
+                exchange(client(0).on(5), backend(2).on(1)),
             ]
             .concat(),
         )
@@ -470,8 +473,8 @@ fn silent_peers() -> Vec<Conversation> {
                     client(0).is_read(),
                     client(0).hears_go_away(1, NO_ERROR),
                     client(0).hears_the_end(),
-                    backend(0).hears_a_close(),
                 ],
+                exchange(client(1).on(1), backend(0).on(3)),
             ]
             .concat(),
         )

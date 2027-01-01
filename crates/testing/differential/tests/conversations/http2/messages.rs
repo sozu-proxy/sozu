@@ -582,14 +582,14 @@ fn negotiations() -> Vec<Conversation> {
                 exchange(client(0).on(1), backend(0).on(1)),
                 vec![
                     client(1).sends(GET),
-                    backend(1).on(1).hears_head("GET /"),
-                    backend(1).on(1).hears_the_end(),
+                    backend(0).on(3).hears_head("GET /"),
+                    backend(0).on(3).hears_the_end(),
                 ],
                 vec![
-                    backend(1)
-                        .on(1)
+                    backend(0)
+                        .on(3)
                         .answers_with("200", &[("content-length", "4")], false),
-                    backend(1).on(1).ends_with("fine"),
+                    backend(0).on(3).ends_with("fine"),
                     client(1).hears_head("HTTP/1.1 200 FromH2\r\n"),
                     client(1).hears("fine"),
                 ],
@@ -739,7 +739,7 @@ fn negotiations() -> Vec<Conversation> {
                     vec![backend(0).hears_head("PR / HTTP/1.1\r\n")],
                 )],
                 answers_http1(backend(0), client(0)),
-                still_serves(1),
+                still_serves(0),
             ]
             .concat(),
         ),

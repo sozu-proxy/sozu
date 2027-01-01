@@ -206,10 +206,11 @@ pub fn all() -> Vec<Conversation> {
                     backend(1).hears_head("GET /chat HTTP/1.1\r\n"),
                     backend(1).sends(SWITCHES),
                     client(0).hears_head("HTTP/1.1 101 Switching Protocols\r\n"),
-                    backend(0).hears_the_end(),
                     client(0).sends("hello"),
                     backend(1).hears("hello"),
                 ],
+                // The tunnel keeps nothing but its own.
+                exchange(client(1), backend(0)),
             ]
             .concat(),
         )

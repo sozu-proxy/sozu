@@ -42,7 +42,14 @@
 //!   it has read, and leaves as soon as it can ([`World::is_awaited`]).
 //! - A request reaches a second backend only if the first cannot have acted on it.
 //! - A connection to a backend carries a second request only when nothing is left of
-//!   the first.
+//!   the first. Any client may send it, once the one before has nothing there, unless
+//!   the connection is for one client alone: it told its backend who that is
+//!   ([`Exchange::private`]), or its backend said nothing to a request that was given up
+//!   ([`World::gives_up`]).
+//! - The connections that the worker keeps for the next request are those that its
+//!   clients left so ([`Harness::check_rest`]), each until its time is over. When the
+//!   backend ends one, no request of the turn that hears it goes there. With those in
+//!   use, a backend has no more of them than it may have ([`World::notice_caps`]).
 //! - No byte leaves outside the windows, the limits and the framing of the version
 //!   that the peer speaks ([`Endpoint`]).
 //! - Each request is logged once, for the cluster that answered it.
@@ -150,6 +157,10 @@ const ENOUGH_BUFFERS: usize = 1000;
 
 /// How early a deadline can come: the wheel has slots of this size.
 const TICK: Duration = Duration::from_millis(100);
+
+/// How long the worker waits for an event, at most. It looks once a turn at the connections
+/// at rest whose time is over.
+const LONGEST_TURN: Duration = Duration::from_secs(1);
 
 /// How long the worker waits for the acknowledgement of its SETTINGS, at least.
 const SETTINGS_ACK_TIMEOUT: Duration = Duration::from_millis(4900);
@@ -261,6 +272,8 @@ enum Action {
     RemoveBackend,
     /// One that left comes back.
     AddBackend,
+    /// The limit of connections of a backend changes, or goes.
+    Cap,
 }
 
 /// What makes a request, or the answer to it, special.
@@ -296,6 +309,8 @@ enum Twist {
     Trailers,
     /// One of its heads is about as long as a buffer of the worker, or longer.
     LongHead,
+    /// It proves who its client is for the whole connection to the backend.
+    Private,
 }
 
 /// The heads of a request and of its answer.
@@ -306,10 +321,10 @@ enum Place {
     Answer,
 }
 
-impl Grammar<40> for Action {
+impl Grammar<42> for Action {
     const SIM: &'static str = "http_session";
     const MANDATORY: usize = 9;
-    const TABLE: [(Self, u32); 40] = [
+    const TABLE: [(Self, u32); 42] = [
         (Action::Turn, 30),
         (Action::Settle, 2),
         (Action::Connect, 3),
@@ -336,6 +351,7 @@ impl Grammar<40> for Action {
         (Action::Next(Twist::Surplus), 1),
         (Action::Next(Twist::Trailers), 2),
         (Action::Next(Twist::LongHead), 2),
+        (Action::Next(Twist::Private), 2),
         (Action::Sleep, 4),
         (Action::ClientLeaves, 1),
         (Action::ClientEnds, 2),
@@ -350,6 +366,7 @@ impl Grammar<40> for Action {
         (Action::Chat, 2),
         (Action::RemoveBackend, 1),
         (Action::AddBackend, 1),
+        (Action::Cap, 1),
     ];
 }
 
@@ -400,6 +417,9 @@ struct Exchange {
     filler: usize,
     /// That head fits in no buffer.
     over: bool,
+    /// The connection to its backend is for its client alone from then on: it says who the
+    /// client is ([`Twist::Private`]), or the backend may not read all of it.
+    private: bool,
     /// How many more backends die when they hear of it.
     deadly: usize,
     answer: Answer,
@@ -821,8 +841,10 @@ impl Work {
         if let Some(before) = before.filter(|it| it.held) {
             self.known = std::mem::replace(&mut self.come, before.read + before.unread);
         }
-        // What the worker writes once there is room may have waited for it all along.
-        let choked = std::mem::replace(&mut self.choked, after.waits_for_room);
+        // What the worker writes once there is room may have waited for it all along, and it
+        // may write only in the turn behind the one in which the room came.
+        let waits = after.waits_for_room || (self.choked && after.written == written);
+        let choked = std::mem::replace(&mut self.choked, waits);
         let age = if choked { self.mute } else { Duration::ZERO };
         if !choked {
             self.cramped = Duration::ZERO;
@@ -1046,14 +1068,24 @@ struct Link {
     cluster: usize,
     version: Version,
     peer: Box<dyn Endpoint>,
-    /// The client whose session dialed it, once a request came.
+    /// The client whose request came last there, once one came. Its session holds the
+    /// connection as long as the request is not over ([`Self::holder`]).
     client: Option<usize>,
+    /// Nobody but this client may use it ([`Exchange::private`], [`World::gives_up`]).
+    private: bool,
+    /// Or maybe: only the worker knows.
+    unsure: bool,
+    /// How long it has been at rest, for whoever asks next.
+    rested: Duration,
     /// The requests that it carries, by stream, until both sides are done with them.
     streams: BTreeMap<u32, usize>,
     /// The highest stream that ever carried one.
     last: u32,
     sent: usize,
     received: usize,
+    /// How much of what the backend sent the worker read while the connection was at rest:
+    /// no session ran for it.
+    heard_at_rest: usize,
     /// How much it receives at once until everybody cooperates, at most.
     gulp: usize,
     /// Whether the worker took a turn since the backend accepted it.
@@ -1092,6 +1124,29 @@ struct Link {
 }
 
 impl Link {
+    /// Whether it may serve anybody, as far as its backend knows.
+    fn is_at_rest(&self) -> bool {
+        self.client.is_some() && self.streams.is_empty() && self.is_for_anybody()
+    }
+
+    /// Whether the next request there may be that of any client, if there is room for one.
+    fn is_for_anybody(&self) -> bool {
+        !self.private && !self.unsure && !self.dead && self.peer.takes_requests()
+    }
+
+    /// The client that the requests on their way there are for, when nobody else may send
+    /// one. A connection at rest may serve any client next. Over HTTP/2 the worker may have
+    /// given up a stream, and the connection with it, before the backend knows.
+    fn holder(&self, clients: &[Client]) -> Option<usize> {
+        let client = self.client?;
+        let mut its = self.streams.values();
+        let is_held = match self.version {
+            Version::Http1 => its.next().is_some(),
+            Version::Http2 => its.any(|id| !clients[client].gave_up(*id)),
+        };
+        is_held.then_some(client)
+    }
+
     /// Whether the backend said goodbye, and every request that it had is over.
     fn is_useless(&self) -> bool {
         self.version == Version::Http2 && self.spoiled.is_some() && self.streams.is_empty()
@@ -1158,7 +1213,7 @@ struct Retired {
     held: Rc<BTreeSet<usize>>,
     /// How much it had written there.
     written: usize,
-    /// How many bytes it had read of each connection.
+    /// How many bytes its sessions had read of each connection.
     read: Rc<BTreeMap<ConnectionId, usize>>,
 }
 
@@ -1192,6 +1247,8 @@ struct World {
     links: BTreeMap<ConnectionId, Link>,
     /// The connections as the last turn of the worker found them.
     before: Rc<BTreeMap<ConnectionId, ConnectionView>>,
+    /// How many connections each backend had that were not at rest when that turn began.
+    in_use: BTreeMap<SocketAddr, usize>,
     /// Whether that turn is not over, and the peers move in the middle of it.
     interrupts: bool,
     /// How long the connections that nobody answered have waited.
@@ -1205,6 +1262,8 @@ struct World {
     lost: BTreeSet<SocketAddr>,
     /// The backends that are out of the configuration.
     removed: BTreeSet<SocketAddr>,
+    /// How many connections each backend may have, for those that have a limit.
+    caps: BTreeMap<SocketAddr, usize>,
     retired: BTreeMap<ConnectionId, Retired>,
     /// The clients that held buffers when the last turn of the worker ended, and that had
     /// said nothing, or wait for another request of theirs when it stops.
@@ -1219,7 +1278,7 @@ struct World {
     /// Whether it had a turn since, and so knows.
     heard_of_the_stop: bool,
     /// What the peers may do.
-    swarm: SwarmConfig<Action, 40>,
+    swarm: SwarmConfig<Action, 42>,
     /// How likely one of them is to move at each call that the worker makes to the network.
     haste: f64,
     /// What they do then.
@@ -1454,17 +1513,19 @@ impl World {
         let broken = has(Twist::Broken).then_some(Excuse::Broken);
         // The worker may not know yet that a backend spoke out of turn, that it leaves, that
         // it reset the connection, or that it acknowledges nothing.
-        let mut links = self.links.values().filter(|link| {
+        let links = self.links.values().filter(|link| {
             let spoiled = link.spoiled.is_some_and(|(at, _)| link.sent >= at);
             let unknown = link.spent.is_some_and(|spent| spent.known_at.is_none());
-            link.client.is_none_or(|it| it == client)
+            link.holder(&self.clients).is_none_or(|it| it == client)
                 && link.cluster == cluster
                 && ((spoiled || link.reset) && unknown || !link.dead && is_lapsed(link.unsettled))
         });
-        let misled = links.next().map(|link| match link.version {
+        let misled = links.map(|link| match link.version {
             Version::Http1 if !link.reset => Excuse::Babble,
             _ => Excuse::BackendFailed,
         });
+        // The request leaves on any one of them.
+        let misled: BTreeSet<Excuse> = misled.collect();
         Exchange {
             client,
             method,
@@ -1476,6 +1537,7 @@ impl World {
             long: long.filter(|_| has(Twist::LongHead)),
             filler: 0,
             over: false,
+            private: has(Twist::Private),
             deadly: match has(Twist::Deadly) {
                 true => self.random.random_range(1..3),
                 false => 0,
@@ -1498,9 +1560,10 @@ impl World {
             misses: 0,
             unreachable: BTreeSet::new(),
             got: Got::default(),
-            excuses: [silent, stopping, refused, misled, poor, broken]
+            excuses: [silent, stopping, refused, poor, broken]
                 .into_iter()
                 .flatten()
+                .chain(misled)
                 .collect(),
             in_hand: false,
             // Until the worker has read its head, it gives its client no more time.
@@ -1691,6 +1754,9 @@ impl World {
         if exchange.broken {
             fields.push(("a name", "holds no space".to_owned()));
         }
+        if exchange.private {
+            fields.push(("authorization", "Negotiate YIIK".to_owned()));
+        }
         if exchange.last && asking.version == Version::Http1 {
             fields.push(("connection", "close".to_owned()));
         }
@@ -1707,6 +1773,11 @@ impl World {
         if asking.wide {
             asking.peer.open_window(stream, WIDE);
         }
+        // A frame of its own ends it, so a body comes, empty as it is. Nothing says that a
+        // server reads the one of a GET.
+        let ends_alone = asking.peer.end_of(stream) != Some(exchange.head.end);
+        exchange.private |=
+            bare && ends_alone && matches!(exchange.method, "GET" | "DELETE" | "HEAD");
         if exchange.expects {
             asking.held.insert(stream, body);
         } else if !bare {
@@ -2378,9 +2449,10 @@ impl World {
             if !cut {
                 client.check_linger(number);
             } else if let Some((stream, id)) = waiting.first_key_value()
-                && client.peer.end_of(*stream).is_none_or(|end| end > read)
+                && client.peer.end_of(*stream).is_none_or(|end| end > answered)
             {
-                // The worker may still wait for the rest of the request that it answered.
+                // The worker waits for the rest of the request that it answered, and behind it
+                // for the client to leave.
                 client.overtaken.insert(*stream, *id);
             }
             return;
@@ -2669,10 +2741,14 @@ impl World {
             version,
             peer: self.endpoint(Kind::Request, version, self.streams[cluster]),
             client: None,
+            private: false,
+            unsure: false,
+            rested: Duration::ZERO,
             streams: BTreeMap::new(),
             last: 0,
             sent: 0,
             received: 0,
+            heard_at_rest: 0,
             gulp: self.gulp(),
             known: false,
             then: None,
@@ -2732,8 +2808,8 @@ impl World {
         self.removed.insert(backend);
         let held = Rc::new(self.read_heads());
         let connections = self.network.connections();
-        let read = connections.iter().map(|(id, view)| (*id, view.read));
-        let read = Rc::new(read.collect());
+        let read = connections.iter().map(|(id, _)| *id);
+        let read = Rc::new(read.map(|id| (id, self.read_by_sessions(id))).collect());
         for (id, view) in connections {
             if view.dialed && view.peer == backend {
                 self.retired.entry(id).or_insert_with(|| Retired {
@@ -2751,6 +2827,55 @@ impl World {
         log!(self, "{backend} comes back");
         self.removed.remove(&backend);
         self.refusals.remove(&backend);
+        self.caps.remove(&backend);
+    }
+
+    /// What the worker did in a turn with the backends that have a limit. It opens no
+    /// connection past the limit, those at rest included. A backend that was removed and
+    /// came back does not count the connections of the one before, which end with their
+    /// last answer. Each one has those that were in
+    /// use when the turn began, and as many more at the most as it dialed, wrote on or
+    /// closed since. In the middle of the turn, it may have taken others and have yet to
+    /// write there. A cluster whose backends all reached their limit refuses what is asked.
+    fn notice_caps(&mut self) {
+        let mut full = BTreeSet::new();
+        for (backend, cap) in &self.caps {
+            let connections = self.network.connections().into_iter();
+            let its = connections.filter(|(_, view)| view.dialed && view.peer == *backend);
+            let its = its.filter(|(id, _)| !self.retired.contains_key(id));
+            let its: Vec<_> = its.collect();
+            let written = |id| self.before.get(id).map(|view| view.written);
+            let dialed = its.iter().any(|(id, _)| written(id).is_none());
+            let held = its.iter().filter(|(_, view)| view.held).count();
+            assert!(
+                !dialed || held <= *cap,
+                "{backend} has {held} connections, and may have {cap}"
+            );
+            // One that it closed may have been taken for a request that it then gave up.
+            let moved = its.iter().filter(|(id, view)| {
+                let was_held = self.before.get(id).is_some_and(|view| view.held);
+                written(id) != Some(view.written) || was_held && !view.held
+            });
+            let in_use = self.in_use.get(backend).copied().unwrap_or(0);
+            let may_be_taken = if self.interrupts { held } else { 0 };
+            if may_be_taken.max(in_use + moved.count()) >= *cap {
+                full.insert(*backend);
+            }
+        }
+        for cluster in 0..CLUSTERS.len() {
+            let mut backends = backends(cluster);
+            let is_out = |it: &SocketAddr| {
+                let aside = self.refusals.contains_key(it) || self.lost.contains(it);
+                aside || self.removed.contains(it)
+            };
+            if !full.is_empty() && backends.all(|it| full.contains(&it) || is_out(&it)) {
+                for exchange in &mut self.exchanges {
+                    if exchange.cluster == Some(cluster) && !exchange.got.whole {
+                        exchange.excuses.insert(Excuse::NoBackend);
+                    }
+                }
+            }
+        }
     }
 
     /// Whether the session of a client ran since the worker had read this much of each
@@ -2761,7 +2886,13 @@ impl World {
         let links = self.links.iter();
         let links = links.filter(|(_, link)| link.client == Some(client));
         let mut its = links.map(|(id, _)| *id).chain([self.clients[client].id]);
-        its.any(|id| self.network.connection(id).read > read.get(&id).copied().unwrap_or(0))
+        its.any(|id| self.read_by_sessions(id) > read.get(&id).copied().unwrap_or(0))
+    }
+
+    /// How much of what came on a connection a session read.
+    fn read_by_sessions(&self, id: ConnectionId) -> usize {
+        let at_rest = (self.links.get(&id)).map_or(0, |link| link.heard_at_rest);
+        self.network.connection(id).read - at_rest
     }
 
     /// The worker loses its route to a backend: a connection to it fails before it leaves.
@@ -2825,6 +2956,18 @@ impl World {
         }
     }
 
+    /// The worker gives up the request of `stream`. When its backend said nothing to it,
+    /// the next client must not wait there in its turn: the connection is for this client
+    /// alone from then on. Whether the worker saw the answer begin, only it knows.
+    fn gives_up(&mut self, id: ConnectionId, stream: u32) {
+        let exchange = self.link(id).streams.remove(&stream);
+        let is_silent = exchange.is_some_and(|exchange| !self.is_begun(exchange));
+        let link = self.link(id);
+        link.private |= is_silent;
+        link.unsure |= !is_silent;
+        assert_sometimes!(is_silent, "a request is given up before its answer begins");
+    }
+
     fn backend_receives(&mut self, id: ConnectionId, max: usize) -> bool {
         let bytes = self.network.receive(id, max);
         let ending = self.network.connection(id).ending;
@@ -2842,7 +2985,7 @@ impl World {
                 Event::Part(stream, part) => self.request_part(id, stream, part),
                 Event::Reset(stream, code) => {
                     log!(self, "{id:?} sees the reset of {stream}, {code}");
-                    self.link(id).streams.remove(&stream);
+                    self.gives_up(id, stream);
                 }
                 Event::GoAway(_, code) => {
                     let timeout = code == SETTINGS_TIMEOUT && is_lapsed(self.links[&id].unsettled);
@@ -2852,6 +2995,9 @@ impl World {
                     );
                 }
             }
+        }
+        while let Some(stream) = self.link(id).peer.crossed_reset() {
+            self.gives_up(id, stream);
         }
         let link = self.link(id);
         link.work.reaches(link.received);
@@ -2948,9 +3094,16 @@ impl World {
             exchange.attempts.len() < DEFAULT_MAX_CONNECTION_ATTEMPTS as usize,
             "{id} comes again and again"
         );
-        let safe = !self.is_begun(id) && exchange.method != "POST";
         // The connection that Sōzu tried first may be the last to be read. Its backend had
-        // ended it already then, and serves nothing on it.
+        // ended it already then, and serves nothing on it. And a backend that may have no more
+        // connections is asked on one that it has.
+        let peer = self.network.connection(link_id).peer;
+        let is_kept = link.version == Version::Http1 && stream > 0 && !link.mute;
+        assert!(
+            !is_kept || exchange.attempts.is_empty() || self.caps.contains_key(&peer),
+            "{id} comes again on a connection that served already"
+        );
+        let safe = !self.is_begun(id) && exchange.method != "POST";
         assert!(
             link.mute
                 || exchange.attempts.is_empty()
@@ -2971,8 +3124,24 @@ impl World {
             exchange.quiet = quiet;
         }
         link.still = link.still.min(quiet);
-        let owner = link.client.get_or_insert(exchange.client);
-        assert_eq!(*owner, exchange.client, "a connection serves two clients");
+        let before = link.client.replace(exchange.client);
+        if before.is_some_and(|before| before != exchange.client) {
+            let held = link.misled || link.streams.is_empty();
+            assert!(
+                held,
+                "{link_id:?} serves {before:?} and {id} at the same time"
+            );
+            assert!(
+                !link.private,
+                "{link_id:?} is for {before:?} alone, and serves {id}"
+            );
+        }
+        link.private |= exchange.private;
+        link.rested = Duration::ZERO;
+        assert_sometimes!(
+            before.is_some_and(|before| before != exchange.client),
+            "a client gets the connection that another one gave back"
+        );
         let babbled = link.spoiled.is_some() && link.version == Version::Http1;
         if babbled {
             exchange.excuses.insert(Excuse::Babble);
@@ -3149,7 +3318,7 @@ impl World {
                 why,
                 known_at: None,
             });
-            let (client, cluster) = (link.client, link.cluster);
+            let (client, cluster) = (link.holder(&self.clients), link.cluster);
             let excuse = match link.version {
                 Version::Http1 => Excuse::Babble,
                 Version::Http2 => Excuse::BackendFailed,
@@ -3411,8 +3580,8 @@ impl World {
     /// cannot name them.
     fn blame(&mut self, id: ConnectionId) {
         let link = &self.links[&id];
-        let (client, cluster) = (link.client, link.cluster);
-        let kept = link.version == Version::Http1 && client.is_some();
+        let (client, cluster) = (link.holder(&self.clients), link.cluster);
+        let kept = link.version == Version::Http1 && link.client.is_some();
         let arrived: BTreeSet<usize> = link.streams.values().copied().collect();
         for id in 0..self.exchanges.len() {
             let exchange = &self.exchanges[id];
@@ -3546,6 +3715,7 @@ impl World {
             Action::OpenWindow | Action::Chat => self.http2,
             Action::RemoveBackend => (0..CLUSTERS.len()).any(there),
             Action::AddBackend => !self.removed.is_empty(),
+            Action::Cap => (0..CLUSTERS.len()).any(there),
         }
     }
 
@@ -3561,7 +3731,8 @@ impl World {
             | Action::Connect
             | Action::Sleep
             | Action::RemoveBackend
-            | Action::AddBackend => unreachable!("the harness does it"),
+            | Action::AddBackend
+            | Action::Cap => unreachable!("the harness does it"),
             Action::Next(twist) => {
                 self.twists.insert(twist);
             }
@@ -3748,6 +3919,7 @@ impl World {
         if let Some(action) = action.filter(|action| self.swarm.is_enabled(*action)) {
             log!(self, "meanwhile, {action:?}");
             self.interrupts = true;
+            self.notice_caps();
             self.act(action);
             self.interrupts = false;
             assert_reachable!("the peers move while the worker works");
@@ -4060,6 +4232,23 @@ impl World {
         for (id, link) in &mut self.links {
             link.work.time_passes(time);
             link.still += time;
+            // The session of a client that is slow to take its answer keeps the connection,
+            // and so does that of a client that left and takes nothing any more, or that
+            // gave up on its answer and did not get to say so. So does any session once the
+            // worker stops: its connections end with it.
+            let client = link.client.map(|client| &self.clients[client]);
+            let waits = client.is_some_and(|client| {
+                let view = self.network.connection(client.id);
+                let unsaid = client.dropped.values().any(|(_, at)| view.read < *at);
+                let keeps = client.left || unsaid || self.stopping.is_some();
+                !client.streams.is_empty() || keeps && view.held
+            });
+            // What the backend has yet to read may be the request of another client.
+            let unheard = self.network.connection(*id).unsent > 0;
+            link.rested = match link.is_at_rest() && !waits && !unheard {
+                true => link.rested + time,
+                false => Duration::ZERO,
+            };
             link.unsettled += unsettled(&*link.peer, &self.network.connection(*id), time);
         }
         for id in self.live_links() {
@@ -4117,6 +4306,7 @@ impl World {
             let links = self.links.values();
             let quiet = links
                 .filter(|link| link.client.is_none_or(|client| client == exchange.client))
+                .filter(|link| !link.is_at_rest())
                 .map(Link::idle)
                 .chain([client.work.quiet])
                 .chain((client.version == Version::Http2).then_some(moved))
@@ -4137,6 +4327,15 @@ impl World {
             assert!(
                 !over(*waited, connect_timeout),
                 "{id:?} is not given up after {waited:?}"
+            );
+        }
+        let back_timeout = Duration::from_secs(self.config.back_timeout.into());
+        for (id, link) in &self.links {
+            assert!(
+                !over(link.rested, back_timeout + LONGEST_TURN)
+                    || !self.network.connection(*id).held,
+                "{id:?} is at rest for {:?}",
+                link.rested
             );
         }
         let request_timeout = Duration::from_secs(self.config.request_timeout.into());
@@ -4487,6 +4686,7 @@ impl Harness {
             clients: Vec::new(),
             links: BTreeMap::new(),
             before: Rc::default(),
+            in_use: BTreeMap::new(),
             interrupts: false,
             dialing: BTreeMap::new(),
             refusals: BTreeMap::new(),
@@ -4494,6 +4694,7 @@ impl Harness {
             down: BTreeSet::new(),
             lost: BTreeSet::new(),
             removed: BTreeSet::new(),
+            caps: BTreeMap::new(),
             retired: BTreeMap::new(),
             silent_holders: BTreeSet::new(),
             hoarding: false,
@@ -4577,8 +4778,36 @@ impl Harness {
                     world.add(backend);
                 }
             }
+            Action::Cap => {
+                let mut world = self.world.borrow_mut();
+                let every = (0..CLUSTERS.len()).flat_map(backends);
+                let there: Vec<_> = every.filter(|it| !world.removed.contains(it)).collect();
+                let Some(backend) = world.pick(&there) else {
+                    return;
+                };
+                let cap = world.pick(&[1, 2, 5]);
+                let cap = cap.filter(|_| world.random.random_bool(0.7));
+                log!(world, "{backend} may have {cap:?} connections");
+                let cluster = CLUSTERS[cluster_of(backend)].0;
+                let id = backend.to_string();
+                self.worker.cap_backend(cluster, &id, backend, cap);
+                world.caps.remove(&backend);
+                world.caps.extend(cap.map(|cap| (backend, cap)));
+            }
             action => self.world.borrow_mut().act(action),
         }
+    }
+
+    /// How many connections each backend has that are not at rest.
+    fn in_use(&self) -> BTreeMap<SocketAddr, usize> {
+        let mut in_use = BTreeMap::new();
+        for cluster in self.worker.backends().borrow().backends.values() {
+            for backend in cluster.backends() {
+                let backend = backend.borrow();
+                *in_use.entry(backend.address).or_default() += backend.connections_in_use();
+            }
+        }
+        in_use
     }
 
     fn connect(&mut self, ctx: &SimContext) {
@@ -4599,6 +4828,11 @@ impl Harness {
         }
     }
 
+    /// Whether the worker has this connection to a backend at rest.
+    fn is_idle(&self, connection: &ConnectionView) -> bool {
+        (connection.token).is_some_and(|token| self.worker.is_idle_connection(token))
+    }
+
     /// One turn of the worker. The answer says whether there was more to do than to look
     /// at the deadlines.
     fn turn(&mut self) -> bool {
@@ -4614,6 +4848,12 @@ impl Harness {
             .filter(|(_, link)| !link.misled && link.spent.is_some_and(|it| it.known_at.is_none()));
         let spent: Vec<(ConnectionId, usize)> =
             spent.map(|(id, _)| (*id, written(&world, *id))).collect();
+        world.in_use = self.in_use();
+        let links = world.links.keys();
+        let at_rest: Vec<(ConnectionId, ConnectionView)> = links
+            .map(|id| (*id, world.network.connection(*id)))
+            .filter(|(_, view)| self.is_idle(view))
+            .collect();
         drop(world);
 
         let was_busy = self.worker.turn();
@@ -4626,8 +4866,24 @@ impl Harness {
         if was_busy {
             log!(world, "turn");
         }
+        for (id, before) in at_rest {
+            let view = world.network.connection(id);
+            let link = world.links.get_mut(&id).expect("a connection that it had");
+            if !view.held || self.is_idle(&view) {
+                link.heard_at_rest += view.read - before.read;
+            }
+            // An HTTP/2 connection may still answer what came before its end.
+            if link.version == Version::Http1 && (before.peer_ended || before.error.is_some()) {
+                assert!(
+                    !view.held && view.written == before.written,
+                    "{id:?} ended at rest before this turn, and a request went there"
+                );
+                assert_reachable!("a backend ends a connection at rest");
+            }
+        }
         world.notice_dead_dials();
         world.notice_failed_dials();
+        world.notice_caps();
         world.notice_open_windows();
         for id in accepted {
             world.link(id).known = true;
@@ -4899,6 +5155,7 @@ impl Harness {
             }
             let links = world.links.iter().filter(|(id, link)| {
                 let its = link.client.is_none_or(|client| client == number);
+                let its = its && !link.is_at_rest();
                 its && link.version == Version::Http2 && connection(**id).held
             });
             let room = match client.version {
@@ -4915,14 +5172,33 @@ impl Harness {
             let Some(link) = world.links.get(id).filter(|it| it.streams.is_empty()) else {
                 continue;
             };
-            // Its session learns of the removal when it runs next.
+            // Its session learns of the removal when it runs next. One at rest has none.
             let client = link.client;
             let ran = client.is_some_and(|it| world.ran_since(it, &retired.read));
             assert!(
-                !ran || !connection(*id).held,
+                !(ran || link.is_at_rest()) || !connection(*id).held,
                 "{id:?} is kept, and its backend is removed"
             );
         }
+        // Its client may have left before the request did.
+        let unused = |link: &Link| link.client.is_none() && link.is_for_anybody();
+        let links = world.links.iter().filter(|(id, _)| connection(**id).held);
+        let (at_rest, others): (Vec<_>, Vec<_>) =
+            links.partition(|(_, link)| link.is_at_rest() || unused(link));
+        let at_rest: Vec<ConnectionId> = at_rest.iter().map(|(id, _)| **id).collect();
+        let unsure = others
+            .iter()
+            .filter(|(_, link)| link.unsure && !link.private);
+        let most = at_rest.len() + unsure.count();
+        assert!(
+            (at_rest.len()..=most).contains(&self.worker.idle_connections()),
+            "{} connections are at rest, not {at_rest:?}, that no client holds",
+            self.worker.idle_connections()
+        );
+        assert_sometimes!(
+            self.worker.idle_connections() > 1,
+            "several connections are at rest"
+        );
         for (id, link) in world.links.iter().filter(|(_, link)| link.is_useless()) {
             let said = link.spoiled.is_some_and(|(at, _)| link.sent >= at);
             assert!(

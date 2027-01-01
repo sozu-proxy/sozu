@@ -155,8 +155,11 @@ impl Doors {
             now: clock::now(),
             heard_until,
         });
-        if after == AfterTurn::Wait {
-            street.keeps_nobody(self.worker, &self.sim);
+        match after {
+            AfterTurn::Wait => {
+                street.keeps_nobody(self.worker, &self.sim, state, clock::now());
+            }
+            AfterTurn::Stop => street.leaves_nothing(self.worker, &self.sim),
         }
         street.moves(self.worker, clock::now(), haste);
     }

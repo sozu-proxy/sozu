@@ -38,7 +38,7 @@ use super::{
 };
 use crate::{
     changes::{
-        Act, BACKENDS, Changes, Finale, Gets, Hold, Model, Order, Says, Source, Verdict,
+        Act, BACKENDS, Changes, Exchange, Finale, Gets, Hold, Model, Order, Says, Source, Verdict,
         speaks_http,
     },
     orders,
@@ -55,17 +55,14 @@ const LONG: usize = 300_000;
 /// How long nobody does anything: longer than two probes are apart.
 const A_REST: Duration = Duration::from_secs(4);
 
-/// A client and the number of its request.
-type Exchange = (usize, usize);
-
 /// Why a run cannot go on.
 type Failure = String;
 
 /// The backends, and what they tell to each other and to the clients.
 #[derive(Default)]
 struct Backends {
-    /// Where each request came, and whether it is the first one of its connection.
-    came: Shared<BTreeMap<Exchange, (usize, bool)>>,
+    /// Where each request came, and the first one of its connection.
+    came: Shared<BTreeMap<Exchange, (usize, Exchange)>>,
     /// Who may have the rest of its answer.
     released: Shared<BTreeSet<Exchange>>,
     is_over: Shared<bool>,
@@ -184,9 +181,16 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
         }
         // A worker that is told to stop has to know who is there.
         self.settles(&model).await?;
-        for act in model.end(finale, &mut rng) {
-            let number = numbers.next().expect("no end");
-            self.act(number, act, &mut model).await?;
+        let mut last = model.end(finale);
+        loop {
+            for act in last {
+                let number = numbers.next().expect("no end");
+                self.act(number, act, &mut model).await?;
+            }
+            match model.serves_a_last_one(&mut rng) {
+                Some(acts) => last = acts,
+                None => break,
+            }
         }
         if matches!(finale, Finale::Quiet) {
             self.are_well(&model).await?;
@@ -390,7 +394,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                     _ if !self.guests.contains_key(&client) => Ok(()),
                     Hold::Nothing => self.guest(client).hears_everything().await,
                     Hold::Everything => Ok(()),
-                    Hold::TheRest => self.guest(client).hears_until(SHORT / 2).await,
+                    Hold::TheRest | Hold::TheEnd => self.guest(client).hears_until(SHORT / 2).await,
                 }
             }
             Act::AsksHalf {
@@ -416,9 +420,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                 }
             }
             Act::GetsTheRest { client, is_last } => {
-                let exchange = (client, self.guest(client).asked - 1);
-                let released = &self.backends.released;
-                released.change(|its| its.extend([exchange]));
+                self.releases(client);
                 self.guest(client).hears_everything().await?;
                 match is_last {
                     true => self.is_closed(client).await,
@@ -432,7 +434,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                 gets,
             } => {
                 let guest = self.guest(client);
-                guest.asks(host, is_deep, Hold::Nothing, LONG).await?;
+                guest.asks(host, is_deep, Hold::TheEnd, LONG).await?;
                 guest.asks_the_rest().await?;
                 self.gets(client, gets, model).await?;
                 match self.guests.contains_key(&client) {
@@ -440,7 +442,10 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                     false => Ok(()),
                 }
             }
-            Act::Meets(client) => self.guest(client).hears_everything().await,
+            Act::Meets(client) => {
+                self.releases(client);
+                self.guest(client).hears_everything().await
+            }
             Act::Leaves { client, resets } => {
                 let mut guest = self.guests.remove(&client).expect("it is there");
                 if resets {
@@ -472,6 +477,13 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                 Ok(())
             }
         }
+    }
+
+    /// The backend of `client` goes on with its answer.
+    fn releases(&mut self, client: usize) {
+        let exchange = (client, self.guest(client).asked - 1);
+        let released = &self.backends.released;
+        released.change(|its| its.extend([exchange]));
     }
 
     fn guest(&mut self, client: usize) -> &mut Guest<'a, P> {
@@ -568,8 +580,8 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
     /// The worker has to serve who is there, and nobody else.
     async fn settles(&mut self, model: &Model) -> Result<(), Failure> {
         let count = |counters: &Counters, name: &str| counters.get(name).copied().unwrap_or(0);
-        let wanted = [model.count(), model.count_the_mute(), model.lines()];
-        let wanted = wanted.map(|count| count as i64);
+        let wanted = [model.count(), model.count_the_mute()].map(|count| count as i64);
+        let lines = model.lines();
         let mut found = [0; 3];
         for _ in 0..1_000 {
             let counters = metrics(self.worker.as_mut().expect("it runs")).await;
@@ -579,14 +591,14 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                 names::backend::CONNECTIONS,
             ]
             .map(|name| count(&counters, name));
-            if found == wanted {
+            if found[..2] == wanted && lines.contains(&(found[2] as usize)) {
                 return Ok(());
             }
             self.world.sleep(Duration::from_millis(2)).await;
         }
         Err(format!(
             "the worker counts {found:?} clients, mute ones and connections to backends, not \
-             {wanted:?}"
+             {wanted:?} and {lines:?}"
         ))
     }
 
@@ -683,22 +695,25 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
         let exchange = (client, self.guest(client).asked - 1);
         let came = &self.backends.came;
         came.until(|its| its.contains_key(&exchange)).await;
-        let (backend, is_first) = came.value.borrow()[&exchange];
+        let (backend, opened_by) = came.value.borrow()[&exchange];
         self.world
             .say(&self.guests[&client].who, format!("at {backend}"));
-        let is_right = match &gets {
-            Gets::From(them) => is_first && them.contains(&backend),
-            Gets::Again(it) => !is_first && *it == backend,
-            _ => false,
+        let is_first = opened_by == exchange;
+        let may_be_first = self.changes.is_short_of_connections();
+        let Gets::From(them) = &gets else {
+            unreachable!("somebody serves it");
         };
+        let is_right = them.get(&backend).is_some_and(|lines| {
+            lines.first().map_or(is_first, |line| {
+                *line == opened_by || (is_first && may_be_first)
+            })
+        });
         if !is_right {
             return Err(format!(
-                "comes to {backend}, over a new connection: {is_first}"
+                "comes to {backend}, over the connection of {opened_by:?}"
             ));
         }
-        if is_first {
-            model.is_served_by(client, backend);
-        }
+        model.is_served_by(client, backend, opened_by);
         Ok(())
     }
 }
@@ -931,7 +946,7 @@ impl Backends {
         mut line: Vec<u8>,
     ) -> (String, String) {
         let world = ear.world;
-        let mut who = None;
+        let (mut who, mut opened_by) = (None, None);
         loop {
             while !line.ends_with(b"\n") {
                 match ear.hear().await {
@@ -941,7 +956,8 @@ impl Backends {
             }
             let words = String::from_utf8(std::mem::take(&mut line)).expect("a line of a client");
             let exchange = exchange(words.trim_end().strip_prefix(CALL));
-            self.comes(exchange, number, who.is_none());
+            let opened_by = *opened_by.get_or_insert(exchange);
+            self.comes(exchange, number, opened_by);
             let who = who.get_or_insert_with(|| name(exchange));
             let echo = format!("{number} hears {words}");
             world.say(who, echo.trim_end());
@@ -962,7 +978,7 @@ impl Backends {
         let world = ear.world;
         let mut reader = Reader::new(Kind::Request);
         reader.push(&first);
-        let mut who = None;
+        let (mut who, mut opened_by) = (None, None);
         let end = loop {
             let asked = match reader.next(|_| false) {
                 Ok(Some(Part::Head(head))) => head,
@@ -983,7 +999,8 @@ impl Backends {
                 return None;
             }
             let exchange = exchange(asked.field("x-exchange"));
-            self.comes(exchange, backend, who.is_none());
+            let opened_by = *opened_by.get_or_insert(exchange);
+            self.comes(exchange, backend, opened_by);
             let who = who.get_or_insert_with(|| name(exchange));
             world.say(who, format!("at {backend}: {}", words(&asked)));
             let size = asked.field("x-size").unwrap_or_default();
@@ -997,6 +1014,7 @@ impl Backends {
             let rest = match asked.field("x-hold") {
                 Some("Everything") => std::mem::take(&mut answer),
                 Some("TheRest") => answer.split_off(answer.len() - size / 2),
+                Some("TheEnd") => answer.split_off(answer.len() - 1),
                 _ => Vec::new(),
             };
             // A client that left takes the connection with it.
@@ -1016,9 +1034,9 @@ impl Backends {
         Some((who.unwrap_or_default(), end))
     }
 
-    fn comes(&self, exchange: Exchange, backend: usize, is_first: bool) {
+    fn comes(&self, exchange: Exchange, backend: usize, opened_by: Exchange) {
         self.came
-            .change(|its| its.extend([(exchange, (backend, is_first))]));
+            .change(|its| its.extend([(exchange, (backend, opened_by))]));
     }
 }
 

@@ -91,8 +91,8 @@ fn deadlines() -> Vec<Conversation> {
             "back_timeout_between_two_requests",
             [
                 exchange(client(0), backend(0)),
-                vec![wait(2 * SECOND)],
-                exchange(client(0), backend(0)),
+                vec![wait(2 * SECOND), backend(0).hears_the_end()],
+                exchange(client(0), backend(1)),
             ]
             .concat(),
         )
@@ -236,7 +236,8 @@ fn departures() -> Vec<Conversation> {
             [
                 asking(vec![client(0).ends(), wait(A_MOMENT)]),
                 answers(backend(0), client(0)),
-                vec![client(0).hears_the_end(), backend(0).hears_the_end()],
+                vec![client(0).hears_the_end()],
+                still_serves(0),
             ]
             .concat(),
         ),

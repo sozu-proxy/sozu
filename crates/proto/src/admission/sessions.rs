@@ -603,8 +603,8 @@ impl SessionManager {
     /// here, after the `Self::cluster_ip_at_limit` gate but BEFORE
     /// backend selection and the dial. Six fallible exits follow the
     /// claim and none of them releases. Since sozu-proxy/sozu#1519 they
-    /// sit in two functions rather than one: `Router::plan_connect`
-    /// keeps the two pool-reuse refusals, and `Mux::dial_backend` with the
+    /// sit in two functions rather than one: `Router::attach`
+    /// keeps the two refusals of an open connection, and `Mux::dial_backend` with the
     /// `Mux::attach_dialed` it calls (`crates/proto/src/protocol/mux/mod.rs`) own the
     /// four on the fresh-dial
     /// path — backend selection, buffer-pool exhaustion, the new

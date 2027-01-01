@@ -715,9 +715,16 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   (`crates/testing/e2e/src/tests/tests.rs`).
 - **Backend attach.** Two call sites, on the two paths a stream can reach a
   backend, both reached from `Mux::ready_inner`'s `pending_links` drain:
-  `Router::plan_connect` calls `Context::link_stream` itself on the pool-reuse
-  return, and `Router::commit_dialed` calls it once the embedder has dialled.
+  `Router::attach` calls `Context::link_stream` for a connection that is open,
+  and `Router::commit_dialed` calls it once the embedder has dialled.
   Either way it sets `Linked(token)` and pushes to `context.backend_streams`.
+  Which connection is open for a request is the decision of
+  `Mux::connect_to_backend` (`mod.rs`): the one that is tied to its client, if
+  there is one (`Position::keep_for_client`); otherwise the backend is selected
+  first, then an open connection of the session to it, then one at rest in the
+  pool of the worker (`IdleBackends::check_out`, `idle_backends.rs`), then a new
+  one. A request that was lost on a connection that had served already goes on a
+  new one (`Stream::wants_new_connection`, `stream.rs`).
   That index is an `InlineTokenMap<LinkedStreams>`: the lowest backend token's
   entry is held inline, and an entry holds its first stream inline too,
   spilling into a `Vec` only when a second stream links to the same
@@ -730,9 +737,10 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
 
   The split is Question 6 of
   [#1340](https://github.com/sozu-proxy/sozu/issues/1340): the core decides and
-  the embedder performs. `Router::plan_connect` routes, gates and scans the
-  pool, then answers a `ConnectPlan` — `Attached` when it completed the attach
-  from the pool, `Dial` when it needs a backend opened. It performs no dial, no
+  the embedder performs. `Router::plan_connect` routes, gates and looks for the
+  connection that is tied to this client, then answers a `ConnectPlan` —
+  `Attached` when it completed the attach there, `Dial` when it needs a backend
+  selected. It performs no dial, no
   `setsockopt`, no slab insertion and no epoll registration; `Mux::dial_backend`
   and the `Mux::attach_dialed` it calls do all of those, in the order `Router::connect` used, and hands the result
   to `Router::commit_dialed`. `a_dial_plan_performs_no_effect_of_its_own`
@@ -1034,10 +1042,18 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   a replay does not route again, so it reuses the key the first attempt derived
   rather than recomputing it from blocks that were edited or are gone. The key
   is `None` under every other policy, and a sticky cookie naming a live backend
-  still wins over it. Connection reuse runs before any dial and does not read
-  the key: an H1 keep-alive or H2 connection the session already holds serves
-  the next request whatever key it carries, as it serves it whatever sticky
-  cookie it carries.
+  still wins over it. The backend is selected before a connection is looked for,
+  so each request goes where its own key or cookie says, whatever connection is
+  open. Only a connection that is tied to its client (`Position::keep_for_client`)
+  serves the next request of this client whatever it carries.
+- **Backend rest.** `Mux::rest_backends` (`mod.rs`), at the end of a pass and of
+  the session, gives each backend connection that carries no stream any more
+  (`Connection::is_at_rest`) to the pool of the worker
+  (`IdleBackends::check_in`), where the next request to this backend finds it,
+  whoever sends it. A connection that is tied to its client, and those of a
+  session that was ordered to end (`BackendRegistry::keeps_connections`), stay
+  and close with the session. A client at rest therefore holds no connection to
+  a backend.
 - **Backend detach.** `Context::unlink_stream` (`mod.rs`) — called from the four
   timeout arms of `Mux::timeout_inner` (`mod.rs`), from H1 EOF
   (`ConnectionH1::end_stream`, `h1.rs`),
@@ -4350,12 +4366,13 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `context.backend_streams[&token]` is empty: no stream to answer or reap,
     and the shared tail, which closes the session unless a stream asked to
     keep it, would cut every stream the other backends still serve. The case
-    is a pooled H2 connection whose last stream has ended. `ConnectionH1`
-    clears its deadline when the backend's response terminates, so a pooled
+    is an idle H2 connection that the session keeps for its client, and whose
+    last stream has ended. `ConnectionH1`
+    clears its deadline when the backend's response terminates, so an idle
     H1 keep-alive backend never fires, but an H2 connection has no such edge
     and keeps the deadline its last DATA, HEADERS or stream write armed. `consume_timer_entry` has
     already cleared the elapsed deadline and `Mux::reschedule` cancels the
-    wheel entry; the connection stays pooled without a timer, exactly as an
+    wheel entry; the connection stays without a timer, exactly as an
     idle H1 keep-alive connection does, and its first write that moves a
     stream's bytes arms the deadline again (invariant 9). The frontend timer is
     not re-armed on that return. Pinned by
@@ -4390,16 +4407,16 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     THIS path relies on, not the only one in the module: `remove_backend_stream`
     also has direct callers in `h1.rs` and `h2.rs`, and extra eviction only
     strengthens the conclusion. Work attached to the backend afterwards does
-    not depend on this site either: a pooled backend stays in
+    not depend on this site either: a kept backend stays in
     `router.backends`, so `Mux::reschedule` keeps its handle armed at whatever
     deadline the core holds, on every pass. (`arm_timeout()` at the top of
     `ConnectionH1::{readable,writable}` and in
     `ConnectionH2::{handle_write,handle_headers_frame}` pushes that deadline
     out on the first pass a backend actually moves bytes on, but nothing hangs
-    on it — invariant 9.) That is what covers the
-    pool-reuse branch of `Router::plan_connect` never arming a timeout, unlike the
+    on it — invariant 9.) That is what covers
+    `Router::attach` never arming a timeout, unlike the
     fresh-dial branch. The early return at the start of this invariant drops
-    an idle pooled H2 connection's elapsed deadline without re-arming it, so a
+    an idle H2 connection's elapsed deadline without re-arming it, so a
     stream linked to that connection afterwards has no backend timer until the
     first pass that moves its bytes arms one. Asserted under `debug_assertions` at the
     re-arm site and pinned by

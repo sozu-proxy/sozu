@@ -15,7 +15,7 @@ use std::{
 };
 
 use moonpool_walk::{Rng, sometimes};
-use sozu_command_lib::state::ConfigState;
+use sozu_command_lib::{config::DEFAULT_BACK_TIMEOUT, state::ConfigState};
 use sozu_runtime_moonpool::net::{ConnectionId, Datagram, Phase, SimListener, SimNetwork, SimUdp};
 use sozu_sim::{
     certificates::Present,
@@ -27,7 +27,7 @@ use sozu_sim::{
 };
 
 use crate::{
-    OUTLIVES, SERVED_BY_HEIR, SERVED_LAST,
+    AT_REST, OUTLIVES, PASSED_ON, SERVED_BY_HEIR, SERVED_LAST,
     files::{DOORS, LETTERS, SECURED, TUNNELS},
     letters::{HEAP, Post, Turn, draw_writer},
     machine::Event,
@@ -42,12 +42,27 @@ const BUFFER: usize = 1 << 14;
 const VISITORS: usize = 12;
 /// How long somebody takes who takes their time. No deadline of a request is that short.
 pub const SLOWNESS: Duration = Duration::from_secs(1);
+/// How long a worker keeps a connection to a server for whoever comes next. It looks at the
+/// time once in a turn, and a turn lasts a second at most.
+const LONGEST_REST: Duration = Duration::from_secs(DEFAULT_BACK_TIMEOUT as u64 + 1);
+
+/// The number of the question that asks for `path`.
+fn number_of(path: &str) -> usize {
+    let number = path.split('/').nth(1).expect("the number of the question");
+    number.parse().expect("a number")
+}
 
 struct Server {
     address: SocketAddr,
     reader: Reader,
     /// The path that it was asked for and did not answer, and since when.
     asked: Option<(String, Instant)>,
+    /// Whether it has answered anybody.
+    has_served: bool,
+    /// The visitor that it was asked for last, if they were still there.
+    visitor: Option<ConnectionId>,
+    /// Since when nobody has needed it: it has answered, and the worker has read that.
+    at_rest: Option<Instant>,
 }
 
 /// What is around the workers of a machine: who comes to them, and where they go.
@@ -383,6 +398,9 @@ impl Street {
             address,
             reader: Reader::new(Kind::Request),
             asked: None,
+            has_served: false,
+            visitor: None,
+            at_rest: None,
         };
         self.servers.insert(id, server);
     }
@@ -420,9 +438,18 @@ impl Street {
         }
     }
 
-    /// The process `worker` ended a turn on its `network`. The sessions that had nothing left
-    /// to do when it began are over, and no connection to a server outlives the sessions.
-    pub fn keeps_nobody(&self, worker: u32, network: &SimNetwork) {
+    /// The process `worker` ended a turn on its `network` at the time `now`, with the
+    /// configuration `state`. The sessions that had nothing left to do when it began are over.
+    /// A connection to a server outlives them for whoever comes next: one that has answered,
+    /// of a server that the worker still has, for a while. A worker that leaves closes those
+    /// that it has in its last turn, which [`Self::leaves_nothing`] looks at.
+    pub fn keeps_nobody(
+        &mut self,
+        worker: u32,
+        network: &SimNetwork,
+        state: &ConfigState,
+        now: Instant,
+    ) {
         for id in self.visitors_of(network) {
             let connection = self.outside.connection(id);
             assert!(
@@ -430,10 +457,41 @@ impl Street {
                 "process {worker} keeps a session for nobody: {connection:?}"
             );
         }
+        let is_alone = self.visitors_of(network).is_empty();
+        for (id, address) in self.used_by(network) {
+            let server = self.servers.get_mut(&id).expect("one of them");
+            let connection = self.outside.connection(id);
+            let is_over = server.asked.is_none() && server.has_served;
+            let is_at_rest = is_over && connection.unread == 0 && connection.unsent == 0;
+            server.at_rest = is_at_rest.then(|| server.at_rest.unwrap_or(now));
+            // With somebody there, it may be theirs.
+            if !is_alone {
+                continue;
+            }
+            let Some(since) = server.at_rest else {
+                panic!("process {worker} keeps a connection for nobody: {connection:?}");
+            };
+            let mut listed = state.backends.values().flatten();
+            assert!(
+                listed.any(|backend| backend.address == address),
+                "process {worker} keeps a connection to {address}, which it was told to forget"
+            );
+            assert!(
+                now.saturating_duration_since(since) <= LONGEST_REST,
+                "process {worker} keeps a connection for {:?}: {connection:?}",
+                now - since
+            );
+        }
+        sometimes!(is_alone && !self.used_by(network).is_empty(), AT_REST);
+    }
+
+    /// The process `worker` ended its last turn on its `network`. No connection to a server is
+    /// left, but those of the visitors who are still there.
+    pub fn leaves_nothing(&self, worker: u32, network: &SimNetwork) {
         let used = self.used_by(network);
         assert!(
             used.is_empty() || !self.visitors_of(network).is_empty(),
-            "process {worker} keeps connections for nobody: {used:?}"
+            "process {worker} stops with connections that nobody uses: {used:?}"
         );
     }
 
@@ -515,7 +573,22 @@ impl Street {
             server.reader.push(&self.outside.receive(*id, usize::MAX));
             while let Some(part) = server.reader.next(|_| false).expect("HTTP/1.1") {
                 if let Part::Head(head) = part {
-                    let asked = server.asked.replace((head.start[1].to_owned(), now));
+                    let path = head.start[1].to_owned();
+                    let number = number_of(&path);
+                    let asks = |visitor: &Visitor| {
+                        let mut questions = visitor.questions.iter();
+                        questions.any(|question| question.number == number)
+                    };
+                    let mut visitors = self.visitors.iter();
+                    let visitor = visitors.find(|(_, visitor)| asks(visitor));
+                    let visitor = visitor.map(|(id, _)| *id);
+                    let before = server.visitor;
+                    sometimes!(
+                        before.is_some() && visitor.is_some() && before != visitor,
+                        PASSED_ON
+                    );
+                    server.visitor = visitor;
+                    let asked = server.asked.replace((path, now));
                     assert_eq!(asked, None, "a server is asked twice at once");
                 }
             }
@@ -527,8 +600,9 @@ impl Street {
                 haste || !path.ends_with("slow") || *since + SLOWNESS <= now
             };
             if let Some((path, _)) = server.asked.take_if(is_ready) {
-                let number = path.split('/').nth(1).expect("the number of the question");
-                served.insert(number.parse().expect("a number"));
+                let number = number_of(&path);
+                server.has_served = true;
+                served.insert(number);
                 let page = format!("{number} {}", server.address);
                 let length = [("content-length", page.len().to_string())];
                 let mut answer = head("HTTP/1.1 200 OK", &length);

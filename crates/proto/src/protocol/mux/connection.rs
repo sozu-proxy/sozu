@@ -575,12 +575,27 @@ impl<Front: transport::Transport> Connection<Front> {
 
     /// Whether nothing of a session is left on this backend connection, so that another
     /// session may have it ([`Self::rebind`]): it carries no request, it is between two
-    /// messages in both directions, everything it announced was dealt with, and no close
-    /// has begun. `false` for the connection of a client.
+    /// messages in both directions, everything it announced was dealt with, no close
+    /// has begun, and nothing ties it to the client it served
+    /// (`Position::keep_for_client`). `false` for the connection of a client.
     ///
     /// Asks the socket nothing.
     pub fn is_at_rest(&self) -> bool {
-        forward!(self, is_at_rest())
+        let is_private =
+            matches!(self.position(), Position::Client(_, backend, _) if backend.is_private);
+        !is_private && forward!(self, is_at_rest())
+    }
+
+    /// Whether this is a connection to an HTTP/2 backend where no stream is open, which
+    /// whoever asks next may have once its backend is heard out
+    /// ([`super::idle_backends::hear_out`]).
+    pub(super) fn serves_nobody(&self) -> bool {
+        match (self, self.position()) {
+            (Connection::H2(c), Position::Client(_, backend, BackendStatus::Connected)) => {
+                !backend.is_private && c.core.stream_count() == 0
+            }
+            _ => false,
+        }
     }
 
     /// Have this backend connection, at rest ([`Self::is_at_rest`]), serve the session of

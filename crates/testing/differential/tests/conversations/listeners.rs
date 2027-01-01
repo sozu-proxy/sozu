@@ -71,7 +71,7 @@ fn lives() -> Vec<Conversation> {
                 vec![deactivates(), client(1).connects_in_vain()],
                 exchange(client(0), backend(0)),
                 vec![activates()],
-                exchange(client(1), backend(1)),
+                exchange(client(1), backend(0)),
                 exchange(client(0), backend(0)),
             ]
             .concat(),
@@ -83,7 +83,7 @@ fn lives() -> Vec<Conversation> {
                 vec![removes(), client(1).connects_in_vain()],
                 exchange(client(0), backend(0)),
                 vec![adds(), client(1).connects_in_vain(), activates()],
-                exchange(client(1), backend(1)),
+                exchange(client(1), backend(0)),
             ]
             .concat(),
         ),
@@ -134,7 +134,7 @@ fn patches() -> Vec<Conversation> {
                         ..Default::default()
                     })
                 })],
-                asks_without(client(1), backend(1), "sozu-id"),
+                asks_without(client(1), backend(0), "sozu-id"),
                 asks_without(client(0), backend(0), "x-named"),
             ]
             .concat(),
@@ -185,20 +185,22 @@ fn closes() -> Vec<Conversation> {
         http(
             name,
             [
-                exchange(client(0), backend(0)),
-                asks_another(client(1), backend(1)),
-                asks(client(2), backend(2)),
+                asks(client(0), backend(0)),
+                asks(client(2), backend(1)),
+                answers(backend(0), client(0)),
+                asks_another(client(1), backend(2)),
                 vec![
                     asked,
                     client(0).hears_the_end(),
+                    // It was at rest, and no session had it.
                     backend(0).hears_the_end(),
                     // This one gets its answer.
-                    backend(2).sends(ok(4) + "fine"),
+                    backend(1).sends(ok(4) + "fine"),
                     client(2).hears_head_with("HTTP/1.1 200 OK\r\n", &["Connection: close"], &[]),
                     client(2).hears("fine"),
                     client(2).hears_the_end(),
                 ],
-                asks_another(client(1), backend(1)),
+                asks_another(client(1), backend(2)),
             ]
             .concat(),
         )

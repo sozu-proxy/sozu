@@ -1,0 +1,57 @@
+# The requests of all the clients of a worker share its connections to the backends
+# (issue #124). Each request first chooses its backend, as it does when nothing is open,
+# and then takes an open connection to that one. The initial state looked for an open
+# connection first, which was one of the same client, and its backend won over the
+# affinity key and the policy of the cluster. These tests stated that rule.
+
+[[moved]]
+from = "sozu_e2e::tests::affinity_key_tests::test_h1_keep_alive_connection_keeps_its_backend_whatever_the_key"
+to = "sozu_e2e::tests::affinity_key_tests::test_h1_keep_alive_connection_follows_the_key_of_each_request"
+reason = "the test sends the same two requests, and its name said the former rule"
+
+[[moved]]
+from = "sozu_e2e::tests::affinity_key_tests::test_h2_connection_keeps_its_backend_whatever_the_key"
+to = "sozu_e2e::tests::affinity_key_tests::test_h2_connection_follows_the_key_of_each_request"
+reason = "the test sends the same two requests, and its name said the former rule"
+
+[[verdict]]
+was = "24d87aa455"
+text = "followed = reached.iter().all(|body|*body==want)"
+now = "followed = reached==want"
+reason = "Two requests whose keys lead to two backends come on one HTTP/1.1 connection of a client. Each one now reaches the backend of its key. The second one went to the backend of the first, because a connection to it was open."
+agreed = "Florentin Dubois (FlorentinDUBOIS), who accepted this change on a decision card (2026-12-31)"
+
+[[verdict]]
+was = "945ee17432"
+text = "followed = reached.iter().all(|body|*body==want)"
+now = "followed = reached==want"
+reason = "The same over HTTP/2: two requests of one connection, with two keys, reach two backends. The second one went to the backend of the first, because a connection to it was open."
+agreed = "Florentin Dubois (FlorentinDUBOIS), who accepted this change on a decision card (2026-12-31)"
+
+[[verdict]]
+was = "4dbc810200"
+text = "assert_eq!(repeat_until_error_or(1,\"H1 keep-alive: a reused backend connection wins over the key\",try_h1_keep_alive_connection_keeps_its_backend_whatever_the_key), State::Success)"
+now = "assert_eq!(repeat_until_error_or(1,\"H1 keep-alive: each request goes to the backend of its key\",try_h1_keep_alive_connection_follows_the_key_of_each_request), State::Success)"
+reason = "The function that this test runs has a new name, and the sentence says the new rule. What changed in that function is declared above."
+agreed = "Florentin Dubois (FlorentinDUBOIS), who accepted this change on a decision card (2026-12-31)"
+
+[[verdict]]
+was = "35f74df8bc"
+text = "assert_eq!(repeat_until_error_or(1,\"H2: a reused backend connection wins over the key\",try_h2_connection_keeps_its_backend_whatever_the_key), State::Success)"
+now = "assert_eq!(repeat_until_error_or(1,\"H2: each request goes to the backend of its key\",try_h2_connection_follows_the_key_of_each_request), State::Success)"
+reason = "The function that this test runs has a new name, and the sentence says the new rule. What changed in that function is declared above."
+agreed = "Florentin Dubois (FlorentinDUBOIS), who accepted this change on a decision card (2026-12-31)"
+
+[[verdict]]
+was = "f69a46d19d"
+text = "fails if let Some(stream)=backends[first_backend].clients.get_mut(&0)else"
+now = "fails if at_rest.is_none()||taken!=at_rest"
+reason = "The first client leaves after its answer. Its connection to the backend stays open for the next request, of any client, so the test notes which one it is instead of waiting for its end."
+agreed = "Florentin Dubois (FlorentinDUBOIS), who accepted this change on a decision card (2026-12-31)"
+
+[[verdict]]
+was = "a87aab3307"
+text = "fails if !drained_to_close(stream,STEP)"
+now = "fails if at_rest.is_none()||taken!=at_rest"
+reason = "A backend at its cap of one connection serves the next client on the connection that the first one left, where that connection had to close first. The 503 while both backends are busy does not change."
+agreed = "Florentin Dubois (FlorentinDUBOIS), who accepted this change on a decision card (2026-12-31)"

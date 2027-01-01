@@ -61,7 +61,9 @@ const LAST_ACCEPT: Duration = Duration::from_millis(10);
 
 /// What depends on it over HTTP/2: how many frames carry a body, or open a window for one, and
 /// whether a reset comes while the worker reads.
-const WHO_IS_FASTER: [&str; 11] = [
+const WHO_IS_FASTER: [&str; 12] = [
+    // What the last answers left of it, on the connections to the backend that rest.
+    "h2.connection.window_bytes",
     "h2.flow_control_stall",
     "h2.frames.rx.data",
     // One for each frame of a block, and a block is shorter when an answer before it left the
@@ -152,6 +154,9 @@ pub struct World<P: LocalProviders> {
     /// The ids that came in a conversation, in this order.
     named: RefCell<Vec<String>>,
     calls: Shared<calls::Progress>,
+    /// An HTTP/2 backend had no answer to what it said for its connection, at rest, when that
+    /// one ended: see [`Record::is_torn`].
+    is_torn: Cell<bool>,
 }
 
 /// How many bytes clients and backends heard, or said.
@@ -290,6 +295,13 @@ pub async fn play<P: LocalProviders, W: Worker>(
             }
         }
     }
+    // The 504 of a silent backend comes after `back_timeout`, when the connections that the
+    // other calls of its client left at rest close too: the next calls may find them or not.
+    if scenario.traffic.shares_connections() || scenario.traffic.has_a_silent_backend() {
+        let is_served_in_http2 = scenario.traffic.is_served_in_http2();
+        forget_who_shares(world, is_served_in_http2, &mut counters);
+        forget_who_rests(world, &mut counters);
+    }
     if scenario.traffic.has_http2() {
         let depends = |name: &str| WHO_IS_FASTER.iter().any(|its| name.ends_with(its));
         counters.retain(|name, _| !depends(name));
@@ -328,7 +340,69 @@ pub async fn play<P: LocalProviders, W: Worker>(
         // The worker counts what it read and wrote until then.
         counters.retain(|name, _| !name.contains("bytes_"));
     }
-    world.leaves(counters)
+    // What it read from the backends, less what they said: one that wrote on a connection
+    // which was closed meanwhile does not count that.
+    let has_unread = counters.get("back_bytes_in").is_some_and(|left| *left != 0);
+    Record {
+        is_torn: world.is_torn.get() && has_unread,
+        ..world.leaves(counters)
+    }
+}
+
+/// Keep what does not depend on which request finds a connection to a backend at rest, when
+/// several clients ask or when those at rest close meanwhile.
+///
+/// Each request that the worker sends looks for one. A backend may end its connection
+/// without a byte of an answer: the worker sends a request again, once, that it wrote on a
+/// connection at rest, and gives up one for which it opened the connection. The client
+/// hears the same either way.
+fn forget_who_shares<P: LocalProviders>(
+    world: &World<P>,
+    is_served_in_http2: bool,
+    counters: &mut Counters,
+) {
+    let looks = [names::backend::POOL_HIT, names::backend::POOL_MISS];
+    let looks: i64 = looks.iter().filter_map(|name| counters.remove(*name)).sum();
+    let again = format!("served {}", names::backend::RETRY_STALE_UPSTREAM);
+    let again = counters.remove(&again).unwrap_or(0);
+    counters.insert("backend.pool.hit or miss".to_owned(), looks - again);
+    // A backend that has just ended its connection hears nothing of what comes on it.
+    let repeats = world.log.forget_repeats("backend of ");
+    let twice: usize = repeats.iter().sum();
+    if repeats.iter().any(|count| *count > 1) || twice as i64 > again {
+        let why = format!("{again} requests left again, and came again {repeats:?} times");
+        world.fail("the worker", why);
+    }
+    // Only a request on a connection that was at rest is kept for this.
+    let kept = counters.remove(names::backend::RETRY_CAPTURES_ARMED);
+    if kept.is_some_and(|kept| kept != 0) {
+        world.fail("the worker", format!("keeps {kept:?} requests"));
+    }
+    if is_served_in_http2 {
+        // Each connection begins with a few frames of its own.
+        for name in [
+            "h2.frames.rx.settings",
+            "h2.frames.tx.settings",
+            "served bytes_out",
+        ] {
+            counters.remove(name);
+        }
+    }
+}
+
+/// Keep that the gauges of the connections to the backend agree, and not how many are still
+/// at rest in the end: one ends after `back_timeout`, which a client that gets a 504 waits
+/// for too.
+fn forget_who_rests<P: LocalProviders>(world: &World<P>, counters: &mut Counters) {
+    let open = [
+        names::backend::CONNECTIONS.to_owned(),
+        names::backend::POOL_SIZE.to_owned(),
+        format!("served {}", names::backend::CONNECTIONS_PER_BACKEND),
+    ];
+    let open = open.map(|name| counters.remove(&name).unwrap_or(0));
+    if open.iter().any(|count| *count != open[0]) {
+        world.fail("the worker", format!("{open:?} connections are open"));
+    }
 }
 
 /// Put the resets of clients over TLS together, whoever finds them.
@@ -422,6 +496,7 @@ impl<P: LocalProviders> World<P> {
             heads: Shared::default(),
             ids: RefCell::default(),
             named: RefCell::default(),
+            is_torn: Cell::default(),
             calls: Shared::default(),
         }
     }
@@ -477,6 +552,7 @@ impl<P: LocalProviders> World<P> {
             logs: Vec::new(),
             counters,
             failures,
+            is_torn: false,
         }
     }
 

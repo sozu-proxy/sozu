@@ -493,7 +493,11 @@ fn wait_for_backend_access_logs(
     None
 }
 
-fn wait_for_proxy_gauge(worker: &mut Worker, metric_name: &str, expected: u64) -> Option<u64> {
+pub(super) fn wait_for_proxy_gauge(
+    worker: &mut Worker,
+    metric_name: &str,
+    expected: u64,
+) -> Option<u64> {
     let deadline = Instant::now() + SESSION_BARRIER_BUDGET;
     while Instant::now() < deadline {
         let actual = proxy_gauge(worker, metric_name);
@@ -1785,8 +1789,10 @@ fn wait_for_backend_connection_gone(backend: &mut SyncBackend, client_id: usize)
 }
 
 /// A client reuses one HTTP/1.1 connection for a plain request to cluster A,
-/// whose backend connection the mux then pools as keep-alive, and for a
-/// WebSocket upgrade to cluster B. The upgrade hands cluster B's backend
+/// whose backend connection the mux then keeps for it, and for a WebSocket
+/// upgrade to cluster B. The request carries NTLM credentials, which the
+/// backend may tie to the connection, so this one never goes to the pool of the
+/// worker. The upgrade hands cluster B's backend
 /// connection to a `Pipe` and throws the rest of the mux away, cluster A's
 /// pooled connection included: the proxy closes that socket, so the
 /// connection is gone and the accounting for it must go with it.
@@ -1798,7 +1804,8 @@ fn wait_for_backend_connection_gone(backend: &mut SyncBackend, client_id: usize)
 fn websocket_upgrade_releases_the_other_pooled_backend_connections() {
     const UPGRADE_RESPONSE: &str =
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
-    const PLAIN_REQUEST: &str = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const PLAIN_REQUEST: &str =
+        "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: NTLM TlRMTVNTUAAB\r\n\r\n";
     const UPGRADE_REQUEST: &str = "GET /ws HTTP/1.1\r\nHost: websocket.localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
     let front_address = create_local_address();
@@ -2221,7 +2228,7 @@ fn wait_for_tls_termination(client: &mut TlsClient) -> bool {
 
 /// TLS twin of `websocket_upgrade_releases_the_other_pooled_backend_connections`:
 /// one TLS connection sends a plain request to cluster A, whose backend
-/// connection the mux pools as keep-alive, then a WebSocket upgrade to cluster
+/// connection the mux keeps for this client, then a WebSocket upgrade to cluster
 /// B. `Pipe::from_mux` consumes the mux and moves cluster B's
 /// backend connection into a `Pipe`; cluster A's pooled connection is dropped
 /// with the mux, so its accounting must be released first.
@@ -2256,7 +2263,8 @@ fn wait_for_tls_termination(client: &mut TlsClient) -> bool {
 fn websocket_upgrade_over_tls_releases_the_other_pooled_backend_connections() {
     const UPGRADE_RESPONSE: &str =
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
-    const PLAIN_REQUEST: &str = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const PLAIN_REQUEST: &str =
+        "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: NTLM TlRMTVNTUAAB\r\n\r\n";
     const UPGRADE_REQUEST: &str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
     let front_address = create_local_address();

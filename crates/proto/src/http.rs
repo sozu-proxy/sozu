@@ -44,7 +44,7 @@ use crate::{
             answers::HttpAnswers,
             parser::{Method, hostname_and_port},
         },
-        mux::{self, MuxClear},
+        mux::{self, MuxClear, idle_backends::IdleBackends},
         proxy_protocol::{expect::ExpectProxyProtocol, source::ProxySourceGate},
     },
     router::{HstsOrigin, RequestHeaders, RouteResult, Router, RouterError},
@@ -1120,7 +1120,7 @@ impl L7ListenerHandler for HttpListener {
 
 /// The HTTP listeners of a worker, their clusters and what a session shares with the
 /// others, on the network `N`: the sockets of the kernel for a worker.
-pub struct HttpProxy<N: Network> {
+pub struct HttpProxy<N: Network<Stream: HttpStream>> {
     backends: Rc<RefCell<BackendMap>>,
     clusters: HashMap<ClusterId, Cluster>,
     listeners: HashMap<Token, Rc<RefCell<HttpListener>>>,
@@ -1130,9 +1130,12 @@ pub struct HttpProxy<N: Network> {
     pool: Rc<RefCell<Pool>>,
     registry: N,
     sessions: Rc<RefCell<SessionManager>>,
+    /// The backend connections at rest of the worker, once it gave them
+    /// ([`Self::share_backends`]).
+    idle_backends: Option<Rc<RefCell<IdleBackends<Named<N>>>>>,
 }
 
-impl<N: Network> HttpProxy<N> {
+impl<N: Network<Stream: HttpStream>> HttpProxy<N> {
     pub fn new(
         registry: N,
         sessions: Rc<RefCell<SessionManager>>,
@@ -1147,7 +1150,13 @@ impl<N: Network> HttpProxy<N> {
             pool,
             registry,
             sessions,
+            idle_backends: None,
         }
+    }
+
+    /// Share the backend connections at rest of the worker with the sessions of this proxy.
+    pub fn share_backends(&mut self, idle_backends: Rc<RefCell<IdleBackends<Named<N>>>>) {
+        self.idle_backends = Some(idle_backends);
     }
 
     pub fn add_listener(
@@ -1488,7 +1497,7 @@ impl<N: WorkerNetwork> HttpProxy<N> {
 }
 
 /// What opens and closes the sockets that a listener accepts on.
-impl<N: Network> HttpProxy<N> {
+impl<N: Network<Stream: HttpStream>> HttpProxy<N> {
     pub fn remove_listener(&mut self, remove: RemoveListener) -> Result<(), ProxyError> {
         let len = self.listeners.len();
         let remove_address = remove.listener_key();
@@ -2189,6 +2198,10 @@ impl<N: Network<Stream: HttpStream> + 'static> L7Proxy<Named<N>> for HttpProxy<N
 
     fn sessions(&self) -> Rc<RefCell<SessionManager>> {
         self.sessions.clone()
+    }
+
+    fn idle_backends(&self) -> Option<Rc<RefCell<IdleBackends<Named<N>>>>> {
+        self.idle_backends.clone()
     }
 }
 

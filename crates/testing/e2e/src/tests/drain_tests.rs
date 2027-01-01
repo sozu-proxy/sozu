@@ -1090,7 +1090,7 @@ fn serve_one(client: &mut Client, backend: &mut SyncBackend, id: usize) -> bool 
         println!("the backend connection {id} never arrived");
         return false;
     }
-    let back = backend.clients.get_mut(&id).expect("the backend accepted");
+    let back = backend.stream(id).expect("the backend accepted");
     let front = client.stream.as_mut().expect("the client is connected");
     read_until_contains(back, "\r\n\r\n", BUDGET)
         && back.write_all(RESPONSE.as_bytes()).is_ok()

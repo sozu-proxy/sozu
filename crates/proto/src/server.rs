@@ -697,7 +697,7 @@ impl<R: Runtime> Worker<R> {
         });
 
         let base_sessions_count = sessions.borrow().slab.len();
-        let idle_backends = IdleBackends::new(sessions.clone(), clock::now());
+        let idle_backends = IdleBackends::new(sessions.clone(), Rc::downgrade(&pool), clock::now());
         let idle_backends = Rc::new(RefCell::new(idle_backends));
         // Every proxy below gets a clone of this network. The pool does not outlive the
         // worker for it: the sessions that it knows hold those proxies.
@@ -725,6 +725,10 @@ impl<R: Runtime> Worker<R> {
                 backends.clone(),
             ),
         }));
+
+        // Also those that were made elsewhere.
+        http.borrow_mut().share_backends(Rc::clone(&idle_backends));
+        https.borrow_mut().share_backends(Rc::clone(&idle_backends));
 
         let tcp = Rc::new(RefCell::new(match tcp {
             Some(tcp) => tcp,
@@ -1019,8 +1023,12 @@ impl<R: Runtime> Worker<R> {
     ///
     /// `events` has what the sockets reported since the last turn, by the token of their
     /// registration. The runtime that waited makes it, and gives an empty one when the
-    /// wait only ran out.
-    pub fn turn(&mut self, events: impl IntoIterator<Item = (Token, Ready)>) -> AfterTurn {
+    /// wait only ran out. They are read twice: the backend connections at rest hear theirs
+    /// before any session takes one of them.
+    pub fn turn(
+        &mut self,
+        events: impl IntoIterator<Item = (Token, Ready), IntoIter: Clone>,
+    ) -> AfterTurn {
         let after = self.take_turn(events);
         if after == AfterTurn::Stop {
             // However the worker stops, before its last metrics leave.
@@ -1029,7 +1037,11 @@ impl<R: Runtime> Worker<R> {
         after
     }
 
-    fn take_turn(&mut self, events: impl IntoIterator<Item = (Token, Ready)>) -> AfterTurn {
+    fn take_turn(
+        &mut self,
+        events: impl IntoIterator<Item = (Token, Ready), IntoIter: Clone>,
+    ) -> AfterTurn {
+        let events = events.into_iter();
         // Before anything can open a socket, see
         // `Worker::ready_if_same_socket`.
         self.sessions.borrow_mut().slab.begin_turn();
@@ -1048,6 +1060,13 @@ impl<R: Runtime> Worker<R> {
 
         // Before `send_queue`, so an expiry event leaves on this turn.
         tick_metric_detail_leases(after_epoll);
+
+        // Nothing opened a socket in this turn yet, so each event is that of the socket
+        // which has its token. The walk below gives those of a connection that stays at
+        // rest again, and nothing is left to read then.
+        self.idle_backends
+            .borrow_mut()
+            .begin_turn(after_epoll, events.clone());
 
         self.send_queue();
 
@@ -1616,7 +1635,12 @@ impl<R: Runtime> Worker<R> {
             tally.draining_websocket
         );
         gauge!(names::server::DRAIN_HTTP1_SESSIONS, tally.draining_http1);
+        let at_rest = self.idle_backends.borrow().len();
         let _ = self.shut_down_sessions_by_frontend_tokens(sessions_to_shut_down);
+        debug_assert!(
+            self.idle_backends.borrow().len() <= at_rest,
+            "a session that was ordered to end closes its connections to the backends"
+        );
 
         let new_sessions_count = self.sessions.borrow().slots_besides_idle();
 
@@ -1708,7 +1732,12 @@ impl<R: Runtime> Worker<R> {
             }
         }
         let closed = to_close.len() as u64;
+        let at_rest = self.idle_backends.borrow().len();
         self.shut_down_sessions_by_frontend_tokens(to_close);
+        debug_assert!(
+            self.idle_backends.borrow().len() <= at_rest,
+            "a session that was ordered to end closes its connections to the backends"
+        );
         // No client loses anything with these, so they are not in the count.
         self.idle_backends.borrow_mut().close_targets(target);
 
@@ -6570,8 +6599,9 @@ mod idle_backends_tests {
     use crate::{
         network::MioNetwork,
         protocol::mux::{
+            PoolBufferSource,
             connection::Connection,
-            idle_backends::tests::{gauges, kept_alive},
+            idle_backends::tests::{gauges, kept_alive, link_to},
         },
         testing::provide_port,
         transport::HttpStream,
@@ -6673,6 +6703,24 @@ mod idle_backends_tests {
             self.server.idle_backends.borrow_mut()
         }
 
+        /// What the sockets report during a short wait.
+        fn wait(&mut self) -> Vec<(Token, Ready)> {
+            let mut events = mio::Events::with_capacity(16);
+            let wait = Some(Duration::from_millis(10));
+            self.server.poll.poll(&mut events, wait).expect("a wait");
+            let events = events.iter();
+            let events = events.map(|event| (Token(event.token().0), Ready::from(event)));
+            events.collect()
+        }
+
+        /// Enough turns for all that the peers did.
+        fn turns(&mut self) {
+            for _ in 0..10 {
+                let events = self.wait();
+                assert_eq!(self.server.turn(events), AfterTurn::Wait);
+            }
+        }
+
         /// Open a connection of `session` to the backend, which has served a request.
         /// Returns the end of the backend too.
         fn open(&self, session: &SharedSession) -> (Token, Open, StdTcpStream) {
@@ -6747,6 +6795,9 @@ mod idle_backends_tests {
         }
     }
 
+    /// The connection that a session got from those at rest.
+    type Taken = Rc<RefCell<Option<(Token, Open)>>>;
+
     /// A session that does one thing when it runs for the first time.
     struct OnceSession {
         frontend: Token,
@@ -6768,6 +6819,22 @@ mod idle_backends_tests {
             sessions.incr();
             session.borrow_mut().frontend = frontend;
             (frontend, session)
+        }
+
+        /// One that asks for a connection at rest. What it gets is in the last result.
+        fn takes_one(fixture: &Fixture) -> (Token, Rc<RefCell<OnceSession>>, Taken) {
+            let (frontend, taker) = OnceSession::insert(fixture);
+            let idle = Rc::clone(fixture.server.idle_backends());
+            let backend = fixture.backend();
+            let taken = Taken::default();
+            let its = Rc::clone(&taken);
+            taker.borrow_mut().work = Some(Box::new(move |session| {
+                let link = link_to(&backend, Instant::now());
+                let mut buffers = PoolBufferSource::new(std::rc::Weak::new());
+                let mut idle = idle.borrow_mut();
+                *its.borrow_mut() = idle.check_out(&backend, &session, false, &link, &mut buffers);
+            }));
+            (frontend, taker, taken)
         }
     }
 
@@ -6833,18 +6900,149 @@ mod idle_backends_tests {
         assert!(giver.borrow().work.is_none(), "premise: it ran");
         fixture.assert_nothing_is_left();
 
-        let (frontend, taker) = OnceSession::insert(&fixture);
         let (rested, _peer) = fixture.rest();
-        let (its_idle, backend) = (Rc::clone(&idle), fixture.backend());
-        let taken = Rc::new(RefCell::new(None));
-        let its = Rc::clone(&taken);
-        taker.borrow_mut().work = Some(Box::new(move |session| {
-            *its.borrow_mut() = its_idle.borrow_mut().check_out(&backend, &session);
-        }));
+        let (frontend, taker, taken) = OnceSession::takes_one(&fixture);
         let events = [(frontend, Ready::READABLE), (rested, Ready::READABLE)];
         assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
         assert!(taken.borrow().is_some(), "premise: it got the connection");
         assert_eq!(taker.borrow().heard, [frontend, rested]);
+    }
+
+    /// A request comes in the turn that says that a connection at rest ended. Its session
+    /// runs first, and does not get that connection: the worker heard of its end before it
+    /// ran anybody.
+    ///
+    /// To SEE THIS RED: drop the call of `IdleBackends::begin_turn` from `Worker::turn`.
+    #[test]
+    fn a_request_does_not_get_a_connection_that_ends_in_its_turn() {
+        for ends in [false, true] {
+            let mut fixture = Fixture::new(bare_server());
+            let (rested, peer) = fixture.rest();
+            let (frontend, taker, taken) = OnceSession::takes_one(&fixture);
+            let mut events = vec![(frontend, Ready::READABLE)];
+            if ends {
+                drop(peer);
+                events.push((rested, Ready::READABLE | Ready::HUP));
+            }
+            assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+            assert!(taker.borrow().work.is_none(), "premise: it ran");
+            assert_eq!(taken.borrow().is_some(), !ends, "the backend ends: {ends}");
+        }
+    }
+
+    /// A backend resets a connection at rest, behind the start of a response to nobody, once
+    /// the worker knows that somebody asks. The request cannot leave on that connection: it
+    /// goes on a new one, and its client reads one response, without a word of the first.
+    ///
+    /// To SEE THIS RED: in `Stream::relink` (`crates/proto/src/protocol/mux/stream.rs`),
+    /// leave `Stream::back` as it is. The client gets the two heads in one.
+    #[test]
+    fn a_request_that_a_connection_at_rest_loses_gets_nothing_of_it() {
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        const RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let (server, _main) = bare_server_with_command_channel(1000, 10000);
+        let mut fixture = Fixture::new(server);
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let listener = ListenerBuilder::new_http(address).to_http(None);
+        for order in [
+            RequestType::AddHttpListener(listener.expect("a listener")),
+            RequestType::ActivateListener(ActivateListener {
+                interface: None,
+                address,
+                proxy: ListenerType::Http as i32,
+                from_scm: false,
+            }),
+            RequestType::AddHttpFrontend(RequestHttpFrontend {
+                cluster_id: Some(CLUSTER.to_owned()),
+                address,
+                hostname: "localhost".to_owned(),
+                path: PathRule::prefix("/"),
+                ..Default::default()
+            }),
+        ] {
+            fixture.order(order);
+        }
+        fixture.listener.set_nonblocking(true).expect("a socket");
+        let wait = Some(Duration::from_millis(20));
+        let connect = |fixture: &mut Fixture, asks: bool| {
+            let client = StdTcpStream::connect(SocketAddr::from(address));
+            let mut client = client.expect("the worker listens");
+            client.set_read_timeout(wait).expect("a read timeout");
+            if asks {
+                client.write_all(REQUEST).expect("it is sent");
+            }
+            fixture.turns();
+            client
+        };
+        // The backend answers on its new connection, and the client reads this.
+        let serve = |fixture: &mut Fixture, client: &mut StdTcpStream| {
+            let (mut peer, _) = fixture.listener.accept().expect("a new connection");
+            peer.set_nonblocking(false).expect("a socket");
+            let mut request = [0; 1024];
+            let read = peer.read(&mut request).expect("the request");
+            assert!(request[..read].starts_with(b"GET / HTTP/1.1\r\n"));
+            peer.write_all(RESPONSE.as_bytes()).expect("it is sent");
+            fixture.turns();
+            let mut got = Vec::new();
+            let end = client.read_to_end(&mut got).map_err(|error| error.kind());
+            assert_eq!(end, Err(ErrorKind::WouldBlock), "the client may ask again");
+            let got = String::from_utf8(got).expect("text");
+            let lines = got.split_inclusive("\r\n");
+            let lines = lines.filter(|line| !line.starts_with("Sozu-Id: "));
+            assert_eq!(lines.collect::<String>(), RESPONSE);
+            peer
+        };
+        let mut first = connect(&mut fixture, true);
+        let mut peer = serve(&mut fixture, &mut first);
+        assert_eq!(fixture.idle().len(), 1, "premise: it is at rest");
+
+        let mut second = connect(&mut fixture, false);
+        second.write_all(REQUEST).expect("it is sent");
+        let events = fixture.wait();
+        assert_eq!(
+            events.len(),
+            1,
+            "premise: only the client speaks: {events:?}"
+        );
+        peer.write_all(b"HTTP/1.1 200 OK\r\nX-Stray: ")
+            .expect("it is sent");
+        let peer = socket2::Socket::from(peer);
+        peer.set_linger(Some(Duration::ZERO)).expect("a reset");
+        drop(peer);
+        assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+        assert!(
+            fixture.idle().is_empty(),
+            "premise: it took the one at rest"
+        );
+        fixture.turns();
+        serve(&mut fixture, &mut second);
+    }
+
+    /// No connection was at rest for longer than a session may be silent. The first one that
+    /// comes to rest then does not make a zombie of the pool.
+    ///
+    /// To SEE THIS RED: have neither `IdleBackends::begin_turn` nor `IdleBackends::tend`
+    /// note the time of the turn.
+    #[test]
+    fn a_pool_that_was_empty_for_long_is_no_zombie() {
+        const LONG: Duration = Duration::from_millis(50);
+        let mut fixture = Fixture::new(bare_server());
+        fixture.server.zombie_check_interval = LONG;
+        let (frontend, giver) = OnceSession::insert(&fixture);
+        let shared: SharedSession = giver.clone();
+        let (given, connection, _peer) = fixture.open(&shared);
+        let (idle, backend) = (Rc::clone(fixture.server.idle_backends()), fixture.backend());
+        giver.borrow_mut().work = Some(Box::new(move |_| {
+            let expires = Instant::now() + Duration::from_secs(3600);
+            IdleBackends::check_in(&idle, &backend, None, given, expires, connection);
+        }));
+        std::thread::sleep(2 * LONG);
+        let before = fixture.server.last_zombie_check;
+        let events = [(frontend, Ready::READABLE)];
+        assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+        assert!(fixture.server.last_zombie_check > before, "premise");
+        assert_eq!(fixture.idle().len(), 1, "premise: it is at rest");
+        assert!(fixture.server.sessions().borrow().slab.contains(given.0));
     }
 
     /// A soft stop waits for the sessions. Those that are left may still take a connection
@@ -7216,15 +7414,8 @@ mod idle_backends_tests {
         let limit = limit_descriptors(limit);
         take_every_descriptor(&mut taken);
 
-        let mut events = mio::Events::with_capacity(16);
-        let mut work = |fixture: &mut Fixture| {
-            for _ in 0..30 {
-                let wait = Some(Duration::from_millis(10));
-                fixture.server.poll.poll(&mut events, wait).expect("a wait");
-                let events = events.iter();
-                let events = events.map(|event| (Token(event.token().0), Ready::from(event)));
-                assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
-            }
+        let work = |fixture: &mut Fixture| {
+            (0..3).for_each(|_| fixture.turns());
             fixture.idle().len()
         };
         // Two accepts, two dials and a probe, and each accept that finds nobody.
@@ -11574,6 +11765,7 @@ mod held_up_worker_tests {
 
         fn turn(&mut self, readable: impl IntoIterator<Item = Token>) {
             let events = readable.into_iter().map(|token| (token, Ready::READABLE));
+            let events = events.collect::<Vec<_>>();
             assert_eq!(self.server.turn(events), AfterTurn::Wait);
         }
 
@@ -16221,7 +16413,7 @@ mod silent_connection_tests {
         cell::Cell,
         collections::HashMap,
         io::{ErrorKind, Read, Write},
-        net::{IpAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream},
+        net::{IpAddr, Shutdown, TcpListener as StdTcpListener, TcpStream as StdTcpStream},
     };
 
     use sozu_command::{
@@ -17397,8 +17589,32 @@ mod silent_connection_tests {
         count
     }
 
+    /// The backend of `first.test`, and its end of the connections that the worker opened
+    /// to it. A request goes over one that another client left at rest, if there is one.
+    struct FirstBackend {
+        listener: StdTcpListener,
+        connections: RefCell<HashMap<Token, StdTcpStream>>,
+    }
+
+    impl FirstBackend {
+        /// Its end of the connection that the worker holds at `token`.
+        fn connection(&self, token: Token) -> StdTcpStream {
+            let mut connections = self.connections.borrow_mut();
+            self.listener.set_nonblocking(true).expect("a socket");
+            // The worker may have had another one at `token`.
+            if let Ok((new, _)) = self.listener.accept() {
+                new.set_nonblocking(false).expect("a socket");
+                // What it writes does not wait for the worker to acknowledge the last piece.
+                new.set_nodelay(true).expect("a socket");
+                connections.insert(token, new);
+            }
+            let connection = connections.get(&token).expect("the worker must connect");
+            connection.try_clone().expect("a socket")
+        }
+    }
+
     /// Route the requests for `first.test` to a backend that speaks HTTP/1.1.
-    fn add_first_backend(server: &mut Server, address: SocketAddr) -> StdTcpListener {
+    fn add_first_backend(server: &mut Server, address: SocketAddr) -> FirstBackend {
         let cluster = Cluster {
             cluster_id: "http1".to_owned(),
             ..Default::default()
@@ -17408,18 +17624,17 @@ mod silent_connection_tests {
             hostname: "first.test".to_owned(),
             ..Default::default()
         };
-        add_backend(server, cluster, frontend)
+        FirstBackend {
+            listener: add_backend(server, cluster, frontend),
+            connections: RefCell::default(),
+        }
     }
 
     /// Let `backend` take the request of the session at `token`, and answer it.
     /// The caller tells the worker what the socket of the backend has then.
-    fn respond(
-        server: &mut Server,
-        token: Token,
-        backend: &StdTcpListener,
-    ) -> (StdTcpStream, Token) {
+    fn respond(server: &mut Server, token: Token, backend: &FirstBackend) -> (StdTcpStream, Token) {
         let backend_token = backend_of(server, token);
-        let (mut backend, _) = backend.accept().expect("the worker must connect");
+        let mut backend = backend.connection(backend_token);
         server.ready(backend_token, Ready::WRITABLE);
         let mut request = [0; 1024];
         let read = backend
@@ -17438,7 +17653,7 @@ mod silent_connection_tests {
         server: &mut Server,
         client: &mut StdTcpStream,
         token: Token,
-        backend: &StdTcpListener,
+        backend: &FirstBackend,
     ) -> (StdTcpStream, Token) {
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: first.test\r\n\r\n")
@@ -17449,7 +17664,10 @@ mod silent_connection_tests {
         let mut answer = [0; 1024];
         let read = client.read(&mut answer).expect("the test client must read");
         assert!(answer[..read].starts_with(b"HTTP/1.1 200 "), "precondition");
-        assert_eq!(backend_of(server, token), backend_token, "precondition");
+        let at_rest = server.sessions.borrow().slab[backend_token.0]
+            .borrow()
+            .protocol();
+        assert_eq!(at_rest, Protocol::IdleBackends, "precondition");
         (backend, backend_token)
     }
 
@@ -17754,7 +17972,7 @@ mod silent_connection_tests {
         server: Server,
         idle: Vec<(StdTcpStream, Token)>,
         others: T,
-        _backend: (StdTcpListener, Vec<(StdTcpStream, Token)>),
+        _backend: (FirstBackend, Vec<(StdTcpStream, Token)>),
     }
 
     fn stopped_with_idle_clients<T>(
@@ -17802,12 +18020,16 @@ mod silent_connection_tests {
     /// How many of these clients still have their session.
     fn still_open(server: &Server, clients: &[(StdTcpStream, Token)]) -> usize {
         let sessions = server.sessions.borrow();
-        // A slab key that is free again can be that of a connection to a backend.
-        let is_open = |token: Token| {
+        // A slab key that is free again can be that of a connection to a backend, or that
+        // of a later session: the client read its end then.
+        let is_open = |(client, token): &&(StdTcpStream, Token)| {
             let session = sessions.slab.get(token.0);
-            session.is_some_and(|session| session.borrow().frontend_token() == token)
+            client.set_nonblocking(true).expect("a socket");
+            let has_ended = matches!(client.peek(&mut [0]), Ok(0));
+            client.set_nonblocking(false).expect("a socket");
+            session.is_some_and(|session| session.borrow().frontend_token() == *token) && !has_ended
         };
-        clients.iter().filter(|(_, token)| is_open(*token)).count()
+        clients.iter().filter(is_open).count()
     }
 
     /// An HTTP/2 client whose connection is opening, and what answers for its requests: a
@@ -18151,7 +18373,7 @@ mod silent_connection_tests {
         });
         // Without the connection that served it, it may need a buffer for any request.
         let (kept, kept_token) = _backend.1.remove(0);
-        drop(kept);
+        kept.shutdown(Shutdown::Both).expect("a connection");
         server.ready(kept_token, Ready::READABLE | Ready::HUP);
         assert_eq!(still_open(&server, &idle), 3, "precondition");
 
@@ -18463,7 +18685,7 @@ mod silent_connection_tests {
             client.asks();
             deliver_together(&mut server, &[client.token]);
             let backend_token = backend_of(&server, client.token);
-            let (mut connection, _) = backend.accept().expect("the worker must connect");
+            let mut connection = backend.connection(backend_token);
             server.ready(backend_token, Ready::WRITABLE);
             let last = if is_later { 2 } else { 0 };
             let (sooner, later) = answer.split_at(answer.len() - last);
@@ -18523,7 +18745,7 @@ mod silent_connection_tests {
             let (mut idle, idle_token) = connect_new_session(&mut server, listen, address);
             let _kept = serve_at_first(&mut server, &mut idle, idle_token, &backend);
             // Without the connection that served it, it may need a buffer for any request.
-            drop(kept);
+            kept.shutdown(Shutdown::Both).expect("a connection");
             server.ready(kept_token, Ready::READABLE | Ready::HUP);
             server.shutting_down = Some("test-soft-stop".to_owned());
             assert!(!server.shut_down_sessions(), "precondition: someone stays");
@@ -18613,8 +18835,8 @@ mod silent_connection_tests {
             set_drain(&mut server, address, drain);
             let listener = add_first_backend(&mut server, address);
             let accept = |server: &Server, token| {
-                let (backend, _) = listener.accept().expect("the worker must connect");
-                (backend, backend_of(server, token))
+                let backend_token = backend_of(server, token);
+                (listener.connection(backend_token), backend_token)
             };
 
             let (mut client, busy) = connect_new_session(&mut server, listen, address);

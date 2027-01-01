@@ -9,7 +9,8 @@
 //!
 //! A connection at rest has a slab entry and a descriptor. It has neither a buffer nor a
 //! timer: the worker calls [`IdleBackends::tend`] at each turn, and takes a turn each
-//! second at least.
+//! second at least. An HTTP/2 backend goes on speaking meanwhile, and is answered here
+//! (`IdleBackends::look_at`).
 //!
 //! Borrows go one way: a session, then the `BackendMap`, then [`IdleBackends`], then the
 //! [`SessionManager`] or a [`Backend`]. So nothing here calls a session or looks at the
@@ -17,22 +18,34 @@
 
 use std::{
     cell::RefCell,
-    rc::Rc,
+    collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
-use sozu_command::{logging::ansi_palette, ready::Ready, state::ClusterId};
+use rusty_ulid::Ulid;
+use sozu_command::{
+    logging::{CachedTags, ansi_palette},
+    ready::Ready,
+    state::ClusterId,
+};
 
 use super::{
-    BackendId, Position,
+    BackendId, Context, Endpoint, GlobalStreamId, MuxResult, Position, SessionLink,
+    buffer_source::BufferSource,
     connection::{Connection, uncount_backend_connection},
     h1::UnsolicitedInput,
     idle_pool::{BackendKey, IdlePool, Reusable},
     shutdown_write,
 };
 use crate::{
-    Protocol, ProxySession, SessionIsToBeClosed, SessionTarget, Token,
+    FrontendFromRequestError, L7ListenerHandler, ListenerHandler, Protocol, ProxySession,
+    Readiness, SessionIsToBeClosed, SessionTarget, Token,
     backends::{Backend, BackendStatus},
+    pool::Pool,
+    protocol::http::{answers::HttpAnswers, parser::Method},
+    router::{RequestHeaders, RouteResult, RouterError},
     server::SessionManager,
     transport::Transport,
     turn::SharedSession,
@@ -92,6 +105,9 @@ impl<S: Transport> IdleConnection<S> {
 }
 
 impl<S: Transport> Reusable for IdleConnection<S> {
+    /// What tied the connection to its last client is still in it, though the exchange is
+    /// forgotten: `BackendId::is_private` never goes away, and an HTTP/1.1 connection that
+    /// its backend may close is not `BackendStatus::KeepAlive` (`ConnectionH1::end_stream`).
     fn is_reusable(&self) -> bool {
         self.connection.is_at_rest()
             && self.leads_to_its_backend()
@@ -108,20 +124,51 @@ pub struct IdleBackends<S: Transport> {
     announced: Vec<Token>,
     /// Filled and emptied by [`Self::tend`], which allocates nothing for it.
     expired: Vec<(Token, IdleConnection<S>)>,
-    /// The last turn of the worker that this one saw.
+    /// The turn of the worker that runs ([`Self::begin_turn`]).
     now: Instant,
+    /// The buffers of the worker: an HTTP/2 connection is read into one of them.
+    buffers: Weak<RefCell<Pool>>,
+    /// What the passes over an HTTP/2 connection run in, made for the first of them.
+    nobody: Option<Context<NoListener>>,
 }
 
 impl<S: Transport + 'static> IdleBackends<S> {
-    /// The connections at rest of the worker that has `sessions`: none yet.
-    pub fn new(sessions: Rc<RefCell<SessionManager>>, now: Instant) -> Self {
+    /// The connections at rest of the worker that has `sessions` and `buffers`: none yet.
+    pub fn new(
+        sessions: Rc<RefCell<SessionManager>>,
+        buffers: Weak<RefCell<Pool>>,
+        now: Instant,
+    ) -> Self {
         IdleBackends {
             pool: IdlePool::new(),
             sessions,
             announced: Vec::new(),
             expired: Vec::new(),
             now,
+            buffers,
+            nobody: None,
         }
+    }
+
+    /// Begin a turn of the worker at `now`, and look at each connection that one of its
+    /// `events` is about.
+    ///
+    /// It comes before any session runs. The events of a turn have no order: the request
+    /// of a client can stand before the hang-up of the connection that it would take.
+    pub fn begin_turn(&mut self, now: Instant, events: impl IntoIterator<Item = (Token, Ready)>) {
+        debug_assert!(self.announced.is_empty(), "every event was looked at");
+        self.now = now;
+        if self.is_empty() {
+            return;
+        }
+        for (token, ready) in events {
+            if let Some(idle) = self.pool.get_mut(token) {
+                idle.connection.readiness_mut().event |= ready;
+                self.look_at(token);
+            }
+        }
+        #[cfg(debug_assertions)]
+        self.check_invariants();
     }
 
     pub fn len(&self) -> usize {
@@ -137,8 +184,10 @@ impl<S: Transport + 'static> IdleBackends<S> {
     /// close or to count for it. `limit` is how many connections the backend may have
     /// ([`Backend::connection_limit`]): over it, the ones that came back first close.
     ///
-    /// The caller checks that another session may have the connection. One that nobody may
-    /// have stops a debug build. A release build closes it.
+    /// One whose backend was removed or moved meanwhile closes instead. Otherwise the
+    /// caller checks that another session may have it
+    /// ([`Connection::is_at_rest`]): one that nobody may have stops a debug build, and
+    /// closes in a release build.
     pub fn check_in(
         this: &Rc<RefCell<Self>>,
         backend: &Rc<RefCell<Backend>>,
@@ -159,6 +208,16 @@ impl<S: Transport + 'static> IdleBackends<S> {
             connection,
             backend: Rc::clone(backend),
         };
+        let is_removed = backend.borrow().status != BackendStatus::Normal;
+        if is_removed || !idle.leads_to_its_backend() {
+            its.sessions.borrow_mut().slab.try_remove(token.0);
+            let reason = match is_removed {
+                true => Eviction::Removed,
+                false => Eviction::Unusable,
+            };
+            its.close_connection(token, idle, reason);
+            return;
+        }
         match its.pool.check_in(backend_key, token, expires, idle) {
             Ok(()) => {
                 backend.borrow_mut().rest_connection();
@@ -177,19 +236,28 @@ impl<S: Transport + 'static> IdleBackends<S> {
     }
 
     /// Take the connection to `backend` that came back last, for a request of `session`,
-    /// which holds it from now on. `None` when none is at rest.
+    /// which holds it from now on: it is the one that `link` describes, and an HTTP/2
+    /// connection reads into one of its `buffers`. `None` when none is at rest.
+    ///
+    /// `h2` says what the backend speaks now. A connection opened when it spoke
+    /// something else closes, and so does one that finds no buffer.
     pub fn check_out(
         &mut self,
         backend: &Rc<RefCell<Backend>>,
         session: &SharedSession,
+        h2: bool,
+        link: &SessionLink,
+        buffers: &mut dyn BufferSource,
     ) -> Option<(Token, Connection<S>)> {
-        while let Some((token, idle)) = self.pool.check_out(BackendKey::of(backend)) {
+        while let Some((token, mut idle)) = self.pool.check_out(BackendKey::of(backend)) {
             let is_reusable = idle.is_reusable();
             debug_assert!(is_reusable, "{token:?} was no use, and nobody closed it");
-            if !is_reusable {
+            let speaks_h2 = matches!(idle.connection, Connection::H2(_));
+            if !is_reusable || speaks_h2 != h2 || !idle.connection.hold_buffer(buffers) {
                 self.close_idle(token, idle, Eviction::Unusable);
                 continue;
             }
+            idle.connection.rebind(link);
             backend.borrow_mut().resume_connection();
             let session = Rc::clone(session);
             let is_there = (self.sessions.borrow_mut()).resume_backend_slot(token, session);
@@ -206,6 +274,7 @@ impl<S: Transport + 'static> IdleBackends<S> {
     /// descriptors of for everything else, the `waiting` connections that have no session
     /// yet included ([`SessionManager::idle_slots_in_excess`]).
     pub fn tend(&mut self, now: Instant, waiting: usize) {
+        debug_assert!(now >= self.now, "a turn ends behind its beginning");
         self.now = now;
         let mut expired = std::mem::take(&mut self.expired);
         self.pool.expire(now, &mut expired);
@@ -328,19 +397,26 @@ impl<S: Transport + 'static> IdleBackends<S> {
     /// it can still serve.
     ///
     /// Nobody asked the backend for anything. Over HTTP/1.1, all that it can say is that it
-    /// closes ([`Connection::unsolicited_input`]). Nothing reads the frames of an HTTP/2
-    /// backend here, so one that speaks closes too.
+    /// closes ([`Connection::unsolicited_input`]). Over HTTP/2 it can send a PING, which
+    /// waits for its answer, or new SETTINGS, or say that it takes no more stream
+    /// (`hear_out`).
     fn look_at(&mut self, token: Token) {
         // An event of a connection that left since is for nobody here.
         let Some(idle) = self.pool.get_mut(token) else {
             return;
         };
         let found = idle.connection.unsolicited_input();
+        let event = idle.connection.readiness().event;
+        let has_hung_up = found == UnsolicitedInput::Closed || event.is_hup() || event.is_error();
+        if !has_hung_up && matches!(idle.connection, Connection::H2(_)) {
+            let nobody = (self.nobody)
+                .get_or_insert_with(|| NoListener::context(Weak::clone(&self.buffers)));
+            nobody.now = self.now;
+            hear_out(&mut idle.connection, nobody);
+        }
         if idle.is_reusable() {
             return;
         }
-        let event = idle.connection.readiness().event;
-        let has_hung_up = found == UnsolicitedInput::Closed || event.is_hup() || event.is_error();
         let reason = match has_hung_up {
             true => Eviction::HungUp,
             false => Eviction::Unusable,
@@ -421,6 +497,173 @@ impl<S: Transport + 'static> IdleBackends<S> {
                 "a connection at rest has no timer of its own"
             );
         }
+    }
+}
+
+/// How many passes an HTTP/2 backend is given to say what it has to, and to hear the
+/// answer: what fits in one buffer takes two. One that has more to say while it has no
+/// request is not worth a turn of the worker.
+const IDLE_PASSES: usize = 16;
+
+/// Read what an HTTP/2 backend says on `connection`, where no stream is open, and answer
+/// it: the passes of a session (`Mux::ready_inner`), in the `context` of the session that
+/// ends or in the one of nobody. The connection gives its buffer back behind them. When
+/// its backend goes on speaking, when it has to close, or when no buffer is free, it is
+/// not at rest ([`Connection::is_at_rest`]), and whoever has it closes it.
+pub(super) fn hear_out<S: Transport, L: ListenerHandler + L7ListenerHandler>(
+    connection: &mut Connection<S>,
+    context: &mut Context<L>,
+) {
+    debug_assert!(connection.serves_nobody(), "a stream needs its peer");
+    if !connection.hold_buffer(&mut *context.buffers) {
+        return;
+    }
+    let begun = (context.streams.len(), context.backend_deltas.len());
+    for _ in 0..IDLE_PASSES {
+        let readiness = connection.readiness().filter_interest();
+        let result = if readiness.is_writable() {
+            connection.writable(context, NoPeer::default())
+        } else if readiness.is_readable() {
+            connection.readable(context, NoPeer::default())
+        } else {
+            break;
+        };
+        if !matches!(result, MuxResult::Continue) {
+            connection.force_disconnect();
+            break;
+        }
+    }
+    debug_assert_eq!(
+        begun,
+        (context.streams.len(), context.backend_deltas.len()),
+        "a backend that nobody asked begins nothing"
+    );
+    if connection.is_at_rest() {
+        connection.clear_timeout();
+        connection.release_buffer();
+    }
+}
+
+/// The listener of nobody: a pass over an HTTP/2 connection runs in the [`Context`] of a
+/// session, which has one. Only a request reads it, and there is none here.
+struct NoListener {
+    address: SocketAddr,
+    answers: Rc<RefCell<HttpAnswers>>,
+}
+
+impl NoListener {
+    /// What the passes over the connections at rest run in: no stream, no client, and the
+    /// `buffers` of the worker.
+    fn context(buffers: Weak<RefCell<Pool>>) -> Context<NoListener> {
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let answers = HttpAnswers::new(&BTreeMap::new()).expect("the default answers are valid");
+        let listener = NoListener {
+            address,
+            answers: Rc::new(RefCell::new(answers)),
+        };
+        let listener = Rc::new(RefCell::new(listener));
+        // Each connection names its own session in the log, and this one is none.
+        let no_session = Ulid::from(0);
+        Context::new(no_session, buffers, listener, None, address)
+    }
+}
+
+impl ListenerHandler for NoListener {
+    fn get_addr(&self) -> &SocketAddr {
+        &self.address
+    }
+
+    fn get_tags(&self, _key: &str) -> Option<&CachedTags> {
+        None
+    }
+
+    fn set_tags(&mut self, _key: String, _tags: Option<BTreeMap<String, String>>) {
+        debug_assert!(false, "nobody configures this listener");
+    }
+
+    fn protocol(&self) -> Protocol {
+        Protocol::IdleBackends
+    }
+
+    fn public_address(&self) -> SocketAddr {
+        self.address
+    }
+}
+
+impl L7ListenerHandler for NoListener {
+    fn get_sticky_name(&self) -> &str {
+        ""
+    }
+
+    fn get_connect_timeout(&self) -> u32 {
+        0
+    }
+
+    fn frontend_from_request(
+        &self,
+        host: &str,
+        path: &str,
+        method: &Method,
+        _headers: &dyn RequestHeaders,
+    ) -> Result<RouteResult, FrontendFromRequestError> {
+        debug_assert!(false, "a connection at rest carries no request");
+        Err(FrontendFromRequestError::NoClusterFound(
+            RouterError::RouteNotFound {
+                host: host.to_owned(),
+                path: path.to_owned(),
+                method: method.to_owned(),
+            },
+        ))
+    }
+
+    fn get_answers(&self) -> &Rc<RefCell<HttpAnswers>> {
+        &self.answers
+    }
+}
+
+/// The other side of a connection that serves nobody. Only a stream asks it anything.
+#[derive(Debug, Default)]
+struct NoPeer(Readiness);
+
+impl Endpoint for NoPeer {
+    fn readiness(&self, _token: Token) -> &Readiness {
+        &self.0
+    }
+
+    fn readiness_mut(&mut self, _token: Token) -> &mut Readiness {
+        &mut self.0
+    }
+
+    fn peer_rtt(&self, _token: Token) -> Option<Duration> {
+        None
+    }
+
+    fn local_rtt(&self) -> Option<Duration> {
+        None
+    }
+
+    fn is_http2(&self, _token: Token) -> bool {
+        false
+    }
+
+    fn end_stream<L>(&mut self, _token: Token, _stream: GlobalStreamId, _context: &mut Context<L>)
+    where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        debug_assert!(false, "a connection at rest has no stream to end");
+    }
+
+    fn start_stream<L>(
+        &mut self,
+        _token: Token,
+        _stream: GlobalStreamId,
+        _context: &mut Context<L>,
+    ) -> bool
+    where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        debug_assert!(false, "a connection at rest starts no stream");
+        false
     }
 }
 
@@ -505,7 +748,11 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         metrics::{METRICS, capture_cluster_metrics, names},
-        protocol::mux::BackendRegistry,
+        protocol::mux::{
+            BackendRegistry,
+            buffer_source::PoolBufferSource,
+            h2::tests::{PacedSocket, orphan_frame},
+        },
         server::ListenSession,
         transport::MemoryTransport,
     };
@@ -552,8 +799,22 @@ pub(crate) mod tests {
         (token, connection)
     }
 
+    /// What a session at `now` gives to a connection to `backend` that it takes.
+    pub(crate) fn link_to(backend: &Rc<RefCell<Backend>>, now: Instant) -> SessionLink {
+        SessionLink {
+            session_ulid: Ulid::generate(),
+            backend: BackendRegistry::default().id_for(backend),
+            timeout_duration: REST,
+            now,
+            stream_idle_timeout: REST,
+            stream_read_grace: REST,
+            flood_config: Default::default(),
+            graceful_shutdown_deadline: None,
+        }
+    }
+
     /// Every gauge of the worker that is not zero, those of its clusters and of their
-    /// backends included.
+    /// backends included. Not that of the buffers, which those of every test share.
     pub(crate) fn gauges() -> BTreeMap<String, u64> {
         let answer =
             METRICS.with(|metrics| metrics.borrow_mut().query(&QueryMetricsOptions::default()));
@@ -577,19 +838,22 @@ pub(crate) mod tests {
                 keep(&whose, &backend.metrics);
             }
         }
+        gauges.remove(names::buffer::IN_USE);
         gauges
     }
 
     /// A worker that serves nobody: its connections at rest, and a session to open
     /// connections for.
-    struct Worker {
+    struct Worker<S: Transport = MemoryTransport> {
         sessions: Rc<RefCell<SessionManager>>,
-        idle: Rc<RefCell<IdleBackends<MemoryTransport>>>,
+        idle: Rc<RefCell<IdleBackends<S>>>,
         session: SharedSession,
         start: Instant,
         /// Before anything was opened.
         gauges: BTreeMap<String, u64>,
     }
+
+    type SharedBackend = Rc<RefCell<Backend>>;
 
     fn a_session() -> SharedSession {
         Rc::new(RefCell::new(ListenSession {
@@ -597,14 +861,15 @@ pub(crate) mod tests {
         }))
     }
 
-    fn backend(name: &str) -> Rc<RefCell<Backend>> {
+    fn backend(name: &str) -> SharedBackend {
         let address = "127.0.0.1:8080".parse().expect("an address");
         let backend = Backend::new(name, address, None, None, None);
         Rc::new(RefCell::new(backend))
     }
 
-    impl Worker {
-        fn new(max_connections: usize) -> Worker {
+    impl<S: Transport + 'static> Worker<S> {
+        /// It reads into `buffers`.
+        fn over(max_connections: usize, buffers: Weak<RefCell<Pool>>) -> Self {
             METRICS.with(|metrics| {
                 let mut metrics = metrics.borrow_mut();
                 metrics.set_up_detail(MetricDetailLevel::Backend);
@@ -612,7 +877,7 @@ pub(crate) mod tests {
             });
             let sessions = SessionManager::new(Slab::new(), max_connections, 0, 0, 0, 32, 128);
             let start = Instant::now();
-            let idle = IdleBackends::new(Rc::clone(&sessions), start);
+            let idle = IdleBackends::new(Rc::clone(&sessions), buffers, start);
             Worker {
                 sessions,
                 idle: Rc::new(RefCell::new(idle)),
@@ -620,25 +885,6 @@ pub(crate) mod tests {
                 start,
                 gauges: gauges(),
             }
-        }
-
-        /// Have a connection to `backend` come to rest `at` seconds after the start.
-        fn rest_at(
-            &self,
-            at: u64,
-            backend: &Rc<RefCell<Backend>>,
-            limit: Option<usize>,
-            socket: MemoryTransport,
-        ) -> Token {
-            let (token, connection) =
-                kept_alive(&self.sessions, &self.session, backend, CLUSTER, socket);
-            let expires = self.start + Duration::from_secs(at) + REST;
-            IdleBackends::check_in(&self.idle, backend, limit, token, expires, connection);
-            token
-        }
-
-        fn rest(&self, backend: &Rc<RefCell<Backend>>) -> Token {
-            self.rest_at(0, backend, None, MemoryTransport::default())
         }
 
         fn tend(&self, at: Duration, waiting: usize) {
@@ -668,6 +914,44 @@ pub(crate) mod tests {
             let counted = (backend.active_connections, backend.idle_connections);
             assert_eq!(counted, (0, 0), "the connections of the backend");
             assert_eq!(gauges(), self.gauges, "every gauge is where it was");
+        }
+    }
+
+    impl Worker {
+        /// HTTP/1.1 reads into the buffers of a stream, and has none of its own.
+        fn new(max_connections: usize) -> Worker {
+            Worker::over(max_connections, Weak::new())
+        }
+
+        /// Have a connection to `backend` come to rest `at` seconds after the start.
+        fn rest_at(
+            &self,
+            at: u64,
+            backend: &Rc<RefCell<Backend>>,
+            limit: Option<usize>,
+            socket: MemoryTransport,
+        ) -> Token {
+            let (token, connection) =
+                kept_alive(&self.sessions, &self.session, backend, CLUSTER, socket);
+            let expires = self.start + Duration::from_secs(at) + REST;
+            IdleBackends::check_in(&self.idle, backend, limit, token, expires, connection);
+            token
+        }
+
+        fn rest(&self, backend: &Rc<RefCell<Backend>>) -> Token {
+            self.rest_at(0, backend, None, MemoryTransport::default())
+        }
+
+        /// Have a request of `session` take a connection to `backend`.
+        fn take(
+            &self,
+            backend: &Rc<RefCell<Backend>>,
+            session: &SharedSession,
+        ) -> Option<(Token, Connection<MemoryTransport>)> {
+            let link = link_to(backend, self.start);
+            let mut buffers = PoolBufferSource::new(Weak::new());
+            let mut idle = self.idle.borrow_mut();
+            idle.check_out(backend, session, false, &link, &mut buffers)
         }
     }
 
@@ -703,7 +987,7 @@ pub(crate) mod tests {
         );
 
         let another = a_session();
-        let taken = worker.idle.borrow_mut().check_out(&backend, &another);
+        let taken = worker.take(&backend, &another);
         let (taken, connection) = taken.expect("one is at rest");
         assert_eq!(taken, token);
         assert!(Rc::ptr_eq(&owner(token), &another));
@@ -711,7 +995,7 @@ pub(crate) mod tests {
         assert_eq!(counts(), (1, 1));
         assert_eq!(gauges(), open, "it did not close");
         assert!(connection.is_at_rest(), "it can serve");
-        let none = worker.idle.borrow_mut().check_out(&backend, &another);
+        let none = worker.take(&backend, &another);
         assert!(none.is_none(), "no second one is at rest");
     }
 
@@ -944,7 +1228,7 @@ pub(crate) mod tests {
             worker.hear(token, Ready::READABLE);
             assert_eq!(!worker.idle.borrow().is_empty(), stays, "{what}");
             if stays {
-                let taken = worker.idle.borrow_mut().check_out(&backend, &a_session());
+                let taken = worker.take(&backend, &a_session());
                 assert!(taken.is_some(), "{what}: it still serves");
             } else {
                 worker.assert_nothing_is_left(&backend);
@@ -952,41 +1236,222 @@ pub(crate) mod tests {
         }
     }
 
-    /// An HTTP/2 connection at rest holds no buffer of the worker. One that hears from
-    /// its backend closes.
-    #[test]
-    fn an_http2_connection_rests_without_a_buffer() {
+    /// An HTTP/2 connection comes to rest, and its session held `buffers`. Returns them too.
+    fn http2_at_rest() -> (Worker<PacedSocket>, Rc<RefCell<Pool>>, SharedBackend, Token) {
+        let before = gauges();
         let (connection, buffers) = crate::protocol::mux::h2::tests::idle_connection();
         let held = buffers.borrow().inner.used();
         assert!(held > 0, "premise: it held one for its session");
-        let sessions = SessionManager::new(Slab::new(), 10, 0, 0, 0, 32, 128);
-        let start = Instant::now();
-        let idle = Rc::new(RefCell::new(IdleBackends::new(Rc::clone(&sessions), start)));
+        let mut worker = Worker::over(10, Rc::downgrade(&buffers));
+        worker.gauges = before;
         let backend = backend("a");
-        let token = Token(sessions.borrow_mut().slab.insert(a_session()));
-        backend.borrow_mut().inc_connections();
+        let token = Token(worker.sessions.borrow_mut().slab.insert(a_session()));
+        backend
+            .borrow_mut()
+            .inc_connections()
+            .expect("the backend takes a connection");
         gauge_add!(names::backend::CONNECTIONS, 1);
         gauge_add!(names::backend::POOL_SIZE, 1);
-
-        IdleBackends::check_in(&idle, &backend, None, token, start + REST, connection);
-        assert_eq!(idle.borrow().len(), 1);
-        assert_eq!(buffers.borrow().inner.used(), held - 1);
-
-        idle.borrow_mut().update_readiness(token, Ready::READABLE);
-        let owner: SharedSession = idle.clone();
-        assert!(!idle.borrow_mut().ready(owner));
-        assert!(idle.borrow().is_empty());
-        assert_eq!(sessions.borrow().slab.len(), 0);
-        assert_eq!(backend.borrow().active_connections, 0);
+        let expires = worker.start + REST;
+        IdleBackends::check_in(&worker.idle, &backend, None, token, expires, connection);
+        assert_eq!(worker.at_rest(), [token]);
+        assert_eq!(buffers.borrow().inner.used(), held - 1, "it has none now");
+        let streams = gauges().remove("h2.connection.active_streams");
+        assert_eq!(streams, None, "it has no stream");
+        (worker, buffers, backend, token)
     }
 
-    /// Have a connection come to rest that no other session may have: its backend was
-    /// removed while the last session had it.
+    /// An HTTP/2 backend speaks between two requests. What a connection can go on with is
+    /// answered, and what says that no request may use it any more closes it. In both cases
+    /// the worker has its buffer back.
+    ///
+    /// To SEE THIS RED: drop the call of `hear_out`. The connection of a
+    /// backend that sends a PING closes, and nobody answers it.
+    #[test]
+    fn an_http2_backend_that_speaks_between_two_requests_is_answered() {
+        const PING: u8 = 6;
+        const SETTINGS: u8 = 4;
+        const ACK: u8 = 1;
+        let max_concurrent_streams = |value: u8| [0, 3, 0, 0, 0, value];
+        let goaway = [0; 8];
+        let frame = |frame_type: u8, payload: &[u8]| {
+            orphan_frame(frame_type, 0, 0, payload.len() as u32, payload)
+        };
+        let ping = frame(PING, b"pingpong");
+        let one_stream = frame(SETTINGS, &max_concurrent_streams(1));
+        let both = [ping.clone(), one_stream.clone()].concat();
+        type Answers<'a> = &'a [(u8, &'a [u8])];
+        let cases: [(&str, Vec<u8>, Option<Answers>); 8] = [
+            ("nothing", Vec::new(), Some(&[])),
+            ("a PING", ping.clone(), Some(&[(PING, b"pingpong")])),
+            ("new SETTINGS", one_stream, Some(&[(SETTINGS, b"")])),
+            (
+                "a PING and new SETTINGS",
+                both,
+                Some(&[(PING, b"pingpong"), (SETTINGS, b"")]),
+            ),
+            (
+                "SETTINGS that allow no stream",
+                frame(SETTINGS, &max_concurrent_streams(0)),
+                None,
+            ),
+            ("a GOAWAY", frame(7, &goaway), None),
+            ("the beginning of a frame", ping[..12].to_vec(), None),
+            (
+                "a response to nobody",
+                orphan_frame(1, 4, 1, 1, &[0x88]),
+                None,
+            ),
+        ];
+        for (what, arrives, answers) in cases {
+            let (worker, buffers, backend, token) = http2_at_rest();
+            let free = buffers.borrow().inner.used();
+            let socket = |its: &mut dyn FnMut(&mut PacedSocket)| {
+                let mut idle = worker.idle.borrow_mut();
+                match &mut idle.pool.get_mut(token).expect("it is at rest").connection {
+                    Connection::H2(connection) => its(&mut connection.socket),
+                    Connection::H1(_) => unreachable!("it speaks HTTP/2"),
+                }
+            };
+            let mut before = 0;
+            socket(&mut |socket| {
+                socket.inbound.extend(&arrives);
+                before = socket.wire.len();
+            });
+            worker.hear(token, Ready::READABLE | Ready::WRITABLE);
+            assert_eq!(buffers.borrow().inner.used(), free, "{what}: the buffer");
+            let Some(answers) = answers else {
+                worker.assert_nothing_is_left(&backend);
+                continue;
+            };
+            assert_eq!(worker.at_rest(), [token], "{what}: it still serves");
+            let expected: Vec<u8> = answers
+                .iter()
+                .flat_map(|(frame_type, payload)| {
+                    orphan_frame(*frame_type, ACK, 0, payload.len() as u32, payload)
+                })
+                .collect();
+            socket(&mut |socket| {
+                let sent = &socket.wire[before..];
+                // The first SETTINGS that it gets have the worker open its window too.
+                let rest = sent.strip_prefix(&expected[..]);
+                let rest = rest.unwrap_or_else(|| panic!("{what}: {sent:?}"));
+                let has_settings = answers.iter().any(|(answer, _)| *answer == SETTINGS);
+                assert!(rest.is_empty() || has_settings, "{what}: {sent:?}");
+            });
+            worker.idle.borrow_mut().close_all();
+            worker.assert_nothing_is_left(&backend);
+        }
+    }
+
+    /// Nothing waits for a buffer on behalf of a connection that serves nobody: without
+    /// one, what the backend said stays unknown, and the connection closes.
+    #[test]
+    fn an_http2_backend_that_speaks_while_no_buffer_is_free_loses_its_connection() {
+        let (worker, buffers, backend, token) = http2_at_rest();
+        let mut taken = Vec::new();
+        while let Some(buffer) = buffers.borrow_mut().checkout() {
+            taken.push(buffer);
+        }
+        worker.hear(token, Ready::READABLE);
+        worker.assert_nothing_is_left(&backend);
+    }
+
+    /// A request takes an HTTP/2 connection with a buffer to read it into, and none of
+    /// another protocol: that of a cluster can change while its connections rest.
+    ///
+    /// To SEE THIS RED: in `IdleBackends::check_out`, leave `hold_buffer` or the protocol
+    /// out of the conditions.
+    #[test]
+    fn a_request_takes_a_connection_that_it_can_use() {
+        for (h2, has_buffer) in [(true, true), (true, false), (false, true)] {
+            let (worker, buffers, backend, token) = http2_at_rest();
+            let free = buffers.borrow().inner.used();
+            let mut held = Vec::new();
+            while !has_buffer && let Some(buffer) = buffers.borrow_mut().checkout() {
+                held.push(buffer);
+            }
+            // The connection names the backend of its fixture.
+            let mut link = link_to(&backend, worker.start);
+            {
+                let idle = worker.idle.borrow();
+                let (_, its) = idle.pool.iter().next().expect("one is at rest");
+                let (_, its) = its.backend_id().expect("it leads to a backend");
+                link.backend = its.clone();
+            }
+            let mut source = PoolBufferSource::new(Rc::downgrade(&buffers));
+            let taken =
+                worker
+                    .idle
+                    .borrow_mut()
+                    .check_out(&backend, &a_session(), h2, &link, &mut source);
+            drop(held);
+            if h2 && has_buffer {
+                let (taken, connection) = taken.expect("one is at rest");
+                assert_eq!(taken, token);
+                assert_eq!(buffers.borrow().inner.used(), free + 1);
+                drop(connection);
+            } else {
+                assert!(taken.is_none(), "HTTP/2: {h2}, a buffer: {has_buffer}");
+                assert_eq!(buffers.borrow().inner.used(), free);
+                worker.assert_nothing_is_left(&backend);
+            }
+        }
+    }
+
+    /// The events of a turn are heard before its first session runs: a dead connection is
+    /// gone by then, and an event that another owner of the token gets is not lost on it.
+    ///
+    /// To SEE THIS RED: drop the loop of `IdleBackends::begin_turn`.
+    #[test]
+    fn a_turn_begins_with_the_connections_at_rest() {
+        let worker = Worker::new(10);
+        let backend = backend("a");
+        let tokens = [0, 1, 2].map(|_| worker.rest(&backend));
+        let client = Token(worker.sessions.borrow_mut().slab.insert(a_session()));
+        let events = [
+            (client, Ready::READABLE),
+            (tokens[1], Ready::READABLE | Ready::HUP),
+            (tokens[2], Ready::READABLE),
+        ];
+        let now = worker.start + Duration::from_secs(1);
+        worker.idle.borrow_mut().begin_turn(now, events);
+        assert_eq!(worker.at_rest(), [tokens[0], tokens[2]]);
+        assert_eq!(worker.idle.borrow().now, now);
+    }
+
+    /// The backend of a connection can leave the configuration, or move, while a session
+    /// has it. Nobody broke a rule, and no other session gets it.
+    #[test]
+    fn a_connection_to_a_backend_that_left_does_not_rest() {
+        type Leave = fn(&mut Backend);
+        let leaves: [Leave; 2] = [
+            |backend| {
+                backend.set_closing();
+            },
+            |backend| backend.dial_generation += 1,
+        ];
+        for leave in leaves {
+            let (worker, backend) = (Worker::new(10), backend("a"));
+            let socket = MemoryTransport::default();
+            let (token, connection) =
+                kept_alive(&worker.sessions, &worker.session, &backend, CLUSTER, socket);
+            leave(&mut backend.borrow_mut());
+            let expires = worker.start + REST;
+            IdleBackends::check_in(&worker.idle, &backend, None, token, expires, connection);
+            worker.assert_nothing_is_left(&backend);
+        }
+    }
+
+    /// Have a connection come to rest that no other session may have: it is that of its
+    /// client alone.
     fn rest_one_that_nobody_may_have(worker: &Worker, backend: &Rc<RefCell<Backend>>) {
         let socket = MemoryTransport::default();
-        let (token, connection) =
+        let (token, mut connection) =
             kept_alive(&worker.sessions, &worker.session, backend, CLUSTER, socket);
-        backend.borrow_mut().set_closing();
+        if let Position::Client(_, backend, _) = connection.position_mut() {
+            backend.is_private = true;
+        }
         let expires = worker.start + REST;
         IdleBackends::check_in(&worker.idle, backend, None, token, expires, connection);
     }

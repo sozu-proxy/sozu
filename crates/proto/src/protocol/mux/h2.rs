@@ -2486,13 +2486,15 @@ impl ConnectionH2 {
     }
 
     /// Give the read buffer back to the pool of the worker. A connection at rest has
-    /// nothing in it, and may stay so for minutes.
+    /// nothing in it, and may stay so for minutes. Its gauges say so too: they follow the
+    /// write passes, and its last stream ended behind one.
     fn release_buffer(&mut self) {
         debug_assert!(
             self.is_at_rest(),
             "a connection in use reads in its next pass"
         );
         self.zero.release();
+        self.gauge_connection_state();
         debug_assert!(self.is_at_rest(), "a buffer is no part of the rest");
     }
 
@@ -4106,6 +4108,9 @@ impl ConnectionH2 {
                             is_incremental,
                             incremental_peer_count,
                         );
+                        // Before the first byte leaves: a session that dies from
+                        // here on closes it.
+                        self.position.keep_for_client(parts.context, kawa);
                         kawa.prepare(&mut converter);
                         // sozu-proxy/sozu#1632: what a backend connection
                         // encoded belongs to it (its stream id, its HPACK
@@ -6158,6 +6163,11 @@ impl ConnectionH2 {
             } else {
                 H2Error::Cancel
             };
+            if let Some(stream) = stream
+                && !never_opened
+            {
+                self.position.keep_unanswered(stream);
+            }
             let queued_before = self.control_tx.lifetime_queued();
             let silent = never_opened || closed;
             if !silent {
@@ -8065,6 +8075,8 @@ impl ConnectionH2 {
             // the client may be waiting for the 100 it replaced.
             requeue_continue(parts.rbuffer);
         }
+        // The challenge of a backend can tie its connection as the credentials do.
+        self.position.keep_for_client(parts.context, parts.wbuffer);
         self.metric_events.extend(header_events);
         if self.header_reassembly.is_in_progress() {
             self.header_reassembly.finish();
@@ -9532,6 +9544,9 @@ impl ConnectionH2 {
                         && stream.front.is_terminated()
                         && stream.front.is_completed();
                     let opened_on_the_wire = stream.front.consumed;
+                    if opened_on_the_wire {
+                        self.position.keep_unanswered(stream);
+                    }
                     #[cfg(debug_assertions)]
                     let queued_before = self.output.len();
                     if opened_on_the_wire
@@ -10619,6 +10634,7 @@ impl<Front: transport::Transport> H2Shell<Front> {
     /// [`ConnectionH2::release_buffer`].
     pub(super) fn release_buffer(&mut self) {
         self.core.release_buffer();
+        self.record_pending_metrics();
     }
 
     /// [`ConnectionH2::hold_buffer`].
@@ -13880,11 +13896,11 @@ pub(super) mod tests {
     /// A socket that takes at most `budget` bytes, then answers
     /// `WouldBlock`, and keeps every byte it took in `wire`, in order: what
     /// the peer would read. Reads are served from `inbound`.
-    struct PacedSocket {
+    pub(in crate::protocol::mux) struct PacedSocket {
         stream: mio::net::TcpStream,
         budget: usize,
-        wire: Vec<u8>,
-        inbound: std::collections::VecDeque<u8>,
+        pub(in crate::protocol::mux) wire: Vec<u8>,
+        pub(in crate::protocol::mux) inbound: std::collections::VecDeque<u8>,
     }
 
     impl PacedSocket {
@@ -18262,6 +18278,7 @@ pub(super) mod tests {
                 metric_incarnation: Default::default(),
                 observe: sozu_command::proto::command::ObserveMode::Connect,
                 dial_generation: 0,
+                is_private: false,
             },
             BackendStatus::Connected,
         );
@@ -21269,7 +21286,7 @@ pub(super) mod tests {
     }
 
     /// Serialise one frame header followed by `payload`.
-    fn orphan_frame(
+    pub(in crate::protocol::mux) fn orphan_frame(
         frame_type: u8,
         flags: u8,
         stream_id: u32,
@@ -23705,6 +23722,93 @@ pub(super) mod tests {
             Vec::<u8>::new(),
             "and nothing reaches the backend"
         );
+    }
+
+    /// A request that ties its connection to its client does so when it leaves, not when
+    /// it is answered: the session may die between the two.
+    ///
+    /// TO SEE THIS RED: in [`ConnectionH2::poll_write_target`], drop the call of
+    /// [`Position::keep_for_client`].
+    #[test]
+    fn a_request_ties_its_connection_before_its_answer() {
+        for authenticates in [false, true] {
+            let mut linked = backend_with_a_linked_stream(
+                H2State::Header,
+                BackendStatus::Connected,
+                Ready::READABLE | Ready::HUP | Ready::ERROR,
+            );
+            queue_request(&mut linked.context, linked.gid);
+            let exchange = &mut linked.context.streams[linked.gid].context;
+            exchange.authenticates_connection = authenticates;
+            let received = drive_and_read_backend(
+                &mut linked.connection,
+                &mut linked.peer,
+                &mut linked.context,
+                &mut linked.router,
+            );
+            assert!(!received.is_empty(), "premise: the request left");
+            let Position::Client(_, backend, _) = &linked.connection.core.position else {
+                unreachable!("it leads to a backend");
+            };
+            assert_eq!(backend.is_private, authenticates);
+        }
+    }
+
+    /// A request that the backend got is given up, by Sōzu or by its client. When nothing
+    /// of its answer came, the connection stays with this client: the backend may be gone
+    /// without a word, and the next client would wait as long. It may serve anybody when
+    /// the answer had begun, and when the backend never got the request. An answer that
+    /// came whole may be marked in error too: its client broke the stream before it read
+    /// the end.
+    ///
+    /// TO SEE THIS RED: leave out the call of [`Position::keep_unanswered`] in
+    /// [`ConnectionH2::end_stream`], or in [`ConnectionH2::cancel_timed_out_streams`].
+    #[test]
+    fn a_request_given_up_without_an_answer_ties_its_connection_to_its_client() {
+        let in_error = || kawa::ParsingPhase::Error {
+            marker: kawa::ParsingPhaseMarker::StatusLine,
+            kind: kawa::ParsingErrorKind::Consuming { index: 0 },
+        };
+        let cases = [
+            (false, kawa::ParsingPhase::StatusLine, false, false),
+            (true, kawa::ParsingPhase::StatusLine, false, true),
+            (true, kawa::ParsingPhase::Body, false, false),
+            (true, in_error(), false, true),
+            (true, in_error(), true, false),
+        ];
+        for is_idle in [false, true] {
+            for (is_sent, answer, is_whole, is_private) in cases {
+                let mut linked = backend_with_a_linked_stream(
+                    H2State::Header,
+                    BackendStatus::Connected,
+                    Ready::READABLE | Ready::HUP | Ready::ERROR,
+                );
+                let (connection, context) = (&mut linked.connection, &mut linked.context);
+                context.streams[linked.gid].front.consumed = is_sent;
+                context.streams[linked.gid].back.parsing_phase = answer;
+                context.streams[linked.gid].back_received_end_of_stream = is_whole;
+                match is_idle {
+                    true => {
+                        context.now += Duration::from_secs(31);
+                        let mut endpoint = EndpointClient(&mut linked.router);
+                        connection.cancel_timed_out_streams(context, &mut endpoint);
+                    }
+                    false => connection.end_stream(linked.gid, context),
+                }
+                assert!(
+                    connection.core.stream_table.is_empty(),
+                    "premise: the request is given up"
+                );
+                let kept = match &connection.core.position {
+                    Position::Client(_, backend, _) => backend.is_private,
+                    Position::Server => unreachable!("it leads to a backend"),
+                };
+                assert_eq!(
+                    kept, is_private,
+                    "idle: {is_idle}, sent: {is_sent}, answer: {answer:?}, whole: {is_whole}"
+                );
+            }
+        }
     }
 
     /// sozu-proxy/sozu#1631, frontend-error form (found by the adversarial
@@ -30189,6 +30293,7 @@ pub(super) mod tests {
                 metric_incarnation: Default::default(),
                 observe: sozu_command::proto::command::ObserveMode::Connect,
                 dial_generation: 0,
+                is_private: false,
             },
             BackendStatus::Connected,
         );
@@ -30396,8 +30501,8 @@ pub(super) mod tests {
     }
 
     /// [`connection_at_rest`], for the tests of the pool that keeps such connections.
-    pub(in crate::protocol::mux) fn idle_connection()
-    -> (Connection<impl transport::Transport>, Rc<RefCell<Pool>>) {
+    pub(in crate::protocol::mux) fn idle_connection() -> (Connection<PacedSocket>, Rc<RefCell<Pool>>)
+    {
         let (connection, pool) = connection_at_rest();
         (Connection::H2(connection), pool)
     }

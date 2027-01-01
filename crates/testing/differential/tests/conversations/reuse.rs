@@ -85,15 +85,11 @@ fn kept() -> Vec<Conversation> {
         ),
         http(
             "many_requests_of_two_clients",
-            [
-                exchange(client(0), backend(0)),
-                exchange(client(1), backend(1)),
-                (0..30)
-                    .flat_map(|n| exchange(client(n % 2), backend(n % 2)))
-                    .collect(),
-            ]
-            .concat(),
-        ),
+            (0..32)
+                .flat_map(|n| exchange(client(n % 2), backend(0)))
+                .collect(),
+        )
+        .ends_with_counts(&[("backend.pool.hit", 31), ("backend.pool.miss", 1)]),
         http(
             "request_pipelined_behind_an_early_answer",
             [

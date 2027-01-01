@@ -8,8 +8,9 @@ use super::*;
 use crate::{orders::request, play::Sites, scenario::Timeouts};
 
 impl Act {
-    /// The client that gets a new connection of the worker, and one of those that may serve it.
-    fn served_first(&self) -> Option<(usize, usize)> {
+    /// The client that a backend serves, one of those that may, and what opened the
+    /// connection that it comes over, if it is not this request.
+    fn is_served(&self) -> Option<(usize, usize, Option<Exchange>)> {
         let (client, gets) = match self {
             Act::Calls(client, .., gets)
             | Act::Asks { client, gets, .. }
@@ -19,7 +20,10 @@ impl Act {
             _ => return None,
         };
         match gets {
-            Gets::From(them) => them.first().map(|backend| (*client, *backend)),
+            Gets::From(them) => {
+                let (backend, opened_by) = them.first_key_value()?;
+                Some((*client, *backend, opened_by.first().copied()))
+            }
             _ => None,
         }
     }
@@ -51,12 +55,15 @@ impl Act {
             | Act::Asks { gets, .. }
             | Act::AsksTheRest { gets, .. }
             | Act::ComesIn { gets, .. } => {
-                let page = match gets {
-                    Gets::Page(status) => status.to_string(),
-                    _ => String::new(),
+                let gets = match gets {
+                    Gets::Page(status) => format!("Page{status}"),
+                    Gets::From(them) if them.values().all(|its| !its.is_empty()) => {
+                        "Again".to_owned()
+                    }
+                    Gets::From(_) => "From".to_owned(),
+                    Gets::Close => "Close".to_owned(),
                 };
-                let gets = words(format!("{gets:?}"));
-                format!("{} {gets}{page}", words(format!("{self:?}")))
+                format!("{} {gets}", words(format!("{self:?}")))
             }
             _ => words(format!("{self:?}")),
         }
@@ -67,15 +74,28 @@ impl Act {
 fn acts(seed: u64, changes: &Changes) -> Vec<Act> {
     let (_, mut model, mut rng) = changes.begin(seed);
     let mut acts = Vec::new();
-    for _ in 0..changes.acts {
-        let act = model.draw(&mut rng);
-        if let Some((client, backend)) = act.served_first() {
-            model.is_served_by(client, backend);
+    let mut plays = |model: &mut Model, act: Act| {
+        if let Some((client, backend, opened_by)) = act.is_served() {
+            let its = opened_by.unwrap_or((client, acts.len()));
+            model.is_served_by(client, backend, its);
         }
         acts.push(act);
+    };
+    for _ in 0..changes.acts {
+        let act = model.draw(&mut rng);
+        plays(&mut model, act);
     }
-    acts.extend(model.rest());
-    acts.extend(model.end(changes.finale, &mut rng));
+    let mut last = model.rest();
+    last.extend(model.end(changes.finale));
+    loop {
+        for act in last {
+            plays(&mut model, act);
+        }
+        match model.serves_a_last_one(&mut rng) {
+            Some(acts) => last = acts,
+            None => break,
+        }
+    }
     acts
 }
 

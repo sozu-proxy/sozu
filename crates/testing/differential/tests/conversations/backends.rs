@@ -131,15 +131,16 @@ fn without_a_check() -> Vec<Conversation> {
             ]
             .concat(),
         ),
-        // Who is full is not out: the worker says nothing of it.
+        // Who is full is not out: the worker says nothing of it. A connection at rest counts,
+        // and serves the next client.
         http(
             "backend_that_is_full",
             [
                 asks(client(0), backend(0)),
                 is_not_served(client(1)),
                 answers(backend(0), client(0)),
-                vec![client(0).ends(), backend(0).hears_the_end(), tells(&[])],
-                exchange(client(2), backend(1)),
+                vec![client(0).ends(), client(0).hears_the_end(), tells(&[])],
+                exchange(client(2), backend(0)),
             ]
             .concat(),
         )
@@ -351,7 +352,8 @@ fn probes() -> Vec<Conversation> {
                 vec![tells(&[NOBODY_LEFT])],
                 is_probed(2, "200 Fine"),
                 vec![tells(&[EventKind::BackendUp, RECOVERED])],
-                exchange(client(2), backend(3)),
+                // On the connection that was at rest meanwhile.
+                exchange(client(2), backend(1)),
                 vec![forgets()],
             ]
             .concat(),

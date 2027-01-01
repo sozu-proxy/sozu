@@ -865,7 +865,7 @@ fn push_hpack_int(buf: &mut Vec<u8>, value: u32, prefix_bits: u8) {
 /// §6.2.2: representation byte `0000 0000`, followed by name-length +
 /// name bytes, then value-length + value bytes. Neither name nor value is
 /// Huffman-coded (high bit 0 on both lengths).
-fn push_literal_new_name(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+pub(crate) fn push_literal_new_name(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     buf.push(0x00);
     // Name length (7-bit prefix, high bit = 0 → not Huffman-coded).
     buf.push(0x00);

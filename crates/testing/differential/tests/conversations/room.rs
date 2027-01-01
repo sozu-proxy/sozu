@@ -16,6 +16,8 @@ pub fn all() -> Vec<Conversation> {
     [connections(), buffers(), sources(), slots()].concat()
 }
 
+/// So small a worker keeps no connection to a backend at rest: its clients may need the
+/// descriptor.
 fn holds_two_clients(config: &mut ServerConfig) {
     config.max_connections = 2;
 }
@@ -51,15 +53,20 @@ fn waits_outside(who: Who) -> Vec<Step> {
     vec![who.sends(GET), who.hears_nothing_for(A_MOMENT)]
 }
 
-fn leaves(who: Who, its: Who) -> Vec<Step> {
-    vec![who.ends(), its.hears_the_end(), who.hears_the_end()]
+fn leaves(who: Who) -> Vec<Step> {
+    vec![who.ends(), who.hears_the_end()]
+}
+
+/// An exchange whose connection to the backend ends with it.
+fn exchange_on_its_own(client: Who, backend: Who) -> Vec<Step> {
+    [exchange(client, backend), vec![backend.hears_the_end()]].concat()
 }
 
 fn connections() -> Vec<Conversation> {
     let two_clients = || {
         [
-            exchange(client(0), backend(0)),
-            exchange(client(1), backend(1)),
+            exchange_on_its_own(client(0), backend(0)),
+            exchange_on_its_own(client(1), backend(1)),
         ]
         .concat()
     };
@@ -71,13 +78,13 @@ fn connections() -> Vec<Conversation> {
                 two_clients(),
                 vec![client(2).connects(), client(2).hears_a_close()],
                 waits_outside(client(3)),
-                leaves(client(0), backend(0)),
+                leaves(client(0)),
                 vec![client(3).hears_nothing_for(A_MOMENT)],
-                exchange(client(1), backend(1)),
-                leaves(client(1), backend(1)),
-                vec![backend(2).hears_head("GET / HTTP/1.1\r\n")],
-                answers(backend(2), client(3)),
-                still_serves(3),
+                exchange(client(1), backend(2)),
+                leaves(client(1)),
+                vec![backend(3).hears_head("GET / HTTP/1.1\r\n")],
+                answers(backend(3), client(3)),
+                still_serves(4),
             ]
             .concat(),
         )
@@ -90,8 +97,8 @@ fn connections() -> Vec<Conversation> {
                 vec![client(2).connects(), client(2).hears_a_close()],
                 waits_outside(client(3)),
                 vec![client(4).connects()],
-                leaves(client(0), backend(0)),
-                leaves(client(1), backend(1)),
+                leaves(client(0)),
+                leaves(client(1)),
                 vec![backend(2).hears_head("GET / HTTP/1.1\r\n")],
                 answers(backend(2), client(3)),
                 exchange(client(4), backend(3)),
@@ -112,8 +119,8 @@ fn connections() -> Vec<Conversation> {
                 answers(backend(1), client(3)),
                 // The two that are left spoke.
                 vec![client(4).connects(), client(4).hears_a_close()],
-                exchange(client(2), backend(0)),
-                exchange(client(3), backend(1)),
+                exchange(client(2), backend(2)),
+                exchange(client(3), backend(3)),
             ]
             .concat(),
         )
@@ -122,11 +129,11 @@ fn connections() -> Vec<Conversation> {
             "connection_that_rests_and_makes_room",
             [
                 two_clients(),
-                exchange(client(0), backend(0)),
-                asks(client(2), backend(2)),
-                vec![client(1).hears_a_close(), backend(1).hears_a_close()],
-                answers(backend(2), client(2)),
-                exchange(client(0), backend(0)),
+                exchange(client(0), backend(2)),
+                asks(client(2), backend(3)),
+                vec![client(1).hears_a_close()],
+                answers(backend(3), client(2)),
+                exchange(client(0), backend(4)),
             ]
             .concat(),
         )
@@ -153,8 +160,8 @@ fn buffers() -> Vec<Conversation> {
                 ],
                 answers(backend(0), client(0)),
                 speaks(client(3)),
-                vec![backend(1).hears_head("GET / HTTP/1.1\r\n")],
-                answers(backend(1), client(3)),
+                vec![backend(0).hears_head("GET / HTTP/1.1\r\n")],
+                answers(backend(0), client(3)),
             ]
             .concat(),
         )
@@ -164,13 +171,13 @@ fn buffers() -> Vec<Conversation> {
             "worker_without_a_buffer",
             [
                 (0..3)
-                    .flat_map(|n| exchange(client(n), backend(n)))
+                    .flat_map(|n| exchange(client(n), backend(0)))
                     .collect(),
                 vec![client(3).connects(), client(3).hears_a_close()],
                 waits_outside(client(4)),
-                leaves(client(1), backend(1)),
-                vec![backend(3).hears_head("GET / HTTP/1.1\r\n")],
-                answers(backend(3), client(4)),
+                leaves(client(1)),
+                vec![backend(0).hears_head("GET / HTTP/1.1\r\n")],
+                answers(backend(0), client(4)),
                 exchange(client(0), backend(0)),
             ]
             .concat(),
@@ -207,12 +214,13 @@ fn sources() -> Vec<Conversation> {
                 ],
                 answers(backend(1), client(2)),
                 answers(backend(0), client(0)),
-                leaves(client(0), backend(0)),
+                leaves(client(0)),
+                // The connection that came back last.
                 vec![
                     asks_from(client(3), 1),
-                    backend(2).hears_head("GET / HTTP/1.1\r\n"),
+                    backend(0).hears_head("GET / HTTP/1.1\r\n"),
                 ],
-                answers(backend(2), client(3)),
+                answers(backend(0), client(3)),
             ]
             .concat(),
         )
@@ -230,28 +238,33 @@ fn sources() -> Vec<Conversation> {
                     calls_from(client(2), 2),
                     backend(1).hears("hello"),
                 ],
-                leaves(client(0), backend(0)),
-                vec![calls_from(client(3), 1), backend(2).hears("hello")],
+                vec![
+                    client(0).ends(),
+                    backend(0).hears_the_end(),
+                    client(0).hears_the_end(),
+                    calls_from(client(3), 1),
+                    backend(2).hears("hello"),
+                ],
             ]
             .concat(),
         ),
     ]
 }
 
-/// A session takes the place that another one left, with its number.
+/// A session takes the place that another one left, with its number. What a client left when
+/// it was served goes to the next one, and what it left before closes.
 fn slots() -> Vec<Conversation> {
     vec![http(
         "sessions_that_take_the_place_of_others",
         (0..3)
             .flat_map(|n| {
                 [
-                    asks(client(3 * n), backend(3 * n)),
-                    vec![client(3 * n).resets(), backend(3 * n).hears_a_close()],
-                    exchange(client(3 * n + 1), backend(3 * n + 1)),
+                    asks(client(3 * n), backend(n)),
+                    vec![client(3 * n).resets(), backend(n).hears_a_close()],
+                    exchange(client(3 * n + 1), backend(n + 1)),
                     vec![client(3 * n + 1).resets()],
-                    exchange(client(3 * n + 2), backend(3 * n + 2)),
-                    vec![backend(3 * n + 1).hears_a_close()],
-                    exchange(client(3 * n + 2), backend(3 * n + 2)),
+                    exchange(client(3 * n + 2), backend(n + 1)),
+                    exchange(client(3 * n + 2), backend(n + 1)),
                 ]
                 .concat()
             })

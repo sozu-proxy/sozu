@@ -1390,24 +1390,20 @@ impl HttpContext {
     /// (`Self::authenticates_connection`), and one that ignores the body of a GET, a
     /// HEAD or a DELETE, to which RFC 9110 §9.3 gives no meaning, leaves it in front
     /// of the next request (CWE-444). A body that comes with another method, which a
-    /// server can ignore too, is not told apart.
+    /// server can ignore too, is not told apart. Every request that is forwarded has a
+    /// method: without one, nothing says that the server reads the body.
     ///
     /// Asked when the request is written: the body of a request in HTTP/2 is not
     /// known yet when `on_request_headers` runs.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no connection is shared between clients yet")
-    )]
     pub(crate) fn makes_connection_private<T: kawa::AsBuffer>(
         &self,
         request: &kawa::Kawa<T>,
     ) -> bool {
         debug_assert_eq!(request.kind, kawa::Kind::Request);
-        debug_assert!(self.method.is_some(), "a forwarded request has a method");
         let body_may_be_ignored = has_body(request)
             && matches!(
                 self.method,
-                Some(Method::Get | Method::Head | Method::Delete)
+                None | Some(Method::Get | Method::Head | Method::Delete)
             );
         self.authenticates_connection || body_may_be_ignored
     }

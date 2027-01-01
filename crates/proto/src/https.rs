@@ -69,7 +69,7 @@ use crate::{
         Pipe, SessionState,
         http::answers::HttpAnswers,
         http::parser::{Method, hostname_and_port},
-        mux::{self, MuxTls},
+        mux::{self, MuxTls, idle_backends::IdleBackends},
         proxy_protocol::{expect::ExpectProxyProtocol, source::ProxySourceGate},
         rustls::TlsHandshake,
     },
@@ -2410,7 +2410,7 @@ impl HttpsListener {
 
 /// The HTTPS listeners of a worker, their clusters and what a session shares with the
 /// others, on the network `N`: the sockets of the kernel for a worker.
-pub struct HttpsProxy<N: Network> {
+pub struct HttpsProxy<N: Network<Stream: HttpsStream>> {
     listeners: HashMap<Token, Rc<RefCell<HttpsListener>>>,
     /// What the active listeners accept on. It is not in the listeners: a session keeps
     /// the one it came in on, and must not keep its socket open.
@@ -2420,9 +2420,12 @@ pub struct HttpsProxy<N: Network> {
     pool: Rc<RefCell<Pool>>,
     registry: N,
     sessions: Rc<RefCell<SessionManager>>,
+    /// The backend connections at rest of the worker, once it gave them
+    /// ([`Self::share_backends`]).
+    idle_backends: Option<Rc<RefCell<IdleBackends<Named<N>>>>>,
 }
 
-impl<N: Network> HttpsProxy<N> {
+impl<N: Network<Stream: HttpsStream>> HttpsProxy<N> {
     pub fn new(
         registry: N,
         sessions: Rc<RefCell<SessionManager>>,
@@ -2437,7 +2440,13 @@ impl<N: Network> HttpsProxy<N> {
             pool,
             registry,
             sessions,
+            idle_backends: None,
         }
+    }
+
+    /// Share the backend connections at rest of the worker with the sessions of this proxy.
+    pub fn share_backends(&mut self, idle_backends: Rc<RefCell<IdleBackends<Named<N>>>>) {
+        self.idle_backends = Some(idle_backends);
     }
 
     /// Whether this proxy has a listener, active or not.
@@ -3041,7 +3050,7 @@ impl<N: WorkerNetwork> HttpsProxy<N> {
 }
 
 /// What opens and closes the sockets that a listener accepts on.
-impl<N: Network> HttpsProxy<N> {
+impl<N: Network<Stream: HttpsStream>> HttpsProxy<N> {
     pub fn remove_listener(
         &mut self,
         remove: RemoveListener,
@@ -3443,6 +3452,10 @@ impl<N: Network<Stream: HttpsStream> + 'static> L7Proxy<Named<N>> for HttpsProxy
 
     fn sessions(&self) -> Rc<RefCell<SessionManager>> {
         self.sessions.clone()
+    }
+
+    fn idle_backends(&self) -> Option<Rc<RefCell<IdleBackends<Named<N>>>>> {
+        self.idle_backends.clone()
     }
 }
 

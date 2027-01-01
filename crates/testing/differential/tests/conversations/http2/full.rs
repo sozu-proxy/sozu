@@ -101,8 +101,8 @@ pub fn all() -> Vec<Conversation> {
                         client(0).hears_go_away(1, NO_ERROR),
                         client(0).hears_the_end(),
                         client(0).ends(),
-                        backend(0).hears_a_close(),
                     ],
+                    exchange(client(1).on(1), backend(0).on(3)),
                 ]
                 .concat(),
             ),

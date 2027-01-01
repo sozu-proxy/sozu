@@ -203,15 +203,17 @@ fn test_an_http10_client_of_an_h2_backend() {
     assert!(worker.wait_for_server_stop());
     backend.stop();
 
-    let address = create_local_address();
-    let backend = RawH2ResponseBackend::new(address);
-    backend.push_interim("103");
-    backend.set_body_with_delay("ok", SETTLE);
-    backend.set_trailers(Some(vec![(b"x-sum".to_vec(), b"1".to_vec())]));
-    // Its close must not be what the client gets.
-    backend.set_hold(Duration::from_secs(1));
-    let (mut worker, front) = start("HTTP10-H2-UNSIZED", address, true);
+    // This backend answers one request per connection, and the worker would give the
+    // connection of a client to the next one: each has a worker of its own.
     for option in ["", KEEP_ALIVE] {
+        let address = create_local_address();
+        let backend = RawH2ResponseBackend::new(address);
+        backend.push_interim("103");
+        backend.set_body_with_delay("ok", SETTLE);
+        backend.set_trailers(Some(vec![(b"x-sum".to_vec(), b"1".to_vec())]));
+        // Its close must not be what the client gets.
+        backend.set_hold(Duration::from_secs(1));
+        let (mut worker, front) = start("HTTP10-H2-UNSIZED", address, true);
         let mut client = Client::connect(front);
         client.ask(option);
         assert_eq!(
@@ -219,7 +221,7 @@ fn test_an_http10_client_of_an_h2_backend() {
             "HTTP/1.1 200 FromH2\r\nConnection: close\r\n\r\nok",
             "{option:?}"
         );
+        worker.soft_stop();
+        assert!(worker.wait_for_server_stop());
     }
-    worker.soft_stop();
-    assert!(worker.wait_for_server_stop());
 }

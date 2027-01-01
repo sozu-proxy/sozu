@@ -904,6 +904,8 @@ impl ConnectionH1 {
         let blocks_before_parse = kawa.blocks.len();
         let unparsed = kawa.storage.unparsed_data().len();
         kawa::h1::parse(kawa, parts.context);
+        // The challenge of a backend can tie its connection as the credentials do.
+        self.position.keep_for_client(parts.context, parts.wbuffer);
         // This read met the end alone, and the parse got something out of the
         // bytes that waited for an interim head to leave: the client has yet to
         // be offered it. The dead-backend sweep of `Mux::ready_inner` comes
@@ -1343,6 +1345,8 @@ impl ConnectionH1 {
         if self.position.is_client() && holds_trailers(kawa) {
             parts.context.request_has_trailers = true;
         }
+        // Before the first byte leaves: a session that dies from here on closes it.
+        self.position.keep_for_client(parts.context, kawa);
         if matches!(self.position, Position::Server) && Self::response_has_no_body(parts.context) {
             Self::drop_bodiless_response_framing(kawa);
         }
@@ -2073,7 +2077,7 @@ impl ConnectionH1 {
     /// Whether an input edge is recorded for this idle pooled connection and
     /// has not been examined yet.
     ///
-    /// `Router::plan_connect` (`crates/proto/src/protocol/mux/router.rs`) reads this
+    /// `Router::open_connection` (`crates/proto/src/protocol/mux/router.rs`) reads this
     /// and never attaches a request to such a connection: whatever the edge
     /// announces was sent before the request, so it cannot be its response.
     /// The dead-backend sweep of `Mux::ready_inner` examines the edge later
@@ -2316,10 +2320,10 @@ impl ConnectionH1 {
                 // pooled onto it as that body (RFC 9112 §9.3,
                 // sozu-proxy/sozu#1721).
                 //
-                // The request must not have announced the close of this
-                // connection, which then carries no other one (RFC 9112
-                // §9.6), whatever the response says
-                // (`HttpContext::record_upgrade_request`,
+                // The request must not have let the backend close this
+                // connection: it then carries no other one (RFC 9112 §9.6),
+                // whatever the response says, and the next one may be that of
+                // another client (`HttpContext::backend_may_close`,
                 // `crates/proto/src/protocol/kawa_h1/editor.rs`).
                 //
                 // The backend must also have sent nothing past its response.
@@ -2350,7 +2354,7 @@ impl ConnectionH1 {
                 // - a backend that does not read the trailers of a request
                 //   takes them for the next one, and answers them.
                 let exchange_complete = stream_context.keep_alive_backend
-                    && !stream_context.upgrade_closes_backend
+                    && !stream_context.backend_may_close
                     && !stream_context.response_has_two_framings
                     && !stream_context.request_has_trailers
                     && holds_whole_response(&stream.back)
@@ -3230,6 +3234,7 @@ mod tests {
             metric_incarnation: Default::default(),
             observe: sozu_command::proto::command::ObserveMode::Connect,
             dial_generation: 0,
+            is_private: false,
         }
     }
 
@@ -5145,12 +5150,61 @@ mod tests {
         }
     }
 
+    /// A request that ties its connection to its client does so when it leaves, not
+    /// when it is answered: the session may die between the two.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::poll_write_target`, drop the call of
+    /// `Position::keep_for_client`.
+    #[test]
+    fn a_request_ties_its_connection_before_its_answer() {
+        let cases = [
+            ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", false),
+            (
+                "GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Basic dTpw\r\n\r\n",
+                false,
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: a\r\nAuthorization: NTLM TlRM\r\n\r\n",
+                true,
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nok",
+                false,
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nok",
+                true,
+            ),
+        ];
+        for (request, is_private) in cases {
+            let mut fixture = linked_backend_connection();
+            let BackendReadFixture {
+                context,
+                frontend,
+                client,
+                ..
+            } = &mut fixture;
+            let stream = &mut context.streams[0];
+            (stream.front.storage.write_all(request.as_bytes())).expect("it fits in a buffer");
+            kawa::h1::parse(&mut stream.front, &mut stream.context);
+            client.readiness.event.insert(Ready::WRITABLE);
+            client.writable(context, EndpointServer(frontend));
+            let stream = &context.streams[0];
+            assert!(stream.front.is_completed(), "premise: {request:?} left");
+            assert!(stream.back.is_initial(), "premise: no answer came");
+            let Position::Client(_, backend, _) = &client.position else {
+                unreachable!("it leads to a backend");
+            };
+            assert_eq!(backend.is_private, is_private, "{request:?}");
+        }
+    }
+
     /// A backend that was told that the connection closes behind the request
     /// gets no other one, even when its response keeps the connection: RFC 9112
     /// §9.6 lets it ignore what comes next.
     ///
     /// TO SEE THIS RED: in `ConnectionH1::end_stream`, drop
-    /// `upgrade_closes_backend` from `exchange_complete`.
+    /// `backend_may_close` from `exchange_complete`.
     #[test]
     fn a_backend_told_that_the_connection_closes_is_not_pooled() {
         for closes in [false, true] {
@@ -5172,7 +5226,7 @@ mod tests {
             );
             let stream = &mut context.streams[0];
             stream.front.parsing_phase = kawa::ParsingPhase::Terminated;
-            stream.context.upgrade_closes_backend = closes;
+            stream.context.backend_may_close = closes;
             assert!(stream.context.keep_alive_backend, "the response keeps it");
             client.end_stream(0, context);
             let is_pooled = matches!(
@@ -5180,6 +5234,7 @@ mod tests {
                 Position::Client(_, _, BackendStatus::KeepAlive)
             );
             assert_eq!(is_pooled, !closes);
+            assert_eq!(client.is_at_rest(), !closes, "another client may have it");
         }
     }
 
