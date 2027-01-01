@@ -682,10 +682,18 @@ impl Model {
             _ => self.draw_order(rng),
         };
         let says = self.obey(order);
-        if says == Says::MainRefuses && rng.chance(1, 2) {
+        if says == Says::MainRefuses && self.changes_nothing(order) && rng.chance(1, 2) {
             return Act::Insists(order);
         }
         Act::Orders(order, says)
+    }
+
+    /// Whether a worker goes on as before when it is given an `order` that its main process
+    /// refuses. Told to remove a cluster that nobody added, it drops what comes for this
+    /// cluster without a look at its table. When this one is full, it counts another reason.
+    fn changes_nothing(&self, order: Order) -> bool {
+        let is_named = |cluster| self.lines.values().any(|its| *its == cluster);
+        !matches!(order, Order::RemoveCluster(cluster) if is_named(cluster))
     }
 
     /// An order that brings a listener closer to a client that is served.
