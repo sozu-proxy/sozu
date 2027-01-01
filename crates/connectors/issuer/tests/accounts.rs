@@ -3,14 +3,14 @@
 mod common;
 
 use common::*;
-use sozu_admin_connector::issuer::{
-    Error, Target,
-    accounts::{Role, Stops},
-    grants::SessionRequest,
-};
 use sozu_connector_contract::{
     actions::{Action, ResourceType, Service},
     biscuit::{Policy, Presenter, Request, Token, verify},
+};
+use sozu_connector_issuer::issuer::{
+    Error, Target,
+    accounts::{Role, Stops},
+    grants::SessionRequest,
 };
 
 const APPLY: &[&str] = &["config:apply:backend"];
@@ -20,7 +20,7 @@ const REVOKED: &str = "revoked:block-0";
 /// and grant a mandate for them: without that, the console would refuse everything to them.
 ///
 /// TO SEE THIS RED: sign `request.asked` instead of `accounts::operations` in `account_contents`
-/// (`crates/connectors/admin/src/issuer/mod.rs`).
+/// (`crates/connectors/issuer/src/issuer/mod.rs`).
 #[test]
 fn an_account_for_the_backends_works_for_them_alone() {
     let lab = lab();
@@ -123,7 +123,7 @@ fn an_operator_has_the_ordinary_operations() {
 /// session and the mandate at once at the issuer, and at the instance with the next list.
 ///
 /// TO SEE THIS RED: give `Stops::default()` instead of `accounts::all` in `renewal`
-/// (`crates/connectors/admin/src/issuer/mod.rs`).
+/// (`crates/connectors/issuer/src/issuer/mod.rs`).
 #[test]
 fn a_renewal_stops_the_sessions_and_the_mandates() {
     let lab = lab();
@@ -162,7 +162,7 @@ fn a_renewal_stops_the_sessions_and_the_mandates() {
 /// With `--keep-mandates`, a mandate goes on when the account could still grant it as it is.
 ///
 /// TO SEE THIS RED: remove either condition of `all_but_covered`
-/// (`crates/connectors/admin/src/issuer/accounts.rs`).
+/// (`crates/connectors/issuer/src/issuer/accounts.rs`).
 #[test]
 fn a_renewal_keeps_the_mandates_that_the_account_still_covers() {
     let lab = lab();
@@ -182,7 +182,7 @@ fn a_renewal_keeps_the_mandates_that_the_account_still_covers() {
         .issuer
         .renew_account(&renewal, true, None, NOW)
         .expect("renewed");
-    let ids = |mandates: &[sozu_admin_connector::issuer::registry::Mandate]| {
+    let ids = |mandates: &[sozu_connector_issuer::issuer::registry::Mandate]| {
         let mut ids: Vec<_> = mandates
             .iter()
             .map(|mandate| mandate.id.to_owned())

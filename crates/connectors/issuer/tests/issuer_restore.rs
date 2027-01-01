@@ -6,8 +6,8 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::*;
-use sozu_admin_connector::issuer::{Error, Issuer, Target};
 use sozu_connector_contract::{biscuit::Token, types::SignedList};
+use sozu_connector_issuer::issuer::{Error, Issuer, Target};
 
 const APPLY: &[&str] = &["config:apply:backend"];
 const REVOKED: &str = "revoked:block-0";
@@ -65,7 +65,7 @@ fn restored(whole_directory: bool) -> Restored {
 /// all the same, because its number comes from the clock too.
 ///
 /// TO SEE THIS RED: give `last.saturating_add(1)` alone in `next_serial`
-/// (`crates/connectors/admin/src/issuer/revocation.rs`).
+/// (`crates/connectors/issuer/src/issuer/revocation.rs`).
 #[test]
 fn the_instances_take_the_next_list_of_a_restored_journal() {
     let Restored {
@@ -194,7 +194,7 @@ fn a_list_that_is_over_restores_too() {
 /// revoked.
 ///
 /// TO SEE THIS RED: remove `older_copy` from `Issuer::list_signer`, then from
-/// `refuse_an_older_copy` (`crates/connectors/admin/src/issuer/mod.rs`), or write the head of an
+/// `refuse_an_older_copy` (`crates/connectors/issuer/src/issuer/mod.rs`), or write the head of an
 /// older copy in `Journal::append`.
 #[test]
 fn an_older_copy_signs_nothing_at_all() {
@@ -224,7 +224,7 @@ fn an_older_copy_signs_nothing_at_all() {
 /// back. Only `issuer restore` takes the word of somebody that a list is the newest one.
 ///
 /// TO SEE THIS RED: set `older_copy` to `false` when `RestorationFound` applies
-/// (`crates/connectors/admin/src/issuer/registry.rs`).
+/// (`crates/connectors/issuer/src/issuer/registry.rs`).
 #[test]
 fn a_list_that_is_shown_does_not_make_an_older_copy_the_last_one() {
     let lab = lab();
@@ -252,7 +252,7 @@ fn a_list_that_is_shown_does_not_make_an_older_copy_the_last_one() {
 /// not know stays revoked for as long as a token can last from the time of the newest list.
 ///
 /// TO SEE THIS RED: give `now` instead of the number of the list in `take_over`, then instead of
-/// `registry.latest(now)` in `found_token` (`crates/connectors/admin/src/issuer/mod.rs`).
+/// `registry.latest(now)` in `found_token` (`crates/connectors/issuer/src/issuer/mod.rs`).
 #[test]
 fn a_clock_that_is_behind_forgets_nothing() {
     let summer = NOW - 200 * DAY;
@@ -291,7 +291,7 @@ fn a_clock_that_is_behind_forgets_nothing() {
 /// then nothing tells it, and the account counts as changed all the same.
 ///
 /// TO SEE THIS RED: leave the end of the token out when `Restored` applies
-/// (`crates/connectors/admin/src/issuer/registry.rs`), then out of `Issuer::preview_restoration`.
+/// (`crates/connectors/issuer/src/issuer/registry.rs`), then out of `Issuer::preview_restoration`.
 #[test]
 fn what_an_account_held_can_be_outdated() {
     let lab = lab();
@@ -355,7 +355,7 @@ fn the_newest_list_can_be_one_that_the_journal_knows() {
 /// The issuer signs a list just after the copy, with the number that the lost one had.
 ///
 /// TO SEE THIS RED: compare the numbers alone in `Registry::knows_list`
-/// (`crates/connectors/admin/src/issuer/registry.rs`).
+/// (`crates/connectors/issuer/src/issuer/registry.rs`).
 #[test]
 fn two_lists_of_one_number_are_two_lists() {
     let Restored {
@@ -492,7 +492,7 @@ fn only_an_unknown_list_of_this_issuer_shows_an_older_copy() {
 /// A list from when the clock was an hour ahead is still one of this issuer.
 ///
 /// TO SEE THIS RED: remove `check:issued-at` from `read_list`
-/// (`crates/connectors/admin/src/issuer/revocation.rs`).
+/// (`crates/connectors/issuer/src/issuer/revocation.rs`).
 #[test]
 fn a_list_from_a_clock_that_was_ahead_is_read() {
     let lab = lab();

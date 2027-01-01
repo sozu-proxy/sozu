@@ -136,19 +136,24 @@ const OPTIONAL_SUBCOMMANDS: [(&str, bool); 3] = [
         cfg!(any(
             feature = "connector-acme",
             feature = "connector-admin",
+            feature = "connector-http",
             feature = "connector-pki",
             feature = "connector-pulsar"
         )),
     ),
 ];
 
-/// The connectors and the exporters, which have a feature each: `sozu connector`
-/// alone says nothing of the ones this build has.
+/// The connectors, their issuer and the exporters, with the features that add each:
+/// `sozu connector` alone says nothing of the ones this build has.
 const SERVICES: [(&str, &str, bool); 6] = [
     ("connector", "pulsar", cfg!(feature = "connector-pulsar")),
     ("connector", "pki", cfg!(feature = "connector-pki")),
     ("connector", "acme", cfg!(feature = "connector-acme")),
-    ("connector", "admin", cfg!(feature = "connector-admin")),
+    (
+        "connector",
+        "issuer",
+        cfg!(any(feature = "connector-admin", feature = "connector-http")),
+    ),
     ("exporter", "pulsar", cfg!(feature = "exporter-pulsar")),
     (
         "exporter",
@@ -207,13 +212,13 @@ fn a_service_needs_its_own_feature() {
     let pulsar = cfg!(feature = "connector-pulsar");
     let pki = cfg!(feature = "connector-pki");
     let acme = cfg!(feature = "connector-acme");
-    let admin = cfg!(feature = "connector-admin");
+    let issuer = cfg!(any(feature = "connector-admin", feature = "connector-http"));
 
     assert_eq!(needs("sozu -c sozu.toml connector pulsar"), !pulsar);
     assert_eq!(needs("sozu -c sozu.toml connector pki"), !pki);
     assert_eq!(needs("sozu -c sozu.toml connector acme"), !acme);
-    assert_eq!(needs("sozu connector admin issuer show"), !admin);
-    assert_eq!(needs("sozu connector"), !(pulsar || pki || acme || admin));
+    assert_eq!(needs("sozu connector issuer show"), !issuer);
+    assert_eq!(needs("sozu connector"), !(pulsar || pki || acme || issuer));
 
     let pulsar = cfg!(feature = "exporter-pulsar");
     let prometheus = cfg!(feature = "exporter-prometheus");

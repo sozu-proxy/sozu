@@ -6,7 +6,8 @@ mod common;
 use std::ops::Range;
 
 use common::*;
-use sozu_admin_connector::issuer::{
+use sozu_connector_contract::biscuit::Presenter;
+use sozu_connector_issuer::issuer::{
     Error, SESSION, Target,
     grants::{MandateRequest, SessionRequest},
     revocation::{
@@ -15,7 +16,6 @@ use sozu_admin_connector::issuer::{
     },
     sign,
 };
-use sozu_connector_contract::biscuit::Presenter;
 
 const APPLY: &[&str] = &["config:apply:backend"];
 
@@ -292,7 +292,7 @@ fn copies(change: &serde_json::Value, numbers: Range<usize>) -> Vec<serde_json::
 /// in, and the other accounts too.
 ///
 /// TO SEE THIS RED: count the sessions of an account in `Issuer::grant_mandate`, or its mandates in
-/// `Issuer::open_session` (`crates/connectors/admin/src/issuer/grants.rs`).
+/// `Issuer::open_session` (`crates/connectors/issuer/src/issuer/grants.rs`).
 #[test]
 fn an_account_has_so_many_sessions_and_so_many_mandates() {
     let lab = lab();
@@ -363,7 +363,7 @@ fn everything_that_is_signed_fits_in_a_revocation_list() {
 /// good token was refused, this too.
 ///
 /// TO SEE THIS RED: remove `issuer:too-large` from `noted`
-/// (`crates/connectors/admin/src/issuer/grants.rs`).
+/// (`crates/connectors/issuer/src/issuer/grants.rs`).
 #[test]
 fn a_mandate_that_no_token_holds_is_noted() {
     let lab = lab();
@@ -430,7 +430,7 @@ fn no_command_signs_for_longer_than_a_service_accepts() {
         (true, HOUR, "such a token lasts 1 h at most"),
     ] {
         let ask = |lasts: u64| {
-            let request = sozu_admin_connector::issuer::ClientRequest {
+            let request = sozu_connector_issuer::issuer::ClientRequest {
                 client: name("ci"),
                 member: name("lb-03"),
                 operations: operations(&["config:read:backend"]),

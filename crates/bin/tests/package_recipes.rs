@@ -768,7 +768,7 @@ fn no_release_archive_is_built_with_fips() {
 
 /// A recipe builds the connector and exporter commands with aws-lc-rs, in FIPS mode
 /// or not, and none of them with ring or OpenSSL. No recipe builds those that a default
-/// build does not have, `sozu connector acme` and `sozu connector admin`. The shell recipes
+/// build does not have, `sozu connector acme` and `sozu connector issuer`. The shell recipes
 /// refuse a provider they do not know.
 ///
 /// TO SEE THIS RED, each measured on 2026-12-28: take `connector-pki` out of any of
@@ -776,7 +776,7 @@ fn no_release_archive_is_built_with_fips() {
 /// the ring build of one (`os-build/linux-rpm/sozu.spec with crypto-ring:
 /// connector-pki`). Measured on 2026-12-31: add `connector-acme` to a recipe
 /// (``Dockerfile with crypto-aws-lc-rs: no package has `connector-acme` ``), and on
-/// 2027-01-01 `connector-admin`.
+/// 2027-01-01 `connector-admin`, then `connector-http`.
 #[test]
 fn the_aws_lc_rs_packages_alone_have_the_connector_and_exporter_commands() {
     for recipe in RECIPES {
@@ -833,7 +833,7 @@ fn the_aws_lc_rs_packages_alone_have_the_connector_and_exporter_commands() {
                     "{recipe} with {provider}: {command}"
                 );
             }
-            for feature in ["connector-acme", "connector-admin"] {
+            for feature in ["connector-acme", "connector-admin", "connector-http"] {
                 assert!(
                     !builds_feature(&builds[0], feature),
                     "{recipe} with {provider}: no package has `{feature}`"

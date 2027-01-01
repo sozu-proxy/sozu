@@ -301,7 +301,7 @@ fn read_certificate(pem: &str) -> Option<Read> {
     })
 }
 
-/// SHA-256, as `sozu connector admin issuer show` prints it.
+/// SHA-256, as `sozu connector issuer show` prints it.
 pub(crate) fn fingerprint(bytes: &[u8]) -> String {
     format!("sha256:{}", HEXLOWER.encode(&Sha256::digest(bytes)))
 }

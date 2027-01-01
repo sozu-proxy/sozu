@@ -10,7 +10,7 @@ use std::{
 };
 
 use common::*;
-use sozu_admin_connector::issuer::{Error, Issuer, Target, files, journal};
+use sozu_connector_issuer::issuer::{Error, Issuer, Target, files, journal};
 
 const APPLY: &[&str] = &["config:apply:backend"];
 
@@ -23,7 +23,7 @@ fn mode(path: &Path) -> u32 {
 /// where the last one ended. Only the journal that holds this very end there is the last one, or
 /// goes on from it.
 ///
-/// TO SEE THIS RED: in `Journal::content` (`crates/connectors/admin/src/issuer/journal.rs`), take any
+/// TO SEE THIS RED: in `Journal::content` (`crates/connectors/issuer/src/issuer/journal.rs`), take any
 /// head, then any journal of its length.
 #[test]
 fn the_journal_has_to_hold_its_end() {
@@ -124,7 +124,7 @@ fn an_older_copy_stays_one_when_it_grows() {
 /// in the meantime would pass for the last one.
 ///
 /// TO SEE THIS RED: drop the error of `write_head` in `Journal::append`, then the one of
-/// `Journal::transaction` (`crates/connectors/admin/src/issuer/journal.rs`).
+/// `Journal::transaction` (`crates/connectors/issuer/src/issuer/journal.rs`).
 #[test]
 fn an_end_that_cannot_be_written_is_an_error() {
     let lab = lab();
@@ -233,7 +233,7 @@ fn files_that_others_can_use_stop_the_issuer() {
 /// The same through a link to the directory, which another account could have put there.
 ///
 /// TO SEE THIS RED: remove `files::resolve` from `Issuer::open`, and accept a link in
-/// `refuse_rights_under` (`crates/connectors/admin/src/issuer/files.rs`).
+/// `refuse_rights_under` (`crates/connectors/issuer/src/issuer/files.rs`).
 #[test]
 fn a_link_to_an_open_directory_is_refused() {
     let lab = lab();
@@ -319,7 +319,7 @@ fn init_takes_an_empty_directory_only() {
 /// answer. The next one takes its place.
 ///
 /// TO SEE THIS RED: give `0` instead of `content.length` to `append` in `Journal::transaction`, or
-/// remove `set_len` from it (`crates/connectors/admin/src/issuer/journal.rs`).
+/// remove `set_len` from it (`crates/connectors/issuer/src/issuer/journal.rs`).
 #[test]
 fn a_line_without_its_end_did_not_happen() {
     let lab = lab();

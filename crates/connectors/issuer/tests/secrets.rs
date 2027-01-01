@@ -7,7 +7,7 @@ use std::fs;
 
 use common::{program::Program, *};
 use data_encoding::{BASE64, BASE64URL_NOPAD, HEXLOWER};
-use sozu_admin_connector::issuer::{Issuer, grants::SessionRequest};
+use sozu_connector_issuer::issuer::{Issuer, grants::SessionRequest};
 
 /// Each form of some bytes that could be in a text, cut in the middle so that a part is found too.
 fn forms(secret: &[u8]) -> Vec<String> {
@@ -57,7 +57,7 @@ fn secrets(state: &std::path::Path, tokens: &[String]) -> Vec<String> {
 }
 
 /// TO SEE THIS RED: print `given.token.to_base64()` in the text of any command, or the identifier
-/// of a token instead of its reference in `token_json` (`crates/connectors/admin/src/cli.rs`), or
+/// of a token instead of its reference in `token_json` (`crates/connectors/issuer/src/cli.rs`), or
 /// take the `--client` of `revoke` as a `Name`, which clap would print.
 #[test]
 fn no_command_prints_what_it_signs() {
@@ -149,7 +149,7 @@ fn no_command_prints_what_it_signs() {
 /// Nor does a value of the library when somebody logs it.
 ///
 /// TO SEE THIS RED: derive `Debug` on `RevocationId`
-/// (`crates/connectors/admin/src/issuer/revocation.rs`).
+/// (`crates/connectors/issuer/src/issuer/revocation.rs`).
 #[test]
 fn no_value_shows_a_token_in_a_log() {
     let lab = lab();
@@ -164,7 +164,7 @@ fn no_value_shows_a_token_in_a_log() {
         lab.issuer
             .open_session(&session.token, &admin(), &SessionRequest::default(), NOW);
     let bad_revocation = lab.issuer.revoke(
-        &sozu_admin_connector::issuer::Target::Token(alice.token.to_owned()),
+        &sozu_connector_issuer::issuer::Target::Token(alice.token.to_owned()),
         NOW,
     );
     let list = lab.issuer.sign_revocation_list(NOW).expect("a list");

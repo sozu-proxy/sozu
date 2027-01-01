@@ -602,7 +602,7 @@ packages as their recipes build them by default. The `-crypto-ring` and
 `-crypto-openssl` archives have neither, nor does an image or a package built with
 ring or OpenSSL: take another one, or run the program of the connector.
 `sozu connector acme` is in none of them: build Sōzu from source with
-`--features connector-acme`. `sozu connector admin` is in none of them either, and is
+`--features connector-acme`. `sozu connector issuer` is in none of them either, and is
 no service: see [below](#sign-the-tokens-of-the-http-and-admin-connectors).
 `sozu --version` names each feature, with `+` when the binary has it. A build with
 `--no-default-features` has to name those it wants:
@@ -681,22 +681,24 @@ accept the terms of service of the ACME server in its file.
 Two connectors are to come: `http`, which will serve a protected HTTP API for one Sōzu,
 and `admin`, which will keep the configuration of a cluster of load balancers. Both will
 take [Biscuit](https://www.biscuitsec.org) tokens and certificates of one authority.
-`sozu connector admin issuer` signs them, and revokes the tokens. It is the only part that
-exists today, and no build has it by default:
+`sozu connector issuer` signs them, and revokes the tokens. It is the only part that
+exists today. The features of the two connectors, `connector-http` and `connector-admin`,
+each add it, and no build has them by default:
 
 ```bash
-cargo build -p sozu --release --locked --features connector-admin
+cargo build -p sozu --release --locked --features connector-http
 ```
 
 It answers and ends. It needs no running Sōzu and reads no configuration of Sōzu: `-c`
 changes nothing. Run it on a machine, or at least under an account, that no connector
-uses, because it holds the private keys:
+uses, because it holds the private root key. A connector needs the public root key, and
+never the private one:
 
 ```bash
-sozu connector admin issuer init --lb-cluster jardin --address admin.example.com
-sozu connector admin issuer member-certificate --member lb-03 --request lb-03.csr --address lb-03.example.com --out lb-03
-sozu connector admin issuer account add alice --role operator --expires 30d --out alice.biscuit
-sozu connector admin issuer show
+sozu connector issuer init --lb-cluster jardin --address admin.example.com
+sozu connector issuer member-certificate --member lb-03 --request lb-03.csr --address lb-03.example.com --out lb-03
+sozu connector issuer account add alice --role operator --expires 30d --out alice.biscuit
+sozu connector issuer show
 ```
 
 A token is never printed: it goes to the file of `--out`, which only its owner can read.
@@ -704,9 +706,9 @@ A token is never printed: it goes to the file of `--out`, which only its owner c
 default, and the issuer does not start when another account has a right on it.
 `--backend-cluster` keeps an account or a client to some clusters of Sōzu. A token that is
 revoked is refused by the instances once they have the next list, which
-`sozu connector admin issuer revocation-list` signs.
+`sozu connector issuer revocation-list` signs.
 
-[Its README](../crates/connectors/admin/README.md) has the other commands, what each
+[Its README](../crates/connectors/issuer/README.md) has the other commands, what each
 file is, how to restore a copy of the journal, and what the issuer does not do.
 
 ## Serve the metrics to Prometheus

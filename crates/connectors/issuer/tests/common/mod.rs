@@ -11,13 +11,6 @@ use std::{collections::BTreeSet, fs, path::PathBuf};
 use data_encoding::HEXLOWER;
 use rcgen::{CertificateParams, KeyPair};
 use sha2::{Digest as _, Sha256};
-pub use sozu_admin_connector::issuer::Given;
-use sozu_admin_connector::issuer::{
-    AccountRequest, ClientRequest, Error, Issuer, MemberIdentity,
-    ca::{self, Certificate, Endpoint},
-    grants::{MandateGiven, MandateRequest, SessionRequest},
-    names::{Name, operation_text},
-};
 use sozu_connector_contract::{
     actions::{Action, Operation, ResourceType, Service, account_operations},
     biscuit::{
@@ -25,6 +18,13 @@ use sozu_connector_contract::{
         RevocationListPolicy, Token, Trust, attenuate, open_revocation_list, verify,
     },
     types::{BackendClusterId, Digest, SignedList},
+};
+pub use sozu_connector_issuer::issuer::Given;
+use sozu_connector_issuer::issuer::{
+    AccountRequest, ClientRequest, Error, Issuer, MemberIdentity,
+    ca::{self, Certificate, Endpoint},
+    grants::{MandateGiven, MandateRequest, SessionRequest},
+    names::{Name, operation_text},
 };
 use tempfile::TempDir;
 

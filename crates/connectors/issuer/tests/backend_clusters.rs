@@ -4,11 +4,11 @@
 mod common;
 
 use common::*;
-use sozu_admin_connector::issuer::{
+use sozu_connector_contract::{biscuit::Token, biscuit::verify};
+use sozu_connector_issuer::issuer::{
     AccountRequest, ClientRequest, Error,
     grants::{MandateGiven, MandateRequest},
 };
-use sozu_connector_contract::{biscuit::Token, biscuit::verify};
 
 const APPLY: &[&str] = &["config:apply:backend"];
 const BACKENDS: &str = "config:apply:backend";
@@ -39,7 +39,7 @@ fn limit(lab: &Lab, token: &Token) -> Vec<String> {
 /// Two teams share the load balancers. The operator of the shop signs for the shop alone, whatever
 /// the admin asks in their name.
 ///
-/// TO SEE THIS RED: in `crates/connectors/admin/src/issuer/`, leave `only_backend_cluster` out of
+/// TO SEE THIS RED: in `crates/connectors/issuer/src/issuer/`, leave `only_backend_cluster` out of
 /// `Contents::facts` (`sign.rs`), give no limit to `Operator::session`, to the mandate, or to
 /// `policy_request` (`grants.rs`).
 #[test]
@@ -106,7 +106,7 @@ fn an_account_without_a_limit_gives_one() {
 /// backend cluster does not, once the account is kept to some.
 ///
 /// TO SEE THIS RED: remove `is_kept_within` from `all_but_covered`, then the emptiness from
-/// `is_kept_within` (`crates/connectors/admin/src/issuer/accounts.rs`).
+/// `is_kept_within` (`crates/connectors/issuer/src/issuer/accounts.rs`).
 #[test]
 fn a_mandate_goes_on_within_the_new_limit() {
     let lab = lab();
@@ -129,7 +129,7 @@ fn a_mandate_goes_on_within_the_new_limit() {
 /// A client of the shop changes the backends of the shop, and not those of the bank.
 ///
 /// TO SEE THIS RED: give no limit in `client_contents`
-/// (`crates/connectors/admin/src/issuer/mod.rs`).
+/// (`crates/connectors/issuer/src/issuer/mod.rs`).
 #[test]
 fn a_client_is_kept_to_its_backend_clusters() {
     let lab = lab();
@@ -165,7 +165,7 @@ fn a_client_is_kept_to_its_backend_clusters() {
 /// refuses the account or the instance after which the operator could not sign in.
 ///
 /// TO SEE THIS RED: remove `could_sign_in` from `account_contents`, then the accounts from
-/// `refuse_a_long_session` (`crates/connectors/admin/src/issuer/mod.rs`).
+/// `refuse_a_long_session` (`crates/connectors/issuer/src/issuer/mod.rs`).
 #[test]
 fn a_limited_operator_can_always_sign_in() {
     let lab = lab();

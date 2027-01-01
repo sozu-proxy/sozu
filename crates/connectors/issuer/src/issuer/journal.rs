@@ -37,19 +37,21 @@ pub enum Error {
     Read(PathBuf, io::Error),
     #[error("failed to write the journal '{0}', {1}: nothing was signed nor revoked")]
     Write(PathBuf, io::Error),
-    #[error("the journal '{0}' is damaged at line {1}: restore a copy, then run `issuer restore`")]
+    #[error(
+        "the journal '{0}' is damaged at line {1}: put a copy in its place, then run `restore`"
+    )]
     Damaged(PathBuf, usize),
     #[error(
         "the journal '{0}' is not what the issuer wrote, without being shorter: something changed it, or \
-         it is a copy from before a restoration. Put another copy in its place, then run `issuer restore`"
+         it is a copy from before a restoration. Put another copy in its place, then run `restore`"
     )]
     Changed(PathBuf),
-    #[error("the journal '{0}' is empty: `issuer init` did not end")]
+    #[error("the journal '{0}' is empty: `init` did not end")]
     Empty(PathBuf),
     #[error(
         "{0}. The journal has the line of this command: an account is open or closed and a token is \
          revoked as it asked, and nobody has what it signed. Make room on the disk, then ask for that \
-         again, with `issuer account renew` for an account"
+         again, with `account renew` for an account"
     )]
     Unfinished(files::Error),
     #[error("a mistake of the issuer: it tried to write a line that contradicts its journal")]

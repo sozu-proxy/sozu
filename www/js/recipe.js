@@ -12,6 +12,7 @@ export const PARTS = [
   'exporter-prometheus',
   'exporter-pulsar',
   'connector-acme',
+  'connector-http',
   'connector-admin',
   'tui',
   'splice',

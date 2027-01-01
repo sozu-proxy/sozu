@@ -9,7 +9,7 @@ use std::{
 
 use tempfile::TempDir;
 
-const PROGRAM: &str = env!("CARGO_BIN_EXE_sozu-admin-connector");
+const PROGRAM: &str = env!("CARGO_BIN_EXE_sozu-connector-issuer");
 
 pub struct Program {
     pub directory: TempDir,
@@ -66,7 +66,7 @@ impl Program {
         fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
     }
 
-    /// Runs `issuer <line>`, and answers `input` when it asks.
+    /// Runs `<line>`, and answers `input` when it asks.
     pub fn answer(&self, line: &str, input: &str) -> Said {
         self.start(Command::new(PROGRAM), line, input)
     }
@@ -109,7 +109,7 @@ impl Program {
 
     fn spawn(&self, mut command: Command, line: &str) -> Child {
         command
-            .args(["issuer", "--state", "state"])
+            .args(["--state", "state"])
             .args(line.split_whitespace())
             .current_dir(self.directory.path())
             .stdin(Stdio::piped())

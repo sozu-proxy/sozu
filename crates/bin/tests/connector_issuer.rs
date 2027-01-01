@@ -1,8 +1,11 @@
-//! `sozu connector admin issuer` works where there is no Sōzu: without its configuration, and
+//! `sozu connector issuer` works where there is no Sōzu: without its configuration, and
 //! without a main process.
 //!
 //! The test runs the real `sozu` binary (`CARGO_BIN_EXE_sozu`). What the commands do is tested in
-//! `crates/connectors/admin/tests/`.
+//! `crates/connectors/issuer/tests/`.
+
+// Each of the two features adds the command, and `required-features` would ask for both.
+#![cfg(any(feature = "connector-admin", feature = "connector-http"))]
 
 use std::{
     path::Path,
@@ -13,7 +16,7 @@ fn issuer(directory: &Path, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_sozu"))
         // A configuration that does not exist, and no default one either.
         .args(["--config", "/nonexistent/sozu.toml"])
-        .args(["connector", "admin", "issuer", "--state", "state"])
+        .args(["connector", "issuer", "--state", "state"])
         .args(arguments)
         .env_remove("SOZU_CONFIG")
         .current_dir(directory)
