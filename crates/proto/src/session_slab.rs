@@ -34,6 +34,11 @@ impl SessionSlab {
         self.turn += 1;
     }
 
+    /// The number of the turn that runs: one more than that of the turn before.
+    pub fn turn(&self) -> u64 {
+        self.turn
+    }
+
     /// Whether the socket that `token` names was in the epoll set when
     /// `epoll_wait` returned, so whether an event of its result can be for it.
     pub fn was_polled(&self, token: Token) -> bool {

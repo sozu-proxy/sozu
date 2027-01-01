@@ -6577,7 +6577,7 @@ mod idle_backends_tests {
         cell::RefMut,
         fs::File,
         io::{ErrorKind, Read, Write},
-        net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream, UdpSocket},
+        net::{Shutdown, TcpListener as StdTcpListener, TcpStream as StdTcpStream, UdpSocket},
         os::{fd::AsRawFd, unix::net::UnixListener},
         process::Command,
     };
@@ -6607,6 +6607,7 @@ mod idle_backends_tests {
         },
         testing::provide_port,
         transport::HttpStream,
+        turn::EVENTS_PER_TURN,
     };
 
     const CLUSTER: &str = "idle-worker";
@@ -6804,7 +6805,9 @@ mod idle_backends_tests {
             peer.set_nonblocking(false).expect("a socket");
             let mut request = [0; 1024];
             let read = peer.read(&mut request).expect("the request");
-            assert!(request[..read].starts_with(b"GET / HTTP/1.1\r\n"));
+            let request = String::from_utf8_lossy(&request[..read]);
+            let (_method, rest) = request.split_once(' ').expect("a request line");
+            assert!(rest.starts_with("/ HTTP/1.1\r\n"), "{request}");
             peer.write_all(RESPONSE.as_bytes()).expect("it is sent");
             self.turns();
             let mut got = Vec::new();
@@ -7030,6 +7033,115 @@ mod idle_backends_tests {
         );
         fixture.turns();
         fixture.serve(&mut second);
+    }
+
+    /// A client over HTTP/2 makes room for an answer that its backend gave long ago, another
+    /// one asks, and the backend sends something for nobody: all in one result of the wait.
+    /// The session of the first client gives the connection back, and the second one wants
+    /// it, before its event comes. It gets a new one, and reads the answer to its request.
+    ///
+    /// To SEE THIS RED: in `IdleBackends::check_out`
+    /// (`crates/proto/src/protocol/mux/idle_backends.rs`), hear no connection of this turn.
+    /// The second client reads the answer to nobody.
+    #[test]
+    fn a_connection_given_and_taken_in_a_turn_brings_nothing_along() {
+        /// The preface, SETTINGS whose `INITIAL_WINDOW_SIZE` is 0, and a GET of `/` on
+        /// `localhost`.
+        const ASKS: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\
+            \x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\
+            \x00\x00\x0e\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x09localhost";
+        const MAKES_ROOM: &[u8] = b"\x00\x00\x04\x08\x00\x00\x00\x00\x01\x00\x00\xff\xff";
+        const FOR_NOBODY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nSTRAY!";
+        let (server, _main) = bare_server_with_command_channel(1000, 10000);
+        let mut fixture = Fixture::new(server);
+        let address = fixture.listen_http();
+        let mut slow = fixture.connect(address);
+        slow.write_all(ASKS).expect("it is sent");
+        fixture.turns();
+        let (mut peer, _) = fixture.listener.accept().expect("a new connection");
+        peer.set_nonblocking(false).expect("a socket");
+        assert!(peer.read(&mut [0; 1024]).expect("the request") > 0);
+        peer.write_all(RESPONSE.as_bytes()).expect("it is sent");
+        fixture.turns();
+        assert!(
+            fixture.idle().is_empty(),
+            "premise: an answer is on its way"
+        );
+
+        let mut second = fixture.connect(address);
+        slow.write_all(MAKES_ROOM).expect("it is sent");
+        second.write_all(REQUEST).expect("it is sent");
+        peer.write_all(FOR_NOBODY).expect("it is sent");
+        let mut events = fixture.wait();
+        events.sort_by_key(|(token, _)| token.0);
+        assert_eq!(events.len(), 3, "premise: all of them speak: {events:?}");
+        // The connection to the backend was opened between those of the two clients.
+        events.swap(1, 2);
+        assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+        fixture.turns();
+        fixture.serve(&mut second);
+        assert_eq!(fixture.idle().len(), 1, "only the new one is left");
+    }
+
+    /// A wait gives all the events that one can, and leaves that of a connection at rest for
+    /// the next. Its backend sent something for nobody, or closed it, before a client asks:
+    /// the request goes on a new connection, and its client reads the answer to it. When the
+    /// backend said nothing, the request goes on the connection at rest.
+    ///
+    /// To SEE THIS RED: in `IdleBackends::begin_turn`
+    /// (`crates/proto/src/protocol/mux/idle_backends.rs`), take no note of a full wait. The
+    /// first client reads the answer to nobody, and the second one gets a 502.
+    #[test]
+    fn a_connection_whose_event_waits_for_the_next_turn_is_heard_first() {
+        const FOR_NOBODY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nSTRAY!";
+        const POST: &[u8] = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi";
+        /// What the backend does with its connection at rest.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Does {
+            Speak,
+            Close,
+            Nothing,
+        }
+        for (does, request) in [
+            (Does::Speak, REQUEST),
+            (Does::Close, POST),
+            (Does::Nothing, REQUEST),
+        ] {
+            let (server, _main) = bare_server_with_command_channel(1000, 10000);
+            let mut fixture = Fixture::new(server);
+            let address = fixture.listen_http();
+            let mut first = fixture.connect(address);
+            first.write_all(REQUEST).expect("it is sent");
+            fixture.turns();
+            let mut peer = fixture.serve(&mut first);
+            assert_eq!(fixture.idle().len(), 1, "premise: it is at rest");
+            let mut second = fixture.connect(address);
+
+            second.write_all(request).expect("it is sent");
+            let asks = fixture.wait();
+            assert_eq!(asks.len(), 1, "premise: a client asks: {asks:?}");
+            // Its event stays with the kernel, as one that a full wait leaves does.
+            match does {
+                Does::Speak => peer.write_all(FOR_NOBODY).expect("it is sent"),
+                Does::Close => peer.shutdown(Shutdown::Both).expect("it is open"),
+                Does::Nothing => {}
+            }
+            let (others, _) = OnceSession::insert(&fixture);
+            let others = std::iter::repeat_n((others, Ready::READABLE), EVENTS_PER_TURN - 1);
+            let after = fixture.server.turn(others.chain(asks));
+            assert_eq!(after, AfterTurn::Wait, "{does:?}");
+            fixture.turns();
+            if does == Does::Nothing {
+                let mut got = [0; 1024];
+                let read = peer.read(&mut got).expect("the request");
+                assert!(got[..read].starts_with(b"GET / HTTP/1.1\r\n"));
+                let another = fixture.listener.accept().map_err(|error| error.kind());
+                assert_eq!(another.err(), Some(ErrorKind::WouldBlock), "a dial");
+                continue;
+            }
+            fixture.serve(&mut second);
+            assert_eq!(fixture.idle().len(), 1, "only the new one is left");
+        }
     }
 
     /// A client that stays does not keep the backends that served it. One that is removed

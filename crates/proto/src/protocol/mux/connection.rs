@@ -580,6 +580,14 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
+    /// The session that holds this connection, or that held it last when it is at rest.
+    pub(super) fn session_ulid(&self) -> Ulid {
+        match self {
+            Connection::H1(c) => c.core.session_ulid,
+            Connection::H2(c) => c.core.session_ulid,
+        }
+    }
+
     /// Whether nothing of a session is left on this backend connection, so that another
     /// session may have it ([`Self::rebind`]): it carries no request, it is between two
     /// messages in both directions, everything it announced was dealt with, no close
