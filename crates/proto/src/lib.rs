@@ -98,6 +98,7 @@ use rusty_ulid::Ulid;
 use socket::ServerBindError;
 use sozu_command::{
     AsStr, ObjectKind,
+    config::DEFAULT_IDLE_DRAIN_TIMEOUT,
     logging::{CachedTags, LogContext},
     proto::command::{
         Cluster, ForwardedHeaders, ListenerType, RequestHttpFrontend, WorkerRequest, WorkerResponse,
@@ -166,7 +167,11 @@ pub trait ProxySession {
     /// pipe, instead keep forwarding until their listener's
     /// `drain_timeout_seconds` has elapsed from `soft_stop_at`
     /// ([`SoftStopDrain::for_pipe`]); a listener that leaves it unset or `0`
-    /// closes them on the first pass, as `shutting_down` does.
+    /// closes them on the first pass, as `shutting_down` does. An HTTP/1.1
+    /// connection between two requests is left open as long, for its client to
+    /// send one more (`SoftStopDrain::for_http1`): five seconds when the
+    /// listener does not say. One whose client has asked for nothing yet is
+    /// not ([`Self::awaits_first_request`]).
     ///
     /// Only a soft stop asks this. A `CloseSessions` request
     /// (`Worker::close_sessions`) still asks `shutting_down`, so it closes a
@@ -261,6 +266,14 @@ pub trait ProxySession {
     fn silent_since(&self) -> Option<Instant> {
         None
     }
+    /// Whether a soft stop left this HTTP/1.1 connection open for one more request
+    /// (`SoftStopDrain::for_http1`), which has not come whole.
+    ///
+    /// The worker closes them all as soon as it lacks room for another client
+    /// (`IdleGrace` in `crates/proto/src/admission/mod.rs`).
+    fn is_kept_idle(&self) -> bool {
+        false
+    }
     /// The buffers of the worker's pool that closing this session gives back,
     /// `0` for a listener or a channel.
     ///
@@ -285,7 +298,8 @@ pub trait ProxySession {
     ///
     /// `Admission::may_lack_buffers` (`crates/proto/src/admission/mod.rs`) compares it
     /// with what the pool has left before the worker runs the session, and silent
-    /// sessions are closed for the difference.
+    /// sessions are closed for the difference, or those that [`Self::is_kept_idle`]
+    /// names when the worker stops.
     fn buffers_to_serve(&self, _http2_backends: bool) -> usize {
         0
     }
@@ -389,6 +403,22 @@ pub enum DrainedSession {
     /// An HTTP or HTTPS session upgraded to a WebSocket pipe (`ws://` or
     /// `wss://`).
     WebSocket,
+    /// An HTTP/1.1 connection between two requests: it had one, and waits for
+    /// the next one or for the rest of its head.
+    Http1,
+}
+
+/// What a soft stop finds an HTTP or HTTPS session doing, see
+/// [`SoftStopDrain::for_http1`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Http1Exchange {
+    /// The head of the next request is not whole yet.
+    Awaited,
+    /// A whole request or its response is on its way.
+    UnderWay,
+    /// None of these: an HTTP/2 connection, one whose first request is still to
+    /// come, or one that is closing already.
+    Other,
 }
 
 /// A session's answer to one pass of a soft stop's drain, see
@@ -401,9 +431,10 @@ pub enum SoftStopDrain {
     /// own rules (the response of an HTTP/1.x request, the streams of an
     /// HTTP/2 connection under `h2_graceful_shutdown_deadline_seconds`).
     Busy,
-    /// Keep the session: a TCP session or a WebSocket pipe still within its
-    /// listener's `drain_timeout_seconds`. `remaining` is the time left until
-    /// its deadline.
+    /// Keep the session: a TCP session, a WebSocket pipe or an HTTP/1.1
+    /// connection between two requests, still within its listener's
+    /// `drain_timeout_seconds`. `remaining` is the time left until its
+    /// deadline.
     Draining {
         kind: DrainedSession,
         remaining: Duration,
@@ -469,6 +500,57 @@ impl SoftStopDrain {
         verdict
     }
 
+    /// The answer of an HTTP or HTTPS session, whose listener leaves the
+    /// connections between two requests open for `grace`: `None` when
+    /// `drain_timeout_seconds` is `0`, or when this one has had no request yet.
+    ///
+    /// [`Self::Close`] and [`Self::Expired`] ask the caller to close the
+    /// session as [`ProxySession::shutting_down`] allows, which is the whole
+    /// rule without a grace, and the one of a request that outlives it.
+    ///
+    /// At the deadline, a connection that awaits a request and whose socket has
+    /// bytes (`has_input`) is kept for one more turn of the event loop: a
+    /// request whose end is there is served. `last_turn` holds the instant
+    /// of the pass that granted it, because a pass asks a session once per
+    /// token. There is no second one, whatever those bytes were.
+    pub(crate) fn for_http1(
+        exchange: Http1Exchange,
+        grace: Option<Duration>,
+        soft_stop_at: Instant,
+        now: Instant,
+        last_turn: &mut Option<Instant>,
+        has_input: impl FnOnce() -> bool,
+    ) -> Self {
+        if grace.is_none() {
+            return SoftStopDrain::Close;
+        }
+        // PRE: the turn was granted by an earlier pass, or by this one for
+        // another token of the session.
+        debug_assert!(last_turn.is_none_or(|granted| granted <= now));
+        let verdict = Self::for_pipe(DrainedSession::Http1, grace, soft_stop_at, now);
+        let is_over = verdict.closes();
+        let verdict = match exchange {
+            Http1Exchange::Other => SoftStopDrain::Close,
+            Http1Exchange::UnderWay if verdict.closes() => SoftStopDrain::Close,
+            Http1Exchange::UnderWay => SoftStopDrain::Busy,
+            Http1Exchange::Awaited if verdict.closes() => {
+                if last_turn.is_none() && has_input() {
+                    *last_turn = Some(now);
+                }
+                match *last_turn == Some(now) {
+                    true => SoftStopDrain::Busy,
+                    false => verdict,
+                }
+            }
+            Http1Exchange::Awaited => verdict,
+        };
+        // POST: no session on HTTP/1.1 closes before its time, and an idle one
+        // is kept after it for the pass that granted the turn alone.
+        debug_assert!(is_over || !verdict.closes() || exchange == Http1Exchange::Other);
+        debug_assert!(!is_over || verdict.closes() || *last_turn == Some(now));
+        verdict
+    }
+
     /// Whether the session is to be closed on this pass.
     pub fn closes(&self) -> bool {
         matches!(self, SoftStopDrain::Close | SoftStopDrain::Expired(_))
@@ -481,6 +563,14 @@ pub fn drain_timeout_from_seconds(seconds: Option<u32>) -> Option<Duration> {
     seconds
         .filter(|seconds| *seconds > 0)
         .map(|seconds| Duration::from_secs(u64::from(seconds)))
+}
+
+/// `drain_timeout_seconds` as an HTTP or HTTPS listener reads it for the
+/// HTTP/1.1 connections between two requests: [`DEFAULT_IDLE_DRAIN_TIMEOUT`]
+/// when unset, and `None` when `0`, which closes them on the first pass of a
+/// soft stop.
+pub(crate) fn idle_drain_timeout_from_seconds(seconds: Option<u32>) -> Option<Duration> {
+    drain_timeout_from_seconds(seconds.or(Some(DEFAULT_IDLE_DRAIN_TIMEOUT)))
 }
 
 /// The backend connections a `CloseSessions` request selects: those to

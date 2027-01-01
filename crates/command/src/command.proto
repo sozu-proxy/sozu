@@ -561,8 +561,9 @@ message UpdateHttpListenerConfig {
     // Serve cleartext HTTP/2 to clients that open with the connection preface
     // (prior knowledge) — see HttpListenerConfig. Affects new connections only.
     optional bool h2c_prior_knowledge               = 44;
-    // Soft-stop drain of upgraded (WebSocket) sessions, in seconds — see
-    // HttpListenerConfig. 0 restores the immediate close.
+    // Soft-stop drain of upgraded (WebSocket) sessions and of the HTTP/1.1
+    // connections between two requests, in seconds — see HttpListenerConfig.
+    // 0 closes them at once.
     optional uint32 drain_timeout_seconds           = 45;
     // Replaces the peers allowed to send a PROXY protocol header — see
     // HttpListenerConfig. An empty list lets any peer send one again.
@@ -692,8 +693,9 @@ message UpdateHttpsListenerConfig {
     // This is how a CRL or CA bundle is refreshed without recreating the
     // listener. Only new handshakes see the new policy.
     optional ClientAuthPolicy client_auth_policy    = 45;
-    // Soft-stop drain of upgraded (WebSocket) sessions, in seconds — see
-    // HttpsListenerConfig. 0 restores the immediate close.
+    // Soft-stop drain of upgraded (WebSocket) sessions and of the HTTP/1.1
+    // connections between two requests, in seconds — see HttpsListenerConfig.
+    // 0 closes them at once.
     optional uint32 drain_timeout_seconds           = 46;
     // Replaces the peers allowed to send a PROXY protocol header — see
     // HttpListenerConfig. An empty list lets any peer send one again.
@@ -940,8 +942,11 @@ message HttpListenerConfig {
     // keep forwarding, counted from the soft stop: the session closes when
     // either peer closes it, or when this deadline elapses. Absent or 0: the
     // session closes on the first pass of the soft stop, as it always has.
-    // HTTP/1.x and HTTP/2 sessions are not affected: they drain under their
-    // own rules (h2_graceful_shutdown_deadline_seconds for HTTP/2).
+    // An HTTP/1.1 connection between two requests stays open as long, for its
+    // client to send the next one. Absent, it has 5 seconds; 0 closes it on
+    // the first pass. Not affected: a client that has just connected, which
+    // has two seconds to send its first request, a request under way, and an
+    // HTTP/2 connection (h2_graceful_shutdown_deadline_seconds).
     optional uint32 drain_timeout_seconds = 39;
     // The peers allowed to send this listener a PROXY protocol header, each
     // an IP address (`192.0.2.7`, `2001:db8::7`) or a network in CIDR notation
@@ -1179,8 +1184,11 @@ message HttpsListenerConfig {
     // keep forwarding, counted from the soft stop: the session closes when
     // either peer closes it, or when this deadline elapses. Absent or 0: the
     // session closes on the first pass of the soft stop, as it always has.
-    // HTTP/1.x and HTTP/2 sessions are not affected: they drain under their
-    // own rules (h2_graceful_shutdown_deadline_seconds for HTTP/2).
+    // An HTTP/1.1 connection between two requests stays open as long, for its
+    // client to send the next one. Absent, it has 5 seconds; 0 closes it on
+    // the first pass. Not affected: a client that has just connected, which
+    // has two seconds to send its first request, a request under way, and an
+    // HTTP/2 connection (h2_graceful_shutdown_deadline_seconds).
     optional uint32 drain_timeout_seconds = 54;
     // The peers allowed to send this listener a PROXY protocol header — see
     // HttpListenerConfig. Only read when `expect_proxy` is set. Empty: any

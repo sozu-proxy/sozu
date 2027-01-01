@@ -162,9 +162,9 @@ pub mod stream;
 
 use crate::metrics::names;
 use crate::{
-    BackendConnectionError, FrontendFromRequestError, Interest, L7ListenerHandler, L7Proxy,
-    ListenerHandler, Protocol, ProxySession, Readiness, RetrieveClusterError, SessionIsToBeClosed,
-    SessionMetrics, SessionResult, StateResult, Token,
+    BackendConnectionError, FrontendFromRequestError, Http1Exchange, Interest, L7ListenerHandler,
+    L7Proxy, ListenerHandler, Protocol, ProxySession, Readiness, RetrieveClusterError,
+    SessionIsToBeClosed, SessionMetrics, SessionResult, StateResult, Token,
     backends::{
         Backend, BackendError, BackendMap, PassiveError, PassiveOutcome, PassiveTransition,
         publish_passive_outcome,
@@ -1401,6 +1401,11 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     /// `ready` again. That call takes this, and a request which still finds no
     /// buffer is answered 503.
     pub(super) dial_lacks_buffer: bool,
+    /// Set when an HTTP/2 client opened a stream that found no buffers, while the worker
+    /// has connections to close for it (`BufferSource::can_be_refilled`). Its frontend
+    /// reads no further, and the session yields. The worker closes them and runs
+    /// `ready` again, which reads the HEADERS of that stream anew.
+    pub(super) stream_lacks_buffers: bool,
 }
 
 impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
@@ -1443,6 +1448,7 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
             data_bytes_in: 0,
             loop_budget_yielded: false,
             dial_lacks_buffer: false,
+            stream_lacks_buffers: false,
         }
     }
 
@@ -1543,6 +1549,15 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
         } else {
             None
         }
+    }
+
+    /// Whether [`Self::create_stream`] would find no buffers that the worker can still
+    /// make room for. The caller waits then ([`Self::stream_lacks_buffers`]).
+    pub(super) fn stream_waits_for_buffers(&mut self) -> bool {
+        let recycles = |stream: &Stream| stream.state == StreamState::Recycle;
+        self.stream_lacks_buffers =
+            self.buffers.can_be_refilled() && !self.streams.iter().any(recycles);
+        self.stream_lacks_buffers
     }
 
     /// Open (or recycle) the stream slot for a request that has just arrived,
@@ -2373,10 +2388,12 @@ impl<
 {
     /// Whether the last `ready` pass stopped with work left that no event will
     /// announce: it spent its budget ([`Self::take_loop_budget_yield`]), or a request
-    /// waits for a buffer (`Context::dial_lacks_buffer`). The session answers
-    /// `ProxySession::yielded` with this.
+    /// waits for a buffer (`Context::dial_lacks_buffer`, `Context::stream_lacks_buffers`).
+    /// The session answers `ProxySession::yielded` with this.
     pub fn yielded(&mut self) -> bool {
-        self.take_loop_budget_yield() || self.context.dial_lacks_buffer
+        self.take_loop_budget_yield()
+            || self.context.dial_lacks_buffer
+            || self.context.stream_lacks_buffers
     }
 
     /// Take the flag the last `ready` pass set when it yielded at
@@ -4652,6 +4669,11 @@ impl<
                     return SessionResult::Close;
                 }
                 self.make_room_in_abandoned_request();
+                // Streams that ended since may have left it their buffers.
+                if self.context.stream_lacks_buffers && !self.context.stream_waits_for_buffers() {
+                    let readiness = self.frontend.readiness_mut();
+                    readiness.interest.insert(Ready::READABLE);
+                }
                 let frontend_work = self.frontend.readiness().filter_interest();
                 if !frontend_work.is_readable()
                     && !frontend_work.is_writable()
@@ -5810,6 +5832,71 @@ impl<
             self.frontend.arm_timeout(self.context.now);
             StateResult::Continue
         }
+    }
+
+    /// What a soft stop finds an HTTP/1.1 client doing. The next response that
+    /// starts is the last one of the connection, and announces it with
+    /// `Connection: close` (`HttpContext::closing`). A response whose head was
+    /// read already cannot say so: the connection outlives it, for one more.
+    ///
+    /// It moves no byte and no deadline: the event loop serves the session as
+    /// before. An HTTP/2 client has its GOAWAY instead.
+    pub(crate) fn announce_last_exchange(&mut self) -> Http1Exchange {
+        let Connection::H1(h1) = &mut self.frontend else {
+            return Http1Exchange::Other;
+        };
+        let stream = h1
+            .core
+            .stream
+            .and_then(|id| self.context.streams.get_mut(id));
+        let Some(stream) = stream.filter(|_| !h1.core.is_lingering()) else {
+            return Http1Exchange::Other;
+        };
+        h1.core.closes_after_next = true;
+        let exchange = match stream.state {
+            StreamState::Idle => {
+                stream.context.close_after_grace();
+                Http1Exchange::Awaited
+            }
+            StreamState::Unlinked if stream.is_quiesced() => Http1Exchange::Other,
+            StreamState::Link | StreamState::Linked(_) | StreamState::Unlinked => {
+                Http1Exchange::UnderWay
+            }
+            StreamState::Recycle => Http1Exchange::Other,
+        };
+        let awaits_response = matches!(stream.state, StreamState::Link | StreamState::Linked(_));
+        let head_is_to_come = matches!(
+            stream.back.parsing_phase,
+            kawa::ParsingPhase::StatusLine
+                | kawa::ParsingPhase::Headers
+                | kawa::ParsingPhase::Cookies { .. }
+        );
+        if awaits_response && head_is_to_come {
+            stream.context.close_after_grace();
+        }
+        // POST: the client of a stream that waits for a request will be told,
+        // and it alone is said to have none.
+        debug_assert!(
+            stream.context.closing || stream.state != StreamState::Idle,
+            "the next answer must announce the close"
+        );
+        debug_assert_eq!(
+            stream.state == StreamState::Idle,
+            exchange == Http1Exchange::Awaited
+        );
+        exchange
+    }
+
+    /// Whether [`Self::announce_last_exchange`] found or left the client of this
+    /// connection between two requests, and it still is.
+    pub(crate) fn is_kept_idle(&self) -> bool {
+        let Connection::H1(h1) = &self.frontend else {
+            return false;
+        };
+        let stream = h1.core.stream.and_then(|id| self.context.streams.get(id));
+        h1.core.closes_after_next
+            && !h1.core.is_lingering()
+            && stream.is_some_and(|stream| stream.state == StreamState::Idle)
     }
 
     fn shutting_down_inner(&mut self) -> SessionIsToBeClosed {
@@ -13750,6 +13837,62 @@ mod tests {
             assert_eq!(mux.context.streams[0].state, StreamState::Idle);
             assert!(mux.context.pending_links.is_empty(), "nor is one linked");
         }
+    }
+
+    /// A soft stop keeps a request that waits for its connection to a backend, even past
+    /// the time that it leaves the idle clients. What bounds it is the deadline of the
+    /// client, as before the stop: the request is answered 503 then, and the session ends.
+    /// The page of an operator does not have to say that the connection closes. The worker
+    /// adds it, or its client would send a request to a connection that ends.
+    ///
+    /// TO SEE THIS RED: in `Mux::shutting_down_inner`, let a request in `StreamState::Link`
+    /// hold an HTTP/2 session only. Or, in
+    /// `set_default_answer_with` (`crates/proto/src/protocol/mux/answers.rs`), do not call
+    /// `merge_connection_options_into_close`.
+    #[test]
+    fn a_soft_stop_ends_a_request_without_a_backend_at_the_deadline_of_its_client() {
+        use crate::{SoftStopDrain, protocol::http::answers::HttpAnswers};
+
+        const PAGE: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy";
+
+        let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let mut mux = memory_client(&pool, false, &memory_request(false, 1));
+        assert_eq!(mux.context.streams[0].state, StreamState::Link, "premise");
+        let page = std::collections::BTreeMap::from([("503".to_owned(), PAGE.to_owned())]);
+        let page = HttpAnswers::new(&page).expect("the page must build");
+        mux.context.streams[0].answers = Rc::new(RefCell::new(page));
+
+        // `Mux::ready_inner` arms it for the first connection that it tries. The next
+        // ones do not move it.
+        let stop = clock::now();
+        mux.frontend
+            .set_timeout_duration(STAGED_FRONT_TIMEOUT, stop);
+        for after in [0, 5, 60] {
+            let exchange = mux.announce_last_exchange();
+            assert_eq!(exchange, Http1Exchange::UnderWay);
+            let grace = Some(Duration::from_secs(5));
+            let now = stop + Duration::from_secs(after);
+            let verdict = SoftStopDrain::for_http1(exchange, grace, stop, now, &mut None, || false);
+            let is_kept = !verdict.closes() || !mux.shutting_down();
+            assert!(is_kept, "{after} seconds: {verdict:?}");
+        }
+        let deadline = mux.frontend.poll_timeout();
+        let deadline = deadline.expect("the client has a deadline");
+        assert_eq!(
+            deadline,
+            stop + STAGED_FRONT_TIMEOUT,
+            "the stop moves nothing"
+        );
+
+        clock.advance(deadline.duration_since(stop));
+        mux.timeout(Token(0), &mut SessionMetrics::new(None));
+        let sent = mux.frontend.socket_handler_mut().sent.clone();
+        let sent = String::from_utf8(sent).expect("a page is text");
+        assert!(sent.starts_with("HTTP/1.1 503 "), "{sent}");
+        assert!(sent.contains("\r\nConnection: close\r\n"), "{sent}");
+        assert!(sent.ends_with("\r\n\r\nbusy"), "{sent}");
+        assert!(mux.shutting_down(), "nothing holds the worker any more");
     }
 
     /// The same for a session that writes the end of its response in the call that closes

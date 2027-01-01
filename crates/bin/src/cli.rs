@@ -1655,7 +1655,7 @@ pub enum HttpListenerCmd {
         h2c_prior_knowledge: bool,
         #[clap(
             long = "drain-timeout-seconds",
-            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding before closing it; 0 closes it at once (default)"
+            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding, and an HTTP/1.1 connection between two requests stay open; 0 closes both at once. Unset: at once for WebSocket, 5 seconds for HTTP/1.1"
         )]
         drain_timeout_seconds: Option<u32>,
     },
@@ -1856,7 +1856,7 @@ pub enum HttpListenerCmd {
         h2_graceful_shutdown_deadline_seconds: Option<u32>,
         #[clap(
             long = "drain-timeout-seconds",
-            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding before closing it; 0 closes it at once (default)"
+            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding, and an HTTP/1.1 connection between two requests stay open; 0 closes both at once. Unset: at once for WebSocket, 5 seconds for HTTP/1.1"
         )]
         drain_timeout_seconds: Option<u32>,
         #[clap(
@@ -2010,7 +2010,7 @@ pub enum HttpsListenerCmd {
         no_elide_client_forwarding_headers: bool,
         #[clap(
             long = "drain-timeout-seconds",
-            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding before closing it; 0 closes it at once (default)"
+            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding, and an HTTP/1.1 connection between two requests stay open; 0 closes both at once. Unset: at once for WebSocket, 5 seconds for HTTP/1.1"
         )]
         drain_timeout_seconds: Option<u32>,
     },
@@ -2229,7 +2229,7 @@ pub enum HttpsListenerCmd {
         h2_graceful_shutdown_deadline_seconds: Option<u32>,
         #[clap(
             long = "drain-timeout-seconds",
-            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding before closing it; 0 closes it at once (default)"
+            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding, and an HTTP/1.1 connection between two requests stay open; 0 closes both at once. Unset: at once for WebSocket, 5 seconds for HTTP/1.1"
         )]
         drain_timeout_seconds: Option<u32>,
         #[clap(

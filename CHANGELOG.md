@@ -92,6 +92,20 @@
 
 - `sozu shutdown` or `SIGTERM` during `sozu upgrade --worker` no longer leaves listening sockets that nobody serves. A worker that is replaced sends its listening sockets to the main process. A stop that came before the main process had read them ended the upgrade, and left them open until the last session of the worker was over: a new client got a connection and then no answer, and a datagram got lost without an error. They are closed at once now, and a new client is refused, as after a shutdown alone. The same goes for the sockets of a worker that dies after its upgrade was given up, or during the stop.
 
+<!-- changelog-slot:idle-http1-connections-on-soft-stop -->
+
+### Changed
+
+- A soft stop (`sozu upgrade`, `sozu shutdown`, `SIGTERM`) no longer closes the HTTP/1.1 connections that are idle between two requests at once. It leaves them open for the `drain_timeout_seconds` of their HTTP or HTTPS listener, or 5 seconds when it is not set, and answers a request that comes meanwhile with `Connection: close`. A client that sent its next request as the worker stopped used to lose it. A client that has just connected has two seconds for its first request instead (see "Fixed"), whatever `drain_timeout_seconds` says. **A stop therefore lasts up to 5 seconds when a keep-alive connection is idle at the stop or becomes idle during it. When no other worker takes the listeners over, as with `sozu shutdown` and not with `sozu upgrade`, new connections are refused meanwhile**: set `drain_timeout_seconds = 0` to close them at once, as before, or use `sozu shutdown --hard`. That time holds while the worker has buffers to spare: the first request or connection that lacks one while some are idle closes them all at once, and the worker then stops as it did before. An idle connection that is left open no longer counts for `max_connections_per_ip` and `max_connections_per_subnet`, but it still holds its place among the `max_connections` of its backend. A worker has 1,000 buffers by default and each of these connections takes two, so 500 of them use them all. A listener that sets a value already for its WebSocket sessions now gives it to its idle connections too. An upgrade that hands its listeners over in several messages waits for the old worker during `worker_timeout` plus the longest `drain_timeout_seconds` of the listeners, so it can take that much longer to report a worker that does not stop. The TCP and WebSocket sessions keep their default of `0`. An upgrade from an earlier version gains nothing, since the old worker is the one that drains.
+- `sozu listener list` shows both times for an HTTP or HTTPS listener, also when `drain_timeout_seconds` is not set.
+- The answer pages of an operator announce `Connection: close` on a connection that a stop left open for one more request, as those of Sōzu do. They are sent as they are with `drain_timeout_seconds = 0`.
+- `sessions.evicted` also counts the idle HTTP/1.1 connections that a stopping worker closes for want of room.
+- Library API: `sozu_lib::DrainedSession` has a new variant, `Http1`.
+
+### Added
+
+- The gauge `server.drain.http1_sessions` counts the HTTP/1.1 connections between two requests that a soft-stopped worker leaves open.
+
 <!-- changelog-slot:upgrade-honours-timeout -->
 
 ### Fixed

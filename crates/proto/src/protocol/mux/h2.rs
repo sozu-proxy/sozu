@@ -2784,6 +2784,16 @@ impl ConnectionH2 {
                                 },
                             );
                         }
+                        // A stopping worker has room to make for it: the header
+                        // is kept, and read again once that is done.
+                        if context.stream_waits_for_buffers() {
+                            self.zero.storage.fill(parser::FRAME_HEADER_SIZE);
+                            self.stream_table
+                                .set_expect_read(Some((H2StreamId::Zero, 0)));
+                            self.readiness.event.insert(Ready::READABLE);
+                            self.readiness.interest.remove(Ready::READABLE);
+                            return MuxResult::Continue;
+                        }
                         match self.create_stream(stream_id, context) {
                             Some(_) => {}
                             None => {
@@ -11663,6 +11673,7 @@ pub(super) mod tests {
             #[cfg(feature = "opentelemetry")]
             otel: None,
             closing: false,
+            closes_after_grace: false,
             session_id: session_ulid,
             id: Ulid::generate(),
             backend_id: None,

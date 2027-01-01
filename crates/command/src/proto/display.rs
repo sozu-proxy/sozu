@@ -11,6 +11,7 @@ use x509_parser::time::ASN1Time;
 use super::command::FilteredHistogram;
 use crate::{
     AsString,
+    config::DEFAULT_IDLE_DRAIN_TIMEOUT,
     proto::{
         DisplayError,
         command::{
@@ -1564,9 +1565,7 @@ impl Display for HttpListenerConfig {
         if let Some(v) = &self.h2_graceful_shutdown_deadline_seconds {
             table.add_row(row!["h2 graceful shutdown deadline (seconds)", v]);
         }
-        if let Some(v) = &self.drain_timeout_seconds {
-            table.add_row(row!["websocket drain timeout (seconds)", v]);
-        }
+        add_drain_rows(&mut table, self.drain_timeout_seconds);
         if let Some(v) = &self.sozu_id_header {
             table.add_row(row!["Sozu-Id correlation header name", v]);
         }
@@ -1673,9 +1672,7 @@ impl Display for HttpsListenerConfig {
         if let Some(v) = &self.h2_graceful_shutdown_deadline_seconds {
             table.add_row(row!["h2 graceful shutdown deadline (seconds)", v]);
         }
-        if let Some(v) = &self.drain_timeout_seconds {
-            table.add_row(row!["websocket drain timeout (seconds)", v]);
-        }
+        add_drain_rows(&mut table, self.drain_timeout_seconds);
         if let Some(v) = &self.sozu_id_header {
             table.add_row(row!["Sozu-Id correlation header name", v]);
         }
@@ -1780,6 +1777,19 @@ fn add_h2_flood_rows(
     if let Some(v) = stream_refusal_percent {
         table.add_row(row!["h2 stream refusal percent", v]);
     }
+}
+
+/// What `drain_timeout_seconds` gives each kind of session of an HTTP or HTTPS
+/// listener. The two differ when it is absent.
+fn add_drain_rows(table: &mut Table, drain_timeout_seconds: Option<u32>) {
+    table.add_row(row![
+        "idle http/1.1 drain timeout (seconds)",
+        drain_timeout_seconds.unwrap_or(DEFAULT_IDLE_DRAIN_TIMEOUT)
+    ]);
+    table.add_row(row![
+        "websocket drain timeout (seconds)",
+        drain_timeout_seconds.unwrap_or_default()
+    ]);
 }
 
 /// Add H2 connection tuning rows to a display table.
@@ -2083,6 +2093,41 @@ mod tests {
         }
         listener.key = None;
         assert!(!listener.to_string().contains("[redacted]"), "it has none");
+    }
+
+    /// A listener that does not set `drain_timeout_seconds` drains its idle HTTP/1.1
+    /// connections and not its WebSocket sessions: the list says both.
+    ///
+    /// TO SEE THIS RED: in `add_drain_rows`, show no row for an absent value.
+    #[test]
+    fn a_listener_shows_the_drain_that_an_absent_value_means() {
+        for (seconds, idle, websocket) in [
+            (None, "5", "0"),
+            (Some(0), "0", "0"),
+            (Some(30), "30", "30"),
+        ] {
+            let http = HttpListenerConfig {
+                drain_timeout_seconds: seconds,
+                ..Default::default()
+            };
+            let https = HttpsListenerConfig {
+                drain_timeout_seconds: seconds,
+                ..Default::default()
+            };
+            for printed in [http.to_string(), https.to_string()] {
+                let value = |name: &str| {
+                    let row = printed.lines().find(|line| line.contains(name));
+                    let cell = row.and_then(|row| row.split('│').nth(2));
+                    cell.map(|cell| cell.trim().to_owned())
+                };
+                let shown = [
+                    value("idle http/1.1 drain timeout (seconds)"),
+                    value("websocket drain timeout (seconds)"),
+                ];
+                let expected = [idle, websocket].map(|cell| Some(cell.to_owned()));
+                assert_eq!(shown, expected, "{seconds:?}: {printed}");
+            }
+        }
     }
 
     /// A list is for a person to read: an address, a method, a position or a TLS version

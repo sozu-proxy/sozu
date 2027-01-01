@@ -693,6 +693,9 @@ pub struct HttpContext {
     // ========== Read only
     /// signals wether Kawa should write a "Connection" header with a "close" value (request and response)
     pub closing: bool,
+    /// Whether a soft stop left the connection time for this exchange, its last one: the
+    /// answer says so, even when it is a page of the operator. Implies [`Self::closing`].
+    pub closes_after_grace: bool,
     /// Connection/session ULID — stable across all requests multiplexed on this
     /// TCP or TLS connection. Used as the first slot in the legacy log-context
     /// bracket `[session req cluster backend]` and emitted into
@@ -1221,6 +1224,7 @@ impl HttpContext {
             affinity_key: None,
 
             closing: false,
+            closes_after_grace: false,
             keep_alive_backend: true,
             keep_alive_frontend: true,
             request_has_two_framings: false,
@@ -2766,6 +2770,12 @@ impl HttpContext {
     /// `ConnectionH1` from `Context::next_request_id`
     /// (`crates/proto/src/protocol/mux/mod.rs`), the same source that numbers H2
     /// streams — because this struct owns neither a clock nor an RNG.
+    /// See [`Self::closes_after_grace`].
+    pub(crate) fn close_after_grace(&mut self) {
+        self.closing = true;
+        self.closes_after_grace = true;
+    }
+
     pub fn reset(&mut self, request_id: Ulid) {
         // Snapshot the connection-scoped identity + TLS/listener fields that
         // reset() must NOT touch (set once at handshake, reused across every

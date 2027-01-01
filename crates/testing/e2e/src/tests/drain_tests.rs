@@ -1,5 +1,6 @@
 //! End-to-end tests for the soft-stop drain of TCP and WebSocket sessions
-//! (`drain_timeout_seconds`, sozu-proxy/sozu#1982).
+//! (`drain_timeout_seconds`, sozu-proxy/sozu#1982), and of the HTTP/1.1
+//! connections between two requests.
 //!
 //! A soft stop closes the listening sockets at once. A TCP session, or a
 //! WebSocket session on an HTTP or HTTPS listener, whose listener sets
@@ -10,6 +11,11 @@
 //! with `0`, such a session closes on the first pass, as before; a hard stop
 //! ends the worker at once either way. The `server.drain.*_sessions` gauges
 //! count the sessions still draining.
+//!
+//! The same key bounds how long an HTTP/1.1 connection stays open between two
+//! requests (`SoftStopDrain::for_http1`), except that it means five seconds when
+//! it is absent. A client that has asked for nothing yet has another rule, see
+//! `soft_stop_opening_tests`.
 //!
 //! The deadline tests assert a lower bound that holds by construction: the
 //! worker records the soft stop after the test sent it, so the proxy cannot
@@ -32,7 +38,9 @@ use sozu_command_lib::{
         filtered_metrics, request::RequestType, response_content::ContentType,
     },
 };
-use sozu_lib::metrics::names::server::{DRAIN_TCP_SESSIONS, DRAIN_WEBSOCKET_SESSIONS, LIVE};
+use sozu_lib::metrics::names::server::{
+    DRAIN_HTTP1_SESSIONS, DRAIN_TCP_SESSIONS, DRAIN_WEBSOCKET_SESSIONS, LIVE,
+};
 
 use crate::{
     mock::{client::Client, https_client::Verifier, sync_backend::Backend as SyncBackend},
@@ -1063,4 +1071,164 @@ fn a_worker_that_is_leaving_is_joined() {
         thread::sleep(Duration::from_millis(1));
     }
     assert!(reap(worker), "the worker stopped cleanly");
+}
+
+// =========================================================================
+// HTTP/1.1 connections between two requests
+// =========================================================================
+
+const REQUEST: &str = "GET /api HTTP/1.1\r\nHost: localhost\r\n\r\n";
+const RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
+/// What an idle connection has when its listener does not say. Longer than
+/// [`STOP_BUDGET`], which tells a worker that waits from one that does not.
+const DEFAULT_IDLE_DRAIN: Duration = Duration::from_secs(5);
+
+/// Have `client` served one request, by `backend`'s client `id`.
+fn serve_one(client: &mut Client, backend: &mut SyncBackend, id: usize) -> bool {
+    client.send();
+    if !backend.is_connected(id) && !backend.accept(id) {
+        println!("the backend connection {id} never arrived");
+        return false;
+    }
+    let back = backend.clients.get_mut(&id).expect("the backend accepted");
+    let front = client.stream.as_mut().expect("the client is connected");
+    read_until_contains(back, "\r\n\r\n", BUDGET)
+        && back.write_all(RESPONSE.as_bytes()).is_ok()
+        && read_until_contains(front, "\r\n\r\npong", BUDGET)
+}
+
+/// An idle client sends its next request while the worker stops. It is served, told that
+/// the connection closes, and the worker then stops without waiting for anything else.
+fn try_idle_client_is_served_during_the_drain() -> State {
+    let (mut worker, mut backend, front_address, _) = websocket_worker("DRAIN-IDLE", None);
+    let mut client = Client::new("IDLE", front_address, REQUEST);
+    client.connect();
+    if !serve_one(&mut client, &mut backend, 0) {
+        reap(worker);
+        return State::Undecided;
+    }
+
+    let soft_stop_sent = Instant::now();
+    worker.soft_stop();
+    let counted = gauge_reaches(&mut worker, DRAIN_HTTP1_SESSIONS, 1);
+    client.send();
+    let back = backend.clients.get_mut(&0).expect("the backend accepted");
+    let answered = read_until_contains(back, "\r\n\r\n", BUDGET)
+        && back.write_all(RESPONSE.as_bytes()).is_ok();
+    let received = client.receive_until_eof(BUDGET).unwrap_or_default();
+    let announced = received.contains("\r\nConnection: close\r\n");
+    let served = received.ends_with("\r\n\r\npong");
+    let stopped = stops_within(&worker, STOP_BUDGET);
+    let took = soft_stop_sent.elapsed();
+    let joined = reap(worker);
+    println!(
+        "counted: {counted}, answered: {answered}, received: {received:?}, \
+         stopped: {stopped} after {took:?}, joined: {joined}"
+    );
+    verdict(counted && answered && announced && served && stopped && joined)
+}
+
+#[test]
+fn test_drain_serves_the_next_request_of_an_idle_client() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "soft stop: the next request of an idle HTTP/1.1 client is served, and its answer \
+             announces the close",
+            try_idle_client_is_served_during_the_drain,
+        ),
+        State::Success,
+    );
+}
+
+/// Two connections that had a request, and wait for the next one, close together at the
+/// deadline of their listener.
+fn try_idle_drain_deadline(drain: Option<u32>) -> State {
+    let (mut worker, mut backend, front_address, patched) =
+        websocket_worker("DRAIN-IDLE-DEADLINE", drain);
+    let mut clients = [0, 1].map(|id| Client::new(format!("IDLE-{id}"), front_address, REQUEST));
+    let served = clients.iter_mut().enumerate().all(|(id, client)| {
+        client.connect();
+        serve_one(client, &mut backend, id)
+    });
+    if !patched || !served {
+        reap(worker);
+        return State::Undecided;
+    }
+
+    let soft_stop_sent = Instant::now();
+    worker.soft_stop();
+    let counted = gauge_reaches(&mut worker, DRAIN_HTTP1_SESSIONS, 2);
+    let drain = drain.map_or(DEFAULT_IDLE_DRAIN, |drain| {
+        Duration::from_secs(drain.into())
+    });
+    let closed_after = clients.map(|mut client| {
+        let front = client.stream.as_mut().expect("the client is connected");
+        closed_within(front, drain + BUDGET).map(|at| at.saturating_duration_since(soft_stop_sent))
+    });
+    // Read in turn, the first one tells for itself, and the gauge for the other.
+    let in_time = |after: &Option<Duration>| after.is_some_and(|after| after >= drain);
+    let stopped = stops_within(&worker, STOP_BUDGET);
+    let joined = reap(worker);
+    println!(
+        "counted: {counted}, closed after: {closed_after:?}, stopped: {stopped}, joined: {joined}"
+    );
+    verdict(counted && closed_after.iter().all(in_time) && stopped && joined)
+}
+
+/// One run is enough: the lower bound holds by construction, and each run
+/// waits the whole drain.
+#[test]
+fn test_drain_closes_the_idle_clients_at_their_deadline() {
+    for drain in [Some(SHORT_DRAIN), None] {
+        assert_eq!(
+            repeat_until_error_or(
+                1,
+                "soft stop: the HTTP/1.1 connections between two requests close at the \
+                 deadline, not before",
+                || try_idle_drain_deadline(drain),
+            ),
+            State::Success,
+            "{drain:?}"
+        );
+    }
+}
+
+/// Nothing holds the worker with `drain_timeout_seconds = 0`, in a hard stop, or without
+/// a connection.
+fn try_stop_without_a_wait(drain: Option<u32>, hard: bool, connects: bool) -> State {
+    let (mut worker, mut backend, front_address, patched) =
+        websocket_worker("DRAIN-IDLE-NONE", drain);
+    let mut client = Client::new("IDLE", front_address, REQUEST);
+    if connects {
+        client.connect();
+    }
+    if !patched || (connects && !serve_one(&mut client, &mut backend, 0)) {
+        reap(worker);
+        return State::Undecided;
+    }
+    if hard {
+        worker.hard_stop();
+    } else {
+        worker.soft_stop();
+    }
+    let stopped = stops_within(&worker, STOP_BUDGET);
+    let joined = reap(worker);
+    println!("stopped: {stopped}, joined: {joined}");
+    verdict(stopped && joined)
+}
+
+#[test]
+fn test_a_stop_does_not_wait_without_an_idle_drain() {
+    for (name, drain, hard, connects) in [
+        ("drain_timeout_seconds = 0", Some(0), false, true),
+        ("a hard stop", None, true, true),
+        ("no connection", None, false, false),
+    ] {
+        assert_eq!(
+            repeat_until_error_or(3, name, || try_stop_without_a_wait(drain, hard, connects)),
+            State::Success,
+            "{name}"
+        );
+    }
 }

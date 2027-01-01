@@ -5902,6 +5902,7 @@ dependencies = [
  "prost",
  "ratatui",
  "regex",
+ "rustls",
  "rusty_ulid",
  "serde",
  "serde_json",

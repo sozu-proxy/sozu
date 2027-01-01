@@ -231,6 +231,10 @@ pub struct ConnectionH1 {
     pub(super) request_timeout: Duration,
     /// Lingering-close state of a frontend connection. See [`Linger`].
     pub(super) linger: Linger,
+    /// The worker drains, and this frontend connection carries one more response
+    /// at most: the next one to start announces the close
+    /// (`Mux::announce_last_exchange`, `crates/proto/src/protocol/mux/mod.rs`).
+    pub(super) closes_after_next: bool,
 }
 
 /// What [`ConnectionH1::poll_read_target`] wants its caller to do.
@@ -439,6 +443,7 @@ impl ConnectionH1 {
                 Duration::ZERO
             },
             linger: Linger::Off,
+            closes_after_next: false,
         }
     }
 
@@ -1770,6 +1775,11 @@ impl ConnectionH1 {
                         let request_id = context.next_request_id();
                         let stream = &mut context.streams[stream_id];
                         stream.context.reset(request_id);
+                        // Before the parse of a request that waits in the
+                        // buffer already, below.
+                        if self.closes_after_next {
+                            stream.context.close_after_grace();
+                        }
                         stream.back.clear();
                         stream.back.storage.clear();
                         stream.front.clear();
@@ -3488,6 +3498,7 @@ mod tests {
             #[cfg(feature = "opentelemetry")]
             otel: None,
             closing: false,
+            closes_after_grace: false,
             session_id: session_ulid,
             id: Ulid::generate(),
             backend_id: None,

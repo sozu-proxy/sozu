@@ -11,7 +11,7 @@ use mio::Token;
 use serde::{Deserialize, Serialize};
 use socket2::{SockRef, Type};
 use sozu_command_lib::{
-    config::Config,
+    config::{Config, DEFAULT_IDLE_DRAIN_TIMEOUT},
     listener_key::ListenerKey,
     proto::command::{
         Event, ListenerHandoff, ResponseStatus, ReturnListenSockets, RunState, SoftStop, Status,
@@ -1298,8 +1298,11 @@ impl UpgradeWorkerTask {
                 false
             }
         };
+        // The source answers once its sessions are gone: it has the time that
+        // its listeners leave them, and then the usual one for an answer.
         let timeout = if already_activated {
-            Timeout::Default
+            let answer = Duration::from_secs(server.config.worker_timeout.into());
+            Timeout::Custom(answer.saturating_add(longest_drain(&server.state)))
         } else {
             Timeout::None
         };
@@ -1324,6 +1327,20 @@ impl UpgradeWorkerTask {
         let requests = server.state.generate_activate_requests();
         server.have_worker_listen(new_worker_id, requests, finish_task, 1);
     }
+}
+
+/// How long a worker with the listeners of `state` can keep sessions that wait
+/// for their client once it stops.
+fn longest_drain(state: &ConfigState) -> Duration {
+    let http = state.http_listeners.values();
+    let https = state.https_listeners.values();
+    let tcp = state.tcp_listeners.values();
+    let drains = http
+        .map(|listener| listener.drain_timeout_seconds)
+        .chain(https.map(|listener| listener.drain_timeout_seconds))
+        .map(|seconds| seconds.unwrap_or(DEFAULT_IDLE_DRAIN_TIMEOUT))
+        .chain(tcp.filter_map(|listener| listener.drain_timeout_seconds));
+    Duration::from_secs(drains.max().unwrap_or_default().into())
 }
 
 /// The first stage of `upgrade --worker`, which waits for the old worker to

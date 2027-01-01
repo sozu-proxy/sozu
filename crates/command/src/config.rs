@@ -288,6 +288,10 @@ pub const DEFAULT_SNI_PREREAD_MAX_BYTES: u32 = 16384;
 /// `ConfigError::SniPrereadMaxBytesTooSmall`.
 pub const MIN_SNI_PREREAD_MAX_BYTES: u32 = 5;
 
+/// how long a soft stop leaves an idle HTTP/1.1 connection open when its
+/// listener does not set `drain_timeout_seconds` (5 seconds)
+pub const DEFAULT_IDLE_DRAIN_TIMEOUT: u32 = 5;
+
 /// maximum time to receive the head of an HTTP/1.1 request (10 seconds)
 pub const DEFAULT_REQUEST_TIMEOUT: u32 = 10;
 
