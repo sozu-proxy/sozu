@@ -2782,6 +2782,8 @@ pub(crate) mod tests {
         ready::Ready,
     };
 
+    /// A snapshot to encode and decode. Nothing holds its descriptors, they are numbers only: a
+    /// test that has a main process use them puts descriptors of its own in their place.
     pub(crate) fn sample_upgrade_data() -> UpgradeData {
         UpgradeData::new(UpgradeSnapshot {
             command_socket_fd: 11,
