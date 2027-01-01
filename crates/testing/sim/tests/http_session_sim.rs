@@ -166,6 +166,11 @@ const FRAME_HEADER: usize = 9;
 const LAST_WORDS: Duration = Duration::from_secs(1);
 const LAST_BYTES: usize = 256 * 1024;
 
+/// How many rounds the peers may take to say all that they have to: past that, they move for
+/// nothing. The slowest ones say little in a round, since a socket may take 200 bytes at once,
+/// and a padded frame may hold 20 bytes of a body in 285.
+const MOST_ROUNDS: usize = 100_000;
+
 /// How many streams an HTTP/2 session keeps room for when it has none
 /// (`h2_stream_shrink_ratio`).
 const SPARE_STREAMS: usize = 2;
@@ -4510,7 +4515,7 @@ impl Harness {
     fn rush(&mut self, side: Side) {
         log!(self.world.borrow_mut(), "the {side:?} rush");
         for round in 0.. {
-            assert!(round < 10_000, "they never settle");
+            assert!(round < MOST_ROUNDS, "they never settle");
             let moved = self.world.borrow_mut().rush(side, false);
             if !self.run_dry() && !moved {
                 return;
@@ -4526,7 +4531,7 @@ impl Harness {
         drop(world);
         self.clients_listen();
         for round in 0.. {
-            assert!(round < 10_000, "it never settles");
+            assert!(round < MOST_ROUNDS, "it never settles");
             let moved = self.world.borrow_mut().cooperate();
             if self.run_dry() || moved {
                 continue;
@@ -4544,7 +4549,7 @@ impl Harness {
     /// The clients receive what is on its way to them, and do nothing else.
     fn clients_listen(&mut self) {
         for round in 0.. {
-            assert!(round < 10_000, "it never settles");
+            assert!(round < MOST_ROUNDS, "it never settles");
             let mut world = self.world.borrow_mut();
             let mut moved = false;
             for client in 0..world.clients.len() {

@@ -366,3 +366,12 @@ moonpool = "0.9.0"
 commit = "0b554d165"
 issue = "https://github.com/sozu-proxy/sozu/issues/1960"
 note = "the same, for another client"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0xb7411413"
+steps = 400
+moonpool = "0.9.0"
+commit = "68a4a5e75"
+issue = "https://github.com/sozu-proxy/sozu/issues/2317"
+note = "28 requests in a row to a backend that says 20 bytes in 285: the model took the slow exchange for a loop"
