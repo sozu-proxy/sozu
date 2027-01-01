@@ -7,6 +7,11 @@
 ### Added
 
 - `sozu-client` has the module `events`, which reads the events socket of Sōzu (`events_socket`): it waits for the socket, splits the frames, and says why a connection is over and how many events Sōzu dropped because the reader was too slow. It was a private part of `sozu exporter pulsar`, which now uses it, and whose behaviour and log lines are the same.
+<!-- changelog-slot:connector-admin-issuer -->
+
+### Added
+
+- `sozu connector admin issuer` signs the tokens and the certificates that two connectors to come will accept, and revokes the tokens: one connector serves a protected HTTP API for a Sōzu, and the other keeps the configuration of a cluster of load balancers. Neither exists yet. An account or a client can be kept to some clusters of Sōzu (`--backend-cluster`). The command needs the Cargo feature `connector-admin`, which is off by default: no published package has it. The new crate `sozu-admin-connector` is Apache-2.0, and its binary of the same name runs the same commands. See [its README](crates/connectors/admin/README.md).
 
 <!-- changelog-slot:connector-acme -->
 

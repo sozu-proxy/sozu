@@ -5,7 +5,8 @@
 # mio, nor on what calls the kernel. Only its tests do. No crate that ships links
 # moonpool, the runtime of the simulations. And tokio stays with the four commands of
 # `sozu` that run a connector or an exporter. What the connectors share, `sozu-connector-contract`,
-# links nothing of Sōzu and nothing that does I/O.
+# links nothing of Sōzu and nothing that does I/O. The issuer of their tokens links it and nothing else
+# of Sōzu: nothing of the admin has a way to the command socket.
 #
 # `crates/proto/tests/sans_io.rs` checks what the sources name, and this what Cargo links.
 #
@@ -39,4 +40,9 @@ refuse 'sozu links tokio for its connector and exporter commands only' tokio \
   -p sozu --no-default-features --features jemallocator,crypto-aws-lc-rs,simd,splice,opentelemetry,tui
 refuse 'sozu-connector-contract links no runtime and nothing of Sōzu' \
   'tokio|mio|socket2|sozu|sozu-(client|command-lib|lib|proto|runtime-.*)|kawa|poule' -p sozu-connector-contract
+refuse 'sozu-admin-connector links no runtime and only the contract of Sōzu' \
+  'tokio|mio|socket2|sozu|sozu-(client|command-lib|lib|proto|runtime-.*)|kawa|poule' -p sozu-admin-connector
+refuse 'sozu links the tokens of the admin with their feature only' \
+  'biscuit-auth|sozu-connector-contract|sozu-admin-connector' \
+  -p sozu --features connector-acme,tui,splice,opentelemetry
 exit $failed
