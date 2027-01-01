@@ -21,7 +21,10 @@ use sozu_command_lib::{
     channel::Channel,
     listener_key::ListenerKey,
     logging::{LOGGER, setup_default_logging},
-    proto::command::{QueryMetricsOptions, ServerConfig, WorkerRequest, WorkerResponse},
+    proto::command::{
+        QueryMetricsOptions, ServerConfig, WorkerRequest, WorkerResponse,
+        response_content::ContentType,
+    },
     ready::Ready,
     scm_socket::{Listeners, ScmSocket},
     state::ConfigState,
@@ -29,6 +32,7 @@ use sozu_command_lib::{
 use sozu_proto::{
     Protocol, ProxySession, Token,
     clock::{self, GivenClock},
+    metrics::METRICS,
     runtime::Runtime,
     server::{self, TIMER},
     thread::GivenThread,
@@ -40,7 +44,7 @@ use sozu_sim::worker::Running;
 
 use crate::{
     machine::TICK,
-    metrics::Figures,
+    metrics::{Figures, names},
     network::Doors,
     traffic::SLOWNESS,
     worker::{read_all, write},
@@ -194,14 +198,17 @@ impl Real {
         let is_far = now.saturating_duration_since(self.now()) >= SLOWNESS;
         let few = few.filter(|_| !is_far);
         let haste = few.is_none();
+        self.starts();
         self.network.street.borrow_mut().moves(now, haste);
         for turn in 0..TURNS {
             let has_time = few.is_none_or(|few| turn < few);
             let network = &self.network;
             let after = self.its.enter(|its| {
                 let left = now.saturating_duration_since(clock::now());
-                // It never misses a deadline that has come.
-                if !has_time && its.wait(left + TICK) > left {
+                // It never misses a deadline that has come. A turn takes some time: one that just
+                // had its own does the rest in the next one, behind what comes meanwhile.
+                let is_ahead = clock::now() > now;
+                if !has_time && (is_ahead || its.wait(left + TICK) > left) {
                     its.advance(left);
                     return None;
                 }
@@ -226,6 +233,7 @@ impl Real {
         let request = order.content.request_type.as_ref().expect("an order");
         let network = &self.network;
         (self.its).enter(|its| network.is_told(request, its.worker().config_state()));
+        self.starts();
         write(&mut self.main, order);
         self.turn(None);
     }
@@ -265,6 +273,29 @@ impl Real {
         street.used_by(&self.network.sim)
     }
 
+    /// What it does from now on is something else ([`Real::has_read`]).
+    fn starts(&self) {
+        let mut street = self.network.street.borrow_mut();
+        street.starts(self.network.worker);
+    }
+
+    /// Whether it read a letter in what it did last.
+    pub fn has_read(&self) -> bool {
+        let street = self.network.street.borrow();
+        street.has_read(self.network.worker)
+    }
+
+    /// How many letters wait at its socket, if it has one.
+    pub fn unread(&self) -> usize {
+        self.network.mailbox().map_or(0, |mailbox| mailbox.unread)
+    }
+
+    /// Its flows: where it speaks to each server from, and this server.
+    pub fn flows(&self) -> BTreeMap<SocketAddr, SocketAddr> {
+        let street = self.network.street.borrow();
+        street.flows_of(self.network.worker)
+    }
+
     /// What it has to say when it is asked for the metrics with these `options`.
     pub fn figures(&self, options: &QueryMetricsOptions) -> Figures {
         let street = self.network.street.borrow();
@@ -275,6 +306,21 @@ impl Real {
             figures.forget_clusters();
         }
         figures
+    }
+
+    /// What it counted until now, whether or not somebody can still ask, and what it had to.
+    pub fn accounts(&mut self) -> [Figures; 2] {
+        let options = QueryMetricsOptions {
+            metric_names: names(),
+            ..QueryMetricsOptions::default()
+        };
+        let expected = self.figures(&options);
+        let query = |_: &mut _| METRICS.with_borrow_mut(|metrics| metrics.query(&options));
+        let counted = self.its.enter(query).expect("what it counted");
+        let Some(ContentType::WorkerMetrics(counted)) = counted.content_type else {
+            panic!("process {} counts something else", self.network.worker);
+        };
+        [Figures::of_worker(&counted), expected]
     }
 
     /// Whether it holds this connection.

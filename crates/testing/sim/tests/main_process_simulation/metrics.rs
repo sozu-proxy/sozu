@@ -20,6 +20,15 @@ const SERVERS: &str = "backend.connections";
 /// leave.
 const TUNNELS: &str = "tcp.requests";
 const DRAINING: &str = "server.drain.tcp_sessions";
+/// The flows of the UDP listener: those that are there, all those that began, and those that
+/// ended.
+const FLOWS: &str = "udp.active_flows";
+const FLOWS_BEGUN: &str = "udp.flows.created";
+const FLOWS_ENDED: &str = "udp.flows.evicted";
+/// What it brought to the servers, what they answered, and what of both went nowhere.
+const LETTERS: &str = "udp.datagrams.in";
+const REPLIES: &str = "udp.datagrams.out";
+const DROPPED: &str = "udp.datagrams.dropped";
 /// The time that each request took.
 const REQUEST_TIME: &str = "request_time";
 /// It comes with a histogram, which is what the main process can add up.
@@ -45,6 +54,12 @@ pub fn names() -> Vec<String> {
         SERVERS,
         TUNNELS,
         DRAINING,
+        FLOWS,
+        FLOWS_BEGUN,
+        FLOWS_ENDED,
+        LETTERS,
+        REPLIES,
+        DROPPED,
         REQUEST_TIME,
     ];
     let names = names.into_iter().map(str::to_owned);
@@ -126,6 +141,34 @@ impl Figures {
     /// These sessions of a TCP listener go on although the worker was told to leave.
     pub fn drains(&mut self, tunnels: usize) {
         self.count(None, DRAINING, tunnels as u64);
+    }
+
+    /// Somebody new writes to the UDP listener.
+    pub fn begins_a_flow(&mut self) {
+        self.count(None, FLOWS_BEGUN, 1);
+    }
+
+    pub fn ends_a_flow(&mut self) {
+        self.count(None, FLOWS_ENDED, 1);
+    }
+
+    pub fn has_flows(&mut self, flows: usize) {
+        self.count(None, FLOWS, flows as u64);
+    }
+
+    /// A letter goes to a server.
+    pub fn brings_a_letter(&mut self) {
+        self.count(None, LETTERS, 1);
+    }
+
+    /// The answer comes back, wherever it goes then.
+    pub fn brings_an_answer(&mut self) {
+        self.count(None, REPLIES, 1);
+    }
+
+    /// Nobody has this letter, or this answer.
+    pub fn drops_a_letter(&mut self) {
+        self.count(None, DROPPED, 1);
     }
 
     /// The connections to the servers.

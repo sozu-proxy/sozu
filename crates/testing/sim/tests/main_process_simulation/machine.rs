@@ -146,6 +146,23 @@ pub enum Event {
         /// The number of the process that had accepted it.
         worker: Option<u32>,
     },
+    /// Somebody writes to the UDP listener.
+    Wrote {
+        letter: usize,
+        writer: SocketAddr,
+    },
+    /// The process `worker` reads a letter, and brings it to this server if it has one.
+    Brought {
+        letter: usize,
+        worker: u32,
+        server: Option<SocketAddr>,
+    },
+    /// It has the answer, and tells the writer if it still has a socket for that.
+    Replied {
+        letter: usize,
+        worker: u32,
+        is_heard: bool,
+    },
     Slept {
         at: Duration,
         until: Option<Duration>,
