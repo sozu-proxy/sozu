@@ -75,7 +75,7 @@ behaviour says why.
 | [HTTP/2, memory](#http2-memory) | 24 | 34 |  | 1 | 1 | 1 |  | 23 |  |
 | [HTTP/2, logs and metrics](#http2-logs-and-metrics) | 33 | 37 | 3 |  | 6 | 5 |  | 28 |  |
 | [HTTP, every pair of protocols](#http-every-pair-of-protocols) | 16 | 2 | 42 |  |  | 2 |  | 14 |  |
-| [HTTP, choosing a backend](#http-choosing-a-backend) | 23 | 38 | 4 |  | 2 | 8 |  | 15 |  |
+| [HTTP, choosing a backend](#http-choosing-a-backend) | 26 | 38 | 4 |  | 5 | 10 |  | 16 |  |
 | [HTTP, sticky sessions](#http-sticky-sessions) | 11 | 9 |  |  | 2 |  |  | 11 |  |
 | [HTTP, frontend policies](#http-frontend-policies) | 42 | 40 | 21 |  | 3 | 7 |  | 35 |  |
 | [HTTP, forwarded and correlation headers](#http-forwarded-and-correlation-headers) | 37 | 43 | 15 | 1 | 2 | 9 |  | 28 |  |
@@ -83,7 +83,7 @@ behaviour says why.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 57 | 45 | 75 |  | 19 | 30 |  | 25 | 2 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |  |  |  | 3 |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |  |  | 4 |  |
-| **Distinct tests** | 1392 | 3458 | 955 | 45 | | 447 | 40 | 889 | 16 |
+| **Distinct tests** | 1395 | 3458 | 955 | 45 | | 449 | 40 | 890 | 16 |
 
 ## Configuration file
 
@@ -1638,6 +1638,9 @@ From a routed request to a connected backend, replays included.
 | The protocol spoken to a backend follows the cluster configuration given to the routing decision<br><sub>`sozu_lib::protocol::mux::router::backend_selection_order_tests::the_routing_decision_reads_cluster_config_from_the_view`</sub> | 1 |  |  |  | core |
 | Choosing to open a backend connection changes nothing in the session before it is opened<br><sub>`sozu_lib::protocol::mux::router::backend_selection_order_tests::a_dial_plan_performs_no_effect_of_its_own`</sub> | 1 |  |  |  | core |
 | Concurrent streams of one connection are spread over several backends of the cluster<br><sub>`sozu_e2e::tests::h2_tests::test_h2_concurrent_requests_different_backends`</sub><br><sub>On both runtimes: streams_over_two_backends</sub> |  | 1 |  |  | played |
+| The policy of a cluster chooses a backend for each request, also for those of a client that keeps its connection<br><sub>**Gap:** The initial state chose a backend for each connection that it opened, so a client stayed on one. `round_robin_shares_the_requests_of_one_connection` and `random_shares_the_requests_of_one_connection` came with the connections at rest.</sub><br><sub>On both runtimes: requests_of_one_client_over_two_backends</sub> |  |  |  |  | played |
+| A backend connection at rest serves the next request to its backend, whichever client sends it, and one client at a time<br><sub>**Gap:** The initial state kept no connection for another client. `a_client_gets_the_connection_that_another_one_gave_back` and the other tests of `backend_pool_tests.rs` came with the connections at rest.</sub><br><sub>On both runtimes: many_requests_of_two_clients, client_that_ends_behind_its_request, http1_beside_http2</sub> |  |  |  |  | played |
+| A backend connection that a client authenticated, or that carried a body on a method that gives it no meaning, serves no other client<br><sub>**Gap:** The initial state kept no connection for another client. `a_connection_that_a_client_authenticated_serves_no_other` and `a_body_that_a_server_may_ignore_makes_its_connection_private` came with the connections at rest.</sub> |  |  |  |  | core |
 | Which of several equivalent open backend connections a request takes is always the same, never left to chance<br><sub>`sozu_lib::protocol::mux::router::backend_selection_order_tests::an_all_connecting_h2_fallback_always_picks_the_highest_backend_token`</sub><br><sub>`sozu_lib::protocol::mux::router::backend_selection_order_tests::an_h1_keep_alive_reuse_always_picks_the_lowest_backend_token`</sub><br><sub>`sozu_lib::protocol::mux::router::backend_selection_order_tests::an_h2_stream_count_tie_always_picks_the_lowest_backend_token`</sub> | 3 |  |  |  | core |
 | A connection to a backend removed from the configuration takes no new request, and is closed once idle<br><sub>`sozu_lib::protocol::mux::router::backend_selection_order_tests::a_retired_backend_connection_is_never_reused`</sub><br><sub>`sozu_lib::protocol::mux::router::backend_selection_order_tests::idle_pooled_backend_names_only_streamless_pooled_connections`</sub><br><sub>On both runtimes: removed_backend_whose_connection_rests, removed_backend_that_still_answers</sub> | 2 |  |  |  | played |
 | A backend connection is told apart as accepted, refused or still unanswered, over TCP and UNIX sockets<br><sub>`sozu_lib::protocol::mux::connect_outcome_tests::a_dial_nobody_answers_is_pending`</sub><br><sub>`sozu_lib::protocol::mux::connect_outcome_tests::a_refused_dial_failed`</sub><br><sub>`sozu_lib::protocol::mux::connect_outcome_tests::an_accepted_dial_is_connected`</sub><br><sub>`sozu_lib::protocol::mux::connect_outcome_tests::an_accepted_unix_dial_is_connected`</sub><br><sub>On both runtimes: backend_that_never_accepts, backend_that_refuses_every_request</sub> | 4 |  |  |  | played |

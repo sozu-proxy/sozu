@@ -22,8 +22,9 @@ use std::{
 use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
-        ActivateListener, AddBackend, CloseSessions, Cluster, ListenerType, ObserveMode,
-        RemoveBackend, ServerConfig, Status, request::RequestType, response_content::ContentType,
+        ActivateListener, AddBackend, CloseSessions, Cluster, ListenerType,
+        LoadBalancingAlgorithms, LoadBalancingParams, ObserveMode, RemoveBackend, ServerConfig,
+        Status, request::RequestType, response_content::ContentType,
     },
 };
 use sozu_lib::{metrics::names::backend::PASSIVE_ERRORS_LAYER7, protocol::mux::hpack::Decoder};
@@ -1455,5 +1456,89 @@ fn the_last_buffer_serves_a_connection_to_an_http2_backend() {
             assert_eq!(in_use, Some(0), "{stage}: {request}");
         }
         stage.stop();
+    }
+}
+
+/// What a client that keeps its connection sends, one request after the other.
+const REQUESTS: usize = 400;
+
+/// How many of [`REQUESTS`] of one client reach each of two backends, whose
+/// weights are 70 and 30, and how many connections each of them accepted.
+fn share_of_each(name: &str, http: [Http; 2], policy: LoadBalancingAlgorithms) -> [[usize; 2]; 2] {
+    let mut stage = Stage::new(name, http);
+    let first = stage.backend.listener.local_addr().expect("an address");
+    let second = create_local_address();
+    let mut beside = Backend::new(second, http[1]);
+    stage.order(RequestType::AddCluster(Cluster {
+        load_balancing: policy as i32,
+        ..cluster(http[1])
+    }));
+    for (id, address, weight) in [(BACKEND, first, 70), ("cluster_0-1", second, 30)] {
+        stage.order(RequestType::AddBackend(AddBackend {
+            load_balancing_parameters: Some(LoadBalancingParams { weight }),
+            ..Worker::default_backend(CLUSTER, id, address, None)
+        }));
+    }
+    let mut client = stage.client();
+    let mut reached = [0; 2];
+    for number in 0..REQUESTS {
+        let request = format!("GET /{number}");
+        client.ask(&request);
+        let deadline = Instant::now() + BUDGET;
+        let (chosen, asked) = loop {
+            let backends = [&mut stage.backend, &mut beside].into_iter().enumerate();
+            let mut asked = backends.filter_map(|(rank, backend)| {
+                let asked = backend.asked_within(Duration::ZERO)?;
+                backend.answer(&asked);
+                Some((rank, asked))
+            });
+            if let Some(asked) = asked.next() {
+                break asked;
+            }
+            assert!(Instant::now() < deadline, "{http:?}: nobody got {request}");
+        };
+        assert_eq!(asked.request, request, "{stage}");
+        let wanted = ("200".to_owned(), body_for(&request));
+        assert_eq!(client.answer(), Some(wanted), "{stage}");
+        reached[chosen] += 1;
+    }
+    let opened = [&stage.backend, &beside].map(|backend| backend.connections.len());
+    println!("{policy:?}, {stage}: {reached:?} requests, on {opened:?} connections");
+    stage.stop();
+    [reached, opened]
+}
+
+/// The policy of the cluster chooses a backend for each request, also for those of
+/// a client that keeps its connection: `ROUND_ROBIN` gives two backends of weight
+/// 70 and 30 their exact share of each hundred. The worker has one connection to
+/// each, since the requests come one after the other.
+///
+/// TO SEE THIS RED: give back no connection (`Mux::rest_backends`,
+/// `crates/proto/src/protocol/mux/mod.rs`) and take each one for a private one
+/// (`Router::decide_after_gate`, `crates/proto/src/protocol/mux/router.rs`). As
+/// before the pool, all 400 requests reach one backend.
+#[test]
+fn round_robin_shares_the_requests_of_one_connection() {
+    for http in PAIRS {
+        let policy = LoadBalancingAlgorithms::RoundRobin;
+        let [reached, opened] = share_of_each("POOL-ROUND-ROBIN", http, policy);
+        assert_eq!(reached, [280, 120], "{http:?}");
+        assert_eq!(opened, [1, 1], "{http:?}");
+    }
+}
+
+/// The same with `RANDOM`, which draws the backend of each request on its own. The
+/// one of weight 30 then gets 120 requests of 400 on average, and more than half of
+/// that. It gets less than the other one. Each bound fails for fewer than one client
+/// in 10^10 (Chernoff's bound), when a client that stays on one backend always fails
+/// one of them.
+#[test]
+fn random_shares_the_requests_of_one_connection() {
+    for http in PAIRS {
+        let policy = LoadBalancingAlgorithms::Random;
+        let [reached, opened] = share_of_each("POOL-RANDOM", http, policy);
+        let [more, less] = reached;
+        assert!(60 < less && less < more, "{http:?}: {reached:?}");
+        assert_eq!(opened, [1, 1], "{http:?}");
     }
 }
