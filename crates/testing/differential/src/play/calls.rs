@@ -44,7 +44,7 @@ pub(super) struct Progress {
     /// Those that are over for their client.
     over: BTreeSet<(usize, usize)>,
     /// Those of which nothing is on its way to the worker any more, where the client cannot
-    /// tell: its backend does not answer, or the client had all of the answer with its head.
+    /// tell: its backend does not answer, or the head of the answer says how long it is.
     settled: BTreeSet<(usize, usize)>,
 }
 
@@ -341,8 +341,8 @@ async fn see_through<P: LocalProviders>(
         Some(Mishap::ClientLeaves(code) | Mishap::ClientLeavesInside(code)) => code,
         _ => {
             is_over.await;
-            let is_bare = !caller.speaks.is_http2() && call.has_a_bare_answer();
-            if !is_bare && call.mishap != Some(Mishap::BackendHangsUp) {
+            let is_early = !caller.speaks.is_http2() && call.may_be_whole_early();
+            if !is_early && call.mishap != Some(Mishap::BackendHangsUp) {
                 return;
             }
             // Nothing tells a client of HTTP/1.1 that the worker still waits for the frame that
@@ -639,6 +639,8 @@ async fn answer<P: LocalProviders>(
             None => its.body(stream, reply.body, tag, Share::All),
         }
     });
+    // The last bytes may wait for the window of the worker.
+    let is_out = |its: &Line| its.is_over || its.endpoint.end_of(stream).is_some();
     match call.mishap {
         Some(Mishap::BackendLeavesInside(code)) => {
             let half = reply.body.size / 2;
@@ -653,8 +655,6 @@ async fn answer<P: LocalProviders>(
             its.hangs_up |= !its.speaks.is_http2();
         }),
         Some(Mishap::BackendHangsUp) => {
-            // The last bytes may wait for the window of the worker.
-            let is_out = |its: &Line| its.is_over || its.endpoint.end_of(stream).is_some();
             line.until(is_out).await;
             line.change(|its| its.hangs_up = true);
             line.until(|its| its.is_over).await;
@@ -664,7 +664,8 @@ async fn answer<P: LocalProviders>(
         }
         _ => {}
     }
-    if is_bare && !calls.callers[client].speaks.is_http2() {
+    if call.may_be_whole_early() && !calls.callers[client].speaks.is_http2() {
+        line.until(is_out).await;
         match is_done {
             // The worker closes such a connection behind its last stream.
             true => line.until(|its| its.is_over).await,
