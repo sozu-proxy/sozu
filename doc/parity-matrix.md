@@ -52,7 +52,7 @@ behaviour says why.
 | [HTTP/1, connection fields](#http1-connection-fields) | 15 | 15 | 11 |  |  | 2 |  | 13 |  |
 | [HTTP/1, upgrades](#http1-upgrades) | 35 | 18 | 37 |  |  | 16 |  | 19 |  |
 | [HTTP/1, writing messages](#http1-writing-messages) | 21 | 31 | 9 |  | 1 | 7 |  | 14 |  |
-| [HTTP/1, reused connections](#http1-reused-connections) | 32 | 31 | 24 |  | 3 | 24 |  | 8 |  |
+| [HTTP/1, reused connections](#http1-reused-connections) | 33 | 31 | 24 |  | 3 | 25 |  | 8 |  |
 | [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 67 | 58 | 40 |  | 3 | 56 | 1 | 10 |  |
 | [HTTP/2, frames and preface](#http2-frames-and-preface) | 37 | 60 | 20 | 5 | 2 | 8 |  | 29 |  |
 | [HTTP/2, settings](#http2-settings) | 11 | 11 | 4 |  | 4 | 2 |  | 9 |  |
@@ -83,7 +83,7 @@ behaviour says why.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 | 28 |  | 25 | 2 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |  |  |  | 3 |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |  |  | 4 |  |
-| **Distinct tests** | 1384 | 3458 | 955 | 45 | | 441 | 39 | 888 | 16 |
+| **Distinct tests** | 1385 | 3458 | 955 | 45 | | 442 | 39 | 888 | 16 |
 
 ## Configuration file
 
@@ -741,6 +741,7 @@ Several requests on a connection, towards clients and backends.
 | A request pipelined behind one that its backend answered early, after a 100 Continue, is read at once<br><sub>**Gap:** The initial state left the rest of that request unread until a timeout. `a_request_behind_one_answered_before_its_backend_took_it_is_read` came with the fix.</sub><br><sub>On both runtimes: request_pipelined_behind_an_early_answer</sub> |  |  |  |  | played |
 | A request pipelined behind a close-delimited response is never processed, so nothing follows that body<br><sub>`sozu_e2e::tests::mux_tests::test_h1_close_delimited_body_is_not_followed_by_a_pipelined_response`</sub><br><sub>On both runtimes: request_pipelined_behind_an_answer_until_the_end</sub> |  | 1 |  |  | played |
 | A response with a length, or with no body by definition, keeps its backend connection, and a close-delimited one does not<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not`</sub><br><sub>On both runtimes: answer_without_a_body_keeps_its_connection, both_connections_are_kept, answer_until_the_end_of_the_stream</sub> | 1 |  |  |  | played |
+| A response that only the close of the connection ends announces that close, whatever its backend said<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not`</sub><br><sub>**Gap:** The initial state sent such a response as it came, and this test checked that. It checks the close since Florentin Dubois agreed to it.</sub><br><sub>On both runtimes: answer_until_the_end_of_the_stream, answer_in_another_coding</sub> | 1 |  |  |  | played |
 | An HTTP/1.0 response with a length and keep-alive keeps its backend connection, and no close is announced to the client<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::an_http10_keep_alive_response_is_forwarded_as_http11`</sub><br><sub>On both runtimes: http10_answer_that_is_kept</sub> | 1 |  |  |  | played |
 | A non-persistent HTTP/1.0 response is forwarded with a single Connection: close, then its backend and client connections close<br><sub>`sozu_e2e::tests::mux_tests::test_h1_http10_close_delimited_response_is_forwarded_as_http11`</sub><br><sub>`sozu_e2e::tests::mux_tests::test_h1_http10_close_delimited_response_read_with_the_eof_is_forwarded_as_http11`</sub><br><sub>`sozu_e2e::tests::mux_tests::test_h1_http10_content_length_response_is_forwarded_as_http11`</sub><br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::a_non_persistent_http10_response_announces_only_the_close`</sub><br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::an_http10_response_without_keep_alive_is_forwarded_as_http11_with_close`</sub><br><sub>On both runtimes: http10_answer_that_is_not</sub> | 2 | 3 |  |  | played |
 | A chunked HTTP/1.0 response closes its backend connection, even with keep-alive<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::a_chunked_http10_response_closes_the_backend`</sub><br><sub>On both runtimes: http10_answer_in_chunks</sub> | 1 |  |  |  | played |

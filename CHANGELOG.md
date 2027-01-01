@@ -2210,6 +2210,12 @@
 
   An honest backend may see its clients open a new connection behind a 205 with `Transfer-Encoding: chunked`, even an empty one (Node.js writes it for `res.writeHead(205); res.end()`), behind a `206` sent in chunks, and behind an error page with `Content-Range: bytes */1234`. A 205 with `Content-Length: 0`, and a range as long as the `Content-Length`, keep the connection.
 
+<!-- changelog-slot:h1-close-behind-every-unframed-response -->
+
+### Changed
+
+- Every HTTP/1.1 response with neither `Content-Length` nor `Transfer-Encoding: chunked` now reaches an HTTP/1.x client with `Connection: close`. Only the close ends such a response, and Sōzu closes the client connection behind it, as before. It announced that close for some of them only, such as an error page or a compressed one, which some clients end early, and forwarded the others as the backend sent them. RFC 9112 §9.6 asks a sender that intends to close a connection to say so, and a client that would end another of these responses early now knows that it cannot send its next request there. The status, the body and every other field are unchanged, HTTP/2 clients are not affected, and a response to `HEAD`, a 204 or a 304 keeps its connection.
+
 <!-- changelog-slot:h1-ascii-field-names -->
 
 ### Security

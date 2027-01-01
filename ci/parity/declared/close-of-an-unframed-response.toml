@@ -1,0 +1,12 @@
+# Only the close of its connection ends an HTTP/1.1 response with neither
+# `Content-Length` nor a chunked `Transfer-Encoding`. Sōzu forwarded it as the
+# backend sent it, and announced that close for some of them only: the ones that
+# a client is known to end early. It announces the close behind each of them now,
+# as RFC 9112 §9.6 asks.
+
+[[verdict]]
+was = "87f9b9dc01"
+text = "assert_eq!(forwarded, sent)"
+now = "assert_eq!(forwarded, announced)"
+reason = "A response that the close ends carries `Connection: close` in place of the `Connection` lines of its backend. Any other response keeps those lines, as before."
+agreed = "Florentin Dubois (FlorentinDUBOIS), asked about this change (2027-01-01)"

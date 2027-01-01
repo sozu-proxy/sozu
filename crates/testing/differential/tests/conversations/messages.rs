@@ -149,12 +149,15 @@ fn responses() -> Vec<Conversation> {
     let hints = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
     let asking = |steps| [asks(client(0), backend(0)), steps].concat();
     let is_answered = || client(0).hears_head("HTTP/1.1 200 OK\r\n");
+    // The close ends the answer, and its head says so although the backend does not.
+    let is_answered_to_the_close =
+        || client(0).hears_head_with("HTTP/1.1 200 OK\r\n", &["Connection: close"], &[]);
     vec![
         http(
             "answer_until_the_end_of_the_stream",
             asking(vec![
                 backend(0).sends("HTTP/1.1 200 OK\r\n\r\nhello"),
-                is_answered(),
+                is_answered_to_the_close(),
                 client(0).hears("hello"),
                 backend(0).sends(" again"),
                 client(0).hears(" again"),
@@ -166,7 +169,7 @@ fn responses() -> Vec<Conversation> {
             "answer_in_another_coding",
             asking(vec![
                 backend(0).sends("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nhello"),
-                is_answered(),
+                is_answered_to_the_close(),
                 client(0).hears("hello"),
                 backend(0).ends(),
                 client(0).hears_the_end(),

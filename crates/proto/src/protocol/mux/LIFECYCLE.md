@@ -2995,10 +2995,12 @@ cleanly** (sozu-proxy/sozu#1642). `HttpContext::on_response_headers` forwards
 the backend's `Connection: close` to the client, so RFC 9112 §9.6 requires
 sozu to close the connection after the response and to process no further
 request on it; a close-delimited body, moreover, ends for the client only
-with the close (§6.3 rule 8). The `Terminated` branch of
-`ConnectionH1::handle_write` therefore keeps the connection only while both
-`keep_alive_frontend` and `keep_alive_backend` hold, and otherwise takes the
-same `defer_close_for_tls_flush("response-complete")` exit as a client
+with the close (§6.3 rule 8), which its response announces whatever the
+backend said (`crates/proto/src/protocol/kawa_h1/LIFECYCLE.md` §2). The
+`Terminated` branch of `ConnectionH1::handle_write` therefore keeps the
+connection only while both `keep_alive_frontend` and `keep_alive_backend` hold,
+and otherwise takes the same
+`defer_close_for_tls_flush("response-complete")` exit as a client
 `Connection: close`: write-only shutdown once the response is flushed, after
 its `H1::Complete` access log. A pipelined request already buffered in
 `stream.front` is dropped with the connection rather than parsed, so its
