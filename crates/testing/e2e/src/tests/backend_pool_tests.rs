@@ -44,9 +44,12 @@ use crate::{port_registry::bind_std_listener, sozu::worker::Worker};
 
 /// How long something that has to happen may take.
 const BUDGET: Duration = Duration::from_secs(5);
-/// Long enough for Sōzu to act on what its peers just did.
+/// Long enough to see that Sōzu does not do something.
 const SETTLE: Duration = Duration::from_millis(200);
 const PAUSE: Duration = Duration::from_millis(2);
+
+/// The body of a POST.
+const BODY: &str = "a=1";
 
 /// The error code of a request that its client gives up (RFC 9113 §7).
 const CANCEL: u32 = 8;
@@ -146,33 +149,35 @@ impl Peer {
         }
     }
 
-    fn next_http1(&mut self) -> Option<Message> {
-        let end = self
-            .received
-            .windows(4)
-            .position(|end| end == b"\r\n\r\n")?
-            + 4;
-        let head = String::from_utf8_lossy(&self.received[..end]).into_owned();
-        let length = head.lines().find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            (name.eq_ignore_ascii_case("content-length")).then(|| value.trim().parse().ok())?
-        });
-        let length = length.unwrap_or(0);
-        if self.received.len() < end + length {
-            return None;
-        }
-        let body = String::from_utf8_lossy(&self.received[end..end + length]).into_owned();
-        self.received.drain(..end + length);
+    /// The HTTP/1.1 message that begins what came, without its body, and where that begins.
+    fn http1_head(&self) -> Option<(Message, usize)> {
+        let mut windows = self.received.windows(4);
+        let end = windows.position(|end| end == b"\r\n\r\n")? + 4;
+        let head = String::from_utf8_lossy(&self.received[..end]);
         let words: Vec<&str> = head.split(' ').collect();
         let start = match words[0].starts_with("HTTP/") {
             true => words[1].to_owned(),
             false => format!("{} {}", words[0], words[1]),
         };
-        Some(Message {
+        let message = Message {
             stream: 1,
             start,
-            body,
-        })
+            body: String::new(),
+        };
+        Some((message, end))
+    }
+
+    fn next_http1(&mut self) -> Option<Message> {
+        let (mut message, end) = self.http1_head()?;
+        let head = String::from_utf8_lossy(&self.received[..end]);
+        let length = head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            (name.eq_ignore_ascii_case("content-length")).then(|| value.trim().parse().ok())?
+        });
+        let whole = end + length.unwrap_or(0);
+        message.body = String::from_utf8_lossy(self.received.get(end..whole)?).into_owned();
+        self.received.drain(..whole);
+        Some(message)
     }
 
     fn next_http2(&mut self) -> Option<Message> {
@@ -234,14 +239,21 @@ impl Peer {
         None
     }
 
-    /// Whether the head of an HTTP/2 message comes, and not its end.
-    fn hears_a_head(&mut self) -> bool {
+    /// Wait for the head of a message whose end does not come.
+    fn head(&mut self) -> Option<Message> {
         let deadline = Instant::now() + BUDGET;
-        while self.partial.is_empty() && Instant::now() < deadline {
+        while Instant::now() < deadline {
             assert_eq!(self.read(), None, "it has no end yet");
+            let head = match self.http {
+                Http::One => self.http1_head().map(|(head, _)| head),
+                Http::Two => self.partial.first().cloned(),
+            };
+            if head.is_some() {
+                return head;
+            }
             thread::sleep(PAUSE);
         }
-        !self.partial.is_empty()
+        None
     }
 
     /// Whether the other side ends the connection within `budget`.
@@ -275,8 +287,14 @@ impl Client {
 
     /// Send `request`, a method and a path. A POST has a body.
     fn ask_with(&mut self, request: &str, fields: &[(&str, &str)]) {
+        self.begin(request, fields, 0);
+    }
+
+    /// The same, but for the last `left` bytes of the body, which [`Self::finish`] sends.
+    fn begin(&mut self, request: &str, fields: &[(&str, &str)], left: usize) {
         let (method, path) = request.split_once(' ').expect("a method and a path");
-        let body = if method == "POST" { "a=1" } else { "" };
+        let body = if method == "POST" { BODY } else { "" };
+        let sent = &body[..body.len() - left];
         let peer = &mut self.0;
         match peer.http {
             Http::One => {
@@ -287,7 +305,7 @@ impl Client {
                 if method == "POST" {
                     head += &format!("Content-Length: {}\r\n", body.len());
                 }
-                peer.write(format!("{head}\r\n{body}").as_bytes());
+                peer.write(format!("{head}\r\n{sent}").as_bytes());
             }
             Http::Two => {
                 let stream = peer.next_stream;
@@ -304,9 +322,22 @@ impl Client {
                 let block = Peer::block(&[own, fields].concat());
                 let mut bytes = H2Frame::headers(stream, block, true, body.is_empty()).encode();
                 if !body.is_empty() {
-                    bytes.extend(H2Frame::data(stream, body.into(), true).encode());
+                    bytes.extend(H2Frame::data(stream, sent.into(), left == 0).encode());
                 }
                 peer.write(&bytes);
+            }
+        }
+    }
+
+    /// Send the last `left` bytes of the body of the last request.
+    fn finish(&mut self, left: usize) {
+        let rest = &BODY[BODY.len() - left..];
+        match self.0.http {
+            Http::One => self.0.write(rest.as_bytes()),
+            Http::Two => {
+                let last = self.0.next_stream - 2;
+                let frame = H2Frame::data(last, rest.into(), true);
+                self.0.write(&frame.encode());
             }
         }
     }
@@ -582,6 +613,26 @@ impl Stage {
         Client(Peer::new(socket, self.http[0]))
     }
 
+    /// The request whose head comes first on a new connection, and not its end.
+    #[track_caller]
+    fn begun(&mut self) -> Asked {
+        let connection = self.backend.connections.len();
+        let deadline = Instant::now() + BUDGET;
+        while self.backend.connections.len() == connection && Instant::now() < deadline {
+            self.backend.accept();
+            thread::sleep(PAUSE);
+        }
+        let peer = self.backend.connections.get_mut(connection);
+        let Some(head) = peer.and_then(Peer::head) else {
+            panic!("{self}: no request began");
+        };
+        Asked {
+            connection,
+            stream: head.stream,
+            request: head.start,
+        }
+    }
+
     /// The next request that the backend gets.
     #[track_caller]
     fn asked(&mut self) -> Asked {
@@ -700,12 +751,22 @@ impl Stage {
         [closed.closed, closed.draining]
     }
 
+    /// Have the worker act on all that its peers did until now. That reached its sockets at
+    /// once, and the worker hears of it in the turn that carries out the next order at the
+    /// latest. It then reads what a new client wrote in the turn behind the one that accepts
+    /// it, and the last order is for a turn behind both.
+    fn catch_up(&mut self) {
+        for _ in 0..3 {
+            self.order(RequestType::Status(Status {}));
+        }
+    }
+
     /// Have the backend end `connections`, which are at rest. The worker first ends the
-    /// turn in which it sent the last answer: it answers an order in a later one. Until
-    /// then a client may have its answer and ask again, and the worker reads its request
-    /// before it could hear that a connection ended.
+    /// turn in which it sent the last answer. Until then a client may have its answer and
+    /// ask again, and the worker reads its request before it could hear that a connection
+    /// ended.
     fn end_at_rest(&mut self, connections: impl IntoIterator<Item = usize>) {
-        self.order(RequestType::Status(Status {}));
+        self.catch_up();
         for connection in connections {
             self.backend.end(connection);
         }
@@ -828,13 +889,12 @@ fn a_client_that_leaves_in_the_middle_of_an_answer_leaves_none_of_it() {
             let asked = stage.asked();
             let [head, start, end] = stage.backend.response(&asked, "200", &[]);
             stage.backend.write(0, &[head, start].concat());
-            thread::sleep(SETTLE);
-            assert_eq!(first.0.read(), None, "{stage}: half of an answer");
+            assert!(first.0.head().is_some(), "{stage}: half of an answer");
             match resets {
                 true => first.reset(),
                 false => drop(first),
             }
-            thread::sleep(SETTLE);
+            stage.catch_up();
             stage.backend.write(0, &end);
             let mut second = stage.client();
             let connection = stage.serve(&mut second, "GET /second");
@@ -905,7 +965,7 @@ fn a_request_that_is_cancelled_before_its_answer_keeps_its_connection() {
         let [head, start, end] = stage.backend.response(&asked, "200", &[]);
         if is_answered {
             stage.backend.write(0, &head);
-            assert!(first.0.hears_a_head(), "{stage}");
+            assert!(first.0.head().is_some(), "{stage}");
         }
         first.cancel();
         assert!(stage.backend.hears_a_reset(0), "{stage}");
@@ -923,6 +983,49 @@ fn a_request_that_is_cancelled_before_its_answer_keeps_its_connection() {
         let mut third = stage.client();
         assert_eq!(stage.serve(&mut third, "GET /third"), 0, "{stage}");
         assert_eq!(stage.serve(&mut first, "GET /again"), 0, "{stage}");
+        stage.stop();
+    }
+}
+
+/// A backend answers a POST before the end of its body, and the client reads this answer.
+/// As long as the rest of the body may come, the connection serves nobody else: the backend
+/// would read the next request as the end of this body. Over HTTP/2 in front the client may
+/// still send it, and the connection is for everybody once it did. Over HTTP/1.1 the session
+/// ends with the answer. It gives up the stream of an HTTP/2 backend, whose connection goes
+/// back, and closes that of an HTTP/1.1 backend.
+///
+/// TO SEE THIS RED: have `ConnectionH1::is_at_rest`
+/// (`crates/proto/src/protocol/mux/h1.rs`) answer yes while a request is on the
+/// connection.
+#[test]
+fn a_connection_whose_request_has_no_end_serves_no_other() {
+    for http in PAIRS {
+        let mut stage = Stage::new("POOL-EARLY-ANSWER", http);
+        let (mut first, mut second) = (stage.client(), stage.client());
+        first.begin("POST /early", &[], 1);
+        let asked = stage.begun();
+        assert_eq!((asked.connection, &*asked.request), (0, "POST /early"));
+        stage.answer(&asked, &mut first);
+        let may_end = http[0] == Http::Two;
+        if !may_end {
+            assert!(first.0.hears_the_end(BUDGET), "{stage}");
+        }
+        let is_back = http == [Http::One, Http::Two];
+        stage.expect_at_rest(u64::from(is_back));
+        let connection = stage.serve(&mut second, "GET /second");
+        assert_eq!(connection, usize::from(!is_back), "{stage}");
+
+        if may_end {
+            first.finish(1);
+            let whole = stage.backend.connections[0].message();
+            let whole = whole.map(|message| (message.start, message.body));
+            let wanted = ("POST /early".to_owned(), BODY.to_owned());
+            assert_eq!(whole, Some(wanted), "{stage}");
+            stage.expect_at_rest(2);
+            assert_eq!(stage.serve(&mut second, "GET /third"), 0, "{stage}");
+        } else if http[1] == Http::One {
+            assert!(stage.backend.connections[0].is_over, "{stage}");
+        }
         stage.stop();
     }
 }
@@ -1001,7 +1104,7 @@ fn an_answer_that_nobody_asked_for_ends_the_connection() {
                 assert_eq!(answer, Some(body_for("GET /first")), "{stage} {extra:?}");
             } else {
                 stage.answer(&asked, &mut first);
-                thread::sleep(SETTLE);
+                stage.expect_at_rest(1);
                 stage.backend.write(0, &more);
             }
             if let Extra::AtRest = extra {
@@ -1464,7 +1567,7 @@ fn a_soft_stop_ends_the_connections_at_rest() {
         let held = stage.asked();
         stage.fill(10);
         stage.worker.soft_stop();
-        thread::sleep(SETTLE);
+        stage.catch_up();
         stage.answer(&held, &mut client);
         // One that speaks HTTP/2 and stays has five seconds to leave.
         drop(client);
@@ -1500,7 +1603,7 @@ fn a_first_request_during_a_soft_stop_gets_a_connection_at_rest() {
         };
         client.0.write(begins.as_bytes());
         mute.write_all(b"GET").expect("it is sent");
-        thread::sleep(SETTLE);
+        stage.catch_up();
         stage.worker.soft_stop();
         let started = Instant::now();
         assert!(stage.backend.keeps(0..3), "{stage}: somebody may ask");
