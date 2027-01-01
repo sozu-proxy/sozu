@@ -14,7 +14,16 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
 /// What the crate may take of `std` and `core`. The rest of them reads the world, or needs a reason
 /// to come here.
-const OF_STD: [&str; 7] = ["collections", "fmt", "net", "num", "str", "time", "error"];
+const OF_STD: [&str; 8] = [
+    "collections",
+    "fmt",
+    "net",
+    "num",
+    "str",
+    "time",
+    "error",
+    "sync",
+];
 
 /// What no source may name, wherever it comes from: what reads the world in an allowed module of
 /// `std`, and what draws a random number.
@@ -202,6 +211,7 @@ fn no_source_reads_the_clock_a_file_or_the_network() {
             "biscuit.rs",
             "canonical.rs",
             "lib.rs",
+            "reduction.rs",
             "types.rs"
         ])
     );

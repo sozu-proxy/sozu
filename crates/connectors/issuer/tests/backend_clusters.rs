@@ -136,7 +136,7 @@ fn a_client_is_kept_to_its_backend_clusters() {
     lab.client("ci", NOW).expect("a certificate");
     let request = ClientRequest {
         client: name("ci"),
-        member: name("lb-03"),
+        members: [name("lb-03")].into(),
         operations: operations(&[BACKENDS, "config:read:backend", "config:apply:listener"]),
         only_backend_clusters: backend_clusters(&["shop-web"]),
         bearer: false,

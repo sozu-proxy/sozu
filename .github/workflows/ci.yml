@@ -1053,8 +1053,8 @@ jobs:
       # without the others. It also compiles `sozu-lib`, which the crates above do
       # not reach.
       #
-      # `sozu connector acme` and `sozu connector issuer` are not in the default: no
-      # other step of a pull request runs their tests in `sozu`.
+      # `sozu connector acme`, `sozu connector issuer` and `sozu connector token` are
+      # not in the default: no other step of a pull request runs their tests in `sozu`.
       #
       # Hence `--no-default-features`: on top of the default, every line below
       # would be the build with the four. `$base` is the rest of the default.
@@ -1072,8 +1072,8 @@ jobs:
       # of a kind and not the other, and so can
       # `a_service_logs_to_the_configured_targets_even_with_json` when a `#[cfg]`
       # forgets a feature. `connector-http` and `connector-admin` each add
-      # `sozu connector issuer`, so its tests run with each alone: a `#[cfg]` that
-      # names one of them only can pass clippy.
+      # `sozu connector issuer` and `sozu connector token`, so their tests run with each
+      # alone: a `#[cfg]` that names one of them only can pass clippy.
       - name: Lint and test the connector and exporter commands of sozu
         run: |
           base=jemallocator,simd,crypto-aws-lc-rs

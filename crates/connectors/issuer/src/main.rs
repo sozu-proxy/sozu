@@ -1,12 +1,15 @@
 //! # Sōzu connector issuer
 //!
-//! The work itself lives in the library target ([`sozu_connector_issuer::cli::run`]). This file is
+//! The work itself lives in the library target ([`sozu_connector_issuer::cli`]). This file is
 //! argument parsing and nothing else.
 
-use std::process::ExitCode;
+use std::{path::PathBuf, process::ExitCode};
 
-use clap::Parser;
-use sozu_connector_issuer::cli::{IssuerArgs, run};
+use clap::{Parser, Subcommand};
+use sozu_connector_issuer::cli::{
+    self, IssuerArgs, IssuerCmd, STATE,
+    token::{self, TokenCmd},
+};
 
 /// Sign the tokens and the certificates that the connectors of Sōzu accept, and revoke the tokens.
 ///
@@ -18,8 +21,24 @@ pub struct Args {
     /// Print the answer in JSON
     #[clap(short = 'j', long = "json", global = true)]
     pub json: bool,
+    /// Directory of the keys and of the journal. No other account may have a right on it. `token`
+    /// does not read it.
+    #[clap(long = "state", global = true, default_value = STATE)]
+    pub state: PathBuf,
+    #[clap(subcommand)]
+    pub cmd: Cmd,
+}
+
+#[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
+pub enum Cmd {
     #[clap(flatten)]
-    pub issuer: IssuerArgs,
+    Issuer(IssuerCmd),
+    /// Read a token, or make one that does less. The holder of a token can do it: it needs no key.
+    #[clap(name = "token", about = "read a token, or make one that does less")]
+    Token {
+        #[clap(subcommand)]
+        cmd: TokenCmd,
+    },
 }
 
 fn main() -> ExitCode {
@@ -28,7 +47,14 @@ fn main() -> ExitCode {
         eprintln!("could not keep the memory of this process to itself: {error}");
         return ExitCode::FAILURE;
     }
-    match run(args.issuer, args.json) {
+    let done = match args.cmd {
+        Cmd::Issuer(cmd) => {
+            let state = args.state;
+            cli::run(IssuerArgs { state, cmd }, args.json)
+        }
+        Cmd::Token { cmd } => token::run(cmd, args.json),
+    };
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

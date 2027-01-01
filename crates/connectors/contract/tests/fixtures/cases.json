@@ -627,6 +627,92 @@
       "why": "A restriction by prefix is an attenuation, never a right."
     },
     {
+      "id": "client-reduced",
+      "direction": "client to http",
+      "title": "A script writes with what the client gave it",
+      "token": "client-deploy",
+      "attenuations": [
+        {
+          "reduction": {
+            "audiences": ["http:lb-03"],
+            "operations": [["config:read", "backend"], ["config:apply", "backend"]],
+            "backend_clusters": ["boutique-web"],
+            "until": 60
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "client:deploy",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1,
+        "backend_clusters": ["boutique-web"]
+      },
+      "expect": "allow",
+      "why": "The client kept its token to two operations, one backend cluster and a minute, without the issuer."
+    },
+    {
+      "id": "client-reduced-other-type",
+      "direction": "client to http",
+      "title": "The same script writes to a frontend, as the client can",
+      "token": "client-deploy",
+      "attenuations": [
+        {
+          "reduction": {
+            "audiences": ["http:lb-03"],
+            "operations": [["config:read", "backend"], ["config:apply", "backend"]],
+            "backend_clusters": ["boutique-web"],
+            "until": 60
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["frontend", "be_boutique1"],
+        "presenter": "client:deploy",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 1,
+        "backend_clusters": ["boutique-web"]
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:right_due"],
+      "why": "The client holds `config:apply` on `frontend`, and did not give it."
+    },
+    {
+      "id": "client-reduced-other-cluster",
+      "direction": "client to http",
+      "title": "The same script writes to another backend cluster, too late",
+      "token": "client-deploy",
+      "attenuations": [
+        {
+          "reduction": {
+            "audiences": ["http:lb-03"],
+            "operations": [["config:read", "backend"], ["config:apply", "backend"]],
+            "backend_clusters": ["boutique-web"],
+            "until": 60
+          }
+        }
+      ],
+      "request": {
+        "to": "http:lb-03",
+        "operation": "config:apply",
+        "resource": ["backend", "be_boutique1"],
+        "presenter": "client:deploy",
+        "idempotency_key": "op-9f/3",
+        "body": "{\"weight\":100}",
+        "at": 60,
+        "backend_clusters": ["blog"]
+      },
+      "expect": "deny",
+      "reasons": ["attenuation:block-1:backend_cluster", "attenuation:block-1:time"],
+      "why": "Each thing that the client kept the token to has its code."
+    },
+    {
       "id": "transitive-deletion",
       "direction": "admin to http",
       "title": "Alice deletes a backend cluster and what depends on it",

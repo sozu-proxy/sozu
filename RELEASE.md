@@ -139,7 +139,7 @@ The crates published from this repository, in mandatory dependency order, are:
 
 > **Step 9 publishes `sozu` without `connector-acme`, `connector-admin` and `connector-http`.** These features of `sozu` have an optional dependency on `sozu-acme-connector` and on `sozu-connector-issuer`, which are not on crates.io, so `cargo publish -p sozu` stops with `no matching package named `sozu-acme-connector` found`. In `crates/bin/Cargo.toml`, remove the lines of these two dependencies, the three features and the `[[test]]` table of `connector_acme_log_target`, then use `cargo publish --allow-dirty -p sozu`. Do not commit this change.
 >
-> The package on crates.io has therefore neither `sozu connector acme` nor `sozu connector issuer`. Who wants these commands builds from the tree: `cargo build -p sozu --release --locked --features connector-acme,connector-http`.
+> The package on crates.io has therefore neither `sozu connector acme`, nor `sozu connector issuer`, nor `sozu connector token`. Who wants these commands builds from the tree: `cargo build -p sozu --release --locked --features connector-acme,connector-http`.
 >
 > The archives, the Docker image, the RPM and the Arch package are not concerned: they are built from the tree, without these features.
 

@@ -143,15 +143,20 @@ const OPTIONAL_SUBCOMMANDS: [(&str, bool); 3] = [
     ),
 ];
 
-/// The connectors, their issuer and the exporters, with the features that add each:
+/// The connectors, what their tokens need and the exporters, with the features that add each:
 /// `sozu connector` alone says nothing of the ones this build has.
-const SERVICES: [(&str, &str, bool); 6] = [
+const SERVICES: [(&str, &str, bool); 7] = [
     ("connector", "pulsar", cfg!(feature = "connector-pulsar")),
     ("connector", "pki", cfg!(feature = "connector-pki")),
     ("connector", "acme", cfg!(feature = "connector-acme")),
     (
         "connector",
         "issuer",
+        cfg!(any(feature = "connector-admin", feature = "connector-http")),
+    ),
+    (
+        "connector",
+        "token",
         cfg!(any(feature = "connector-admin", feature = "connector-http")),
     ),
     ("exporter", "pulsar", cfg!(feature = "exporter-pulsar")),
@@ -218,6 +223,7 @@ fn a_service_needs_its_own_feature() {
     assert_eq!(needs("sozu -c sozu.toml connector pki"), !pki);
     assert_eq!(needs("sozu -c sozu.toml connector acme"), !acme);
     assert_eq!(needs("sozu connector issuer show"), !issuer);
+    assert_eq!(needs("sozu connector token show"), !issuer);
     assert_eq!(needs("sozu connector"), !(pulsar || pki || acme || issuer));
 
     let pulsar = cfg!(feature = "exporter-pulsar");

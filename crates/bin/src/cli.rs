@@ -3931,6 +3931,10 @@ mod tests {
                     ),
                     ("pki", cfg!(feature = "connector-pki")),
                     ("pulsar", cfg!(feature = "connector-pulsar")),
+                    (
+                        "token",
+                        cfg!(any(feature = "connector-admin", feature = "connector-http")),
+                    ),
                 ][..],
             ),
             (
@@ -4070,7 +4074,8 @@ pub enum ExporterCmd {
 }
 
 /// Connectors available in this build. One variant per `connector-*` feature, and the
-/// issuer of the `http` and `admin` connectors, which are to come.
+/// tokens of the `http` and `admin` connectors, which are to come: their issuer, and
+/// what their holders do with them.
 #[cfg(any(
     feature = "connector-acme",
     feature = "connector-admin",
@@ -4142,4 +4147,16 @@ pub enum ConnectorCmd {
         about = "sign the tokens and the certificates of the connectors, and revoke the tokens"
     )]
     Issuer(sozu_connector_issuer::cli::IssuerArgs),
+    /// Read a token that the issuer signed, or make one that does less from the
+    /// token of a client.
+    ///
+    /// The holder of a token can do it: it needs neither a key nor the issuer.
+    /// It reads no configuration of Sōzu, and runs where there is no Sōzu. The
+    /// global `--json` prints its answers in JSON.
+    #[cfg(any(feature = "connector-admin", feature = "connector-http"))]
+    #[clap(name = "token", about = "read a token, or make one that does less")]
+    Token {
+        #[clap(subcommand)]
+        cmd: sozu_connector_issuer::cli::token::TokenCmd,
+    },
 }

@@ -768,8 +768,8 @@ fn no_release_archive_is_built_with_fips() {
 
 /// A recipe builds the connector and exporter commands with aws-lc-rs, in FIPS mode
 /// or not, and none of them with ring or OpenSSL. No recipe builds those that a default
-/// build does not have, `sozu connector acme` and `sozu connector issuer`. The shell recipes
-/// refuse a provider they do not know.
+/// build does not have, `sozu connector acme`, `sozu connector issuer` and `sozu connector
+/// token`. The shell recipes refuse a provider they do not know.
 ///
 /// TO SEE THIS RED, each measured on 2026-12-28: take `connector-pki` out of any of
 /// the four recipes (`Dockerfile with crypto-aws-lc-rs: connector-pki`), or add it to

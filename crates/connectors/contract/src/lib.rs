@@ -2,6 +2,7 @@
 //!
 //! - [`actions`]: the actions, the types of resources, and the right that each route asks for.
 //! - [`biscuit`]: the policies, and what a service does with a token that it receives.
+//! - [`reduction`]: what the holder of a client token keeps it to, and what a token says of itself.
 //! - [`types`]: the JSON of the API of the `http` connector.
 //! - [`canonical`]: the canonical form, its digest, and the identifiers made from it.
 //!
@@ -17,6 +18,7 @@
 pub mod actions;
 pub mod biscuit;
 pub mod canonical;
+pub mod reduction;
 pub mod types;
 
 /// The example of the README compiles.

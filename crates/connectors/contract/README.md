@@ -2,7 +2,8 @@
 
 What the `http` and `admin` connectors of Sōzu have to decide alike. The first will serve the
 protected HTTP API of one Sōzu. The second will hold the desired state of a cluster of load
-balancers, and bring each of them to it. Neither exists yet, and no crate depends on this one.
+balancers, and bring each of them to it. Neither exists yet: only `sozu-connector-issuer`, which
+signs their tokens, depends on this crate.
 
 | Where | What |
 |---|---|
@@ -11,7 +12,8 @@ balancers, and bring each of them to it. Neither exists yet, and no crate depend
 | [`src/types.rs`](src/types.rs) | the JSON of the API of the `http` connector |
 | [`src/canonical.rs`](src/canonical.rs) | the one way to write a value, its digest, and the identifiers made from it |
 | [`policies/`](policies) | the checks and the policies, in Datalog: one file for every service, one for each, one for the revocation list |
-| [`attenuations/`](attenuations) | the blocks that keep a token to one request |
+| [`src/reduction.rs`](src/reduction.rs) | what the holder of a client token keeps it to before giving it to somebody else, and what a token says of itself |
+| [`attenuations/`](attenuations) | the blocks that a holder adds: those that keep a token to one request, and the one that keeps it to less |
 | [`openapi/`](openapi) | the two APIs |
 
 It is Apache-2.0, as the other connectors, and links nothing of Sōzu.
@@ -119,6 +121,44 @@ frontends, the backends and the settings of these backend clusters, within its r
 A service that shows a collection reads `Verified::only_backend_clusters`, asks for the right on
 these, and answers with what belongs to them.
 
+## To give less than one holds
+
+A client that starts a script gives it a token that does less than its own. It needs neither the
+issuer nor a key: `reduction::reduce` adds a block to the token, and nobody can take the block away.
+It keeps the token to any of four things, and says nothing of the others:
+
+```text
+check if service_audience($service), {"http:lb-03"}.contains($service);
+check if right_due($right), {"config:apply:backend"}.contains($right);
+check if backend_cluster($cluster), {"shop-web"}.contains($cluster) or …;
+check if time($time), $time < 2027-01-01T13:00:00Z;
+```
+
+- **It works for several requests**, where the blocks of a delegation are made for one.
+- **It gives nothing.** What it names and the token does not hold stays refused.
+- **The operations go by pairs.** `right_due` is the action and the type together, so a token kept to
+  `config:read:listener` and `config:apply:backend` does not read a backend. Each service gives this
+  fact beside `operation` and `affects`.
+- **Its backend clusters follow the rule of the issuer**, above. `Verified::only_backend_clusters`
+  counts them, so a collection shows what is left. A block that `claims` does not read, below, keeps
+  its effect and that function does not see it: the whole collection is then refused.
+- **It does not revoke.** To revoke the token revokes all that was made from it. To revoke one
+  reduction only, the issuer would have to know of it.
+- **Three times at most**, and one block holds 1024 bytes: the 27 operations of an instance alone, or
+  about twenty of them with one instance, one backend cluster and an end.
+- **Its names are simple.** They are made of words of letters, digits and `_ - . : @ /`, without two
+  slashes in a row. `reduce` refuses any other.
+- **For a client token only.** No token is signed from a reduced one, so that of an account would open
+  nothing. The admin keeps a session and a mandate to one request.
+
+`reduction::claims` reads a token for its holder, without a key: nobody knows whether it is true. What
+it says of a block that was added is the most that the block allows. The library prints the strings, the
+facts and the variables of a token under the names that the holder chose, as they are, and a name can
+hold the end of a statement and a comment. So `claims` reads a block when every name of the token up to
+there is a simple one, and when `reduce` makes a block that prints the same from what was read. It says
+`None` for any other, rather than guess what it takes away. The library does not print the head of a
+check, so a block made by hand can refuse more than it says, and never less.
+
 ## To name several clusters of load balancers
 
 Every token names the cluster of load balancers that it is good for. An account or a client token can
@@ -154,7 +194,7 @@ cargo test -p sozu-connector-contract
 
 | Test | What it holds |
 |---|---|
-| `cases` | each request of `cases.json` gets its decision, with its exact codes. Each statement of the policies is removed, then each branch and each term: a case has to turn red every time. Each thing that an attenuation says refuses a request that differs by it only. The limits are those of the contract |
+| `cases` | each request of `cases.json` gets its decision, with its exact codes. Each statement of the policies is removed, then each branch and each term: a case has to turn red every time. Each thing that an attenuation or a reduction says refuses a request that differs by it only. What `claims` reads is what `reduce` wrote, and no other block passes for one. The limits are those of the contract |
 | `official_samples` | the 41 samples that every implementation of Biscuit shares |
 | `routes` | the actions, the routes and the statuses of refusals are those of the OpenAPI documents, and the verbs those of `command.proto` |
 | `types` | a type takes what its schema takes, and refuses what it refuses |

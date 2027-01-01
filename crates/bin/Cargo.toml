@@ -200,8 +200,9 @@ connector-acme = ["dep:sozu-acme-connector"]
 
 # The `http` and `admin` connectors, which are to come. Today each of the two features
 # adds the issuer alone, `sozu connector issuer`, which signs the tokens and the
-# certificates that both connectors accept, and revokes the tokens. It answers and ends,
-# without a runtime nor a Sōzu. Off by default, and in no published package, as
+# certificates that both connectors accept, and revokes the tokens, with
+# `sozu connector token`, which reads a token or makes one that does less. They answer and
+# end, without a runtime nor a Sōzu. Off by default, and in no published package, as
 # `connector-acme`.
 connector-admin = ["dep:sozu-connector-issuer"]
 connector-http = ["dep:sozu-connector-issuer"]

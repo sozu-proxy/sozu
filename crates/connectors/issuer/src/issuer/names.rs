@@ -7,7 +7,6 @@ use std::{fmt, str::FromStr};
 
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use sozu_connector_contract::actions::{Action, Operation, ResourceType};
 
 /// The name of a cluster of load balancers, of an instance, of an account or of a client.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -122,18 +121,4 @@ pub(super) fn new_mandate() -> String {
     let random: [u8; 16] = rand::rng().random();
     let symbols = random.map(|byte| char::from(ALPHABET[usize::from(byte % 32)]));
     format!("mdt-{}", String::from_iter(symbols))
-}
-
-/// An operation as a command and an answer write it: `config:apply:backend`.
-pub fn operation_text((action, on): &Operation) -> String {
-    format!("{action}:{on}")
-}
-
-/// Reads an operation: an action, whose name holds a colon, then a type of resource.
-pub(crate) fn parse_operation(text: &str) -> Option<Operation> {
-    let (action, on) = text.rsplit_once(':')?;
-    Some((
-        action.parse::<Action>().ok()?,
-        on.parse::<ResourceType>().ok()?,
-    ))
 }

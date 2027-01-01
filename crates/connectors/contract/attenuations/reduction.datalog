@@ -1,0 +1,21 @@
+// The holder of a client token adds this block to keep it to less, for a script for example. A
+// statement is there when the holder asks for it only, and what the block does not say stays as it
+// was. It names no request, so the token goes on working for several.
+//
+// The variables have names that every token knows, so that they take no room in a block.
+
+// @id audiences
+check if service_audience($service), {audiences}.contains($service);
+
+// The action and the type together, as in a right: `config:read:backend`.
+// @id operations
+check if right_due($right), {operations}.contains($right);
+
+// The same rule as `backend-cluster` in common.datalog, for clusters that the holder chose.
+// @id backend-clusters
+check if backend_cluster($cluster), {backend_clusters}.contains($cluster)
+      or named_backend_clusters(0), operation($operation), affects($resource),
+         without_backend_cluster($operation, $resource);
+
+// @id until
+check if time($time), $time < {until};

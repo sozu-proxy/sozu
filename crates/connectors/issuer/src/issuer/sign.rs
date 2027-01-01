@@ -82,7 +82,7 @@ impl Kind {
 }
 
 /// The holder of a token that anyone may show. It then only reads, for an hour.
-pub(super) const BEARER: &str = "bearer";
+pub(crate) const BEARER: &str = "bearer";
 
 /// What a token says.
 #[derive(Clone, Debug)]
