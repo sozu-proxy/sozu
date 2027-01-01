@@ -71,6 +71,7 @@ use crate::{
     server::{SessionManager, TIMER},
     socket::ServerBindError,
     sozu_command::{ready::Ready, state::ClusterId},
+    turn::{EVENTS_PER_TURN, Heard},
 };
 
 mod health;
@@ -170,11 +171,31 @@ struct Unread {
     listener: bool,
     /// The sockets of flows, each once, the one that waited longest first.
     upstreams: VecDeque<Token>,
+    /// Up to when their datagrams were read, each time that a flow was due.
+    heard: Heard,
 }
 
 impl Unread {
     fn is_empty(&self) -> bool {
         !self.listener && self.upstreams.is_empty()
+    }
+
+    /// A pass is over. One that leaves nothing has read what flows were due for.
+    fn end_pass(&mut self) {
+        if self.is_empty() && self.heard.is_behind() {
+            self.heard = Heard::as_of(clock::now());
+        }
+    }
+
+    /// The date by which to judge a flow that is due. One that is due later may look silent
+    /// for a datagram that is still to read. The worker reads as fast as it can, so this
+    /// is over soon after it was held up. With clients that never let it catch up, it
+    /// judges the flows anyway, after the time that [`Heard`] gives.
+    fn read_until(&mut self, now: Instant) -> Option<Instant> {
+        if self.is_empty() {
+            return Some(now);
+        }
+        self.heard.serve(now, now, EVENTS_PER_TURN, usize::MAX)
     }
 
     fn push_upstream(&mut self, token: Token) {
@@ -761,6 +782,11 @@ impl<N: UdpNetwork> UdpProxy<N> {
     /// Record the readiness of a UDP health-probe socket.
     pub fn health_ready(&mut self, token: Token) {
         self.health.ready(token);
+    }
+
+    /// Number of probes in flight, each with its socket.
+    pub(crate) fn health_in_flight_len(&self) -> usize {
+        self.health.in_flight_len()
     }
 
     /// Whether `token` is a UDP health-probe socket this proxy owns.
@@ -2427,7 +2453,11 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
     /// `TIMER`, keyed by the **listener token**: when it fires, the run loop
     /// calls `Worker::timeout(listener_token)` → `session.timeout(token)` →
     /// `manager.handle_timeout(now)`.
-    fn arm_timer(&mut self, deadline: Instant, now: Instant) {
+    fn arm_timer(&mut self, mut deadline: Instant, now: Instant) {
+        if !self.unread.is_empty() {
+            // It can have elapsed long ago, and the wheel would give each tick since.
+            deadline = deadline.max(clock::now());
+        }
         let delay = deadline.saturating_duration_since(now);
         TIMER.with(|timer| {
             let mut timer = timer.borrow_mut();
@@ -2633,6 +2663,7 @@ impl<N: UdpNetwork + 'static> ProxySession for UdpListenerSession<N> {
         if !std::mem::take(&mut self.has_event) {
             self.read_on(clock::now());
         }
+        self.unread.end_pass();
         // Never close the listener session here — it lives for the listener's
         // lifetime.
         false
@@ -2643,7 +2674,20 @@ impl<N: UdpNetwork + 'static> ProxySession for UdpListenerSession<N> {
     }
 
     fn timeout(&mut self, token: Token) -> SessionIsToBeClosed {
-        self.timeout_at(token, clock::now())
+        let now = clock::now();
+        if token != self.listener_token {
+            return false;
+        }
+        // One timeout stands for the deadlines of all the flows. The datagram that puts
+        // off another may still wait in a socket.
+        let heard_until = TIMER.with_borrow(|timer| timer.polled_at()).unwrap_or(now);
+        if let Some(read_until) = self.unread.read_until(now) {
+            return self.timeout_at(token, heard_until.min(read_until));
+        }
+        // The manager still has a deadline armed, and this stands for it.
+        self.timer_handle = None;
+        self.arm_timer(now, now);
+        false
     }
 
     fn close(&mut self) {
@@ -4736,6 +4780,150 @@ mod tests {
                 upstream,
                 "a conversation must keep its flow when a newcomer is refused"
             );
+        }
+    }
+
+    /// A listener has one timeout for all its flows. When a worker that was held up
+    /// delivers that of the first, the datagrams of the others may not be read yet.
+    ///
+    /// To SEE THIS RED: judge the flows by `clock::now()` in `UdpListenerSession::timeout`.
+    #[test]
+    fn a_flow_is_not_judged_past_what_the_worker_has_heard() {
+        const APART: Duration = Duration::from_secs(10);
+        let start = Instant::now();
+        let clock = clock::GivenClock::new(start, std::time::SystemTime::now());
+        TIMER.set(crate::timer::Builder::default().build_at(start));
+        let (_proxy, session) = loopback_listener_session();
+        let backend = loopback_backend(&session, "udp-held-up", 4);
+        let flows = || session.borrow().manager.borrow().flow_count();
+
+        query_through(&session, &loopback_client(), &backend, b"first");
+        clock.advance(APART);
+        query_through(&session, &loopback_client(), &backend, b"second");
+        assert_eq!(flows(), 2);
+
+        let deadline = session.borrow().manager.borrow().poll_timeout();
+        let heard_until = deadline.expect("a flow has a deadline") + APART / 2;
+        clock.advance(Duration::from_secs(3600));
+        for left in [1, 0] {
+            let token = session.borrow().listener_token;
+            let heard_until = heard_until + APART * (1 - left as u32);
+            let due = TIMER.with_borrow_mut(|timer| timer.poll_at(heard_until));
+            assert_eq!(due, Some(token));
+            session.borrow_mut().timeout(token);
+            assert_eq!(flows(), left);
+        }
+    }
+
+    /// A pass reads a bounded number of datagrams, so the one that puts the deadline of a
+    /// flow off can still wait behind those of another client. The flows are judged once
+    /// it is read, and after a second if the others never stop. The time that the listener
+    /// was behind before a flow was due does not count.
+    ///
+    /// To SEE THIS RED: do not ask `Unread::read_until` in `UdpListenerSession::timeout`,
+    /// or do not judge by its date, or give it an `Unread` that is always empty or never,
+    /// or arm the timer of a listener with datagrams left for a date that elapsed, or do
+    /// not tell its `Unread` that a pass is over.
+    #[test]
+    fn a_flow_is_not_judged_before_the_datagrams_of_its_listener_are_read() {
+        /// Two ticks of the timer.
+        const RETRY: Duration = Duration::from_millis(200);
+        let start = Instant::now();
+        for catches_up in [true, false] {
+            let clock = clock::GivenClock::new(start, std::time::SystemTime::now());
+            TIMER.set(crate::timer::Builder::default().build_at(start));
+            let (_proxy, session, backend) = loopback_listener_session_with_a_backend();
+            let (address, listener) = {
+                let session = session.borrow();
+                (session.address, session.listener_token)
+            };
+            let flows = || session.borrow().manager.borrow().flow_count();
+            let [noisy, quiet] = std::array::from_fn(|_| loopback_client());
+            let send = |client: &std::net::UdpSocket| {
+                let sent = client.send_to(b"query", address);
+                sent.expect("the client must reach the listener");
+            };
+            send(&noisy);
+            send(&quiet);
+            assert!(!give_event(&session, listener, Ready::READABLE));
+            assert_eq!((flows(), datagrams_on(&backend)), (2, 2));
+
+            // The worker has more to read than one pass takes for a while, and is held up.
+            // The quiet one speaks behind the other.
+            let fall_behind = || {
+                (0..2 * DATAGRAMS_PER_PASS).for_each(|_| send(&noisy));
+                assert!(give_event(&session, listener, Ready::READABLE));
+                for _ in 0..3 {
+                    (0..DATAGRAMS_PER_PASS).for_each(|_| send(&noisy));
+                    clock.advance(Duration::from_secs(1));
+                    assert!(run_again(&session));
+                }
+                send(&quiet);
+                clock.advance(Duration::from_secs(3600));
+                assert!(run_again(&session));
+            };
+            fall_behind();
+            // What a worker does with the timeouts that are due.
+            let fire = || {
+                let due = || TIMER.with_borrow_mut(|timer| timer.poll_at(clock::now()));
+                let mut fired = 0;
+                while let Some(token) = due() {
+                    session.borrow_mut().timeout(token);
+                    fired += 1;
+                }
+                assert!(fired <= 2, "one hold-up fires {fired} timeouts");
+            };
+            fire();
+            assert_eq!(flows(), 2, "a flow is judged unread");
+
+            if catches_up {
+                assert!(!run_again(&session));
+                clock.advance(RETRY);
+                fire();
+                assert_eq!(flows(), 2, "its datagram is read");
+
+                for _ in 0..3 {
+                    clock.advance(Duration::from_secs(1));
+                    send(&noisy);
+                    assert!(!give_event(&session, listener, Ready::READABLE));
+                }
+                fall_behind();
+                fire();
+                assert_eq!(flows(), 2, "a flow is judged unread, the second time");
+
+                // The quiet one says no more. The others leave something at each date it
+                // could be judged, and nothing in between.
+                assert!(!run_again(&session));
+                clock.advance(Duration::from_secs(3600));
+                let is_cut = (0..30).any(|_| {
+                    (0..2 * DATAGRAMS_PER_PASS).for_each(|_| send(&noisy));
+                    assert!(give_event(&session, listener, Ready::READABLE));
+                    fire();
+                    while run_again(&session) {}
+                    clock.advance(RETRY);
+                    flows() == 1
+                });
+                assert!(
+                    is_cut,
+                    "a silent flow stays with a listener that catches up"
+                );
+
+                send(&quiet);
+                assert!(!give_event(&session, listener, Ready::READABLE));
+                assert_eq!(flows(), 2);
+                fall_behind();
+                fire();
+                clock.advance(Duration::from_secs(3600));
+                fire();
+                assert_eq!(flows(), 2, "a flow is judged unread, after others were");
+            } else {
+                let retries = (1..10).find(|_| {
+                    clock.advance(RETRY);
+                    fire();
+                    flows() == 1
+                });
+                assert_eq!(retries, Some(5), "the silent flows stay for a second");
+            }
         }
     }
 

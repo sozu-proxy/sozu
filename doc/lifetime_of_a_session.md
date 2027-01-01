@@ -44,12 +44,44 @@ poller, then loops in `Server::run`:
    `Worker::ready` to the session that owns it, unless the token was given since
    `epoll_wait` returned: `Worker::ready_if_same_socket` drops the event of a
    socket that closed earlier in the same result (§11);
-3. `handle_remaining_readiness`, `create_sessions` (the accept queue, §3.2),
+3. the deadlines that elapsed (`Worker::timeout`), under the rule below;
+4. `handle_remaining_readiness`, `create_sessions` (the accept queue, §3.2),
    `zombie_check`, the health checkers' `poll` and `UdpProxy::health_poll`;
-4. the gauges, the metrics flush, and — during a soft stop — one
+5. the gauges, the metrics flush, and — during a soft stop — one
    `shut_down_sessions` pass (§10).
 
-`Server` only waits. Steps 2 to 4 are `Worker::turn`, which gets the events and does
+**A deadline is judged after a wait that began once it had elapsed.** A worker can be
+held up for seconds: the machine is short of CPU, or a turn is long. What a peer sent
+in time then waits in its socket, and a worker that judged first would cut that peer.
+So `turn::Heard` (`crates/proto/src/turn.rs`) keeps the date up to which the worker has
+heard its peers, that of its last request for events, and a turn judges the deadlines
+that had elapsed by then. One that elapses later makes the next wait return at once.
+One wait reports `turn::EVENTS_PER_TURN` (1024) events at most. When it reports that
+many, others may be left, and that date stays where it was until the worker was given as
+many events as it had sockets: the kernel reports the sockets in turn, so it has heard
+them all then.
+**This is the worst case for the protection against silent peers**: while more than 1024
+sockets are ready at every turn, a deadline is judged once the worker has gone round all
+its sockets. With 10 000 sockets, all of them always ready, that is 10 turns.
+It judges after one second of these turns all the same (`turn::HEARS_AT_MOST`), so that
+whoever makes the turns very long does not keep silent peers. What is not reported by then
+is judged unread. One turn counts for half a second of it at most: a worker that is held up
+on the way goes on with what waits. So a silent peer is cut less than a second and a half
+later than by a worker that judges first, plus what two of these turns last beyond half a
+second.
+Measured with one worker and 2000 to 40 000 connections busy without a stop, on a machine
+with a load of 7 to 13: in 21 runs, a silent client was cut 2.0 s later at most than a worker
+that judges first would have cut it in the same run. Counted from its deadline, and over all
+the runs, it was cut 6.6 s late at most, in one with turns of up to 3.4 s, and 3.4 s late by
+a worker that judges first. Turns that long came from 28 000 busy TCP connections; clients
+that begin one TLS handshake after another gave turns of 1 to 2 s.
+A timeout that stands for several deadlines, like that of the flows of a UDP listener, is
+judged by the same date (`Timer::polled_at`), not by the clock. The health probes and the
+streams of an HTTP/2 connection have deadlines of their own, which no timer holds. They are
+read before they are judged too: see "Read before judging" in
+[the lifecycle of the multiplexer](../crates/proto/src/protocol/mux/LIFECYCLE.md).
+
+`Server` only waits. Steps 2 to 5 are `Worker::turn`, which gets the events and does
 not know what waited for them: `Worker<R>` is generic over a `Runtime`
 (`crates/proto/src/runtime.rs`), which gives it its network, the channel to the main
 process and the hand-off of the listening sockets. `Mio` is the runtime of
@@ -59,7 +91,7 @@ What a turn does with a session is in `crates/proto/src/turn.rs`, apart from the
 sockets, so that a simulated worker does the same: how long to wait, what a run
 or a deadline leaves to do, which sessions to come back to, how to close one.
 
-Nothing in steps 2 to 4 issues a system call per turn unless a socket has work:
+Nothing in steps 2 to 5 issues a system call per turn unless a socket has work:
 `UdpProxy::health_poll` borrows the network of the proxy instead of cloning it,
 which used to cost an `fcntl(F_DUPFD_CLOEXEC)` and a `close(2)` on every turn
 whether or not a UDP cluster existed

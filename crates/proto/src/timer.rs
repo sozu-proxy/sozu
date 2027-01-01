@@ -54,6 +54,7 @@ pub struct Timer<T> {
     next: Token,
     // Masks the target tick to get the slot
     mask: u64,
+    polled_at: Option<Instant>,
 }
 
 /// Used to create a `Timer`.
@@ -392,6 +393,7 @@ impl<T> Timer<T> {
             tick: 0,
             next: EMPTY,
             mask,
+            polled_at: None,
         }
     }
 
@@ -518,8 +520,16 @@ impl<T> Timer<T> {
     /// [`Self::poll`] as of `now` rather than the current instant, so a test
     /// can drive the wheel from a simulated clock.
     pub fn poll_at(&mut self, now: Instant) -> Option<T> {
+        self.polled_at = Some(now);
         let target_tick = duration_to_tick(now.saturating_duration_since(self.start), self.tick_ms);
         self.poll_to(target_tick)
+    }
+
+    /// The date of the last poll. A worker polls as of the date up to which it has heard
+    /// its peers ([`Heard`](crate::turn::Heard)), so whoever has several deadlines behind
+    /// one timeout judges them by this date and not by the clock.
+    pub fn polled_at(&self) -> Option<Instant> {
+        self.polled_at
     }
 
     fn poll_to(&mut self, target_tick: Tick) -> Option<T> {

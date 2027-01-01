@@ -834,6 +834,10 @@ model.
    the socket is full: they are in no counter of Sōzu (`nstat UdpRcvbufErrors`).
    A listener whose ingress a handoff pauses forgets what it had left to read
    (`UdpProxy::pause_ingress`): the worker that takes the socket over reads it.
+   No flow of the listener is judged while a socket is noted, since the datagram that
+   puts its deadline off may be among those left (`Unread::read_until`). With clients
+   that never let the worker catch up, a flow is judged all the same a second after it was
+   due (`turn::HEARS_AT_MOST`), of which one turn counts for half at most.
 
 ---
 
