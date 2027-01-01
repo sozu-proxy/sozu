@@ -27,7 +27,7 @@ use sozu_command::{logging::ansi_palette, ready::Ready, state::ClusterId};
 
 use super::{
     BackendChange, BackendId, BackendStatus, Context, Endpoint, GlobalStreamId, MuxResult,
-    Position, Router, SessionLink,
+    Position, Router, SessionLink, Tie,
     h1::{H1Shell, UnsolicitedInput},
     h2::{self, H2Shell, H2StreamId},
     h2_flood_detector, memoized_rtt,
@@ -583,14 +583,14 @@ impl<Front: transport::Transport> Connection<Front> {
     /// Whether nothing of a session is left on this backend connection, so that another
     /// session may have it ([`Self::rebind`]): it carries no request, it is between two
     /// messages in both directions, everything it announced was dealt with, no close
-    /// has begun, and nothing ties it to the client it served
-    /// (`Position::keep_for_client`). `false` for the connection of a client.
+    /// has begun, and nothing ties it to the session (`Tie`). `false` for the connection
+    /// of a client.
     ///
     /// Asks the socket nothing.
     pub fn is_at_rest(&self) -> bool {
-        let is_private =
-            matches!(self.position(), Position::Client(_, backend, _) if backend.is_private);
-        !is_private && forward!(self, is_at_rest())
+        let is_tied =
+            matches!(self.position(), Position::Client(_, backend, _) if backend.tie != Tie::None);
+        !is_tied && forward!(self, is_at_rest())
     }
 
     /// Whether this is a connection to an HTTP/2 backend where no stream is open, which
@@ -599,7 +599,7 @@ impl<Front: transport::Transport> Connection<Front> {
     pub(super) fn serves_nobody(&self) -> bool {
         match (self, self.position()) {
             (Connection::H2(c), Position::Client(_, backend, BackendStatus::Connected)) => {
-                !backend.is_private && c.core.stream_count() == 0
+                backend.tie == Tie::None && c.core.stream_count() == 0
             }
             _ => false,
         }

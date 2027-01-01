@@ -114,15 +114,23 @@ impl Traffic {
 
     /// Whether a backend stops in the middle of a call, beside others of the same client.
     pub(crate) fn has_a_silent_backend(&self) -> bool {
+        self.has_a_mishap(|its| matches!(its, Mishap::Silence | Mishap::SilenceInside))
+    }
+
+    /// Whether a client gives up, before its answer, a call that leaves the connection to the
+    /// backend open.
+    pub(crate) fn has_a_call_given_up(&self) -> bool {
+        self.is_served_in_http2() && self.has_a_mishap(|its| matches!(its, Mishap::ClientLeaves(_)))
+    }
+
+    /// Whether `is_it` holds for what happens to a call over HTTP/2.
+    fn has_a_mishap(&self, is_it: impl Fn(Mishap) -> bool) -> bool {
         let Traffic::Http2(calls) = self else {
             return false;
         };
-        let silent = [Mishap::Silence, Mishap::SilenceInside];
-        let mut all = calls
-            .callers
-            .iter()
-            .flat_map(|its| its.waves.iter().flatten());
-        all.any(|call| call.mishap.is_some_and(|its| silent.contains(&its)))
+        let callers = calls.callers.iter();
+        let mut all = callers.flat_map(|its| its.waves.iter().flatten());
+        all.any(|call| call.mishap.is_some_and(&is_it))
     }
 
     /// Whether their backend speaks HTTP/2.

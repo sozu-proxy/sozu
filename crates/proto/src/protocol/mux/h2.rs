@@ -3332,6 +3332,9 @@ impl ConnectionH2 {
         {
             self.arm_timeout();
         }
+        if matches!(outcome, H2ReadOutcome::Filled { size, .. } if size > 0) {
+            self.position.hear_backend();
+        }
         let skipping = self.skipping_orphaned_payload();
         if let H2ReadOutcome::Filled {
             status: SocketResult::Closed | SocketResult::Error,
@@ -11156,7 +11159,7 @@ pub(super) mod tests {
         protocol::{
             kawa_h1::editor::HttpContext,
             mux::{
-                BackendChange, BackendDelta, Connection,
+                BackendChange, BackendDelta, Connection, Tie,
                 buffer_source::PoolBufferSource,
                 connection::EndpointClient,
                 test_support::{TestListener, connected_socket, test_context},
@@ -18279,7 +18282,7 @@ pub(super) mod tests {
                 metric_incarnation: Default::default(),
                 observe: sozu_command::proto::command::ObserveMode::Connect,
                 dial_generation: 0,
-                is_private: false,
+                tie: Tie::None,
             },
             BackendStatus::Connected,
         );
@@ -23751,21 +23754,23 @@ pub(super) mod tests {
             let Position::Client(_, backend, _) = &linked.connection.core.position else {
                 unreachable!("it leads to a backend");
             };
-            assert_eq!(backend.is_private, authenticates);
+            assert_eq!(backend.tie == Tie::Client, authenticates);
         }
     }
 
     /// A request that the backend got is given up, by Sōzu or by its client. When nothing
-    /// of its answer came, the connection stays with this client: the backend may be gone
-    /// without a word, and the next client would wait as long. It may serve anybody when
-    /// the answer had begun, and when the backend never got the request. An answer that
-    /// came whole may be marked in error too: its client broke the stream before it read
-    /// the end.
+    /// of its answer came, no other client gets the connection: the backend may be gone
+    /// without a word, and the next one would wait as long. Anything that the backend says
+    /// next, as the acknowledgement of a PING, tells that it is there. The connection may
+    /// serve anybody when the answer had begun, and when the backend never got the request.
+    /// An answer that came whole may be marked in error too: its client broke the stream
+    /// before it read the end.
     ///
     /// TO SEE THIS RED: leave out the call of [`Position::keep_unanswered`] in
-    /// [`ConnectionH2::end_stream`], or in [`ConnectionH2::cancel_timed_out_streams`].
+    /// [`ConnectionH2::end_stream`], or in [`ConnectionH2::cancel_timed_out_streams`]. Or
+    /// that of [`Position::hear_backend`] in [`ConnectionH2::handle_read`].
     #[test]
-    fn a_request_given_up_without_an_answer_ties_its_connection_to_its_client() {
+    fn a_request_given_up_without_an_answer_ties_its_connection_until_the_backend_speaks() {
         let in_error = || kawa::ParsingPhase::Error {
             marker: kawa::ParsingPhaseMarker::StatusLine,
             kind: kawa::ParsingErrorKind::Consuming { index: 0 },
@@ -23778,7 +23783,7 @@ pub(super) mod tests {
             (true, in_error(), true, false),
         ];
         for is_idle in [false, true] {
-            for (is_sent, answer, is_whole, is_private) in cases {
+            for (is_sent, answer, is_whole, is_unheard) in cases {
                 let mut linked = backend_with_a_linked_stream(
                     H2State::Header,
                     BackendStatus::Connected,
@@ -23800,13 +23805,29 @@ pub(super) mod tests {
                     connection.core.stream_table.is_empty(),
                     "premise: the request is given up"
                 );
-                let kept = match &connection.core.position {
-                    Position::Client(_, backend, _) => backend.is_private,
+                let tie = |position: &Position| match position {
+                    Position::Client(_, backend, _) => backend.tie,
                     Position::Server => unreachable!("it leads to a backend"),
                 };
+                let wanted = if is_unheard { Tie::Unheard } else { Tie::None };
                 assert_eq!(
-                    kept, is_private,
+                    tie(&connection.core.position),
+                    wanted,
                     "idle: {is_idle}, sent: {is_sent}, answer: {answer:?}, whole: {is_whole}"
+                );
+                let ping = [&[0, 0, 8, 6, 0, 0, 0, 0, 0][..], &[7; 8]].concat();
+                linked.peer.write_all(&ping).expect("a PING is sent");
+                let received = drive_and_read_backend(
+                    connection,
+                    &mut linked.peer,
+                    context,
+                    &mut linked.router,
+                );
+                assert!(!received.is_empty(), "premise: the PING was read");
+                assert_eq!(
+                    tie(&connection.core.position),
+                    Tie::None,
+                    "the backend is there"
                 );
             }
         }
@@ -30294,7 +30315,7 @@ pub(super) mod tests {
                 metric_incarnation: Default::default(),
                 observe: sozu_command::proto::command::ObserveMode::Connect,
                 dial_generation: 0,
-                is_private: false,
+                tie: Tie::None,
             },
             BackendStatus::Connected,
         );

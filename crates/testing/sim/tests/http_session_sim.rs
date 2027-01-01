@@ -44,8 +44,8 @@
 //! - A connection to a backend carries a second request only when nothing is left of
 //!   the first. Any client may send it, once the one before has nothing there, unless
 //!   the connection is for one client alone: it told its backend who that is
-//!   ([`Exchange::private`]), or its backend said nothing to a request that was given up
-//!   ([`World::gives_up`]).
+//!   ([`Exchange::private`]), or its backend said nothing to a request that was given up,
+//!   and nothing since ([`Doubt`]).
 //! - The connections that the worker keeps for the next request are those that its
 //!   clients left so ([`Harness::check_rest`]), each until its time is over. When the
 //!   backend ends one, no request of the turn that hears it goes there. With those in
@@ -515,6 +515,29 @@ struct Attempt {
     ended: Option<usize>,
     /// The whole answer left before the whole request arrived.
     overtaken: bool,
+    /// How much of what the backend sent the worker had read when it sent the request, at
+    /// least.
+    known: usize,
+}
+
+/// A request was given up, and the worker takes the backend for one that may be gone
+/// without a word, if it saw no answer begin. The connection is for the client of this
+/// request until the worker reads what the backend says next.
+#[derive(Clone, Copy, Debug)]
+struct Doubt {
+    /// How much the worker had read of the connection when it gave up, at least. Once it has
+    /// read more, or when the answer had begun, the connection may be for anybody.
+    from: Option<usize>,
+    /// How much the backend had sent when it heard of it. Once the worker has read more, the
+    /// connection is for anybody.
+    until: usize,
+}
+
+impl Doubt {
+    /// Whether the worker, that has read `read` bytes, cannot have heard the backend.
+    fn is_sure(&self, read: usize) -> bool {
+        self.from.is_some_and(|from| read <= from)
+    }
 }
 
 /// How far its client is with an answer.
@@ -1071,10 +1094,13 @@ struct Link {
     /// The client whose request came last there, once one came. Its session holds the
     /// connection as long as the request is not over ([`Self::holder`]).
     client: Option<usize>,
-    /// Nobody but this client may use it ([`Exchange::private`], [`World::gives_up`]).
+    /// Nobody but this client may use it ([`Exchange::private`]).
     private: bool,
-    /// Or maybe: only the worker knows.
-    unsure: bool,
+    /// Or not until the worker hears the backend.
+    doubt: Option<Doubt>,
+    /// How much the worker had written there behind each turn that wrote, and how much it
+    /// had read before it.
+    writes: VecDeque<(usize, usize)>,
     /// How long it has been at rest, for whoever asks next.
     rested: Duration,
     /// The requests that it carries, by stream, until both sides are done with them.
@@ -1131,7 +1157,7 @@ impl Link {
 
     /// Whether the next request there may be that of any client, if there is room for one.
     fn is_for_anybody(&self) -> bool {
-        !self.private && !self.unsure && !self.dead && self.peer.takes_requests()
+        !self.private && self.doubt.is_none() && !self.dead && self.peer.takes_requests()
     }
 
     /// The client that the requests on their way there are for, when nobody else may send
@@ -2742,7 +2768,8 @@ impl World {
             peer: self.endpoint(Kind::Request, version, self.streams[cluster]),
             client: None,
             private: false,
-            unsure: false,
+            doubt: None,
+            writes: VecDeque::new(),
             rested: Duration::ZERO,
             streams: BTreeMap::new(),
             last: 0,
@@ -2957,15 +2984,26 @@ impl World {
     }
 
     /// The worker gives up the request of `stream`. When its backend said nothing to it,
-    /// the next client must not wait there in its turn: the connection is for this client
-    /// alone from then on. Whether the worker saw the answer begin, only it knows.
+    /// the next client must not wait there in its turn ([`Doubt`]). Whether the worker saw
+    /// the answer begin, only it knows.
     fn gives_up(&mut self, id: ConnectionId, stream: u32) {
         let exchange = self.link(id).streams.remove(&stream);
-        let is_silent = exchange.is_some_and(|exchange| !self.is_begun(exchange));
+        let silent = exchange.filter(|exchange| !self.is_begun(*exchange));
+        let known = silent.map(|exchange| {
+            let mut attempts = self.exchanges[exchange].attempts.iter();
+            let attempt = attempts.find(|it| (it.link, it.stream) == (id, stream));
+            attempt.expect("the one that was given up").known
+        });
         let link = self.link(id);
-        link.private |= is_silent;
-        link.unsure |= !is_silent;
-        assert_sometimes!(is_silent, "a request is given up before its answer begins");
+        let before = link.doubt.and_then(|doubt| doubt.from);
+        link.doubt = Some(Doubt {
+            from: known.map(|known| known.max(before.unwrap_or(0))),
+            until: link.sent,
+        });
+        assert_sometimes!(
+            silent.is_some(),
+            "a request is given up before its answer begins"
+        );
     }
 
     fn backend_receives(&mut self, id: ConnectionId, max: usize) -> bool {
@@ -3118,6 +3156,10 @@ impl World {
             .links
             .get_mut(&link_id)
             .expect("an accepted connection");
+        while (link.writes.front()).is_some_and(|(written, _)| *written <= head.at) {
+            link.writes.pop_front();
+        }
+        let known = link.writes.front().map_or(0, |(_, read)| *read);
         let exchange = &mut self.exchanges[id];
         let quiet = link.work.age();
         if !self.clients[exchange.client].gave_up(id) {
@@ -3131,8 +3173,9 @@ impl World {
                 held,
                 "{link_id:?} serves {before:?} and {id} at the same time"
             );
+            let read = self.network.connection(link_id).read;
             assert!(
-                !link.private,
+                !link.private && !link.doubt.is_some_and(|doubt| doubt.is_sure(read)),
                 "{link_id:?} is for {before:?} alone, and serves {id}"
             );
         }
@@ -3198,6 +3241,7 @@ impl World {
             endless: None,
             ended: None,
             overtaken: false,
+            known,
         });
         if exchange.deadly > 0 {
             exchange.deadly -= 1;
@@ -4886,7 +4930,18 @@ impl Harness {
         world.notice_caps();
         world.notice_open_windows();
         for id in accepted {
-            world.link(id).known = true;
+            let view = world.network.connection(id);
+            let (wrote, known) = (before.get(&id)).map_or((0, 0), |it| (it.written, it.read));
+            let link = world.link(id);
+            link.known = true;
+            if view.written > wrote {
+                link.writes.push_back((view.written, known));
+            }
+            let is_heard = link
+                .doubt
+                .take_if(|doubt| view.read > doubt.until)
+                .is_some();
+            assert_sometimes!(is_heard, "a backend speaks again behind a request given up");
         }
         let held: usize = world
             .clients
@@ -5186,9 +5241,10 @@ impl Harness {
         let (at_rest, others): (Vec<_>, Vec<_>) =
             links.partition(|(_, link)| link.is_at_rest() || unused(link));
         let at_rest: Vec<ConnectionId> = at_rest.iter().map(|(id, _)| **id).collect();
-        let unsure = others
-            .iter()
-            .filter(|(_, link)| link.unsure && !link.private);
+        let unsure = others.iter().filter(|(id, link)| {
+            let doubt = link.doubt.filter(|_| !link.private);
+            doubt.is_some_and(|doubt| !doubt.is_sure(connection(**id).read))
+        });
         let most = at_rest.len() + unsure.count();
         let idle = self.worker.idle_connections();
         assert!(

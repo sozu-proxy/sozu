@@ -123,8 +123,9 @@ impl<S: Transport> IdleConnection<S> {
 
 impl<S: Transport> Reusable for IdleConnection<S> {
     /// What tied the connection to its last client is still in it, though the exchange is
-    /// forgotten: `BackendId::is_private` never goes away, and an HTTP/1.1 connection that
-    /// its backend may close is not `BackendStatus::KeepAlive` (`ConnectionH1::end_stream`).
+    /// forgotten: `BackendId::tie` only goes away with what it doubted, and an HTTP/1.1
+    /// connection that its backend may close is not `BackendStatus::KeepAlive`
+    /// (`ConnectionH1::end_stream`).
     fn is_reusable(&self) -> bool {
         self.connection.is_at_rest()
             && self.leads_to_its_backend()
@@ -794,7 +795,7 @@ pub(crate) mod tests {
     use crate::{
         metrics::{METRICS, capture_cluster_metrics, names},
         protocol::mux::{
-            BackendRegistry,
+            BackendRegistry, Tie,
             buffer_source::PoolBufferSource,
             h2::tests::{PacedSocket, orphan_frame},
         },
@@ -1561,7 +1562,7 @@ pub(crate) mod tests {
         let (token, mut connection) =
             kept_alive(&worker.sessions, &worker.session, backend, CLUSTER, socket);
         if let Position::Client(_, backend, _) = connection.position_mut() {
-            backend.is_private = true;
+            backend.tie = Tie::Client;
         }
         let expires = worker.start + REST;
         IdleBackends::check_in(&worker.idle, backend, None, token, expires, connection);

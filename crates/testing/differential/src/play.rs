@@ -297,10 +297,16 @@ pub async fn play<P: LocalProviders, W: Worker>(
     }
     check_evictions(world, &counters);
     // The 504 of a silent backend comes after `back_timeout`, when the connections that the
-    // other calls of its client left at rest close too: the next calls may find them or not.
+    // other calls of its client left at rest close too: the next calls may find them or not,
+    // and so may the end.
     if scenario.traffic.shares_connections() || scenario.traffic.has_a_silent_backend() {
         let is_served_in_http2 = scenario.traffic.is_served_in_http2();
         forget_who_shares(world, is_served_in_http2, &mut counters);
+        forget_who_rests(world, &mut counters);
+    } else if scenario.traffic.has_a_call_given_up() {
+        // Its connection rests once the backend speaks again (`Position::hear_backend`, in
+        // `crates/proto/src/protocol/mux/mod.rs`), or closes with the client when that one
+        // leaves first.
         forget_who_rests(world, &mut counters);
     }
     if scenario.traffic.has_http2() {
@@ -392,8 +398,7 @@ fn forget_who_shares<P: LocalProviders>(
 }
 
 /// Keep that the gauges of the connections to the backend agree, and not how many are still
-/// at rest in the end: one ends after `back_timeout`, which a client that gets a 504 waits
-/// for too.
+/// at rest in the end.
 fn forget_who_rests<P: LocalProviders>(world: &World<P>, counters: &mut Counters) {
     let open = [
         names::backend::CONNECTIONS.to_owned(),

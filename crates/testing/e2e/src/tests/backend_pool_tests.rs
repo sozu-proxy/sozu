@@ -87,6 +87,8 @@ struct Peer {
     next_stream: u32,
     /// What the other side said on the connection itself.
     pings_answered: usize,
+    /// The HTTP/2 streams that the other side gave up.
+    resets: usize,
     is_over: bool,
 }
 
@@ -102,6 +104,7 @@ impl Peer {
             partial: Vec::new(),
             next_stream: 1,
             pings_answered: 0,
+            resets: 0,
             is_over: false,
         };
         if http == Http::Two {
@@ -203,7 +206,10 @@ impl Peer {
                     let partial = partial.expect("a body comes behind its head");
                     partial.body.push_str(&String::from_utf8_lossy(&payload));
                 }
-                H2_FRAME_RST_STREAM => self.partial.retain(|one| one.stream != stream),
+                H2_FRAME_RST_STREAM => {
+                    self.resets += 1;
+                    self.partial.retain(|one| one.stream != stream);
+                }
                 H2_FRAME_GOAWAY => {}
                 _ => {}
             }
@@ -226,6 +232,16 @@ impl Peer {
             thread::sleep(PAUSE);
         }
         None
+    }
+
+    /// Whether the head of an HTTP/2 message comes, and not its end.
+    fn hears_a_head(&mut self) -> bool {
+        let deadline = Instant::now() + BUDGET;
+        while self.partial.is_empty() && Instant::now() < deadline {
+            assert_eq!(self.read(), None, "it has no end yet");
+            thread::sleep(PAUSE);
+        }
+        !self.partial.is_empty()
     }
 
     /// Whether the other side ends the connection within `budget`.
@@ -441,6 +457,17 @@ impl Backend {
         self.connections[connection].hears_the_end(BUDGET)
     }
 
+    /// Whether Sōzu gives up, in HTTP/2, the one request that it sent on `connection`.
+    fn hears_a_reset(&mut self, connection: usize) -> bool {
+        let deadline = Instant::now() + BUDGET;
+        let peer = &mut self.connections[connection];
+        while peer.resets == 0 && Instant::now() < deadline {
+            assert_eq!(peer.read(), None, "nothing more was asked");
+            thread::sleep(PAUSE);
+        }
+        peer.resets == 1
+    }
+
     /// Whether every connection of `range` is still open, once Sōzu had time to
     /// end it.
     fn keeps(&mut self, connections: impl IntoIterator<Item = usize>) -> bool {
@@ -565,6 +592,42 @@ impl Stage {
         asked
     }
 
+    /// Give the cluster a second backend, which is returned, and `policy` to choose between
+    /// the two, of weights `weights`.
+    fn beside(&mut self, policy: LoadBalancingAlgorithms, weights: [i32; 2]) -> Backend {
+        let first = self.backend.listener.local_addr().expect("an address");
+        let second = create_local_address();
+        let beside = Backend::new(second, self.http[1]);
+        self.order(RequestType::AddCluster(Cluster {
+            load_balancing: policy as i32,
+            ..cluster(self.http[1])
+        }));
+        for (id, address, weight) in [
+            (BACKEND, first, weights[0]),
+            ("cluster_0-1", second, weights[1]),
+        ] {
+            self.order(RequestType::AddBackend(AddBackend {
+                load_balancing_parameters: Some(LoadBalancingParams { weight }),
+                ..Worker::default_backend(CLUSTER, id, address, None)
+            }));
+        }
+        beside
+    }
+
+    /// The next request that either backend gets, and the rank of this backend.
+    #[track_caller]
+    fn asked_of(&mut self, beside: &mut Backend) -> (usize, Asked) {
+        let deadline = Instant::now() + BUDGET;
+        loop {
+            for (rank, backend) in [&mut self.backend, &mut *beside].into_iter().enumerate() {
+                if let Some(asked) = backend.asked_within(Duration::ZERO) {
+                    return (rank, asked);
+                }
+            }
+            assert!(Instant::now() < deadline, "{self}: nobody got a request");
+        }
+    }
+
     /// Answer `asked`, and have `client` read this answer and nothing else.
     #[track_caller]
     fn answer(&mut self, asked: &Asked, client: &mut Client) {
@@ -589,6 +652,19 @@ impl Stage {
         let answer = client.answer();
         let got = answer.as_ref().map(|(status, _)| status.as_str());
         assert_eq!(got, Some(status), "{self}: {answer:?}");
+    }
+
+    /// Wait until the worker counts `count` in `gauge`.
+    #[track_caller]
+    fn expect_gauge(&mut self, gauge: &str, count: u64) {
+        let counted = wait_for_proxy_gauge(&mut self.worker, gauge, count);
+        assert_eq!(counted, Some(count), "{self}: {gauge}");
+    }
+
+    /// Wait until the worker has `count` connections at rest.
+    #[track_caller]
+    fn expect_at_rest(&mut self, count: u64) {
+        self.expect_gauge("backend.pool.idle", count);
     }
 
     /// Leave `count` connections at rest, and no client.
@@ -705,10 +781,8 @@ fn a_client_gets_the_connection_that_another_one_gave_back() {
         let counts = counts.map(|name| read_counter(&mut stage.worker, name));
         assert_eq!(counts, [3, 1], "{stage}");
         // It is open and no client holds it.
-        for gauge in ["backend.pool.idle", "backend.connections"] {
-            let counted = wait_for_proxy_gauge(&mut stage.worker, gauge, 1);
-            assert_eq!(counted, Some(1), "{stage}: {gauge}");
-        }
+        stage.expect_at_rest(1);
+        stage.expect_gauge("backend.connections", 1);
         stage.stop();
     }
 }
@@ -772,15 +846,18 @@ fn a_client_that_leaves_in_the_middle_of_an_answer_leaves_none_of_it() {
     }
 }
 
-/// The backend answers once `back_timeout` is over and the client has its 504.
-/// The next client reads none of this answer, and does not ask on a connection
-/// where the backend let a request wait: it may be gone without a word.
+/// A backend lets a request wait until `back_timeout` is over, and the client has its
+/// 504. The next client does not ask on this connection, where the backend may be gone
+/// without a word. Then the answer comes. Nobody reads it, but the backend is there: over
+/// HTTP/2 the connection serves anybody again. Over HTTP/1.1 it was closed, and so it was
+/// with the session of an HTTP/1.1 client, which a 504 ends.
 ///
 /// TO SEE THIS RED: in `ConnectionH1::end_stream`
 /// (`crates/proto/src/protocol/mux/h1.rs`), keep a backend connection that
 /// never answered. In HTTP/2, have `Position::keep_unanswered`
 /// (`crates/proto/src/protocol/mux/mod.rs`) return at once: the second client
-/// comes on connection 0.
+/// comes on connection 0. Or have `Position::hear_backend` return at once: connection 0 never
+/// comes to rest.
 #[test]
 fn an_answer_that_comes_behind_a_504_reaches_nobody() {
     for http in PAIRS {
@@ -791,11 +868,17 @@ fn an_answer_that_comes_behind_a_504_reaches_nobody() {
         let asked = stage.asked();
         assert_eq!(asked.connection, 0, "{stage}");
         stage.expect_status(&mut first, "504");
-        let late = stage.backend.response(&asked, "200", &[]).concat();
-        stage.backend.write(0, &late);
         let mut second = stage.client();
         assert_eq!(stage.serve(&mut second, "GET /second"), 1, "{stage}");
-        if http == [Http::Two, Http::Two] {
+
+        let is_open = http == [Http::Two, Http::Two];
+        let late = stage.backend.response(&asked, "200", &[]).concat();
+        stage.backend.write(0, &late);
+        stage.expect_at_rest(1 + u64::from(is_open));
+        let mut third = stage.client();
+        let connection = stage.serve(&mut third, "GET /third");
+        assert_eq!(connection, usize::from(!is_open), "{stage}");
+        if is_open {
             assert_eq!(stage.serve(&mut first, "GET /again"), 0, "{stage}");
         }
         stage.stop();
@@ -804,11 +887,12 @@ fn an_answer_that_comes_behind_a_504_reaches_nobody() {
 
 /// An HTTP/2 client cancels a request. When its answer had begun, the backend is
 /// there, and the next client gets the connection. When nothing had come, it
-/// gets a new one.
+/// gets a new one, until the backend says something.
 ///
 /// TO SEE THIS RED: have `Position::keep_unanswered`
 /// (`crates/proto/src/protocol/mux/mod.rs`) return at once. The next client
-/// comes on connection 0 after a request that had no answer.
+/// comes on connection 0 after a request that had no answer. Or have
+/// `Position::hear_backend` return at once: connection 0 never comes to rest.
 #[test]
 fn a_request_that_is_cancelled_before_its_answer_keeps_its_connection() {
     for is_answered in [true, false] {
@@ -821,22 +905,61 @@ fn a_request_that_is_cancelled_before_its_answer_keeps_its_connection() {
         let [head, start, end] = stage.backend.response(&asked, "200", &[]);
         if is_answered {
             stage.backend.write(0, &head);
-            thread::sleep(SETTLE);
+            assert!(first.0.hears_a_head(), "{stage}");
         }
         first.cancel();
-        thread::sleep(SETTLE);
-        // What the backend had already sent when it heard of it.
-        let rest = [start, end].concat();
-        let rest = if is_answered {
-            rest
-        } else {
-            [head, rest].concat()
-        };
-        stage.backend.write(0, &rest);
-        thread::sleep(SETTLE);
+        assert!(stage.backend.hears_a_reset(0), "{stage}");
+        stage.expect_at_rest(u64::from(is_answered));
         let connection = stage.serve(&mut second, "GET /second");
         assert_eq!(connection, usize::from(!is_answered), "{stage}");
+
+        // What the backend had already sent when it heard of it.
+        let rest = match is_answered {
+            true => [start, end].concat(),
+            false => [head, start, end].concat(),
+        };
+        stage.backend.write(0, &rest);
+        stage.expect_at_rest(1 + u64::from(!is_answered));
+        let mut third = stage.client();
+        assert_eq!(stage.serve(&mut third, "GET /third"), 0, "{stage}");
         assert_eq!(stage.serve(&mut first, "GET /again"), 0, "{stage}");
+        stage.stop();
+    }
+}
+
+/// One of two backends says nothing to a request, which its client cancels, or for which it
+/// gets a 504. The policy of the cluster chooses a backend for each of the next requests of
+/// this client all the same, as for those of anybody: with `ROUND_ROBIN`, the one that
+/// says nothing gets every other one of them, not all.
+///
+/// TO SEE THIS RED: in `Router::decide_after_gate`
+/// (`crates/proto/src/protocol/mux/router.rs`), take `Tie::Unheard` for `Tie::Client`. The
+/// silent backend gets the four requests.
+#[test]
+fn a_client_that_had_no_answer_is_balanced_as_any_other() {
+    for cancels in [true, false] {
+        let http = [Http::Two, Http::Two];
+        let mut stage = Stage::with("POOL-UNANSWERED", http, if cancels { 30 } else { 1 });
+        let mut beside = stage.beside(LoadBalancingAlgorithms::RoundRobin, [1, 1]);
+        let mut client = stage.client();
+        client.ask("GET /lost");
+        let (silent, _) = stage.asked_of(&mut beside);
+        match cancels {
+            true => {
+                client.cancel();
+                let backend = [&mut stage.backend, &mut beside].into_iter().nth(silent);
+                assert!(backend.is_some_and(|it| it.hears_a_reset(0)));
+            }
+            false => stage.expect_status(&mut client, "504"),
+        }
+        let mut reached = [0; 2];
+        for number in 0..4 {
+            client.ask(&format!("GET /{number}"));
+            let (rank, asked) = stage.asked_of(&mut beside);
+            assert_eq!(asked.request, format!("GET /{number}"), "{stage}");
+            reached[rank] += 1;
+        }
+        assert_eq!(reached, [2, 2], "cancels: {cancels}, {silent} is silent");
         stage.stop();
     }
 }
@@ -1466,38 +1589,15 @@ const REQUESTS: usize = 400;
 /// weights are 70 and 30, and how many connections each of them accepted.
 fn share_of_each(name: &str, http: [Http; 2], policy: LoadBalancingAlgorithms) -> [[usize; 2]; 2] {
     let mut stage = Stage::new(name, http);
-    let first = stage.backend.listener.local_addr().expect("an address");
-    let second = create_local_address();
-    let mut beside = Backend::new(second, http[1]);
-    stage.order(RequestType::AddCluster(Cluster {
-        load_balancing: policy as i32,
-        ..cluster(http[1])
-    }));
-    for (id, address, weight) in [(BACKEND, first, 70), ("cluster_0-1", second, 30)] {
-        stage.order(RequestType::AddBackend(AddBackend {
-            load_balancing_parameters: Some(LoadBalancingParams { weight }),
-            ..Worker::default_backend(CLUSTER, id, address, None)
-        }));
-    }
+    let mut beside = stage.beside(policy, [70, 30]);
     let mut client = stage.client();
     let mut reached = [0; 2];
     for number in 0..REQUESTS {
         let request = format!("GET /{number}");
         client.ask(&request);
-        let deadline = Instant::now() + BUDGET;
-        let (chosen, asked) = loop {
-            let backends = [&mut stage.backend, &mut beside].into_iter().enumerate();
-            let mut asked = backends.filter_map(|(rank, backend)| {
-                let asked = backend.asked_within(Duration::ZERO)?;
-                backend.answer(&asked);
-                Some((rank, asked))
-            });
-            if let Some(asked) = asked.next() {
-                break asked;
-            }
-            assert!(Instant::now() < deadline, "{http:?}: nobody got {request}");
-        };
+        let (chosen, asked) = stage.asked_of(&mut beside);
         assert_eq!(asked.request, request, "{stage}");
+        [&mut stage.backend, &mut beside][chosen].answer(&asked);
         let wanted = ("200".to_owned(), body_for(&request));
         assert_eq!(client.answer(), Some(wanted), "{stage}");
         reached[chosen] += 1;

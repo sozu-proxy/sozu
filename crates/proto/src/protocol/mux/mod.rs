@@ -436,10 +436,27 @@ pub struct BackendId {
     /// dialled another way, no other session may have the connection
     /// ([`idle_backends::IdleConnection`]).
     dial_generation: u64,
-    /// Whether what went over this connection ties it to the client of the session that
-    /// holds it ([`Position::keep_for_client`], [`Position::keep_unanswered`]). It serves
-    /// that session until it closes, and never another one.
-    is_private: bool,
+    /// What ties this connection to the session that holds it.
+    tie: Tie,
+}
+
+/// What keeps a connection to a backend out of the pool of the worker. The strongest one
+/// stays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Tie {
+    /// Nothing: once it is at rest, whoever asks next may have it.
+    #[default]
+    None,
+    /// The backend received a request that ended without an answer, and said nothing since:
+    /// it may be gone without a word ([`Position::keep_unanswered`]). The session still uses
+    /// the connection when its next request goes to this backend, which is selected first as
+    /// for any request. The next byte of the backend unties it
+    /// ([`Position::hear_backend`]).
+    Unheard,
+    /// The backend knows the client of this session there
+    /// ([`Position::keep_for_client`]). The requests of that client go there before any
+    /// selection, and those of no other one ever do.
+    Client,
 }
 
 impl BackendId {
@@ -460,7 +477,7 @@ impl BackendId {
             metric_incarnation: Default::default(),
             observe: ObserveMode::Connect,
             dial_generation: 0,
-            is_private: false,
+            tie: Tie::None,
         }
     }
 
@@ -517,9 +534,10 @@ impl BackendId {
             self.dial_generation, minted.dial_generation,
             "a session takes a connection that leads where a new one would"
         );
-        debug_assert!(
-            !self.is_private,
-            "a connection tied to a client never leaves its session"
+        debug_assert_eq!(
+            self.tie,
+            Tie::None,
+            "a connection tied to its session never leaves it"
         );
         let opened_in = self.metric_incarnation;
         self.slot = minted.slot;
@@ -826,7 +844,7 @@ impl BackendRegistry {
             metric_incarnation: Default::default(),
             observe: ObserveMode::Connect,
             dial_generation: backend.borrow().dial_generation,
-            is_private: false,
+            tie: Tie::None,
         }
     }
 
@@ -1101,38 +1119,55 @@ impl Position {
         request: &kawa::Kawa<T>,
     ) {
         if let Position::Client(_, backend, _) = self {
-            backend.is_private |= exchange.makes_connection_private(request);
+            if exchange.makes_connection_private(request) {
+                backend.tie = Tie::Client;
+            }
             debug_assert!(
-                backend.is_private || !exchange.authenticates_connection,
+                backend.tie == Tie::Client || !exchange.authenticates_connection,
                 "no other client may use the identity of this one"
             );
         }
     }
 
-    /// Keep this connection to a backend for its client when `exchange`, whose request the
-    /// backend received, ends and nothing of the response came. The backend may be gone
-    /// without a word (a machine that lost its power, a path that drops packets), and only
-    /// a new connection tells. Shared, this one would be handed to every next client, and
-    /// each of them would wait until the same deadline. A response in error says nothing
-    /// either, unless it came whole: Sōzu marks one so when it gives the request up,
-    /// whatever came (`forcefully_terminate_answer`). Nothing to do on the connection of a
-    /// client, nor over HTTP/1.1, where such a connection is closed.
+    /// Keep this connection to a backend out of the pool when `exchange`, whose request the
+    /// backend received, ends and nothing of the response came, until the backend says
+    /// something ([`Self::hear_backend`]). It may be gone without a word (a machine that lost
+    /// its power, a path that drops packets), and only a new connection tells. Shared, this
+    /// one would be handed to every next client, and each of them would wait until the same
+    /// deadline. A response in error says nothing either, unless it came whole: Sōzu marks
+    /// one so when it gives the request up, whatever came (`forcefully_terminate_answer`).
+    /// Nothing to do on the connection of a client, nor over HTTP/1.1, where such a
+    /// connection is closed.
     fn keep_unanswered(&mut self, exchange: &Stream) {
         if let Position::Client(_, backend, _) = self {
             let response = &exchange.back;
             let is_unanswered = !exchange.back_received_end_of_stream
                 && (response.is_initial() || response.is_error());
-            let was_private = backend.is_private;
-            backend.is_private |= is_unanswered;
+            let before = backend.tie;
+            if is_unanswered {
+                backend.tie = before.max(Tie::Unheard);
+            }
             debug_assert!(
-                backend.is_private || !is_unanswered,
+                backend.tie != Tie::None || !is_unanswered,
                 "no other client may wait for a backend that says nothing"
             );
-            debug_assert!(
-                backend.is_private == was_private || is_unanswered,
-                "a backend that answers leaves its connection as it is"
-            );
+            debug_assert!(backend.tie >= before, "a request that ends unties nothing");
         }
+    }
+
+    /// The backend of this connection said something: it is there, which is all that a
+    /// request without an answer made doubtful ([`Self::keep_unanswered`]). Nothing to do
+    /// on the connection of a client.
+    fn hear_backend(&mut self) {
+        if let Position::Client(_, backend, _) = self
+            && backend.tie == Tie::Unheard
+        {
+            backend.tie = Tie::None;
+        }
+        debug_assert!(
+            !matches!(self, Position::Client(_, backend, _) if backend.tie == Tie::Unheard),
+            "a backend that speaks is there"
+        );
     }
 
     fn is_server(&self) -> bool {

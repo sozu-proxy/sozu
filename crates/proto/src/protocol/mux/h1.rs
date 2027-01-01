@@ -3148,7 +3148,7 @@ mod tests {
         protocol::{
             kawa_h1::editor::HttpContext,
             mux::{
-                BackendId, BackendSlot, Connection,
+                BackendId, BackendSlot, Connection, Tie,
                 connection::{EndpointClient, EndpointServer},
                 tcp_info_reads,
                 test_support::{connected_socket, test_context, wait_for_input},
@@ -3234,7 +3234,7 @@ mod tests {
             metric_incarnation: Default::default(),
             observe: sozu_command::proto::command::ObserveMode::Connect,
             dial_generation: 0,
-            is_private: false,
+            tie: Tie::None,
         }
     }
 
@@ -5195,7 +5195,7 @@ mod tests {
             let Position::Client(_, backend, _) = &client.position else {
                 unreachable!("it leads to a backend");
             };
-            assert_eq!(backend.is_private, is_private, "{request:?}");
+            assert_eq!(backend.tie == Tie::Client, is_private, "{request:?}");
         }
     }
 
