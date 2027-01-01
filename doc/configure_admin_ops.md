@@ -42,6 +42,7 @@ reference, including defaults, mutability class, and metric impact:
 | `sozu_id_header`                       | http, https    | yes               | Rebranding the per-request correlation header               |
 | H2 flood thresholds (`h2_max_*`)       | http, https    | yes               | Per-connection setup; new connections only                  |
 | `h2_stream_idle_timeout_seconds`       | http, https    | yes               | Slow-multiplex Slowloris defence. New connections only; cannot be unset again |
+| `h2_stream_read_grace_seconds`         | http, https    | yes               | Read before a late stream is reset, `0` = at once. At most the idle timeout. New connections only |
 | `h2_max_header_table_size`             | http, https    | yes               | HPACK dynamic-table cap                                     |
 | `h2_stream_shrink_ratio`               | http, https    | yes               | Per-connection scratch-Vec shrink threshold                 |
 | `expect_proxy`                         | http, https, tcp | yes             | PROXY-v2 ingress; new connections only                      |

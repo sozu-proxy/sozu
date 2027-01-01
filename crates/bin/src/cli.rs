@@ -1843,6 +1843,11 @@ pub enum HttpListenerCmd {
         h2_stream_idle_timeout_seconds: Option<u32>,
         #[clap(
             long,
+            help = "Seconds a stream past its idle timeout may stay until what its peer already sent is read; at most the idle timeout, 0 = none"
+        )]
+        h2_stream_read_grace_seconds: Option<u32>,
+        #[clap(
+            long,
             help = "Seconds to wait after GOAWAY(NO_ERROR) before force-closing; 0 = wait forever"
         )]
         h2_graceful_shutdown_deadline_seconds: Option<u32>,
@@ -2209,6 +2214,11 @@ pub enum HttpsListenerCmd {
         h2_stream_refusal_percent: Option<u32>,
         #[clap(long, help = "Per-stream idle timeout in seconds")]
         h2_stream_idle_timeout_seconds: Option<u32>,
+        #[clap(
+            long,
+            help = "Seconds a stream past its idle timeout may stay until what its peer already sent is read; at most the idle timeout, 0 = none"
+        )]
+        h2_stream_read_grace_seconds: Option<u32>,
         #[clap(
             long,
             help = "Seconds to wait after GOAWAY(NO_ERROR) before force-closing; 0 = wait forever"

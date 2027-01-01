@@ -134,7 +134,7 @@ macro_rules! log_module_context {
 }
 
 use self::h1::UnsolicitedInput;
-use self::h2::MetricEvent;
+use self::h2::{LateStreams, MetricEvent};
 
 pub mod answers;
 pub mod auth;
@@ -1968,6 +1968,9 @@ pub struct MuxTimeouts {
     /// A deadline closed the session, which stays open only until its last bytes
     /// are out (`Mux::delay_close_for_frontend_flush`).
     is_over: bool,
+    /// The timer of the client ended the time that its late streams had, and a pass has
+    /// yet to write what that left (`ConnectionH2::judge_streams`).
+    judged_streams: bool,
 }
 
 impl MuxTimeouts {
@@ -1977,6 +1980,7 @@ impl MuxTimeouts {
             backends: InlineTokenMap::new(),
             frontend_mark: (None, None),
             is_over: false,
+            judged_streams: false,
         }
     }
 }
@@ -2271,6 +2275,7 @@ impl<L: ListenerHandler + L7ListenerHandler> MuxSetup<L> {
             // With the deadline itself: both are those of the listener when the
             // connection begins, and a patch is for the next ones.
             h2.core.idle_covers_dials = listener.h2_stream_idle_timeout_is_default();
+            h2.core.stream_read_grace = listener.get_h2_stream_read_grace();
         }
         Some(self.build(frontend))
     }
@@ -2734,6 +2739,7 @@ impl<
             || self.abandoned_request().is_some()
             || self.has_backend_to_write()
             || self.timeouts.is_over
+            || self.timeouts.judged_streams
             || self.has_unread_h2_linger()
             || matches!(&self.frontend, Connection::H2(h2) if h2.core.owes_settings_ack_read())
             || (self.frontend.readiness().event.is_hup() && !self.frontend_exchange_in_flight())
@@ -3778,6 +3784,7 @@ impl<
         let flood_config = context.listener.borrow().get_h2_flood_config();
         let connection_config = context.listener.borrow().get_h2_connection_config();
         let stream_idle_timeout = context.listener.borrow().get_h2_stream_idle_timeout();
+        let stream_read_grace = context.listener.borrow().get_h2_stream_read_grace();
         let graceful_shutdown_deadline = context
             .listener
             .borrow()
@@ -3797,7 +3804,12 @@ impl<
                 stream_idle_timeout,
                 graceful_shutdown_deadline,
             ) {
-                Some(connection) => connection,
+                Some(mut connection) => {
+                    if let Connection::H2(h2) = &mut connection {
+                        h2.core.stream_read_grace = stream_read_grace;
+                    }
+                    connection
+                }
                 // Pool exhaustion: the socket was already dropped by
                 // `new_h2_client` and no side-effect has been committed.
                 None => return Err(BackendConnectionError::MaxBuffers),
@@ -3902,6 +3914,47 @@ impl<
         Ok(())
     }
 
+    /// Judge the HTTP/2 streams past their deadline, once the session has nothing to
+    /// read or write (`ConnectionH2::judge_streams`), and answer whether that gave it work.
+    ///
+    /// A stream may be late for what a peer on the other side of the proxy sent in time,
+    /// and the event of that socket may be later in the batch that woke this pass, or in
+    /// the next one. So every connection that carries a stream is asked for a read first.
+    fn judge_late_streams(&mut self) -> bool {
+        let backends = self.router.backends.iter_mut();
+        let late = std::iter::once(self.frontend.late_streams())
+            .chain(backends.map(|(_, backend)| backend.late_streams()));
+        match late.flatten().min() {
+            None => return false,
+            Some(LateStreams::AskTheOthers) => {
+                self.frontend.ask_for_a_read();
+                for (token, backend) in self.router.backends.iter_mut() {
+                    let streams = self.context.backend_streams.get(token);
+                    if streams.is_some_and(|streams| !streams.is_empty()) {
+                        backend.ask_for_a_read();
+                    }
+                }
+            }
+            Some(LateStreams::Judge) => {
+                if let Connection::H2(h2) = &mut self.frontend {
+                    h2.cancel_late_streams(
+                        &mut self.context,
+                        &mut EndpointClient(&mut self.router),
+                    );
+                }
+                for (_, backend) in self.router.backends.iter_mut() {
+                    if let Connection::H2(h2) = backend {
+                        h2.cancel_late_streams(
+                            &mut self.context,
+                            &mut EndpointServer(&mut self.frontend),
+                        );
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn ready_inner(
         &mut self,
         session: Rc<RefCell<dyn ProxySession>>,
@@ -3914,6 +3967,7 @@ impl<
         // yields to the event loop instead of closing (sozu-proxy/sozu#1906).
         let bytes_moved_at_entry = self.context.stream_bytes_moved();
         self.context.loop_budget_yielded = false;
+        self.timeouts.judged_streams = false;
         // Whether the worker made what room it could before this pass: for the
         // request that waited for a buffer, or for the first one of an HTTP/1.1
         // client (`Self::buffers_to_serve`). A request does not wait after that.
@@ -4588,6 +4642,7 @@ impl<
                     && !frontend_work.is_writable()
                     && !frontend_work.is_error()
                     && all_backends_readiness_are_empty
+                    && !self.judge_late_streams()
                 {
                     break;
                 }
@@ -5089,6 +5144,17 @@ impl<
             && h2.read_before_settings_ack_timeout(self.context.now)
         {
             self.timeouts.frontend.triggered();
+            return StateResult::Continue;
+        }
+        // The read that the late streams of a client waited for did not end: they have had
+        // their time, and the connection keeps its own deadline.
+        if token == self.frontend_token
+            && let Connection::H2(h2) = &mut self.frontend
+            && h2.core.is_due_for_late_streams_only(self.context.now)
+        {
+            self.timeouts.frontend.triggered();
+            h2.cancel_timed_out_streams(&mut self.context, &mut EndpointClient(&mut self.router));
+            self.timeouts.judged_streams = true;
             return StateResult::Continue;
         }
         // Consume the wheel entry and re-validate it BEFORE the per-token
@@ -11729,6 +11795,275 @@ mod tests {
         (goes_on, h2_goaways(sent))
     }
 
+    /// Past the idle timeout of a stream, and not that of its connection.
+    const TOO_LATE: Duration = Duration::from_secs(31);
+    const CANCEL: u32 = 8;
+    const PAGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage";
+    /// The SETTINGS of a client that has no room for a response.
+    const NO_WINDOW: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+    /// A byte of stream 1.
+    const DATA: &[u8] = &[0, 0, 1, 0, 0, 0, 0, 0, 1, b'x'];
+
+    /// [`PAGE`] on stream 1, behind the SETTINGS of its server.
+    fn h2_page() -> Vec<u8> {
+        let mut page = vec![0, 0, 0, 4, 0, 0, 0, 0, 0];
+        // `:status: 200` is the entry 8 of the static table.
+        page.extend([0, 0, 1, 1, parser::FLAG_END_HEADERS, 0, 0, 0, 1, 0x88]);
+        page.extend([0, 0, 4, 0, parser::FLAG_END_STREAM, 0, 0, 0, 1]);
+        page.extend(b"page");
+        page
+    }
+
+    /// A session over HTTP/2 whose client sent `bytes` and a request on stream 1, which has
+    /// `ended` or not, and has a backend over HTTP/2 if `http2`. The clock is given.
+    fn memory_stream(bytes: &[u8], ended: bool, http2: bool) -> (MemoryMux, clock::GivenClock) {
+        let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16_384)));
+        let mut request = memory_request(true, 1);
+        if !ended {
+            request[4] &= !parser::FLAG_END_STREAM;
+        }
+        let mut mux = memory_client(&pool, true, &[&SETTINGS_ACK, bytes, &request].concat());
+        memory_dial(&mut mux, &pool, http2, MEMORY_BACKEND);
+        (mux, clock)
+    }
+
+    /// The bytes and the resets that the client got on stream 1.
+    fn on_stream_1(mux: &mut MemoryMux) -> (Vec<u8>, Vec<u32>) {
+        let sent = &mux.frontend.socket_handler_mut().sent;
+        (h2_stream_data(sent, 1), h2_reset_codes(sent, 1))
+    }
+
+    /// A worker that was held up reads what a client sent before it resets the streams of
+    /// that client: DATA puts the deadline of an upload off, and room for a response lets it
+    /// go. A client that sent nothing for its stream loses it in the same pass, and so does
+    /// one that gives room for a byte now and then.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::poll_read_target`, call `cancel_timed_out_streams`
+    /// in the place of `judge_streams`; or drop `judge_late_streams` from
+    /// `Mux::ready_inner`.
+    #[test]
+    fn a_client_is_read_before_its_streams_are_reset() {
+        const ROOM: &[u8] = &[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 1, 0, 0];
+        const ROOM_FOR_ONE: &[u8] = &[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 1];
+        let second = Duration::from_secs(1);
+
+        for (grace, sent, is_on_time) in [
+            (second, DATA, true),
+            (second, &PING, false),
+            (Duration::ZERO, DATA, false),
+        ] {
+            let (mut mux, clock) = memory_stream(b"", false, false);
+            let Connection::H2(h2) = &mut mux.frontend else {
+                unreachable!("the frontend speaks HTTP/2")
+            };
+            h2.core.stream_read_grace = grace;
+            clock.advance(TOO_LATE);
+            mux.frontend.socket_handler_mut().arrived = sent.to_vec();
+            memory_pass(&mut mux, usize::MAX);
+            let resets = if is_on_time { vec![] } else { vec![CANCEL] };
+            assert_eq!(on_stream_1(&mut mux).1, resets, "{sent:?} within {grace:?}");
+        }
+
+        for (sent, expected) in [
+            (ROOM, (b"page".to_vec(), vec![])),
+            (ROOM_FOR_ONE, (b"p".to_vec(), vec![CANCEL])),
+            (&PING, (vec![], vec![CANCEL])),
+        ] {
+            let (mut mux, clock) = memory_stream(NO_WINDOW, true, false);
+            memory_backend(&mut mux).socket_handler_mut().arrived = PAGE.to_vec();
+            memory_pass(&mut mux, usize::MAX);
+            assert_eq!(on_stream_1(&mut mux), (vec![], vec![]), "premise: no room");
+            clock.advance(TOO_LATE);
+            mux.frontend.socket_handler_mut().arrived = sent.to_vec();
+            memory_pass(&mut mux, usize::MAX);
+            assert_eq!(on_stream_1(&mut mux), expected, "{sent:?}");
+        }
+    }
+
+    /// What a client sent says nothing of a stream that waits for its backend, whose answer
+    /// may be unread too, and its event later in the batch. The backend is read in the pass
+    /// that finds the stream late: its answer goes, and the stream of a silent one is reset
+    /// then and there.
+    ///
+    /// TO SEE THIS RED: in `Mux::judge_late_streams`, judge where the others are to be
+    /// asked, or leave the backends out of that.
+    #[test]
+    fn a_backend_is_read_before_a_stream_that_waits_for_it_is_reset() {
+        for http2 in [false, true] {
+            for (answer, expected) in [
+                (true, (b"page".to_vec(), vec![])),
+                (false, (vec![], vec![CANCEL])),
+            ] {
+                let (mut mux, clock) = memory_stream(b"", true, http2);
+                clock.advance(TOO_LATE);
+                if answer {
+                    let page = if http2 { h2_page() } else { PAGE.to_vec() };
+                    memory_backend(&mut mux).socket_handler_mut().arrived = page;
+                }
+                mux.frontend.socket_handler_mut().arrived = PING.to_vec();
+                mux.update_readiness(Token(0), Ready::READABLE | Ready::WRITABLE);
+                assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+                assert_eq!(on_stream_1(&mut mux), expected, "over HTTP/2: {http2}");
+            }
+        }
+    }
+
+    /// To look for what a backend sent does not count as activity of that backend: when a
+    /// stream of the client is late, the `back_timeout` of the others goes on. Bytes count.
+    ///
+    /// TO SEE THIS RED: drop `reads_without_event` from `ConnectionH1::poll_read_target` and
+    /// from `ConnectionH2::poll_read_target`, or `arm_timeout` from their `handle_read`.
+    #[test]
+    fn a_silent_backend_keeps_its_timeout_when_it_is_asked_for_a_read() {
+        for http2 in [false, true] {
+            let (mut mux, clock) = memory_stream(b"", true, http2);
+            let page = if http2 { h2_page() } else { PAGE.to_vec() };
+            let (start, end) = page.split_at(page.len() - 2);
+            memory_backend(&mut mux).socket_handler_mut().arrived = start.to_vec();
+            memory_pass(&mut mux, usize::MAX);
+            let deadline = memory_backend(&mut mux).poll_timeout();
+
+            for (bytes, is_put_off) in [(&b""[..], false), (&end[..1], true)] {
+                clock.advance(Duration::from_secs(5));
+                let backend = memory_backend(&mut mux);
+                backend.socket_handler_mut().arrived = bytes.to_vec();
+                backend.ask_for_a_read();
+                assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+                let backend = memory_backend(&mut mux);
+                assert!(!backend.readiness().event.is_readable(), "it was read");
+                let now = backend.poll_timeout();
+                assert_eq!(now != deadline, is_put_off, "over HTTP/2: {http2}");
+            }
+        }
+    }
+
+    /// A backend that resets the connection cuts a response which only the end of the
+    /// connection ends. The kernel tells of the reset once, so the read that looks for the
+    /// answer of a late stream has to be the one that is told: the client gets what it gets
+    /// when an event announced the reset, and never a response that looks whole.
+    ///
+    /// TO SEE THIS RED: `peek` at the socket in `Connection::ask_for_a_read`.
+    #[test]
+    fn a_response_cut_by_a_reset_is_not_whole_when_its_stream_is_late() {
+        let [told_by_an_event, asked] = [true, false].map(|has_event| {
+            let (mut mux, clock) = memory_stream(b"", true, false);
+            memory_backend(&mut mux).socket_handler_mut().arrived =
+                b"HTTP/1.1 200 OK\r\n\r\npa".to_vec();
+            memory_pass(&mut mux, usize::MAX);
+            assert_eq!(on_stream_1(&mut mux), (b"pa".to_vec(), vec![]), "premise");
+
+            clock.advance(TOO_LATE);
+            let backend = memory_backend(&mut mux).socket_handler_mut();
+            (backend.reset, backend.ended) = (true, true);
+            backend.error.set(Some(ErrorKind::ConnectionReset));
+            if has_event {
+                let events = Ready::READABLE | Ready::HUP | Ready::ERROR;
+                mux.update_readiness(MEMORY_BACKEND, events);
+            } else {
+                mux.frontend.socket_handler_mut().arrived = PING.to_vec();
+                mux.update_readiness(Token(0), Ready::READABLE | Ready::WRITABLE);
+            }
+            assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            let ends = h2_frames(sent)
+                .iter()
+                .any(|&(_, flags, id, _)| id == 1 && flags & parser::FLAG_END_STREAM != 0);
+            assert!(
+                !ends,
+                "a cut response looks whole, with an event: {has_event}"
+            );
+            on_stream_1(&mut mux)
+        });
+        assert_eq!(
+            told_by_an_event.1.len(),
+            1,
+            "the client is told: {told_by_an_event:?}"
+        );
+        assert_eq!(asked, told_by_an_event);
+    }
+
+    /// An upload to a backend over HTTP/2 waits for its client: when the backend is read
+    /// first, the DATA of that client may be unread still. A silent client loses its stream
+    /// in the same pass.
+    ///
+    /// TO SEE THIS RED: in `Mux::judge_late_streams`, leave the frontend out of those that
+    /// are asked, or the backends out of those that are judged.
+    #[test]
+    fn a_client_is_read_before_its_upload_to_a_backend_is_reset() {
+        for (sent, resets) in [(DATA, vec![]), (b"", vec![CANCEL])] {
+            let (mut mux, clock) = memory_stream(b"", false, true);
+            let Connection::H2(h2) = memory_backend(&mut mux) else {
+                unreachable!("the backend speaks HTTP/2")
+            };
+            // The values of a listener, which `memory_dial` does not read.
+            h2.core.stream_idle_timeout = TOO_LATE - Duration::from_secs(1);
+            h2.core.stream_read_grace = Duration::from_secs(1);
+            clock.advance(TOO_LATE);
+            mux.frontend.socket_handler_mut().arrived = sent.to_vec();
+            memory_backend(&mut mux).socket_handler_mut().arrived = PING.to_vec();
+            mux.update_readiness(MEMORY_BACKEND, Ready::READABLE | Ready::WRITABLE);
+            assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+            let told = &memory_backend(&mut mux).socket_handler_mut().sent;
+            assert_eq!(h2_reset_codes(told, 1), resets, "{sent:?}");
+        }
+    }
+
+    /// A client that never stops sending, or whose reads are paused, does not keep its late
+    /// streams past the time of the read, which counts once from the first pass that finds
+    /// one late. The timer of the client ends it when no event does, and leaves the
+    /// connection its own deadline.
+    ///
+    /// TO SEE THIS RED: leave the time out of `ConnectionH2::judge_streams`, or begin the read
+    /// again at each pass; or drop `late_read_deadline` from `ConnectionH2::poll_timeout`,
+    /// `is_due_for_late_streams_only` from `Mux::timeout_inner`, or `judged_streams` from
+    /// `Mux::needs_ready_pass`.
+    #[test]
+    fn a_read_that_does_not_end_keeps_late_streams_for_a_second() {
+        // An upload, or a response that waits for its window and has no backend any more.
+        for (is_upload, has_events) in [(true, true), (true, false), (false, false)] {
+            let window = if is_upload { b"" } else { NO_WINDOW };
+            let (mut mux, clock) = memory_stream(window, !is_upload, false);
+            if !is_upload {
+                memory_backend(&mut mux).socket_handler_mut().arrived = PAGE.to_vec();
+                memory_pass(&mut mux, usize::MAX);
+                assert_eq!(on_stream_1(&mut mux), (vec![], vec![]), "premise: no room");
+            }
+            let connection_deadline = mux.frontend.poll_timeout();
+            clock.advance(TOO_LATE);
+            let end = clock::now() + Duration::from_secs(1);
+            // Its socket is never found empty.
+            let find_late = |mux: &mut MemoryMux| {
+                mux.context.now = clock::now();
+                let Connection::H2(h2) = &mut mux.frontend else {
+                    unreachable!("the frontend speaks HTTP/2")
+                };
+                h2.core
+                    .judge_streams(&mut mux.context, &mut EndpointClient(&mut mux.router));
+                mux.update_readiness(Token(0), Ready::WRITABLE);
+                assert_eq!(quiet_pass(mux), SessionResult::Continue);
+            };
+            find_late(&mut mux);
+            assert_eq!(mux.timeouts.frontend.deadline(), Some(end));
+            clock.advance(Duration::from_millis(999));
+            find_late(&mut mux);
+            assert_eq!(on_stream_1(&mut mux).1, [0; 0], "it has a millisecond left");
+
+            clock.advance(Duration::from_millis(1));
+            if has_events {
+                find_late(&mut mux);
+            } else {
+                let result = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+                assert_eq!(result, StateResult::Continue);
+                assert!(mux.needs_ready_pass(), "nobody writes the reset");
+                assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+            }
+            assert_eq!(on_stream_1(&mut mux).1, [CANCEL], "events: {has_events}");
+            assert!(!mux.needs_ready_pass());
+            assert_eq!(mux.frontend.poll_timeout(), connection_deadline);
+        }
+    }
+
     /// The pass of [`Mux::needs_ready_pass`]: no socket has an event.
     fn quiet_pass(mux: &mut MemoryMux) -> SessionResult {
         mux.ready(
@@ -12215,6 +12550,39 @@ mod tests {
             // A GOAWAY ends that wait as well, and moves the state.
             let goes_on = matches!(h2.core.state, h2::H2State::Header);
             assert!(goes_on, "timer: {timer}, {:?}", h2.core.state);
+        }
+    }
+
+    /// The same goes for the client of a session whose backend has late streams: it is
+    /// asked for a read without an event.
+    ///
+    /// TO SEE THIS RED: drop `forget_empty_socket` from `Connection::ask_for_a_read`.
+    #[test]
+    fn a_tls_client_that_is_asked_for_a_read_is_read_without_an_event() {
+        use std::io::Write;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut wire, mut client) = mux_over_tls(&pool, true);
+        // The read of a PING finds the socket empty behind it, then the client goes on.
+        for (frame, event) in [
+            (&PING[..], Ready::READABLE | Ready::WRITABLE),
+            (&SETTINGS_ACK[..], Ready::EMPTY),
+        ] {
+            client.writer().write_all(frame).expect("room for a frame");
+            client.write_tls(&mut wire).expect("the record must leave");
+            test_support::wait_for_input(mux.frontend.socket());
+            if event.is_empty() {
+                mux.frontend.ask_for_a_read();
+            }
+            let read = pass(&mut mux, Token(0), event);
+            assert_eq!(read, SessionResult::Continue, "{frame:?}");
+            let Connection::H2(h2) = &mut mux.frontend else {
+                unreachable!("the frontend speaks HTTP/2")
+            };
+            if event.is_empty() {
+                assert_eq!(h2.core.settings_sent_at, None, "the SETTINGS ACK is unread");
+            }
+            h2.core.settings_sent_at = Some(Instant::now());
         }
     }
 

@@ -904,6 +904,19 @@ pub enum ConfigError {
         value: u64,
         minimum: u64,
     },
+    /// `h2_stream_read_grace_seconds` is longer than the deadline it comes after.
+    #[error(
+        "listener {address} sets h2_stream_read_grace_seconds = {value}, but it is at most \
+         {maximum} here: h2_stream_idle_timeout_seconds, or 30 when that is unset. It is the time \
+         to read what a client sent before that deadline, and a longer one would keep the streams \
+         of a silent client for more than twice the deadline. Lower it, or raise \
+         h2_stream_idle_timeout_seconds."
+    )]
+    H2StreamReadGraceTooLong {
+        address: String,
+        value: u32,
+        maximum: u32,
+    },
     /// `redirect = "<value>"` on a frontend used a value the parser doesn't
     /// recognise. [`parse_redirect_policy`] holds the accepted values.
     #[error(
@@ -1348,6 +1361,11 @@ pub struct ListenerBuilder {
     /// connect to the backends on top (46.5 with the default timeouts); an
     /// explicit value wins, `0` meaning 1.
     pub h2_stream_idle_timeout_seconds: Option<u32>,
+    /// How long an H2 stream past `h2_stream_idle_timeout_seconds` may stay until
+    /// what its peer already sent is read, in seconds: a worker that was held up may
+    /// have it unread. `0` judges the stream at once. At most
+    /// `h2_stream_idle_timeout_seconds`, or 30 when that one is unset. Default: 1.
+    pub h2_stream_read_grace_seconds: Option<u32>,
     /// Maximum wall-clock seconds to wait for in-flight H2 streams after
     /// `GOAWAY(NO_ERROR)` has been sent during soft-stop. Once the deadline
     /// elapses the connection is forcibly closed with a final GOAWAY. Set to
@@ -1469,6 +1487,15 @@ pub fn default_sticky_name() -> String {
     DEFAULT_STICKY_NAME.to_string()
 }
 
+/// The `h2_stream_read_grace_seconds` of a listener that does not set it.
+pub const DEFAULT_H2_STREAM_READ_GRACE_SECONDS: u32 = 1;
+
+/// The most that `h2_stream_read_grace_seconds` can be: the deadline it comes after, as
+/// the listener applies it (`0` acts as 1), or its floor of 30 when it is unset.
+pub fn h2_stream_read_grace_maximum(h2_stream_idle_timeout_seconds: Option<u32>) -> u32 {
+    h2_stream_idle_timeout_seconds.map_or(30, |seconds| seconds.max(1))
+}
+
 impl ListenerBuilder {
     /// starts building an HTTP Listener with config values for timeouts,
     /// or defaults if no config is provided
@@ -1548,6 +1575,7 @@ impl ListenerBuilder {
             h2_max_header_fields: None,
             h2_stream_refusal_percent: None,
             h2_stream_idle_timeout_seconds: None,
+            h2_stream_read_grace_seconds: None,
             h2_graceful_shutdown_deadline_seconds: None,
             drain_timeout_seconds: None,
             proxy_protocol_trusted_sources: None,
@@ -1913,7 +1941,15 @@ impl ListenerBuilder {
             };
         }
         crate::for_each_h2_knob_floor!(require_at_least, self);
-        Ok(())
+        let maximum = h2_stream_read_grace_maximum(self.h2_stream_idle_timeout_seconds);
+        match self.h2_stream_read_grace_seconds {
+            Some(value) if value > maximum => Err(ConfigError::H2StreamReadGraceTooLong {
+                address: self.address.to_string(),
+                value,
+                maximum,
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// Reject mTLS fields on a non-HTTPS listener. Client auth is an
@@ -2001,6 +2037,7 @@ impl ListenerBuilder {
             h2_max_header_fields: self.h2_max_header_fields,
             h2_stream_refusal_percent: self.h2_stream_refusal_percent,
             h2_stream_idle_timeout_seconds: self.h2_stream_idle_timeout_seconds,
+            h2_stream_read_grace_seconds: self.h2_stream_read_grace_seconds,
             h2_graceful_shutdown_deadline_seconds: self.h2_graceful_shutdown_deadline_seconds,
             drain_timeout_seconds: self.drain_timeout_seconds,
             proxy_protocol_trusted_sources,
@@ -2270,6 +2307,7 @@ impl ListenerBuilder {
             strict_sni_binding: self.strict_sni_binding,
             disable_http11: self.disable_http11,
             h2_stream_idle_timeout_seconds: self.h2_stream_idle_timeout_seconds,
+            h2_stream_read_grace_seconds: self.h2_stream_read_grace_seconds,
             h2_graceful_shutdown_deadline_seconds: self.h2_graceful_shutdown_deadline_seconds,
             drain_timeout_seconds: self.drain_timeout_seconds,
             proxy_protocol_trusted_sources,
@@ -8701,6 +8739,43 @@ mod tests {
                 assert_eq!(minimum, 2);
             }
             other => panic!("expected H2ThresholdBelowMinimum, got {other:?}"),
+        }
+    }
+
+    /// The read of late streams lasts no longer than the deadline it comes after, for both
+    /// listeners. To SEE THIS RED: leave it out of `validate_h2_thresholds`, or `max(1)` or the
+    /// 30 out of `h2_stream_read_grace_maximum`.
+    #[test]
+    fn h2_stream_read_grace_is_at_most_the_deadline_it_comes_after() {
+        for (idle, maximum) in [(None, 30), (Some(10), 10), (Some(0), 1)] {
+            for (grace, is_accepted) in [(0, true), (maximum, true), (maximum + 1, false)] {
+                let address = SocketAddress::new_v4(127, 0, 0, 1, 8443);
+                let mut http = ListenerBuilder::new_http(address);
+                let mut https = ListenerBuilder::new_https(address);
+                for listener in [&mut http, &mut https] {
+                    listener.h2_stream_idle_timeout_seconds = idle;
+                    listener.h2_stream_read_grace_seconds = Some(grace);
+                }
+                let http = http.to_http(None);
+                let https = https.to_tls(None);
+                let kept = http.as_ref().map(|http| http.h2_stream_read_grace_seconds);
+                assert_eq!(kept.ok(), is_accepted.then_some(Some(grace)));
+                let kept = https
+                    .as_ref()
+                    .map(|https| https.h2_stream_read_grace_seconds);
+                assert_eq!(kept.ok(), is_accepted.then_some(Some(grace)));
+                for error in [http.err(), https.err()].into_iter().flatten() {
+                    let ConfigError::H2StreamReadGraceTooLong {
+                        value,
+                        maximum: at_most,
+                        ..
+                    } = error
+                    else {
+                        panic!("expected H2StreamReadGraceTooLong, got {error:?}")
+                    };
+                    assert_eq!((value, at_most), (grace, maximum), "{idle:?}");
+                }
+            }
         }
     }
 

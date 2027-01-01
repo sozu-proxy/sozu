@@ -189,6 +189,30 @@ impl<Front: transport::Transport> Connection<Front> {
     pub fn readiness_mut(&mut self) -> &mut Readiness {
         forward!(&mut self, readiness)
     }
+    /// See [`h2::ConnectionH2::late_streams`]. HTTP/1.1 has no such deadline.
+    pub(super) fn late_streams(&mut self) -> Option<h2::LateStreams> {
+        match self {
+            Connection::H1(_) => None,
+            Connection::H2(c) => c.core.late_streams(),
+        }
+    }
+    /// Read this connection without waiting for an event, which may be on its way. Nothing
+    /// to do for one whose reads are paused, or that is not established.
+    ///
+    /// The socket may hold nothing, so its timer goes on until bytes come. The read itself
+    /// has to find out: a `peek` would take the error of a reset, which the kernel tells
+    /// once, and a response that the reset cut would look whole.
+    pub(super) fn ask_for_a_read(&mut self) {
+        let is_connecting = matches!(
+            self.position(),
+            Position::Client(_, _, BackendStatus::Connecting(_))
+        );
+        if !is_connecting && self.readiness().interest.is_readable() {
+            self.socket_handler_mut().forget_empty_socket();
+            self.readiness_mut().event.insert(Ready::READABLE);
+            *forward!(&mut self, reads_without_event) = true;
+        }
+    }
     pub fn position(&self) -> &Position {
         forward!(&self, position)
     }

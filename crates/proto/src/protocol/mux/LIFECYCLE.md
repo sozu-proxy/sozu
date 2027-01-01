@@ -397,7 +397,8 @@ Declared in `h2.rs` (`pub enum H2State`):
 | `ConnectionH2::close`                    | `h2.rs`      | `Mux::close` and dead-backend cleanup |
 | `ConnectionH2::graceful_goaway`          | `h2.rs`      | `Mux::shutting_down` (`mod.rs`)       |
 | `ConnectionH2::goaway_before_idle_close` | `h2.rs`      | `Mux::timeout` (`mod.rs`)             |
-| `ConnectionH2::cancel_timed_out_streams` | `h2.rs`      | top of every `readable()` call        |
+| `ConnectionH2::judge_streams`            | `h2.rs`      | top of every `readable()` call        |
+| `ConnectionH2::cancel_timed_out_streams` | `h2.rs`      | `Mux::timeout` (`mod.rs`)             |
 
 ### 2.4 Termination triggers
 
@@ -1740,7 +1741,7 @@ re-validates every delivery and puts an early one back — §7.6.
 
 Two independent per-stream deadlines, both from
 `ConnectionH2.stream_idle_timeout` and reaped by
-`ConnectionH2::cancel_timed_out_streams` (`h2.rs`), which unions them
+`ConnectionH2::judge_streams` (`h2.rs`), which unions them
 (deduped) in `H2StreamTable::collect_timed_out`
 (`h2_stream_table.rs`). Both deadlines are compared against `ConnectionH2.now` (§7.5):
 
@@ -1814,6 +1815,25 @@ Two independent per-stream deadlines, both from
   reap is finalized through the linked frontend's `end_stream`), notify the linked
   endpoint. The access-log reason discriminates them — `"H2::IdleTimeout"` vs
   `"H2::WindowStall"` — and is emitted once, frontend-side.
+- **Read before judging.** A worker that was held up may have the DATA or the
+  WINDOW_UPDATE of a late stream unread, or the answer of its backend. The first pass
+  that finds one late begins a read (`ConnectionH2::late_read`). `Mux::ready_inner`
+  goes on until no socket has work: DATA has put the deadline off by then, and so has
+  the write that a window allows. `Mux::judge_late_streams` then asks every connection
+  that carries a stream for one more read, since its event may be later in the batch,
+  and cancels what is still late once there is nothing left again. All of it is in the
+  pass that found the stream late. Such a read has no event behind it, so it restarts
+  the timer of its connection only if it brings bytes (`reads_without_event`): the
+  `back_timeout` of a silent backend goes on. It is a read and not a `peek`, which would
+  take the error of a reset and make a cut response look whole.
+  `ConnectionH2::stream_read_grace` bounds that read for a connection whose peer never
+  stops sending or whose reads are paused, from that first
+  pass on; at 0 the stream is judged at once. A frontend
+  publishes the end of that time through `ConnectionH2::poll_timeout`, since a client
+  whose reads are paused gives no pass; `Mux::timeout_inner` judges then, without
+  touching the idle timer. A backend connection publishes none, as for its
+  SETTINGS. Pinned by `a_client_is_read_before_its_streams_are_reset` and the five
+  tests that follow it (`mod.rs`).
 - Run from the top of every `readable()` call **and** from the connection-level
   `MuxState::timeout`, so a fully-silent peer — which never triggers a read
   event — still has its window-stalled stream reaped; the timeout path consults
@@ -1901,8 +1921,9 @@ Two independent per-stream deadlines, both from
 
 ### 7.4 Interaction order on a loaded connection
 
-1. `readable()` entry runs `cancel_timed_out_streams` first, inside
-   `ConnectionH2::poll_read_target` (§7.2). It comes before the timer of a
+1. `readable()` entry runs `judge_streams` first, inside
+   `ConnectionH2::poll_read_target` (§7.2). A late stream is reset at the end of that
+   pass, once the sockets are empty. It comes before the timer of a
    backend that is due at the same time, and `Mux::timeout_inner` runs it before
    the 504 of the frontend timer too: a stream past its deadline is reset, not
    answered.
@@ -2037,7 +2058,7 @@ asymmetry that produces it is architectural:
   `ConnectionH2::poll_write_target` (`h2.rs`) — and stamps the
   snapshot taken at the START of that pass. The
   stored instant is therefore OLDER than the event it records.
-- An **eval** site runs near the top of a pass: `cancel_timed_out_streams` is
+- An **eval** site runs near the top of a pass: `judge_streams` is
   the first thing `readable` does (§7.4 step 1), and the SETTINGS-ACK check
   (in `ConnectionH2::poll_read_target` and in `ConnectionH2::flush_pending_control_frames`, `h2.rs`)
   is step 2.
