@@ -1689,7 +1689,10 @@ re-validates every delivery and puts an early one back — §7.6.
     `SocketHandler::bytes_sent` (`crates/runtime-mio/src/socket.rs`); `Mux::reschedule`
     notes it in `MuxTimeouts::frontend_mark` with each new deadline. The bytes a
     write accepts would not tell: rustls accepts up to 64 KiB that the kernel
-    has refused.
+    has refused. That deadline is the one of an idle client
+    (`Connection::idle_deadline`, `connection.rs`), and no other: the one of a
+    SETTINGS acknowledgement comes first and goes with it, and noted in its
+    place it made Sōzu forget what the client had taken until then.
   - The attempt comes before the question, because a client may read too slowly
     to raise a WRITABLE edge within `front_timeout`: Linux raises one when a
     third of the send buffer is free, and takes bytes well before that.
@@ -5083,6 +5086,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `a_request_that_ends_behind_a_held_up_response_leaves_its_client_a_deadline`,
     `a_client_that_takes_a_byte_is_kept_past_its_deadline`,
     `an_h2_client_that_takes_nothing_is_closed_at_its_deadline`,
+    `what_a_client_took_before_it_acknowledged_the_settings_counts`,
     `an_early_delivery_keeps_what_the_client_had_taken`,
     `a_drain_pass_pushes_the_deadline_only_for_a_client_that_takes_something`
     and `bytes_behind_a_whole_request_move_no_deadline`

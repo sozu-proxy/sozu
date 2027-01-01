@@ -1959,8 +1959,8 @@ impl Debug for LinkedStreams {
 pub struct MuxTimeouts {
     pub frontend: TimeoutContainer,
     pub backends: InlineTokenMap<TimeoutContainer>,
-    /// The frontend deadline `Mux::reschedule` last saw, and what the kernel
-    /// had taken for the client by then ([`SocketHandler::bytes_sent`]). They
+    /// The idle deadline of the frontend that `Mux::reschedule` last saw, and what the
+    /// kernel had taken for the client by then ([`SocketHandler::bytes_sent`]). They
     /// move together, so once that deadline has passed the count tells
     /// whether the client took anything while it ran
     /// (`Mux::client_stopped_reading`).
@@ -2564,8 +2564,10 @@ impl<
     fn reschedule(&mut self) {
         // Compared with the mark's own deadline rather than with the wheel
         // handle's, which `consume_timer_entry` clears on an early delivery:
-        // the deadline has not moved then, and neither must the count.
-        let deadline = self.frontend.poll_timeout();
+        // the deadline has not moved then, and neither must the count. Nor does it
+        // move when the deadline of a SETTINGS acknowledgement, which came first, is
+        // there no more: what the client took meanwhile still counts.
+        let deadline = self.frontend.idle_deadline();
         if self.timeouts.frontend_mark.0 != deadline {
             self.timeouts.frontend_mark = (deadline, self.frontend.bytes_sent());
         }
@@ -11823,6 +11825,44 @@ mod tests {
                 !survives_its_front_timeout(&mut mux),
                 "kept a client that takes nothing any more, tls: {tls}"
             );
+        }
+    }
+
+    /// What an HTTP/2 client takes counts for the whole of its time, its SETTINGS
+    /// acknowledged or not. Their deadline comes before the one of an idle client, and is
+    /// gone once the acknowledgement is there.
+    ///
+    /// TO SEE THIS RED: in `Mux::reschedule`, take the mark from `Connection::poll_timeout`:
+    /// it starts again with the acknowledgement, and forgets what left before.
+    #[test]
+    fn what_a_client_took_before_it_acknowledged_the_settings_counts() {
+        let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16_384)));
+        let mut mux = memory_client(&pool, true, b"");
+        let client = mux.frontend.socket_handler_mut();
+        (client.counts, client.room) = (true, 0);
+        // Any frame does: this one needs no stream.
+        let queued = mux.frontend.graceful_goaway(clock::now());
+        assert!(matches!(queued, MuxResult::Continue), "{queued:?}");
+        mux.frontend.arm_timeout(clock::now());
+        mux.reschedule();
+        let end = mux.frontend.idle_deadline().expect("the client has a time");
+        assert!(
+            mux.frontend.poll_timeout() < Some(end),
+            "premise: the SETTINGS come first"
+        );
+
+        clock.advance(Duration::from_secs(1));
+        memory_pass(&mut mux, 1);
+        mux.frontend.socket_handler_mut().arrived = SETTINGS_ACK.to_vec();
+        memory_pass(&mut mux, 0);
+        assert_eq!(mux.frontend.poll_timeout(), Some(end), "premise: no other");
+
+        for goes_on in [true, false] {
+            let end = mux.frontend.idle_deadline().expect("the client has a time");
+            clock.advance(end.duration_since(clock::now()));
+            let result = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+            assert_eq!(result == StateResult::Continue, goes_on, "{result:?}");
         }
     }
 
