@@ -7713,21 +7713,18 @@ rebalance anything, and `LEAST_LOADED` and the other `load_balancing`
 algorithms above are untouched — they choose which backend server to DIAL,
 while this chooses among sockets this session already holds.
 
-| Metric                        | Type    | Scope | Description                                                                                                                                                                                                                                                                                                                       |
-| ----------------------------- | ------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `backend.pool.hit`            | counter | proxy | Request attached to an existing backend connection (H2 multiplex slot or H1 keep-alive).                                                                                                                                                                                                                                          |
-| `backend.pool.miss`           | counter | proxy | No reusable connection found; a fresh dial starts. Incremented before `backend_from_request`, so failed selections still count. Dial may still fail — in that case `backend.pool.size` is not bumped.                                                                                                                             |
-| `backend.pool.size`           | gauge   | proxy | Live mux router entries. `+1` at `router.rs::connect` new-dial commit; `-1` at `connection.rs::pre_close_client_bookkeeping`, `mod.rs::close_backend` and, for the connection a WebSocket upgrade hands to its pipe, `Pipe::close`. Mirrors the `backend.connections` site set in mux exactly, so gauge symmetry follows from `backend.connections` correctness. Non-mux H1/TCP paths are NOT counted here. |
-| `backend.flow_control.paused` | counter | proxy | Direction-scoped counterpart of `h2.flow_control_stall`: emitted only when the converter stalls while writing toward an upstream backend (`Position::Client`) because the backend's HTTP/2 receive window is empty.                                                                                                               |
+| Metric                          | Type    | Scope | Description |
+| ------------------------------- | ------- | ----- | ----------- |
+| `backend.pool.hit`              | counter | proxy | A request went on a connection that was already open: one of its session, or one at rest that any client of the worker left |
+| `backend.pool.miss`             | counter | proxy | A request found no such connection. The worker then opens one, unless it found no backend to choose: such a request counts here too, and so does one whose new connection fails |
+| `backend.pool.size`             | gauge   | proxy | The open connections to HTTP backends, those at rest included. It moves with `backend.connections`, which also counts the connections of TCP clusters |
+| `backend.pool.idle`             | gauge   | proxy | The connections at rest: no session holds them, and they wait for a request. `backend.pool.size` minus this one is what the clients use. Set once in a turn of the worker |
+| `backend.pool.evicted`          | counter | proxy | Connections that the worker closed while they were at rest: the sum of the reasons in the next row |
+| `backend.pool.evicted.<reason>` | counter | proxy | Why a connection at rest closed: `expired` (no request came for it within `back_timeout`), `pressure` (a client or a new connection needed its descriptor), `over_cap` (its backend had more connections than its `max_connections`), `hung_up` (the backend closed it), `unusable` (the backend spoke out of turn or takes no more requests, or its configuration changed), `removed` (its backend was removed), `ordered` (a `CloseSessions` order named it) or `stopping` (the worker stopped) |
+| `backend.flow_control.paused`   | counter | proxy | Direction-scoped counterpart of `h2.flow_control_stall`: emitted only when the converter stalls while writing toward an upstream backend (`Position::Client`) because the backend's HTTP/2 receive window is empty. |
 
 Intentionally **not** emitted in this slice (no corresponding lifecycle exists):
 
-- `backend.pool.idle_closed` — mux has no connection-level idle eviction. The H2
-  `stream_idle_timeout` cancels individual streams (slow-multiplex guard), not
-  pool entries.
-- `backend.pool.overflow` — `Router::backends` is unbounded. The only
-  new-connection refusal is HTTP/2 buffer-pool exhaustion (`MaxBuffers`),
-  unrelated to pool sizing.
 - `backend.flow_control.resumed` — the converter has no "resumed" boundary; the
   next writable cycle just succeeds when the backend ACKs window updates.
   Plumbing an explicit marker through the write pass's flush was deferred.

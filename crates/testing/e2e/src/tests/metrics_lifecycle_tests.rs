@@ -1944,6 +1944,148 @@ fn websocket_upgrade_releases_the_other_pooled_backend_connections() {
     assert!(worker_stopped);
 }
 
+/// What a client of [`an_upgrade_leaves_the_other_connection_in_the_pool`] does, over TCP
+/// or over TLS.
+trait Upgrades {
+    fn asks(&mut self, request: &str) -> bool;
+    fn hears(&mut self, expected: &str) -> bool;
+    fn hears_the_end(&mut self) -> bool;
+}
+
+impl Upgrades for Client {
+    fn asks(&mut self, request: &str) -> bool {
+        self.set_request(request);
+        self.send().is_some()
+    }
+
+    fn hears(&mut self, expected: &str) -> bool {
+        wait_for_client_payload(self, expected)
+    }
+
+    fn hears_the_end(&mut self) -> bool {
+        wait_for_client_termination(self)
+    }
+}
+
+/// A client asks `pooled` for a page, then upgrades to WebSocket with `upgrade_request`, which
+/// goes to another cluster. Nothing ties the first connection to this client, so it is in the
+/// pool of the worker when the mux becomes a `Pipe`: it stays open, the gauges count it and
+/// that of the WebSocket, and it serves the next client.
+///
+/// `pooled` and `ws` are the cluster, the backend and the address of each side.
+fn an_upgrade_leaves_the_other_connection_in_the_pool<C: Upgrades>(
+    mut worker: Worker,
+    pooled: (&str, &str, SocketAddr),
+    ws: (&str, &str, SocketAddr),
+    ws_frontend: RequestType,
+    upgrade_request: &str,
+    connect: impl Fn() -> C,
+) {
+    const PLAIN_REQUEST: &str = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    assert!(lease_backend_metric_detail(&mut worker));
+    for order in [
+        RequestType::AddCluster(Worker::default_cluster(ws.0)),
+        ws_frontend,
+        RequestType::AddBackend(Worker::default_backend(ws.0, ws.1, ws.2, None)),
+    ] {
+        assert!(request_acknowledged(&mut worker, order));
+    }
+    let mut pooled_backend = SyncBackend::new(
+        "POOLED-BACKEND",
+        pooled.2,
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong",
+    );
+    pooled_backend.connect();
+    let mut ws_backend = SyncBackend::new(
+        "WS-BACKEND",
+        ws.2,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+    );
+    ws_backend.connect();
+    // The connection to `pooled` is open and at rest, beside `others` that serve somebody.
+    let expect_at_rest = |worker: &mut Worker, others: u64, when: &str| {
+        for (name, expected) in [
+            ("backend.pool.idle", 1),
+            ("backend.pool.size", 1 + others),
+            ("backend.connections", 1 + others),
+        ] {
+            let its = wait_for_proxy_gauge(worker, name, expected);
+            assert_eq!(its, Some(expected), "{name}, {when}");
+        }
+        let its = wait_for_backend_connection_gauge(worker, pooled.0, pooled.1, 1);
+        assert_eq!(its, Some(1), "connections_per_backend, {when}");
+    };
+
+    let mut client = connect();
+    assert!(client.asks(PLAIN_REQUEST));
+    assert!(wait_for_backend_request(&mut pooled_backend, 0));
+    assert!(pooled_backend.send(0).is_some());
+    assert!(client.hears("\r\n\r\npong"));
+    expect_at_rest(&mut worker, 0, "before the upgrade");
+
+    assert!(client.asks(upgrade_request));
+    assert!(wait_for_backend_request(&mut ws_backend, 0));
+    assert!(ws_backend.send(0).is_some());
+    assert!(client.hears("101 Switching Protocols"));
+    expect_at_rest(&mut worker, 1, "beside the WebSocket");
+
+    assert!(ws_backend.close(0));
+    assert!(client.hears_the_end());
+    expect_at_rest(&mut worker, 0, "behind the WebSocket");
+
+    // `receive` looks at the connections that the backend knows, and it knows one.
+    let mut next = connect();
+    assert!(next.asks(PLAIN_REQUEST));
+    assert!(wait_for_backend_request(&mut pooled_backend, 0));
+    assert!(pooled_backend.send(0).is_some());
+    assert!(next.hears("\r\n\r\npong"));
+    expect_at_rest(&mut worker, 0, "behind the next client");
+    assert!(stop_worker_within(worker));
+}
+
+/// Twin of `websocket_upgrade_releases_the_other_pooled_backend_connections` for a request
+/// without credentials, where the other connection is shared: see
+/// [`an_upgrade_leaves_the_other_connection_in_the_pool`].
+///
+/// TO SEE THIS RED: in `Mux::rest_backends` (`crates/proto/src/protocol/mux/mod.rs`), return
+/// at once. The session keeps the connection, and `backend.pool.idle` is never 1.
+#[test]
+fn websocket_upgrade_leaves_a_shared_backend_connection_in_the_pool() {
+    let front_address = create_local_address();
+    let pooled = (
+        "lifecycle_upgrade_shared_cluster",
+        "lifecycle_upgrade_shared_backend",
+        create_local_address(),
+    );
+    let ws = (
+        "lifecycle_upgrade_beside_cluster",
+        "lifecycle_upgrade_beside_backend",
+        create_local_address(),
+    );
+    an_upgrade_leaves_the_other_connection_in_the_pool(
+        setup_worker_with_cluster(
+            "METRICS-LIFECYCLE-UPGRADE-SHARED",
+            pooled.0,
+            pooled.1,
+            front_address,
+            pooled.2,
+        ),
+        pooled,
+        ws,
+        RequestType::AddHttpFrontend(RequestHttpFrontend {
+            hostname: String::from("websocket.localhost"),
+            ..Worker::default_http_frontend(ws.0, front_address)
+        }),
+        "GET /ws HTTP/1.1\r\nHost: websocket.localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        || {
+            let mut client = Client::new("UPGRADE-CLIENT", front_address, "");
+            client.connect();
+            client
+        },
+    );
+}
+
 /// A WebSocket session keeps the backend connection the mux dialled for it,
 /// and `Pipe` is the only owner left to release it: its reservation on the
 /// backend and the proxy-level and per-backend connection gauges.
@@ -2426,6 +2568,58 @@ fn websocket_upgrade_over_tls_releases_the_other_pooled_backend_connections() {
     );
     assert_eq!(pooled_gauge_last_read, Some(0));
     assert!(worker_stopped);
+}
+
+impl Upgrades for TlsClient {
+    fn asks(&mut self, request: &str) -> bool {
+        self.send(request)
+    }
+
+    fn hears(&mut self, expected: &str) -> bool {
+        wait_for_tls_payload(self, expected)
+    }
+
+    fn hears_the_end(&mut self) -> bool {
+        wait_for_tls_termination(self)
+    }
+}
+
+/// TLS twin of `websocket_upgrade_leaves_a_shared_backend_connection_in_the_pool`, which goes
+/// through `HttpsSession::upgrade_mux` (`crates/proto/src/https.rs`).
+#[test]
+fn websocket_upgrade_over_tls_leaves_a_shared_backend_connection_in_the_pool() {
+    let front_address = create_local_address();
+    let pooled = (
+        "lifecycle_tls_upgrade_shared_cluster",
+        "lifecycle_tls_upgrade_shared_backend",
+        create_local_address(),
+    );
+    let ws = (
+        "lifecycle_tls_upgrade_beside_cluster",
+        "lifecycle_tls_upgrade_beside_backend",
+        create_local_address(),
+    );
+    an_upgrade_leaves_the_other_connection_in_the_pool(
+        setup_https_worker_with_cluster(
+            "METRICS-LIFECYCLE-TLS-UPGRADE-SHARED",
+            pooled.0,
+            pooled.1,
+            front_address,
+            pooled.2,
+        ),
+        pooled,
+        ws,
+        RequestType::AddHttpsFrontend(RequestHttpFrontend {
+            path: PathRule::prefix(String::from("/ws")),
+            ..Worker::default_http_frontend(ws.0, front_address)
+        }),
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        || {
+            let client = TlsClient::connect(front_address).expect("the TLS handshake completes");
+            assert!(client.alpn_http11, "the session negotiates ALPN http/1.1");
+            client
+        },
+    );
 }
 
 /// TLS twin of `websocket_sessions_each_release_their_own_backend_connection`:

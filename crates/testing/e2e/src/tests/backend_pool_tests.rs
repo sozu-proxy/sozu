@@ -634,6 +634,12 @@ impl Stage {
         }
     }
 
+    /// How many connections closed at rest: in all, and for `reason`.
+    fn evicted(&mut self, reason: &str) -> [i64; 2] {
+        let one = format!("backend.pool.evicted.{reason}");
+        ["backend.pool.evicted", &one].map(|name| read_counter(&mut self.worker, name))
+    }
+
     fn stop(mut self) {
         self.worker.hard_stop();
         assert!(self.worker.wait_for_server_stop());
@@ -697,6 +703,11 @@ fn a_client_gets_the_connection_that_another_one_gave_back() {
         let counts = ["backend.pool.hit", "backend.pool.miss"];
         let counts = counts.map(|name| read_counter(&mut stage.worker, name));
         assert_eq!(counts, [3, 1], "{stage}");
+        // It is open and no client holds it.
+        for gauge in ["backend.pool.idle", "backend.connections"] {
+            let counted = wait_for_proxy_gauge(&mut stage.worker, gauge, 1);
+            assert_eq!(counted, Some(1), "{stage}: {gauge}");
+        }
         stage.stop();
     }
 }
@@ -1122,6 +1133,7 @@ fn connections_at_rest_do_not_fill_a_cap() {
         for connection in 1..4 {
             assert!(stage.backend.hears_the_end(connection), "{stage}");
         }
+        assert_eq!(stage.evicted("over_cap"), [3, 3], "{stage}");
         assert!(stage.backend.keeps([0]), "{stage}");
         stage.stop();
     }
@@ -1220,6 +1232,11 @@ fn a_connection_at_rest_ends_when_an_order_removes_its_backend() {
                 let heard = stage.backend.hears_the_end(connection);
                 assert!(heard, "{stage} {gone:?}: connection {connection}");
             }
+            let reason = match gone {
+                Gone::SessionsClosed => "ordered",
+                _ => "removed",
+            };
+            assert_eq!(stage.evicted(reason), [3, 3], "{stage} {gone:?}");
             let mut client = stage.client();
             match gone {
                 Gone::Removed => {

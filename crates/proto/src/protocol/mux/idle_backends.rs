@@ -43,6 +43,7 @@ use crate::{
     FrontendFromRequestError, L7ListenerHandler, ListenerHandler, Protocol, ProxySession,
     Readiness, SessionIsToBeClosed, SessionTarget, Token,
     backends::{Backend, BackendStatus},
+    metrics::names,
     pool::Pool,
     protocol::http::{answers::HttpAnswers, parser::Method},
     router::{RequestHeaders, RouteResult, RouterError},
@@ -78,6 +79,22 @@ pub enum Eviction {
     Unusable,
     /// The worker stops.
     Stopping,
+}
+
+impl Eviction {
+    /// The counter of the connections that close for this reason.
+    fn counter(self) -> &'static str {
+        match self {
+            Eviction::Expired => names::backend::POOL_EVICTED_EXPIRED,
+            Eviction::OverCap => names::backend::POOL_EVICTED_OVER_CAP,
+            Eviction::Pressure => names::backend::POOL_EVICTED_PRESSURE,
+            Eviction::Removed => names::backend::POOL_EVICTED_REMOVED,
+            Eviction::Ordered => names::backend::POOL_EVICTED_ORDERED,
+            Eviction::HungUp => names::backend::POOL_EVICTED_HUNG_UP,
+            Eviction::Unusable => names::backend::POOL_EVICTED_UNUSABLE,
+            Eviction::Stopping => names::backend::POOL_EVICTED_STOPPING,
+        }
+    }
 }
 
 /// A connection that no session holds, and its backend.
@@ -130,6 +147,9 @@ pub struct IdleBackends<S: Transport> {
     buffers: Weak<RefCell<Pool>>,
     /// What the passes over an HTTP/2 connection run in, made for the first of them.
     nobody: Option<Context<NoListener>>,
+    /// How many connections the gauge says are at rest ([`Self::publish`]), if it says
+    /// anything.
+    published: Option<usize>,
 }
 
 impl<S: Transport + 'static> IdleBackends<S> {
@@ -147,6 +167,7 @@ impl<S: Transport + 'static> IdleBackends<S> {
             now,
             buffers,
             nobody: None,
+            published: None,
         }
     }
 
@@ -385,12 +406,32 @@ impl<S: Transport + 'static> IdleBackends<S> {
         self.check_invariants();
     }
 
+    /// Say in a gauge how many connections are at rest, unless it says so already. The
+    /// worker does it once in a turn: each request takes a connection and gives one back,
+    /// and a turn can serve many.
+    pub fn publish(&mut self) {
+        let at_rest = self.len();
+        debug_assert_eq!(at_rest, self.sessions.borrow().idle_slots());
+        if self.published != Some(at_rest) {
+            gauge!(names::backend::POOL_IDLE, at_rest);
+            self.published = Some(at_rest);
+        }
+    }
+
+    /// Have the next [`Self::publish`] write the gauge, whatever it said: an order changed
+    /// the metrics, and may have wiped them.
+    pub fn forget_published(&mut self) {
+        self.published = None;
+    }
+
     /// Close every connection: the worker stops.
     pub fn close_all(&mut self) {
         while let Some((token, idle)) = self.pool.evict_oldest() {
             self.close_idle(token, idle, Eviction::Stopping);
         }
         debug_assert!(self.is_empty(), "nothing outlives the worker");
+        // No turn comes behind this one.
+        self.publish();
         #[cfg(debug_assertions)]
         self.check_invariants();
     }
@@ -434,6 +475,8 @@ impl<S: Transport + 'static> IdleBackends<S> {
         let was_there = self.sessions.borrow_mut().remove_idle_slot(token);
         debug_assert!(was_there, "{token:?} was at rest without a slab entry");
         idle.backend.borrow_mut().resume_connection();
+        incr!(names::backend::POOL_EVICTED);
+        incr!(reason.counter());
         self.close_connection(token, idle, reason);
     }
 
@@ -1001,32 +1044,62 @@ pub(crate) mod tests {
         assert!(none.is_none(), "no second one is at rest");
     }
 
+    /// How many connections closed at rest since the worker began, by the name of the counter.
+    fn evictions() -> BTreeMap<String, i64> {
+        let answer =
+            METRICS.with(|metrics| metrics.borrow_mut().query(&QueryMetricsOptions::default()));
+        let answer = answer.expect("a worker answers with its metrics");
+        let Some(ContentType::WorkerMetrics(worker)) = answer.content_type else {
+            panic!("a worker answers with its metrics");
+        };
+        let counts = worker.proxy.into_iter().filter_map(|(name, metric)| {
+            let Some(Inner::Count(count)) = metric.inner else {
+                return None;
+            };
+            let is_one = name.starts_with(names::backend::POOL_EVICTED);
+            is_one.then_some((name, count))
+        });
+        counts.collect()
+    }
+
     /// Whatever closes a connection at rest, everything it took is given back: its slab
     /// entry, its place among the connections of its backend, and every gauge, those of
-    /// the cluster and of the backend included.
+    /// the cluster and of the backend included. The close is counted once in all, and once
+    /// under its reason.
     ///
     /// To SEE THIS RED: drop the call of `uncount_backend_connection` from
-    /// `IdleBackends::close_connection`, or that of `Backend::dec_connections`.
+    /// `IdleBackends::close_connection`, or that of `Backend::dec_connections`. Or give two
+    /// reasons one name in `Eviction::counter`.
     #[test]
     fn every_close_at_rest_gives_back_what_the_connection_took() {
         type Close = fn(&Worker, &Rc<RefCell<Backend>>, Token);
-        let closes: [(&str, Close); 8] = [
-            ("its time is over", |worker, _, _| worker.tend(REST, 0)),
-            ("clients need the room", |worker, _, _| {
+        let closes: [(&str, &str, Close); 8] = [
+            ("its time is over", "expired", |worker, _, _| {
+                worker.tend(REST, 0);
+            }),
+            ("clients need the room", "pressure", |worker, _, _| {
                 worker.tend(Duration::ZERO, 1_000);
             }),
-            ("its backend is removed", |worker, backend, _| {
+            ("its backend is removed", "removed", |worker, backend, _| {
                 backend.borrow_mut().set_closing();
                 worker.idle.borrow_mut().settle(backend, None);
             }),
-            ("its backend is dialed another way", |worker, backend, _| {
-                backend.borrow_mut().dial_generation += 1;
-                worker.idle.borrow_mut().settle(backend, None);
-            }),
-            ("its backend may have none", |worker, backend, _| {
-                worker.idle.borrow_mut().settle(backend, Some(0));
-            }),
-            ("an order", |worker, backend, _| {
+            (
+                "its backend is dialed another way",
+                "unusable",
+                |worker, backend, _| {
+                    backend.borrow_mut().dial_generation += 1;
+                    worker.idle.borrow_mut().settle(backend, None);
+                },
+            ),
+            (
+                "its backend may have none",
+                "over_cap",
+                |worker, backend, _| {
+                    worker.idle.borrow_mut().settle(backend, Some(0));
+                },
+            ),
+            ("an order", "ordered", |worker, backend, _| {
                 let target = SessionTarget {
                     cluster_id: CLUSTER.to_owned(),
                     backend_id: Some("a".to_owned()),
@@ -1034,22 +1107,58 @@ pub(crate) mod tests {
                 };
                 worker.idle.borrow_mut().close_targets(&target);
             }),
-            ("its backend hangs up", |worker, _, token| {
+            ("its backend hangs up", "hung_up", |worker, _, token| {
                 worker.hear(token, Ready::HUP);
             }),
-            ("the worker stops", |worker, _, _| {
+            ("the worker stops", "stopping", |worker, _, _| {
                 worker.idle.borrow_mut().close_all();
             }),
         ];
-        for (why, close) in closes {
+        let mut counted = BTreeMap::new();
+        for (number, (why, reason, close)) in closes.into_iter().enumerate() {
             let worker = Worker::new(10);
             let backend = backend("a");
             let token = worker.rest(&backend);
             assert_ne!(gauges(), worker.gauges, "premise: it is counted, {why}");
+            assert_eq!(evictions(), counted, "premise: it is open, {why}");
             println!("it closes: {why}");
             close(&worker, &backend, token);
             worker.assert_nothing_is_left(&backend);
+            counted.insert("backend.pool.evicted".to_owned(), number as i64 + 1);
+            counted.insert(format!("backend.pool.evicted.{reason}"), 1);
+            assert_eq!(evictions(), counted, "{why}");
         }
+    }
+
+    /// The gauge of the connections at rest follows them when the worker says it, also
+    /// behind an order that wiped the metrics.
+    ///
+    /// To SEE THIS RED: drop the call of `IdleBackends::publish` from
+    /// `IdleBackends::close_all`.
+    #[test]
+    fn the_connections_at_rest_are_counted_in_a_gauge() {
+        let worker = Worker::new(10);
+        let backend = backend("a");
+        let counted = || gauges().remove(names::backend::POOL_IDLE).unwrap_or(0);
+        worker.rest(&backend);
+        worker.rest(&backend);
+        worker.idle.borrow_mut().publish();
+        assert_eq!(counted(), 2);
+
+        METRICS.with(|metrics| metrics.borrow_mut().clear_local());
+        assert_eq!(counted(), 0, "premise: it is wiped");
+        worker.idle.borrow_mut().publish();
+        assert_eq!(counted(), 0, "nothing moved: nothing is written");
+        worker.idle.borrow_mut().forget_published();
+        worker.idle.borrow_mut().publish();
+        assert_eq!(counted(), 2);
+
+        let taken = worker.take(&backend, &a_session());
+        worker.idle.borrow_mut().publish();
+        assert_eq!(counted(), 1, "a session holds the other one");
+        drop(taken);
+        worker.idle.borrow_mut().close_all();
+        assert_eq!(counted(), 0, "no turn comes behind this one");
     }
 
     /// The connections that came back first close first, and no more than what the clients

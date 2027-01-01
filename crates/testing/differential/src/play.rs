@@ -295,6 +295,7 @@ pub async fn play<P: LocalProviders, W: Worker>(
             }
         }
     }
+    check_evictions(world, &counters);
     // The 504 of a silent backend comes after `back_timeout`, when the connections that the
     // other calls of its client left at rest close too: the next calls may find them or not.
     if scenario.traffic.shares_connections() || scenario.traffic.has_a_silent_backend() {
@@ -400,8 +401,24 @@ fn forget_who_rests<P: LocalProviders>(world: &World<P>, counters: &mut Counters
         format!("served {}", names::backend::CONNECTIONS_PER_BACKEND),
     ];
     let open = open.map(|name| counters.remove(&name).unwrap_or(0));
-    if open.iter().any(|count| *count != open[0]) {
-        world.fail("the worker", format!("{open:?} connections are open"));
+    let idle = counters.remove(names::backend::POOL_IDLE).unwrap_or(0);
+    if open.iter().any(|count| *count != open[0]) || idle > open[0] {
+        let why = format!("{open:?} connections are open, and {idle} at rest");
+        world.fail("the worker", why);
+    }
+}
+
+/// Each connection that closed at rest did so for one reason. How many there were, and for
+/// which one, is not compared ([`Record::difference`]).
+fn check_evictions<P: LocalProviders>(world: &World<P>, counters: &Counters) {
+    let evicted = names::backend::POOL_EVICTED;
+    let all = counters.get(evicted).copied().unwrap_or(0);
+    let of_a_reason = |name: &str| name.starts_with(evicted) && name != evicted;
+    let reasons = counters.iter().filter(|(name, _)| of_a_reason(name));
+    let reasons: i64 = reasons.map(|(_, count)| count).sum();
+    if all != reasons {
+        let why = format!("closed {all} connections at rest, for {reasons} reasons");
+        world.fail("the worker", why);
     }
 }
 

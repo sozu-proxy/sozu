@@ -96,6 +96,11 @@ fn deadlines() -> Vec<Conversation> {
             ]
             .concat(),
         )
+        .ends_with_counts(&[
+            ("backend.pool.evicted", 2),
+            ("backend.pool.evicted.expired", 1),
+            ("backend.pool.evicted.ordered", 1),
+        ])
         .within(60, 1, 10),
         http(
             "client_slower_than_the_back_timeout",

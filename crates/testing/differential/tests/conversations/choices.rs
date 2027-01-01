@@ -62,6 +62,11 @@ pub fn all() -> Vec<Conversation> {
             .concat(),
         )
         .beside(&[Other::Serves])
+        .ends_with_counts(&[
+            ("backend.pool.evicted", 2),
+            ("backend.pool.evicted.removed", 1),
+            ("backend.pool.evicted.ordered", 1),
+        ])
         .is_logged(&["to BACKEND (served/only)", "to BACKEND 0 (served/other-1)"]),
         // Its answer was on its way.
         http(

@@ -204,6 +204,11 @@ fn closes() -> Vec<Conversation> {
             ]
             .concat(),
         )
+        // The second one is the order that ends the conversation.
+        .ends_with_counts(&[
+            ("backend.pool.evicted", 2),
+            ("backend.pool.evicted.ordered", 2),
+        ])
         .where_every_host_is_served()
     };
     vec![

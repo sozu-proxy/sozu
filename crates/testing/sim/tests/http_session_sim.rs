@@ -86,7 +86,7 @@ use sozu_command_lib::{
         RulePosition, SocketAddress,
     },
 };
-use sozu_proto::admission::GATE_LOOK_DELAY;
+use sozu_proto::{admission::GATE_LOOK_DELAY, metrics::names};
 use sozu_runtime_moonpool::net::{ConnectionId, ConnectionView, Ending, Phase, SimNetwork};
 use sozu_sim::{
     Campaign, Grammar, Run, SwarmConfig,
@@ -5190,15 +5190,18 @@ impl Harness {
             .iter()
             .filter(|(_, link)| link.unsure && !link.private);
         let most = at_rest.len() + unsure.count();
+        let idle = self.worker.idle_connections();
         assert!(
-            (at_rest.len()..=most).contains(&self.worker.idle_connections()),
-            "{} connections are at rest, not {at_rest:?}, that no client holds",
-            self.worker.idle_connections()
+            (at_rest.len()..=most).contains(&idle),
+            "{idle} connections are at rest, not {at_rest:?}, that no client holds"
         );
-        assert_sometimes!(
-            self.worker.idle_connections() > 1,
-            "several connections are at rest"
+        let counted = self.worker.counts_of([names::backend::POOL_IDLE]);
+        assert_eq!(
+            counted,
+            [idle as i64],
+            "the gauge says how many are at rest"
         );
+        assert_sometimes!(idle > 1, "several connections are at rest");
         for (id, link) in world.links.iter().filter(|(_, link)| link.is_useless()) {
             let said = link.spoiled.is_some_and(|(at, _)| link.sent >= at);
             assert!(

@@ -237,7 +237,9 @@ impl Conversation {
     }
 
     /// With these counters and gauges, once nobody is left. One that a cluster has starts with
-    /// the name of the cluster, and one that is not there is 0.
+    /// the name of the cluster, and one that is not there is 0. When a connection to a backend
+    /// is still open, an order closes those at rest first, and each of them counts as
+    /// `backend.pool.evicted.ordered`.
     pub fn ends_with_counts(mut self, counts: &[(&'static str, i64)]) -> Self {
         self.counts = counts.to_vec();
         self

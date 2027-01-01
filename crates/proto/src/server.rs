@@ -1219,6 +1219,7 @@ impl<R: Runtime> Worker<R> {
                 gauge!(names::slab::ACCEPT_THRESHOLD_PERCENT, percent);
             }
         }
+        self.idle_backends.borrow_mut().publish();
         // Buffer pool gauges. `buffer.in_use` replaces the older
         // `buffer.number` (renamed in `crates/proto/src/pool.rs` for naming
         // consistency with the surrounding `buffer.*` keys).
@@ -1921,6 +1922,7 @@ impl<R: Runtime> Worker<R> {
                             (*metrics.borrow_mut()).configure(&metrics_config);
                             push_queue(WorkerResponse::ok(message.id));
                         });
+                        self.idle_backends.borrow_mut().forget_published();
                     }
                     Err(e) => {
                         error!("Error configuring metrics: {}", e);
@@ -6768,6 +6770,7 @@ mod idle_backends_tests {
         let counts = [
             names::backend::CONNECTIONS,
             names::backend::POOL_SIZE,
+            names::backend::POOL_IDLE,
             names::backend::CONNECTIONS_PER_BACKEND,
         ];
         let is_one = |(name, _): &(String, u64)| counts.iter().any(|count| name.ends_with(count));
@@ -7083,12 +7086,34 @@ mod idle_backends_tests {
         let (_, peer) = fixture.rest();
         assert_eq!(fixture.server.turn([]), AfterTurn::Wait);
         assert!(!is_closed(&peer), "premise: it is at rest");
+        let counted = gauges().remove(names::backend::POOL_IDLE);
+        assert_eq!(counted, Some(1), "the turn says so");
 
         drop(main);
         let gone = [(Token(0), Ready::HUP)];
         assert_eq!(fixture.server.turn(gone), AfterTurn::Stop);
         assert!(is_closed(&peer));
         fixture.assert_nothing_is_left();
+    }
+
+    /// An order wipes the metrics while no connection moves. The gauge says again how many
+    /// are at rest from the next turn on.
+    ///
+    /// To SEE THIS RED: drop the call of `IdleBackends::forget_published`
+    /// (`crates/proto/src/protocol/mux/idle_backends.rs`) from `Worker::notify`.
+    #[test]
+    fn metrics_that_an_order_wipes_count_the_connections_at_rest_again() {
+        let mut fixture = Fixture::new(bare_server());
+        let counted = || gauges().remove(names::backend::POOL_IDLE);
+        let _rested = fixture.rest();
+        assert_eq!(fixture.server.turn([]), AfterTurn::Wait);
+        assert_eq!(counted(), Some(1), "premise: the turn says so");
+
+        let wipe = RequestType::ConfigureMetrics(MetricsConfiguration::Clear as i32);
+        fixture.order(wipe);
+        assert_eq!(counted(), None, "premise: the order wipes it");
+        assert_eq!(fixture.server.turn([]), AfterTurn::Wait);
+        assert_eq!(counted(), Some(1));
     }
 
     /// Removing a backend closes its connections at rest. The worker says once that nobody

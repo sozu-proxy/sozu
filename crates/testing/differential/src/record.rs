@@ -37,6 +37,10 @@ impl Record {
     /// carries is its own affair. So when one of the two is torn, how many connections it took
     /// is not compared, nor what the worker counts for each of them ([`is_of_connections`]).
     /// What was asked and answered is, and all that is counted for it.
+    ///
+    /// Why a connection at rest closed is never compared, since a backend that ends one right
+    /// behind its answer may do it before or after it comes to rest. The counts that a
+    /// conversation ends with are asked of each runtime alone.
     pub fn difference(&self, other: &Record) -> Option<String> {
         let mut lines = Vec::new();
         let is_torn = self.is_torn || other.is_torn;
@@ -67,7 +71,10 @@ impl Record {
             }
         }
         let names = self.counters.keys().chain(other.counters.keys());
-        let names = names.filter(|name| !(is_torn && is_of_connections(name)));
+        let is_compared = |name: &str| {
+            !name.starts_with(names::backend::POOL_EVICTED) && !(is_torn && is_of_connections(name))
+        };
+        let names = names.filter(|name| is_compared(name));
         for name in names.collect::<BTreeSet<_>>() {
             let (mine, theirs) = (self.counters.get(name), other.counters.get(name));
             if mine != theirs {
