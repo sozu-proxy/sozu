@@ -1210,8 +1210,8 @@ pub enum FrontendTarget {
     },
     /// several clusters share the traffic, request by request: 'weighted blue=95 green=5'
     Weighted {
-        /// a cluster and its weight, format: <cluster id>=<weight>. Its share is its weight over
-        /// the sum of them all; a weight of 0 gets no request. Repeatable
+        /// a cluster and its weight. Its share is its weight over the sum of them all; a weight
+        /// of 0 gets no request. Repeatable
         #[clap(required = true, value_name = "CLUSTER=WEIGHT", value_parser = parse_weighted_cluster)]
         clusters: Vec<WeightedCluster>,
     },
