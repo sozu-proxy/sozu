@@ -324,6 +324,16 @@ pub async fn play<P: LocalProviders, W: Worker>(
         // on who is faster.
         counters.remove(names::h2::CLOSE_WITH_ACTIVE_STREAMS);
     }
+    if scenario.crosses_an_end() {
+        // A worker that has seen the end takes another connection at once. One that has not
+        // takes the kept one, and sends the request again once it sees it.
+        let depends = [
+            names::backend::POOL_HIT,
+            names::backend::RETRY_CAPTURES_ARMED,
+            names::backend::RETRY_STALE_UPSTREAM,
+        ];
+        counters.retain(|name, _| !depends.iter().any(|its| name.ends_with(its)));
+    }
     if scenario.closes_on_bytes() {
         // The worker counts what it read and wrote until then.
         counters.retain(|name, _| !name.contains("bytes_"));

@@ -585,6 +585,15 @@ impl Scenario {
         conversation.steps.iter().any(|step| step.has(does))
     }
 
+    /// Whether a request may cross the end of the kept connection that it would take.
+    pub(crate) fn crosses_an_end(&self) -> bool {
+        let Traffic::Written(conversation) = &self.traffic else {
+            return false;
+        };
+        let does = |does: &Does| matches!(does, Does::HearsAHeadAtMost(_));
+        conversation.steps.iter().any(|step| step.has(does))
+    }
+
     /// TCP, as `seed` says.
     pub fn tcp(seed: u64) -> Self {
         let mut rng = Rng::new(seed);
