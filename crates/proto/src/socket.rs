@@ -2017,6 +2017,33 @@ pub(crate) mod tests {
         assert_eq!(read(&mut stream), (0, SocketResult::Closed));
         assert!(!stream.was_reset(), "the peer ended its stream");
     }
+
+    /// A backend connection changes session, not history: the log lines name the new
+    /// session, what was sent still counts, and a reset is not forgotten.
+    ///
+    /// TO SEE THIS RED: drop `rename_session` from `transport_over_socket!`
+    /// (`crates/runtime-mio/src/socket.rs`): that of the trait does nothing.
+    #[test]
+    fn a_session_stream_takes_the_name_of_another_session() {
+        let peer = "192.0.2.7:443".parse().expect("an address");
+        let mut stream = SessionTcpStream::new(reset_stream(), Ulid::generate(), Some(peer));
+        stream.socket_read(&mut [0; 8]);
+        let sent = SocketHandler::bytes_sent(&stream);
+        assert!(SocketHandler::was_reset(&stream), "premise: a history");
+
+        let session = Ulid::generate();
+        crate::transport::Transport::rename_session(&mut stream, session);
+
+        assert_eq!(stream.session_ulid(), Some(session));
+        assert_eq!(SocketHandler::bytes_sent(&stream), sent);
+        assert!(SocketHandler::was_reset(&stream));
+        assert_eq!(SocketHandler::peer_addr(&stream), Some(peer));
+
+        // A socket that names no session has nothing to rename.
+        let mut bare = ended_stream();
+        crate::transport::Transport::rename_session(&mut bare, session);
+        assert_eq!(SocketHandler::session_ulid(&bare), None);
+    }
 }
 
 /// [`rustls_socket_read`] and [`plain_socket_read`] against an in-memory

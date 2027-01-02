@@ -215,7 +215,7 @@ by the main process and workers (like the log level):
 | `ctl_command_timeout`         | maximum time (in milliseconds) the command line will wait for the next message of the main process, `0` disables it; a soft `shutdown` ignores it and waits for the drain. Keep it longer than twice `worker_timeout`, so that the main process has the time to tell which worker did not answer. Defaults to `30000`                                                                                                                                                                                                                                                                                                                                                                                                                      | milliseconds                              |
 | `pid_file_path`               | path of a file that holds the pid of the main process. When the key is absent, the path is the value of the `SOZU_PID_FILE_PATH` environment variable when Sōzu was built, for a package that sets it, and otherwise no file is written. Sōzu does not start if it cannot write the file                                                                                                                                                                                                                                                                                                                                                                                                                                                   |                                           |
 | `front_timeout`               | maximum time of inactivity for a front socket (seconds). Defaults to `60`. On an HTTP/1.1 frontend it also bounds a request's whole backend connection failover; see "Backend connection failover". While a response is in progress and the client has taken every byte so far, the client is waiting on the backend: this timeout then leaves the response to `back_timeout` instead of cutting it (#1906). A client that stops reading is closed too, once it has taken nothing, during a whole `front_timeout`, of the output Sōzu holds for it. What an HTTP/1.1 client sends behind a complete request is not activity until the response has ended. On a TCP listener, and after a WebSocket upgrade, `front_timeout` and `back_timeout` form one idle timeout: a byte received from either side restarts both, and the shorter one closes the connection. To keep idle connections longer, raise both. An idle HTTP/2 client is told with a `GOAWAY(NO_ERROR)` before its connection ends: see "End of an idle HTTP/2 connection".                                       |                                           |
-| `back_timeout`                | maximum time of inactivity for a backend socket (seconds). Defaults to `30`. Can be overridden per listener. While Sōzu still holds response bytes the client has not taken, it stops reading the backend itself: this timeout then leaves the response to `front_timeout` instead of cutting it, so a slow client is never charged to the backend (#1906). A pooled backend connection with no request in flight (an HTTP/2 connection whose last stream has ended, an HTTP/1.1 keep-alive connection) is not bounded by this timeout: the timeout neither closes that connection nor ends the client session, which keeps serving its other requests. On a TCP listener, and after a WebSocket upgrade, the shorter of `front_timeout` and `back_timeout` applies: see `front_timeout`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | seconds                                   |
+| `back_timeout`                | maximum time of inactivity for a backend socket (seconds). Defaults to `30`. Can be overridden per listener. While Sōzu still holds response bytes the client has not taken, it stops reading the backend itself: this timeout then leaves the response to `front_timeout` instead of cutting it, so a slow client is never charged to the backend (#1906). It is also how long a backend connection waits for its next request before Sōzu closes it, see "Shared backend connections"; the session of a client goes on meanwhile, and keeps a connection that only this client may use as long as it lasts. On a TCP listener, and after a WebSocket upgrade, the shorter of `front_timeout` and `back_timeout` applies: see `front_timeout`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | seconds                                   |
 | `connect_timeout`             | maximum time to establish a backend connection (seconds). Defaults to `3`; on expiry an HTTP request fails over to another backend while `max_connection_attempts` lasts, a TCP session is closed; either way the timeout is counted against the backend |                                           |
 | `max_connection_attempts`     | how many backend connections a request may try, the first included, before it is answered `503` (HTTP) or closed (TCP). A failed connection — refused, timed out on `connect_timeout`, or reporting a socket error — is counted against its backend and the request goes to another backend while attempts remain. Defaults to `5` (the hard-coded `CONN_RETRIES` of earlier versions allowed `3`). Must lie in `1`-`255`; a value outside it is rejected at config-load time. Each cluster may override it, and `sozu connection-attempts set` changes it on running workers. See "Backend connection failover". | integer (1-255, default 5)                |
 | `accept_queue_timeout`        | maximum time (in seconds) a TCP connection stays in sozu's accept queue before being dropped. Defaults to `60`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | seconds                                   |
@@ -652,10 +652,10 @@ after about 50 milliseconds. A worker leaves once both times are over:
 - A connection that is left idle counts neither for `max_connections_per_ip` nor for
   `max_connections_per_subnet`, as if it were closed. Its next request counts again, and
   is answered 429 if other connections have taken the places meanwhile.
-- It keeps its connection to its backend, which still counts for the `max_connections` of
-  that backend, or for `max_connections_per_backend`. At that limit, a request of another
-  client during the stop can be answered 503, where a stop that closes the idle
-  connections at once has freed the place. With `drain_timeout_seconds = 0` it does.
+- It holds no connection to a backend, and no place among the `max_connections` of one,
+  unless its connection is for this client alone (see "Shared backend connections"). Its
+  next request takes a connection that waits for one, or opens its own. The worker does
+  not wait for the backend connections that nobody uses: it closes them as it leaves.
 - A request that comes on such a connection is served with the buffers that it holds. With
   a buffer pool that is nearly empty, a client that comes later can then be refused for
   want of them, as when any other request is under way.
@@ -839,7 +839,9 @@ sticky_name = "SOZUBALANCEID"
 
 The cookie holds the `sticky_id` of the backend that answered, or its backend id
 when it has none, and the client comes back to that backend as long as it is
-available. The default backend id, `<cluster_id>-<index>-<address>`, shows the
+available. A client that does not send the cookie back gets a new choice of
+backend and a new `Set-Cookie` with each request, also on one connection. The
+default backend id, `<cluster_id>-<index>-<address>`, shows the
 client the internal address of the backend: set a `sticky_id` to hide it. When
 the `address` of a backend is a host name, the address it resolves to is at the
 end of both, whatever they are set to.
@@ -2414,7 +2416,7 @@ backend set they read on every request:
   over the declaration order, so an unweighted cluster selects exactly as it
   did before `ROUND_ROBIN` read the weight.
 - `LEAST_LOADED` and `POWER_OF_TWO` compare each candidate's load divided by
-  its weight: a backend of weight 200 carrying 10 connections is as loaded as
+  its weight: a backend of weight 200 that serves 10 connections is as loaded as
   one of weight 100 carrying 5. With equal weights the comparison is the one
   on raw loads, and ties break as before (the first in declaration order for
   `LEAST_LOADED`, a seeded coin flip for `POWER_OF_TWO`).
@@ -2604,9 +2606,11 @@ next request, which pays one `connect_timeout` before failing over, until its
 back-off has grown or a `health_check` removes it.
 
 **Stale keep-alive replays.** The same budget bounds the replay of an
-idempotent request written to a pooled keep-alive connection the backend had
-already closed ("Stale-upstream retry" below): with the default of 5, one such
-request can be replayed to up to 4 backends (`n - 1`), against 2 before.
+idempotent request written to a kept connection the backend had already closed
+("Stale-upstream retry" below). The replay goes on a new connection, so a
+backend that restarts behind many connections at rest costs a request one
+attempt. Only a backend at its `max_connections`, where no new connection may
+open, makes the replay take another one at rest.
 
 **Each retry skips the backends that already failed for the request**,
 whatever the `load_balancing` policy: they are left out of the candidates the
@@ -2695,8 +2699,8 @@ counted, and the metrics: [health_checks.md](./health_checks.md#passive-failure-
 
 #### Client affinity
 
-`HRW` and `MAGLEV` pin each client to one backend: whenever Sōzu dials a new
-backend connection for a client, the same client key lands on the same backend,
+`HRW` and `MAGLEV` pin each client to one backend: each request or TCP session
+with the same client key lands on the same backend,
 on every worker and across restarts, for as long as that backend stays in the
 cluster and healthy. When a backend is added or removed only the keys it wins
 or held move. The key is:
@@ -2734,7 +2738,7 @@ process refuses the combination in both orders — an `AddCluster` naming a key
 for a cluster that already has a TCP frontend, and an `AddTcpFrontend` joining a
 cluster that names one — and the configuration file refuses either key on a
 `protocol = "tcp"` cluster. Both keys are hot-updatable: re-adding the cluster
-(`AddCluster`) applies the new key source from the next dial. Every other
+(`AddCluster`) applies the new key source from the next request. Every other
 policy ignores both and derives no key, so it selects exactly as before —
 unless the cluster is shuffle-sharded (see "Shuffle sharding"), which derives
 the key under every policy to draw the client's shard.
@@ -2749,15 +2753,12 @@ Three behaviours to know:
 - **A sticky session wins.** On a cluster with `sticky_session`, a cookie
   naming a live backend is honoured; the key decides only where a client
   without a usable sticky cookie lands.
-- **Connection reuse wins; the key applies only when a new backend connection
-  is dialled.** A request that reuses a backend connection its session already
-  holds — an H1 keep-alive connection, an H2 multiplexed one — goes where that
-  connection goes, whatever its own key. Behind an upstream proxy or CDN that
-  multiplexes several tenants over warm keep-alive or H2 connections, the
-  tenants of one such connection therefore follow that connection's backend,
-  not their own key; the key spreads them only over the connections the proxy
-  opens. Clients that reach Sōzu on their own connections are keyed as
-  configured.
+- **The key is that of the request, not of the connection.** Two requests on one
+  client connection, kept HTTP/1.1 or HTTP/2, go where their own keys lead.
+  Behind an upstream proxy or CDN that carries several tenants over the same
+  connections, each tenant therefore reaches its own backend. The exception is a
+  client that authenticated its backend connection with NTLM or Negotiate: its
+  requests follow that connection (see "Shared backend connections").
 - **A header or cookie key is chosen by the client.** It spreads clients over
   backends; it does not stop a client from picking its backend by picking its
   value, exactly as a sticky-session cookie does not.
@@ -2857,8 +2858,8 @@ How it composes with the rest of selection:
 - **A sticky session wins.** On a cluster with `sticky_session`, a cookie
   naming a live backend is honoured even outside the client's shard; a client
   without a usable cookie selects inside its shard.
-- **Connection reuse wins.** As for the client key, a request that reuses a
-  backend connection its session already holds follows that connection.
+- **The shard is that of the request**, as the client key it is drawn from: see
+  "Client affinity".
 - **Backups are outside every shard.** The shard is drawn from the primary
   backends. `FALLBACK` reaches the backup tier only after spilling over.
   `STRICT` never uses a backup, and backups do not take part in its decision:
@@ -2930,26 +2931,28 @@ load_metric = "REQUESTS"
 
 | value | load of a backend | counted on |
 |---|---|---|
-| `CONNECTIONS` (default) | the connections Sōzu holds open to it | HTTP, HTTPS and TCP clusters |
+| `CONNECTIONS` (default) | the connections to it that serve a client | HTTP, HTTPS and TCP clusters |
 | `REQUESTS` | the HTTP requests in flight on it, plus its open WebSocket connections | HTTP and HTTPS frontends only |
-| `CONNECTION_TIME` | its peak-EWMA connect time, times one more than its open connections | HTTP, HTTPS and TCP clusters |
+| `CONNECTION_TIME` | its peak-EWMA connect time, times one more than the connections that serve a client | HTTP, HTTPS and TCP clusters |
 
-- `CONNECTIONS` counts every connection a worker opened to the backend and has
-  not closed yet: a TCP session's, an HTTP/1.1 connection kept alive between
-  requests, and an HTTP/2 connection however many streams it carries.
+- `CONNECTIONS` counts the connections to the backend that a client uses: a TCP
+  session's, an HTTP/1.1 connection from its request to the end of the
+  response, and an HTTP/2 connection while it carries a stream, however many it
+  carries. One at rest is open and is no load (see "Shared backend
+  connections").
 - `REQUESTS` counts an HTTP request from the moment the worker puts it on one
   of the backend's connections until its exchange ends there, over HTTP/1.1
   and HTTP/2 alike, and a WebSocket connection for as long as it stays open. It suits an HTTP
-  cluster whose backends multiplex HTTP/2 streams or keep idle connections
-  alive, where the connection count says little about the work in progress.
+  cluster whose backends multiplex HTTP/2 streams, where the connection count
+  says little about the work in progress.
 - `CONNECTION_TIME` reads the time the backend takes to accept a connection, as
   a peak-weighted moving average that rises at once on a slow connect and
-  decays back over time, multiplied by one more than its open connections, so
-  a slow or busy backend reads as loaded. HTTP, HTTPS and TCP all record it.
+  decays back over time, multiplied by one more than the connections to it that
+  serve a client, so a slow or busy backend reads as loaded. HTTP, HTTPS and TCP all record it.
 - On a UDP cluster the load of a backend is the flows open on it, whatever the
   metric: a UDP flow opens no connection, carries no request Sōzu can count and
-  has no connect time. The connections that the same cluster holds to the
-  backend for a TCP or HTTP frontend are added to its flows. A flow counts from
+  has no connect time. The connections to the backend that serve a client of a
+  TCP or HTTP frontend of the same cluster are added to its flows. A flow counts from
   its first datagram until it ends, by the listener's idle timeout or by
   `responses` or `requests` (see "UDP clusters"), so a short timeout makes the
   count follow the clients that are really there. With `requests = 1` a flow ends
@@ -2994,13 +2997,103 @@ of the client's shard when the cluster shards), whatever the weights, and
   `load_metric = "CONNECTIONS"` on the cluster and send it again, for instance
   with `sozu reload`, to clear the warning.
 
+#### Shared backend connections
+
+Once a backend has answered, its connection stays open, **at rest**, and the
+next request to that backend takes it, whichever client sends this request
+([#124](https://github.com/sozu-proxy/sozu/issues/124)). It saves a TCP
+handshake with the backend, for the clients that connect for one request
+above all. Each worker shares the connections of its own clients, for HTTP and
+HTTPS frontends, with backends in HTTP/1.1 and in HTTP/2. A TCP session still has
+a connection for itself. There is no key to turn this on or off.
+
+**The cluster chooses a backend for each request**: the sticky cookie first, then
+the `load_balancing` policy. The request then takes a connection to that
+backend, and the worker opens one when none is at rest. Two requests of a client
+that keeps its connection can therefore reach two backends. An application that
+needs one backend per client needs `sticky_session`, `HRW` or `MAGLEV`.
+
+**A connection serves one client at a time**, over HTTP/2 too: the streams of two
+clients never share a connection at the same moment.
+
+**Some connections serve one client only**, and close with it:
+
+- One that authenticates its client, as NTLM and Negotiate do (Kerberos, SPNEGO,
+  Nego2): the backend then takes all that comes on the connection for this
+  client. Sōzu sees it in the `Authorization` or `Proxy-Authorization` of a
+  request and in the `WWW-Authenticate` or `Proxy-Authenticate` of a response, and
+  counts as such a field that it cannot read. The next requests of this client to
+  this cluster go on this connection, whatever the policy or the cookie says.
+- One that carried a `GET`, a `HEAD` or a `DELETE` with a body, which many servers
+  do not read.
+
+An HTTP/2 connection on which a request ended without any answer, such as one
+that got a `504` or that its client cancelled, serves no other client until the
+backend says something on it: this backend may be gone without a word. The next
+requests of the same client still choose their backend as any other request, and
+take this connection when they choose this one.
+
+**Others close instead of coming to rest**, as they always did: a WebSocket
+connection, an HTTP/1.1 connection on which either side said `Connection: close`,
+one that answered before it had the whole request, and one that sent bytes that
+nobody asked for. Sōzu forwards the `Connection: close` of a client to an
+HTTP/1.1 backend, so a client that sends it, as load generators without
+keep-alive do, leaves no connection to the next one.
+
+**What bounds them:**
+
+| bound | effect |
+|---|---|
+| `back_timeout` of the listener | A connection closes when no request came for it during this time, up to two seconds late: the worker looks for such connections once a second. |
+| `max_connections` of the backend, `max_connections_per_backend` | Connections at rest count. The one that has been at rest for longest closes first. See "Per-backend connection caps". |
+| `max_connections` of the worker | Everything the worker holds open, clients, listeners, UDP flows and backend connections, may be twice this value. Above that, connections at rest close, the oldest first. They never keep a client out, and a worker with a very small `max_connections` keeps none. |
+| file descriptors | When the process has none left (`EMFILE`, `ENFILE`), the oldest one at rest closes, and the worker tries once more. |
+
+Without a cap, a worker keeps as many connections to a backend as it had requests
+there at the same moment in the last `back_timeout`. They hold no buffer.
+
+Removing a backend or its cluster, changing its `unix_path`, and a `CloseSessions`
+order close its connections at rest at once. After a change of `http2`, the next
+request to the backend closes those of the other version. During a soft stop they
+still serve the clients that are left, those that are idle and send their next request
+in time included, and the last of them close with the last client: they never make a
+stop longer. As every request of a stop, such a last one says `Connection: close` to an
+HTTP/1.1 backend, so the connection that it takes serves no other one behind it.
+
+**What to check on the backends:**
+
+- **Their keep-alive timeout is longer than `back_timeout`.** A backend that
+  closes first may do so as a request leaves. Over HTTP/1.1 Sōzu sends a
+  request again when its method is idempotent (see "Stale-upstream retry"), and
+  answers `502` to a `POST`. Over HTTP/2 it answers `502`, unless the backend said
+  that it did not process the request. Apache httpd closes after 5 seconds by
+  default, when `back_timeout` is 30.
+- **They read the whole body of a `POST`, or close the connection.** What a
+  backend leaves unread is in front of the next request, which it then
+  misreads. That request could only be one of the same client. It can now be
+  one of another client, so a backend that gets this wrong lets a client tamper
+  with the requests of others (request smuggling, "CL.0"). Sōzu cannot tell which
+  `POST` was read.
+- **They tie nothing to a connection**, other than through the schemes above. A
+  backend that recognises a client by its connection has to answer
+  `Connection: close`.
+- **They send nothing out of turn.** HTTP/1.1 tells responses apart by their order
+  alone. Sōzu closes a connection where bytes come while it is at rest, and counts
+  them in `backend.unsolicited_data`. Bytes that come as the next request leaves, or
+  after it, look like its response, and this request may be that of another client.
+
+`backend.pool.hit` and `backend.pool.miss` tell how many requests found a
+connection, and `backend.pool.idle` how many are at rest: see "Backend pool".
+
 #### Per-backend connection caps
 
 A backend can be given the most connections each worker keeps open to it at
 once, the `maxconn` of other proxies
 ([#1984](https://github.com/sozu-proxy/sozu/issues/1984)). A backend at its cap
-takes no new connection until one of its connections closes: new connections
-go to the cluster's other backends, and when every backend that could take one
+takes no new connection until one of its connections closes. It still takes the
+requests that need none: those that find one of its connections at rest, or an
+HTTP/2 one of their own client with room for a stream. Anything else
+goes to the cluster's other backends, and when every backend that could take it
 is at its cap the worker refuses, as it refuses when no backend can be
 selected at all — HTTP answers `503`, TCP closes the client connection — without
 dialing any backend. Sōzu has no queue: a refused request is not held until a
@@ -3027,8 +3120,9 @@ From the CLI: `sozu cluster add … --max-connections-per-backend 64` and
 `AddCluster` or `AddBackend` upsert changes the cap from the next selection.
 Every `AddCluster` sets the cluster default, so an upsert without it puts the
 cluster's backends back to unlimited, as it resets the load-balancing policy and
-the sharding. Lowering a cap below a backend's open connections closes none of
-them: the backend takes no new one until enough have closed. A `host:port`
+the sharding. Lowering a cap below a backend's open connections closes those at
+rest, as many as it takes, and none that serves: each of these closes when it
+has served, as long as the backend is over its cap. A `host:port`
 backend entry caps each address it resolves to on its own.
 
 **The cap is per worker.** Each worker keeps its own count of the connections
@@ -3042,14 +3136,14 @@ so the cap is never exceeded.
 
 **It caps connections, not requests.** What counts is every connection the
 worker holds open to the backend: a TCP session's; an HTTP connection from the
-moment it is dialed, through its requests, and while it waits idle in a client
-session's keep-alive pool for that client's next request; an HTTP/2 backend
-connection once, however many streams it carries. A request that reuses such a
-pooled connection opens nothing and is never refused by the cap; it is the
-next dial that is. With HTTP keep-alive, idle pooled connections therefore hold
-their slots until the client session ends or the backend closes them, so leave
-room for them. Connections are counted when they are reserved and released
-when they close, so a closed connection frees its slot for the next selection.
+moment it is dialed, while it serves and while it is at rest; an HTTP/2 backend
+connection once, however many streams it carries. Connections at rest keep no
+request out: a request takes one of them, and when it needs a new connection
+all the same, the one that has been at rest for longest closes to make room. A
+TCP session always opens its own connection, so on a cluster that also serves
+HTTP it is refused while connections at rest fill the cap. Connections are
+counted when they are reserved and released when they close, so a closed
+connection frees its slot for the next selection.
 
 **It is not a health event.** A backend at its cap is busy, not down: it stays
 available, its retry policy is untouched, no `backend.down` is counted and no
@@ -3091,8 +3185,10 @@ one full backend and selected another, and `backend.max_connections.exhausted`
 counts the refusals because every usable backend was full. The first refusal of
 an episode logs one `warn!`, and the first selection that finds a backend again
 logs one `info!`; refusals in between are counted, not logged, by the cap
-itself. Compare a backend's `connections_per_backend` gauge, which each
-worker reports for itself, with its cap to see how close it runs.
+itself. A backend's `connections_per_backend` gauge, which each
+worker reports for itself, counts the connections at rest: it can stay at the
+cap while the backend has nothing to do. The two counters say whether the cap is
+too low.
 
 **Before enabling it.** The fields are new in `AddBackend` (8) and `Cluster`
 (25). An older worker ignores them and does not cap, so upgrade the main
@@ -6632,7 +6728,7 @@ request on, while an open HTTP/1.1 connection keeps the old one until it closes
 | `proxy_protocol_trusted_sources`          | `string[]`      | session-at-accept    | `[]` (any peer)         | The peers allowed to send the PROXY protocol header; replaced whole, an empty list lets any peer in again. Requires `expect_proxy` (see "Restricting who may send a PROXY protocol header") |
 | `sticky_name`                             | `string`        | next H2 request / H1 connection | `"SOZUBALANCEID"`       | Sticky-session cookie name                                                                                                                                   |
 | `front_timeout`                           | `u32` (seconds) | session-at-accept    | `60`                    | Max idle time on the client socket. After a WebSocket upgrade, the shorter of the two timeouts applies, as on a TCP listener                                 |
-| `back_timeout`                            | `u32` (seconds) | session-at-accept    | `30`                    | Max idle time on the backend socket. After a WebSocket upgrade, the shorter of the two timeouts applies, as on a TCP listener                                |
+| `back_timeout`                            | `u32` (seconds) | session-at-accept    | `30`                    | Max idle time on the backend socket, and of a backend connection that waits for its next request. After a WebSocket upgrade, the shorter of the two timeouts applies, as on a TCP listener                                |
 | `connect_timeout`                         | `u32` (seconds) | session-at-accept    | `3`                     | Max time to establish a backend connection                                                                                                                   |
 | `request_timeout`                         | `u32` (seconds) | session-at-accept    | `10`                    | Max time to send the head of an HTTP/1.1 request, which its bytes do not push out; also bounds the lingering close of an H1 connection answered before its request was received whole, or ahead of another one (RFC 9112 §9.6), and of an H2 connection after the final GOAWAY of a drain; one whose final GOAWAY carries an error code, or ends an idle connection, lingers at most 1 s and 256 KiB, never longer than this |
 | `http_answers`                            | file paths      | next H2 request / H1 connection | built-in defaults       | The listener's pages, one `--answer-<status> <path>` flag each: 301, 401, 404, 408, 413, 421, 429, 502, 503, 504 and 507. Each one replaces the page that the listener was created with. A client of the command socket can also patch the 400, and every status of the `answers` map. Per-cluster `answer_503` overrides are preserved. |
@@ -7272,11 +7368,11 @@ HTTP/1.1 and HTTP/2 code paths unless noted otherwise. The prefix (default
 | `client.connections_max`              | gauge   | proxy            | Configured `max_connections`. Renamed from `client.max_connections`                                                                                                                                                                                                      |
 | `client.connections_percent`          | gauge   | proxy            | Percentage of `max_connections` in use. Renamed from `client.connections_percentage`                                                                                                                                                                                     |
 | `connections.rejected_per_cluster_ip` | counter | cluster, backend | HTTP/HTTPS request answered with 429 because the per-(cluster, source-IP or subnet) connection limit was reached; a TCP session that limit closes is not counted. Labels carry `cluster_id` and `backend_id` (always empty: rejected before backend selection).          |
-| `slab.entries`                        | gauge   | proxy            | Session slab allocator slots used, those of listeners and of UDP flows included                                                                                                                                                                                                               |
-| `slab.listener_entries`               | gauge   | proxy            | Slab slots held by listeners (HTTP, HTTPS, TCP and UDP), each from its `AddListener` to its `RemoveListener`. They are reserved on top of the capacity sized for connections and are not charged to the accept gate, so both percentages below leave them out, as they do the slot of each UDP flow (`udp.active_flows`) |
+| `slab.entries`                        | gauge   | proxy            | Session slab allocator slots used, those of listeners, of UDP flows and of backend connections at rest included                                                                                                                                                                                                               |
+| `slab.listener_entries`               | gauge   | proxy            | Slab slots held by listeners (HTTP, HTTPS, TCP and UDP), each from its `AddListener` to its `RemoveListener`. They are reserved on top of the capacity sized for connections and are not charged to the accept gate, so both percentages below leave them out, as they do the slot of each UDP flow (`udp.active_flows`) and of each backend connection at rest (`backend.pool.idle`) |
 | `slab.capacity`                       | gauge   | proxy            | Physical slab capacity: at least `10 + slab_entries_per_connection * max_connections`, plus listener headroom grown in powers of two. Session-driven growth and listener headroom are both retained as high-water allocations until the worker exits                      |
-| `slab.usage_percent`                  | gauge   | proxy            | `(slab.entries - slab.listener_entries - udp.active_flows) * 100 / (10 + slab_entries_per_connection * max_connections)`: the share of the room sized for connections in use. The slots of listeners and of UDP flows are left out, so a worker serving no connection reads close to 0 however many listeners it holds |
-| `slab.accept_threshold_percent`       | gauge   | proxy            | `(slab.entries - slab.listener_entries - udp.active_flows) * 100 / (10 + 2 * max_connections)`. Charts proximity to the `at_capacity()` accept gate, which closes at 100 % and can do so while `slab.usage_percent` still shows headroom (the room sized for connections is larger when `slab_entries_per_connection > 2`). The slots of listeners and of UDP flows are not charged to the gate |
+| `slab.usage_percent`                  | gauge   | proxy            | `(slab.entries - slab.listener_entries - udp.active_flows - backend.pool.idle) * 100 / (10 + slab_entries_per_connection * max_connections)`: the share of the room sized for connections in use. The slots of listeners, of UDP flows and of backend connections at rest are left out, so a worker serving no connection reads close to 0 however many listeners it holds |
+| `slab.accept_threshold_percent`       | gauge   | proxy            | `(slab.entries - slab.listener_entries - udp.active_flows - backend.pool.idle) * 100 / (10 + 2 * max_connections)`. Charts proximity to the `at_capacity()` accept gate, which closes at 100 % and can do so while `slab.usage_percent` still shows headroom (the room sized for connections is larger when `slab_entries_per_connection > 2`). The slots of listeners, of UDP flows and of backend connections at rest are not charged to the gate |
 | `process.uptime_seconds`              | gauge   | proxy            | Seconds since the worker started. Captured once in `Server::new`; never reset on hot upgrade (the new worker starts its own counter)                                                                                                                                     |
 | `server.live`                         | gauge   | proxy            | `1` while the worker accepts traffic, `0` once a graceful shutdown is requested. Mirrors Envoy `server.live` semantics — L4 health checks (HAProxy / cloud LBs) can poll this gauge to drain a worker before the OS-level termination signal lands                       |
 | `server.drain.tcp_sessions`           | gauge   | proxy            | TCP sessions a soft-stopped worker keeps forwarding under their listener's `drain_timeout_seconds`. Set on every soft-stop pass, to `0` once the last one is gone; absent until the worker is soft-stopped                                                                 |
@@ -7517,8 +7613,8 @@ as [`metrics.detail`](#cardinality-knob-metricsdetail) keeps them.
 
 | Metric                              | Type    | Scope            | Description                                                                                                                                                                                                                                                                                                                            |
 | ----------------------------------- | ------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `backend.connections`               | gauge   | proxy            | Active backend connections                                                                                                                                                                                                                                                                                                             |
-| `connections_per_backend`           | gauge   | cluster, backend | Per-backend connection count                                                                                                                                                                                                                                                                                                           |
+| `backend.connections`               | gauge   | proxy            | Open backend connections, those at rest included (`backend.pool.idle`) |
+| `connections_per_backend`           | gauge   | cluster, backend | Open connections to this backend, those at rest included |
 | `backend.up`                        | counter | cluster, backend | Backend marked as healthy (after successful connection, a success at its cluster's `observe` level, or the health check lifting a passive mark)                                                                                                                                                                                        |
 | `backend.down`                      | counter | cluster, backend | Backend marked as unhealthy (retry policy triggered: its cluster's `error_limit` reached)                                                                                                                                                                                                                                              |
 | `backend.passive.errors.connect`    | counter | cluster, backend | Failed backend connections counted toward the cluster's `error_limit`. A failed connection inside an open back-off window is not counted. See "Passive failure detection". |
@@ -7533,25 +7629,25 @@ as [`metrics.detail`](#cardinality-knob-metricsdetail) keeps them.
 | `backend.shard.exhausted`           | counter | cluster          | Shuffle sharding `STRICT`: a selection found no backend of the client's shard able to take a connection and chose none (HTTP 503, TCP close, UDP flow not admitted). See "Shuffle sharding". |
 | `backend.max_connections.skipped`   | counter | cluster          | Per-backend connection caps: a selection left out at least one backend at its `max_connections` and selected another backend (a sticky client moved off its full backend counts too). See "Per-backend connection caps". |
 | `backend.max_connections.exhausted` | counter | cluster          | Per-backend connection caps: every backend that could take a connection was at its `max_connections`, so the selection chose none (HTTP 503, TCP close). Not a health event: no backend is marked down and the cluster does not fail open. See "Per-backend connection caps". |
-| `backend.retry.stale_upstream`      | counter | cluster, backend | A request written onto a POOLED H1 keep-alive backend connection that then closed without answering was re-issued on a fresh backend instead of being answered `502 Bad Gateway`. Labelled with the **stale** backend — the one that did not answer. One client request can increment this more than once. See "Stale-upstream retry" below, which covers how to read a rate that tracks the request rate. |
-| `backend.unsolicited_data`          | counter | cluster, backend | An HTTP/1.1 backend connection closed because its backend sent bytes that no request asked for: past the end of a response, or while the connection was idle in the session's keep-alive pool. HTTP/1.1 matches a response to its request by position alone, so those bytes would have answered the next request written to the connection; RFC 9112 §9.2 forbids reading them as a response, and Sōzu closes the connection and dials the next request a new one. Labelled with the backend that sent them. Zero on a healthy backend. A rate here means a backend whose responses are mis-framed (a body after a `HEAD` or `304` head, a `Content-Length` shorter than the body), or that can be made to emit a second response (response splitting, a request-smuggling bug of its own). Each one also logs a `warn!` line (`H1 backend sent bytes …`). A backend that closes an idle connection is not counted, and neither is one that first writes the `408 Request Timeout` some servers send on a connection they time out: that connection is closed the same way, with a `debug!` line. A lower bound: a connection its backend has already closed is not examined, so stray bytes followed at once by the backend's own close are counted only when the poller reported them before the close. |
+| `backend.retry.stale_upstream`      | counter | cluster, backend | A request written onto an HTTP/1.1 backend connection that had served before, and that then closed without answering, was sent again on a new connection instead of being answered `502 Bad Gateway`. Labelled with the **stale** backend — the one that did not answer. One client request can increment this more than once, when its backend is at `max_connections`. See "Stale-upstream retry" below, which covers how to read a rate that tracks the request rate. |
+| `backend.unsolicited_data`          | counter | cluster, backend | An HTTP/1.1 backend connection closed because its backend sent bytes that no request asked for: past the end of a response, or while the connection was at rest. HTTP/1.1 matches a response to its request by position alone, so those bytes would have answered the next request written to the connection; RFC 9112 §9.2 forbids reading them as a response, and Sōzu closes the connection and dials the next request a new one. Labelled with the backend that sent them. Zero on a healthy backend. A rate here means a backend whose responses are mis-framed (a body after a `HEAD` or `304` head, a `Content-Length` shorter than the body), or that can be made to emit a second response (response splitting, a request-smuggling bug of its own). Each one also logs a `warn!` line (`H1 backend sent bytes …`). A backend that closes an idle connection is not counted, and neither is one that first writes the `408 Request Timeout` some servers send on a connection they time out: that connection is closed the same way, with a `debug!` line. A lower bound: a connection its backend has already closed is not examined, so stray bytes followed at once by the backend's own close are counted only when the poller reported them before the close. |
 | `backend.retry.captures_armed`      | gauge   | proxy            | Request captures currently armed for a stale-upstream replay, summed over every live stream of this worker. Ceiling 512. To read the capture heap the bound is `2 * gauge * buffer_size`, not `gauge * buffer_size` — the write path grows a capture with `Vec::reserve`, so a multi-write capture can allocate twice what it carries. See "Capture budget" below. |
-| `backend.retry.captures_declined`   | counter | proxy            | An idempotent request written onto a pooled keep-alive upstream was not captured because 512 captures were already armed on this worker. Nothing was refused: the request proceeds un-replayable, and answers normally unless its upstream turns out to be stale. An **upper bound on lost retries, not a count of them** — most declined requests never needed the capture. Compare against `backend.retry.stale_upstream` before reading anything into its rate. Non-idempotent requests are never captured, so they never appear here. Only moves while `backend.retry.captures_armed` sits at the ceiling. |
+| `backend.retry.captures_declined`   | counter | proxy            | An idempotent request written onto an HTTP/1.1 backend connection that had served before was not captured because 512 captures were already armed on this worker. Nothing was refused: the request proceeds un-replayable, and answers normally unless its upstream turns out to be stale. An **upper bound on lost retries, not a count of them** — most declined requests never needed the capture. Compare against `backend.retry.stale_upstream` before reading anything into its rate. Non-idempotent requests are never captured, so they never appear here. Only moves while `backend.retry.captures_armed` sits at the ceiling. |
 
 #### Stale-upstream retry
 
-An H1 keep-alive backend connection sitting in the pool can be closed by its
+An HTTP/1.1 backend connection at rest can be closed by its
 peer at any time, and Sōzu may not have processed that event when the next
 request is routed. The request is then written onto a dead socket, the read
 returns EOF, and there is no response to forward.
 
-Sōzu re-issues that request on a fresh backend chosen by the load balancer
-instead of answering `502 Bad Gateway`. The retry is allowed only while **no
+Sōzu re-issues that request on a new connection, to a backend chosen by the load
+balancer, instead of answering `502 Bad Gateway`. The retry is allowed only while **no
 response byte has been received** — nothing was observed by the client, so
 re-issuing is unobservable — and only when all of the following hold:
 
-- the connection came out of the keep-alive pool, not a fresh dial. Sōzu
-  cannot tell *why* the upstream went away — a stale pool socket, a backend
+- the connection had served a request before, and is not a fresh dial. Sōzu
+  cannot tell *why* the upstream went away — a connection that closed at rest, a backend
   that half-closed after processing the request, and one that crashed
   mid-request all arrive as the same EOF — so this is a policy that narrows
   the retry to the case where an unobserved idle close is plausible, not a
@@ -7576,16 +7672,17 @@ The re-issued request is byte-identical to the first attempt, `Sozu-Id`
 included, so one client request still produces one access-log line. Retries
 consume the same per-request budget as connection attempts
 (`max_connection_attempts`, 5 by default); exhausting it answers `503` and increments
-`backend.connect.retries_exhausted`. That budget is the only bound: a re-issued
-request that again lands on a pooled connection may be re-issued again, so
-`backend.retry.stale_upstream` can increment more than once for one client
-request, and the counter is not the number of replays that reached a backend.
-It is incremented in `ConnectionH1::end_stream` / `ConnectionH2::end_stream`
-*before* the stream is pushed back onto `pending_links`, so `Router::plan_connect`
-has not yet had the chance to refuse it. With a budget of `n` attempts that is
-at most `n` increments for one client request, of which at most `n - 1`
-replays are actually written to a backend: the last increment is immediately
-followed by the exhausted-budget `503`.
+`backend.connect.retries_exhausted`.
+
+The re-issued request goes on a connection that was never used, and a request
+lost on such a connection is not sent again, so `backend.retry.stale_upstream`
+counts it once. One case is different: a backend at its `max_connections` may have no
+new connection, so the request takes another one at rest there, and can be lost
+again. With a budget of `n` attempts that is at most `n` increments for one client
+request, of which at most `n - 1` replays are written to a backend. The counter
+moves in `ConnectionH1::end_stream` and `ConnectionH2::end_stream`, before
+`Router::plan_connect` can refuse the last one, and the `503` of an exhausted
+budget follows.
 
 When the backend chosen for the retry refuses the connection, or does not
 accept it within `connect_timeout`, the request goes on to the next backend
@@ -7593,7 +7690,7 @@ within the same budget, like any request that no backend took. That failure is
 counted by `backend.connections.error`, not by `backend.retry.stale_upstream`.
 
 **Reading the counter.** It says "an upstream went away before answering", not
-"the pool held a closed socket". If its rate tracks the request rate, check the
+"the connection at rest was closed already". If its rate tracks the request rate, check the
 backends' own error rate and restart/OOM history first. Backends dying
 mid-request land on this counter too, and for them raising the keep-alive idle
 timeout changes nothing. If the backends are healthy, their keep-alive idle
@@ -7662,7 +7759,7 @@ slack loosens the constant by a factor of two; it does not make it depend on
 **Only idempotent requests are captured.** A capture for a non-idempotent
 request could never be spent — the method veto above would refuse the replay —
 so `Stream::arm_upstream_replay` does not take one, and does not spend a
-budget slot on it. Without that, a POST-heavy pooled workload would fill the
+budget slot on it. Without that, a workload of many POSTs would fill the
 budget with charges no replay could ever use: at 80% POST only about one slot
 in five would be spendable, and `backend.retry.captures_armed` sitting at 512
 would tell an operator nothing about why.
@@ -7677,7 +7774,7 @@ refused, no frontend parks, and no request fails *because of* the ceiling.
 retries, not a count of them. It counts requests left un-replayable; the great
 majority of those get a normal answer from an upstream that was never stale and
 would never have used the capture. Only the fraction that then hits the
-stale-pool race becomes a `502` the ceiling turned into a lost retry. Compare
+stale-connection race becomes a `502` the ceiling turned into a lost retry. Compare
 its rate against `backend.retry.stale_upstream`, which is how often that race
 actually fires on this worker, before reading anything into it.
 
@@ -7688,46 +7785,34 @@ pool footprint is `N * max_buffers * buffer_size`.
 
 #### Backend pool
 
-H2 mux reuses backend connections via
-`Router::backends: BackendConnections`
-(`crates/proto/src/protocol/mux/router.rs`). There is no separate pool abstraction: the
-map is the pool. It keeps the lowest-token connection inline and the others in
-a `BTreeMap<Token, Connection>`, so the one backend connection a session
-usually holds costs no heap allocation (a `BTreeMap` leaf would have been
-~18.8 KiB, 11 slots of a ~1.7 KiB `Connection`; sozu-proxy/sozu#1610). Reuse picks an existing non-draining H2 multiplex slot (below
-`SETTINGS_MAX_CONCURRENT_STREAMS`, or below the default limit while the
-backend's SETTINGS have not arrived and the connection is still connecting) or
-an H1 keep-alive socket; misses dial a fresh backend socket.
+These metrics are about the connections that the requests share, see "Shared
+backend connections". `IdleBackends`
+(`crates/proto/src/protocol/mux/idle_backends.rs`) has those at rest, and
+`Router::backends` (`crates/proto/src/protocol/mux/router.rs`) those that a session
+uses. A request takes the first of these that leads to the backend chosen for it:
 
-The map is ordered rather than hashed so that reuse is reproducible. Three of
-`Router::plan_connect`'s decisions read the scan order directly: the H2 least-loaded
-arm compares stream counts with a strict `<` (first-at-minimum wins), the
-connecting-backend fallback assigns last-wins, and the H1 keep-alive arm
-assigns and breaks. While the map was a `HashMap` its per-process `RandomState`
-seed therefore decided **which backend served a request** whenever two
-candidates tied — sozu-proxy/sozu#1338's widest order leak, and the only one
-that reaches a different machine rather than reordering bytes on one
-connection. The total order on `Token` resolves those three to the lowest,
-highest and lowest token respectively. This pins the choice; it does not
-rebalance anything, and `LEAST_LOADED` and the other `load_balancing`
-algorithms above are untouched — they choose which backend server to DIAL,
-while this chooses among sockets this session already holds.
+1. An HTTP/2 connection of its session with room for a stream
+   (`SETTINGS_MAX_CONCURRENT_STREAMS`, or the default limit until the backend has
+   sent its SETTINGS): the one with the fewest streams, and the lowest token on a tie.
+2. The connection at rest that came back last. Those that came back first then
+   close first.
+3. A new one.
 
-| Metric                        | Type    | Scope | Description                                                                                                                                                                                                                                                                                                                       |
-| ----------------------------- | ------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `backend.pool.hit`            | counter | proxy | Request attached to an existing backend connection (H2 multiplex slot or H1 keep-alive).                                                                                                                                                                                                                                          |
-| `backend.pool.miss`           | counter | proxy | No reusable connection found; a fresh dial starts. Incremented before `backend_from_request`, so failed selections still count. Dial may still fail — in that case `backend.pool.size` is not bumped.                                                                                                                             |
-| `backend.pool.size`           | gauge   | proxy | Live mux router entries. `+1` at `router.rs::connect` new-dial commit; `-1` at `connection.rs::pre_close_client_bookkeeping`, `mod.rs::close_backend` and, for the connection a WebSocket upgrade hands to its pipe, `Pipe::close`. Mirrors the `backend.connections` site set in mux exactly, so gauge symmetry follows from `backend.connections` correctness. Non-mux H1/TCP paths are NOT counted here. |
-| `backend.flow_control.paused` | counter | proxy | Direction-scoped counterpart of `h2.flow_control_stall`: emitted only when the converter stalls while writing toward an upstream backend (`Position::Client`) because the backend's HTTP/2 receive window is empty.                                                                                                               |
+The order never depends on a hash, so the same events give the same choice
+(sozu-proxy/sozu#1338).
+
+| Metric                          | Type    | Scope | Description |
+| ------------------------------- | ------- | ----- | ----------- |
+| `backend.pool.hit`              | counter | proxy | A request went on a connection that was already open: one of its session, or one at rest that any client of the worker left |
+| `backend.pool.miss`             | counter | proxy | A request found no such connection. The worker then opens one, unless it found no backend to choose: such a request counts here too, and so does one whose new connection fails |
+| `backend.pool.size`             | gauge   | proxy | The open connections to HTTP backends, those at rest included. It moves with `backend.connections`, which also counts the connections of TCP clusters |
+| `backend.pool.idle`             | gauge   | proxy | The connections at rest: no session holds them, and they wait for a request. `backend.pool.size` minus this one is what the clients use. Set once in a turn of the worker |
+| `backend.pool.evicted`          | counter | proxy | Connections that the worker closed while they were at rest: the sum of the reasons in the next row |
+| `backend.pool.evicted.<reason>` | counter | proxy | Why a connection at rest closed: `expired` (no request came for it within `back_timeout`), `pressure` (a client or a new connection needed its descriptor), `over_cap` (its backend had more connections than its `max_connections`), `hung_up` (the backend closed it), `unusable` (the backend spoke out of turn or takes no more requests, or its configuration changed), `removed` (its backend was removed), `ordered` (a `CloseSessions` order named it) or `stopping` (the worker stopped) |
+| `backend.flow_control.paused`   | counter | proxy | Direction-scoped counterpart of `h2.flow_control_stall`: emitted only when the converter stalls while writing toward an upstream backend (`Position::Client`) because the backend's HTTP/2 receive window is empty. |
 
 Intentionally **not** emitted in this slice (no corresponding lifecycle exists):
 
-- `backend.pool.idle_closed` — mux has no connection-level idle eviction. The H2
-  `stream_idle_timeout` cancels individual streams (slow-multiplex guard), not
-  pool entries.
-- `backend.pool.overflow` — `Router::backends` is unbounded. The only
-  new-connection refusal is HTTP/2 buffer-pool exhaustion (`MaxBuffers`),
-  unrelated to pool sizing.
 - `backend.flow_control.resumed` — the converter has no "resumed" boundary; the
   next writable cycle just succeeds when the backend ACKs window updates.
   Plumbing an explicit marker through the write pass's flush was deferred.

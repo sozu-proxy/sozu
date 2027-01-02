@@ -13,7 +13,8 @@ use slab::Slab;
 use sozu_command::state::ClusterId;
 
 use crate::{
-    Protocol, ProxySession, Token, metrics::names, server::ListenSession, session_slab::SessionSlab,
+    Protocol, ProxySession, Token, metrics::names, server::ListenSession,
+    session_slab::SessionSlab, turn::SharedSession,
 };
 
 /// The pool buffers a frontend session holds before it can serve anything:
@@ -293,6 +294,14 @@ pub struct SessionManager {
     /// addresses that nothing proves, and would close it to the clients of
     /// every other listener.
     flow_slots: usize,
+    /// Slab slots held by backend connections at rest, each from the end of one session's
+    /// use to the beginning of another's or to its close: taken by
+    /// [`Self::rest_backend_slot`], released by [`Self::resume_backend_slot`] and
+    /// [`Self::remove_idle_slot`]. They are for the pool of `IdleBackends`
+    /// (`crates/proto/src/protocol/mux/idle_backends.rs`). They are not charged to the
+    /// accept gate: a client never waits for a connection that nobody uses.
+    /// [`Self::idle_slots_in_excess`] says when some have to go.
+    idle_slots: usize,
     /// Physical slab headroom reserved for listeners. It grows in powers of
     /// two and never shrinks, so add/remove churn reuses the same allocation.
     /// Keeping it separate also lets [`Self::insert_listener_slot`] preserve
@@ -406,6 +415,7 @@ impl SessionManager {
             slab: SessionSlab::from(slab),
             listener_slots: 0,
             flow_slots: 0,
+            idle_slots: 0,
             listener_capacity: 0,
             session_capacity,
             max_connections_per_ip,
@@ -593,8 +603,8 @@ impl SessionManager {
     /// here, after the `Self::cluster_ip_at_limit` gate but BEFORE
     /// backend selection and the dial. Six fallible exits follow the
     /// claim and none of them releases. Since sozu-proxy/sozu#1519 they
-    /// sit in two functions rather than one: `Router::plan_connect`
-    /// keeps the two pool-reuse refusals, and `Mux::dial_backend` with the
+    /// sit in two functions rather than one: `Router::attach`
+    /// keeps the two refusals of an open connection, and `Mux::dial_backend` with the
     /// `Mux::attach_dialed` it calls (`crates/proto/src/protocol/mux/mod.rs`) own the
     /// four on the fresh-dial
     /// path — backend selection, buffer-pool exhaustion, the new
@@ -897,26 +907,27 @@ impl SessionManager {
         self.cluster_subnet_tracks.is_empty() && self.connections_per_cluster_subnet.is_empty()
     }
 
-    /// The slab is at capacity once its session slots, those of listeners and
-    /// UDP flows left out, reach the accept gate
+    /// The slab is at capacity once its session slots, those of listeners, of UDP
+    /// flows and of backend connections at rest left out, reach the accept gate
     /// ([`Self::accept_slab_threshold`]).
     pub fn at_capacity(&self) -> bool {
         self.session_slots() >= self.accept_slab_threshold()
     }
 
     /// The slab slots charged to the accept gate: every slot but those of the
-    /// listeners and of the UDP flows, so the sessions and the channel, timer
-    /// and metrics slots the gate's `10` leaves room for.
+    /// listeners, of the UDP flows and of the backend connections at rest, so the
+    /// sessions and the channel, timer and metrics slots the gate's `10` leaves
+    /// room for.
     pub fn session_slots(&self) -> usize {
-        // Every listener slot and every flow slot is a slab entry, so the
-        // subtraction cannot underflow; saturate anyway rather than wrap to a
-        // full gate.
-        let not_charged = self.listener_slots + self.flow_slots;
+        // Each of these slots is a slab entry, so the subtraction cannot
+        // underflow; saturate anyway rather than wrap to a full gate.
+        let not_charged = self.listener_slots + self.flow_slots + self.idle_slots;
         debug_assert!(
             not_charged <= self.slab.len(),
-            "{} listener slots and {} flow slots cannot exceed the {} slab entries",
+            "{} listener slots, {} flow slots and {} idle slots cannot exceed the {} slab entries",
             self.listener_slots,
             self.flow_slots,
+            self.idle_slots,
             self.slab.len()
         );
         self.slab.len().saturating_sub(not_charged)
@@ -930,6 +941,47 @@ impl SessionManager {
     /// The slab slots held by UDP flows.
     pub fn flow_slots(&self) -> usize {
         self.flow_slots
+    }
+
+    /// The slab slots held by backend connections at rest.
+    pub fn idle_slots(&self) -> usize {
+        self.idle_slots
+    }
+
+    /// The slab entries that end with a session or with a listener: all of them but those
+    /// of the backend connections at rest. A soft stop waits for the sessions among them.
+    pub fn slots_besides_idle(&self) -> usize {
+        debug_assert!(
+            self.idle_slots <= self.slab.len(),
+            "each idle slot is a slab entry"
+        );
+        self.slab.len().saturating_sub(self.idle_slots)
+    }
+
+    /// How many backend connections at rest have to close, so that every slab entry and the
+    /// `waiting` connections, accepted ones that have none yet, are `2 * max_connections`
+    /// at most. When the others need all of it, no connection is left at rest.
+    ///
+    /// Each of them holds a descriptor, whatever it is for: a session, a listener, a UDP
+    /// flow. A worker may open that many at least, the main process does not start with
+    /// less (`update_process_limits`, `crates/bin/src/command/mod.rs`). So connections at
+    /// rest take none that a client needs. The few descriptors that have no slab entry, as
+    /// the log files, are left to [`Network::make_room_with`].
+    ///
+    /// [`Network::make_room_with`]: crate::transport::Network::make_room_with
+    pub fn idle_slots_in_excess(&self, waiting: usize) -> usize {
+        let wanted = self.slab.len() + waiting;
+        let excess = wanted
+            .saturating_sub(2 * self.max_connections)
+            .min(self.idle_slots);
+        debug_assert!(excess <= self.idle_slots, "only those at rest can close");
+        debug_assert!(
+            excess == self.idle_slots
+                || self.session_slots() + waiting + self.idle_slots - excess
+                    <= self.accept_slab_threshold(),
+            "what is left at rest keeps no client away from the accept gate"
+        );
+        excess
     }
 
     /// The slab capacity sized for connections, listener slots left out:
@@ -1123,6 +1175,62 @@ impl SessionManager {
         removed
     }
 
+    /// Give the slab slot of a backend connection, which comes to rest, to `pool`. Returns
+    /// whether the connection had one.
+    pub fn rest_backend_slot(&mut self, token: Token, pool: SharedSession) -> bool {
+        let charged = self.session_slots();
+        let is_there = self.slab.set_owner(token.0, pool);
+        self.idle_slots += usize::from(is_there);
+        debug_assert_eq!(
+            self.session_slots() + usize::from(is_there),
+            charged,
+            "a connection at rest is not charged to the accept gate"
+        );
+        #[cfg(debug_assertions)]
+        self.check_invariants();
+        is_there
+    }
+
+    /// Give the slab slot of a backend connection at rest to `session`, which uses it from
+    /// now on. Returns whether the connection had one.
+    pub fn resume_backend_slot(&mut self, token: Token, session: SharedSession) -> bool {
+        let charged = self.session_slots();
+        let is_there = self.slab.set_owner(token.0, session);
+        debug_assert!(
+            !is_there || self.idle_slots > 0,
+            "only a connection at rest can be resumed"
+        );
+        self.idle_slots = self.idle_slots.saturating_sub(usize::from(is_there));
+        debug_assert_eq!(
+            self.session_slots(),
+            charged + usize::from(is_there),
+            "a connection in use is charged to the accept gate"
+        );
+        #[cfg(debug_assertions)]
+        self.check_invariants();
+        is_there
+    }
+
+    /// Release the slab slot of a backend connection at rest, which closes. Returns whether
+    /// the slot was there to release.
+    pub fn remove_idle_slot(&mut self, token: Token) -> bool {
+        let charged = self.session_slots();
+        let removed = self.slab.try_remove(token.0).is_some();
+        debug_assert!(
+            !removed || self.idle_slots > 0,
+            "the slot of a connection at rest was counted"
+        );
+        self.idle_slots = self.idle_slots.saturating_sub(usize::from(removed));
+        debug_assert_eq!(
+            self.session_slots(),
+            charged,
+            "nobody else gains or loses a slot"
+        );
+        #[cfg(debug_assertions)]
+        self.check_invariants();
+        removed
+    }
+
     /// Check the number of connections against max_connections, and the slab capacity.
     /// Returns false if limits are reached.
     pub fn check_limits(&mut self) -> bool {
@@ -1147,13 +1255,14 @@ impl SessionManager {
         if self.at_capacity() {
             error!("not enough memory to accept another session, flushing the accept queue");
             error!(
-                "nb_connections: {}, max_connections: {}, session slots: {} of {} (not charged: {} of listeners, {} of UDP flows)",
+                "nb_connections: {}, max_connections: {}, session slots: {} of {} (not charged: {} of listeners, {} of UDP flows, {} of idle backend connections)",
                 self.nb_connections,
                 self.max_connections,
                 self.session_slots(),
                 self.accept_slab_threshold(),
                 self.listener_slots,
-                self.flow_slots
+                self.flow_slots,
+                self.idle_slots
             );
             gauge!(names::accept_queue::BACKPRESSURE, 1);
             self.can_accept = false;
@@ -1477,13 +1586,14 @@ impl SessionManager {
             }),
             "cluster_subnet_tracks retains an empty per-token or per-cluster entry"
         );
-        // 8. Every counted listener slot and flow slot is a slab entry, so the
-        //    session slots the accept gate is charged with are never negative.
+        // 8. Every counted listener slot, flow slot and idle slot is a slab entry, so
+        //    the session slots the accept gate is charged with are never negative.
         debug_assert!(
-            self.listener_slots + self.flow_slots <= self.slab.len(),
-            "{} listener slots and {} flow slots exceed the {} slab entries",
+            self.listener_slots + self.flow_slots + self.idle_slots <= self.slab.len(),
+            "{} listener slots, {} flow slots and {} idle slots exceed the {} slab entries",
             self.listener_slots,
             self.flow_slots,
+            self.idle_slots,
             self.slab.len()
         );
     }
@@ -1674,6 +1784,7 @@ impl SessionManager {
                     | Protocol::Channel
                     | Protocol::Metrics
                     | Protocol::Timer
+                    | Protocol::IdleBackends
             ) {
                 continue;
             }

@@ -363,10 +363,17 @@ impl Worker {
     }
 
     pub fn add_backend(&self, cluster: &str, id: &str, address: SocketAddr) {
+        self.cap_backend(cluster, id, address, None);
+    }
+
+    /// The same for a backend that may have `cap` connections, if there is a limit. One
+    /// that is there already gets this limit.
+    pub fn cap_backend(&self, cluster: &str, id: &str, address: SocketAddr, cap: Option<usize>) {
         self.order(RequestType::AddBackend(AddBackend {
             cluster_id: cluster.to_owned(),
             backend_id: id.to_owned(),
             address: address.into(),
+            max_connections: cap.map(|cap| cap as u32),
             ..Default::default()
         }));
     }
@@ -472,18 +479,33 @@ impl Worker {
     }
 
     /// How many clients the worker serves, and how many tokens they hold with those
-    /// of their backends.
+    /// of their backends. The connections at rest are of no client
+    /// ([`Self::idle_connections`]).
     pub fn sessions(&self) -> (usize, usize) {
         let its_own = [
             Protocol::Channel,
             Protocol::Timer,
             Protocol::Metrics,
             Protocol::HTTPListen,
+            Protocol::IdleBackends,
         ];
         self.look(|sessions| {
             let held = sessions.slab.iter();
             let held = held.filter(|(_, session)| !its_own.contains(&session.borrow().protocol()));
             (sessions.nb_connections, held.count())
+        })
+    }
+
+    /// How many connections to backends the worker keeps, that no session holds.
+    pub fn idle_connections(&self) -> usize {
+        self.look(SessionManager::idle_slots)
+    }
+
+    /// Whether `token` is that of one of them.
+    pub fn is_idle_connection(&self, token: Token) -> bool {
+        self.look(|sessions| {
+            let owner = sessions.slab.get(token.0);
+            owner.is_some_and(|owner| owner.borrow().protocol() == Protocol::IdleBackends)
         })
     }
 

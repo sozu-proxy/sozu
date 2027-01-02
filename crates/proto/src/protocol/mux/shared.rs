@@ -113,6 +113,13 @@ pub enum Linger {
     Draining { deadline: Instant, remaining: usize },
 }
 
+/// Whether nothing was announced on a connection that nobody has dealt with yet:
+/// neither bytes, nor the end of its stream, nor an error.
+pub(super) fn has_nothing_announced(readiness: &Readiness) -> bool {
+    let event = readiness.event;
+    !event.is_readable() && !event.is_hup() && !event.is_error() && !event.is_write_closed()
+}
+
 /// Record the end that a client over TLS says inside its stream.
 ///
 /// It may send its `close_notify` alone, and keep its TCP connection open until it

@@ -329,8 +329,7 @@ fn exchange_on(
     let back = &mut backs[index];
     let stream = back
         .backend
-        .clients
-        .get_mut(&client_id)
+        .stream(client_id)
         .expect("the backend accepted this connection");
     let backend_head = text(&read_until_header_end(stream, ARRIVAL));
     stream

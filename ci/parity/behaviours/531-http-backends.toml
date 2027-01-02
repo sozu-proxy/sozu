@@ -55,6 +55,24 @@ tests = ["sozu_e2e::tests::h2_tests::test_h2_concurrent_requests_different_backe
 runtimes = ["streams_over_two_backends"]
 
 [[behaviour]]
+name = "The policy of a cluster chooses a backend for each request, also for those of a client that keeps its connection"
+tests = []
+gap = "The initial state chose a backend for each connection that it opened, so a client stayed on one. `round_robin_shares_the_requests_of_one_connection` and `random_shares_the_requests_of_one_connection` came with the connections at rest."
+runtimes = ["requests_of_one_client_over_two_backends"]
+
+[[behaviour]]
+name = "A backend connection at rest serves the next request to its backend, whichever client sends it, and one client at a time"
+tests = []
+gap = "The initial state kept no connection for another client. `a_client_gets_the_connection_that_another_one_gave_back` and the other tests of `backend_pool_tests.rs` came with the connections at rest."
+runtimes = ["many_requests_of_two_clients", "client_that_ends_behind_its_request", "http1_beside_http2"]
+
+[[behaviour]]
+name = "A backend connection that a client authenticated, or that carried a body on a method that gives it no meaning, serves no other client"
+tests = []
+gap = "The initial state kept no connection for another client. `a_connection_that_a_client_authenticated_serves_no_other` and `a_body_that_a_server_may_ignore_makes_its_connection_private` came with the connections at rest."
+core = true
+
+[[behaviour]]
 name = "Which of several equivalent open backend connections a request takes is always the same, never left to chance"
 tests = [
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::an_all_connecting_h2_fallback_always_picks_the_highest_backend_token",

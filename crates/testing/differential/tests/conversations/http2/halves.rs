@@ -136,8 +136,8 @@ pub fn all() -> Vec<Conversation> {
                     client(0).hears_go_away(3, NO_ERROR),
                     client(0).hears_the_end(),
                     client(0).ends(),
-                    backend(0).hears_a_close(),
                 ],
+                exchange(client(1).on(1), backend(0).on(3)),
             ]
             .concat(),
         )
@@ -149,7 +149,8 @@ pub fn all() -> Vec<Conversation> {
                 refused(),
                 vec![starts(client(0), 1), client(0).ends(), wait(A_MOMENT)],
                 answers(backend(0).on(1), second, b"fine"),
-                vec![client(0).hears_the_end(), backend(0).hears_a_close()],
+                vec![client(0).hears_the_end()],
+                exchange(client(1).on(1), backend(0).on(3)),
             ]
             .concat(),
         )

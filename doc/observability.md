@@ -97,7 +97,7 @@ snapshot, but the process keeps running and the log line names the
 offending key. Two patterns prevent this class of bug:
 
 1. **Co-locate increments and decrements with the state being tracked.** If
-   the gauge measures "active backend connections", emit the `+1` at the same
+   the gauge measures "open backend connections", emit the `+1` at the same
    site that creates the backend connection and the `-1` at the same site
    that closes it.
 2. **Move teardown into `impl Drop`** when the close paths are scattered
@@ -291,6 +291,7 @@ Structured prefixes via per-protocol `log_context!` / `log_module_context!` /
 | `MUX-H2` | `protocol/mux/h2.rs` | …plus position, state, total RST counts, draining. `peer` is a snapshot (see below), not a live lookup |
 | `MUX-H1` | `protocol/mux/h1.rs` | …plus stream id, parked, close_notify. `peer` is a snapshot (see below), not a live lookup |
 | `MUX-ROUTER` | `protocol/mux/router.rs` | renders `[session req cluster backend]` via `HttpContext::log_context()` |
+| `MUX-IDLE` | `protocol/mux/idle_backends.rs` | module-level: names the connection, its backend and its cluster, since a backend connection at rest has no session |
 | `MUX-CONN` / `MUX-CONV` / `MUX-PARSER` / `MUX-PKAWA` / `MUX-STREAM` | corresponding files | module-level only (no per-session context) |
 | `RUSTLS` | `protocol/rustls.rs` | SNI/ALPN byte lengths, version, source, frontend |
 | `PIPE` | `protocol/pipe.rs` | addresses, frontend/backend status & readiness |
@@ -751,8 +752,9 @@ that connection:
 
 - **H1 and H2**: `client_rtt` is the frontend connection's sample, taken at the
   first request it logs; `server_rtt` is the backend connection's sample, taken
-  at the first response logged through it, and kept across keep-alive pool
-  reuse. Every line of one connection carries the same value in each cell. A
+  at the first response logged through it, and kept for every client that the
+  connection serves later. Every line of one connection carries the same value in
+  each cell. A
   connection that logs nothing reads nothing.
 - **Pipe (WebSocket) and TCP**: one access log per session, at its end, which
   reads both sides once.

@@ -25,9 +25,10 @@ use crate::{
 ///
 /// A client connects at its first step. The backend `n` is the `n`th connection that the
 /// worker opens, and its first step waits for it. Behind the last step the clients end
-/// their streams, and the worker has to close every connection, with nothing before it.
-/// A connection that no step speaks of is a failure too. So a conversation where a backend
-/// is never named shows that the worker connected to none.
+/// their streams, and the worker has to close every connection, with nothing before it: to a
+/// backend, at the latest when it is told to close the sessions of the clusters. A
+/// connection that no step speaks of is a failure too. So a conversation where a backend is
+/// never named shows that the worker connected to none.
 #[derive(Clone, Debug)]
 pub struct Conversation {
     /// What `ci/parity/behaviours/` calls it.
@@ -236,7 +237,9 @@ impl Conversation {
     }
 
     /// With these counters and gauges, once nobody is left. One that a cluster has starts with
-    /// the name of the cluster, and one that is not there is 0.
+    /// the name of the cluster, and one that is not there is 0. When a connection to a backend
+    /// is still open, an order closes those at rest first, and each of them counts as
+    /// `backend.pool.evicted.ordered`.
     pub fn ends_with_counts(mut self, counts: &[(&'static str, i64)]) -> Self {
         self.counts = counts.to_vec();
         self

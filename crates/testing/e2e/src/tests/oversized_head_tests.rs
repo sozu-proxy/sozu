@@ -6,9 +6,10 @@
 //! one of them brings comes too late for these tests.
 
 use std::{
+    collections::VecDeque,
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -40,10 +41,11 @@ const BUFFER_SIZE: usize = 16 * 1024;
 const PONG: &str = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
 
 /// Start a worker whose 413 and 507 pages leave out `Connection: close`, and a
-/// backend that answers the first request of its nth connection with the nth
-/// of `responses`, then keeps that connection open. Return the address of the
-/// worker and the request lines that the backend receives.
-fn setup(name: &str, responses: Vec<String>) -> (Worker, SocketAddr, mpsc::Receiver<String>) {
+/// backend that answers its nth request with the nth of `responses`, whatever
+/// the connection that it comes on, and keeps its connections open. Return the
+/// address of the worker and, for each request that the backend receives, its
+/// connection, by rank, and its first line.
+fn setup(name: &str, responses: Vec<String>) -> (Worker, SocketAddr, mpsc::Receiver<Received>) {
     let front_address = create_local_address();
     let back_address = create_local_address();
     let (mut config, listeners, state) = Worker::empty_http_config(front_address);
@@ -88,26 +90,51 @@ fn setup(name: &str, responses: Vec<String>) -> (Worker, SocketAddr, mpsc::Recei
     worker.read_to_last();
 
     let listener = bind_std_listener(back_address, "scripted backend");
-    let (request_lines, received) = mpsc::channel();
+    let (requests, received) = mpsc::channel();
+    let responses = Arc::new(Mutex::new(VecDeque::from(responses)));
     thread::spawn(move || {
-        let mut open = Vec::new();
-        for response in responses {
-            let Ok((mut connection, _)) = listener.accept() else {
+        for rank in 0.. {
+            let Ok((connection, _)) = listener.accept() else {
                 return;
             };
-            let head = read_until(&mut connection, |bytes| bytes.ends_with(b"\r\n\r\n"));
-            let line = head.split("\r\n").next().unwrap_or_default().to_owned();
-            if request_lines.send(line).is_err() {
-                return;
-            }
-            // Sōzu may close the connection before it has read all of it.
-            let _ = connection.write_all(response.as_bytes());
-            open.push(connection);
+            let (requests, responses) = (requests.clone(), Arc::clone(&responses));
+            thread::spawn(move || answer_requests(rank, connection, &requests, &responses));
         }
-        // Hold the connections until the test is over.
-        let _ = listener.accept();
     });
     (worker, front_address, received)
+}
+
+/// The rank of the connection that a request came on, and its first line.
+type Received = (usize, String);
+
+/// Answer each request of `connection`, the one of rank `rank`, with the next
+/// of `responses`, until Sōzu closes it or no response is left.
+fn answer_requests(
+    rank: usize,
+    mut connection: TcpStream,
+    requests: &mpsc::Sender<Received>,
+    responses: &Mutex<VecDeque<String>>,
+) {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while matches!(connection.read(&mut byte), Ok(1)) {
+        head.push(byte[0]);
+        if !head.ends_with(b"\r\n\r\n") {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&head).into_owned();
+        head.clear();
+        let line = text.split("\r\n").next().unwrap_or_default().to_owned();
+        if requests.send((rank, line)).is_err() {
+            return;
+        }
+        let response = responses.lock().expect("responses lock").pop_front();
+        let Some(response) = response else {
+            return;
+        };
+        // Sōzu may close the connection before it has read all of it.
+        let _ = connection.write_all(response.as_bytes());
+    }
 }
 
 /// Read until `done` holds on what arrived, the peer closes, or
@@ -167,8 +194,7 @@ fn get(path: &str) -> String {
 
 fn try_a_request_head_over_the_buffer_is_answered_413() -> State {
     let name = "REQUEST-HEAD-OVER-BUFFER";
-    let (mut worker, front_address, request_lines) =
-        setup(name, vec![PONG.to_owned(), PONG.to_owned()]);
+    let (mut worker, front_address, received) = setup(name, vec![PONG.to_owned(), PONG.to_owned()]);
     let fill = "f".repeat(3 * BUFFER_SIZE);
     let large_headers = format!(
         "GET /large HTTP/1.1\r\nHost: localhost\r\nX-Fill: {fill}\r\n\r\n{}",
@@ -199,8 +225,11 @@ fn try_a_request_head_over_the_buffer_is_answered_413() -> State {
     let errors = read_counter(&mut worker, "http.413.errors");
     worker.soft_stop();
     let stopped = worker.wait_for_server_stop();
-    let forwarded: Vec<String> = request_lines.try_iter().collect();
+    let forwarded: Vec<Received> = received.try_iter().collect();
 
+    // What Sōzu refused left the connection of the first request as it was.
+    let wanted = [(0, "GET /first HTTP/1.1"), (0, "GET /after HTTP/1.1")];
+    let wanted = wanted.map(|(rank, line)| (rank, line.to_owned()));
     let refused = |answer: &str, phase: &str| {
         answer.starts_with("HTTP/1.1 413 x\r\n")
             && answer.matches("HTTP/1.1 ").count() == 1
@@ -213,7 +242,7 @@ fn try_a_request_head_over_the_buffer_is_answered_413() -> State {
         && refused(&answers[2], "StatusLine")
         && first.ends_with("pong")
         && after.ends_with("pong")
-        && forwarded == ["GET /first HTTP/1.1", "GET /after HTTP/1.1"]
+        && forwarded == wanted
         && errors == 3
         && stopped
     {
@@ -231,7 +260,8 @@ fn try_a_request_head_over_the_buffer_is_answered_413() -> State {
 /// waiting for `request_timeout`, wherever it comes on its connection. Nothing
 /// of it reaches a backend, nor what the client sent behind it: Sōzu cannot
 /// tell where the next request starts, and closes the connection although the
-/// page does not ask for it.
+/// page does not ask for it. The connection to the backend that an earlier
+/// request used serves the next client.
 ///
 /// TO SEE THIS RED: drop the call of `refuse_head_over_buffer` in
 /// `ConnectionH1::handle_read` (`crates/proto/src/protocol/mux/h1.rs`): the
@@ -262,7 +292,7 @@ fn try_a_response_head_over_the_buffer_is_answered_507() -> State {
         PONG.to_owned(),
         format!("HTTP/1.1 103 Early Hints\r\n\r\n{large_head}"),
     ];
-    let (mut worker, front_address, request_lines) = setup(name, responses);
+    let (mut worker, front_address, received) = setup(name, responses);
 
     let page =
         format!("\r\n\r\n{BUFFER_SIZE}|Headers|The status line and the headers must be shorter.");
@@ -278,8 +308,16 @@ fn try_a_response_head_over_the_buffer_is_answered_507() -> State {
     let errors = cluster_counts(&mut worker, &["http.507.errors"]);
     worker.soft_stop();
     let stopped = worker.wait_for_server_stop();
-    let forwarded: Vec<String> = request_lines.try_iter().collect();
+    let forwarded: Vec<Received> = received.try_iter().collect();
 
+    // The rest of the large head is still to come on the first connection. The second one
+    // is at rest when the last request comes.
+    let wanted = [
+        (0, "GET /large HTTP/1.1"),
+        (1, "GET /next HTTP/1.1"),
+        (1, "GET /interim HTTP/1.1"),
+    ];
+    let wanted = wanted.map(|(rank, line)| (rank, line.to_owned()));
     if refused.starts_with("HTTP/1.1 507 x\r\n")
         && refused.ends_with(&page)
         && next.starts_with("HTTP/1.1 200 ")
@@ -287,12 +325,7 @@ fn try_a_response_head_over_the_buffer_is_answered_507() -> State {
         && behind_interim.starts_with("HTTP/1.1 103 Early Hints\r\n")
         && behind_interim.contains("\r\n\r\nHTTP/1.1 507 x\r\n")
         && behind_interim.ends_with(&page)
-        && forwarded
-            == [
-                "GET /large HTTP/1.1",
-                "GET /next HTTP/1.1",
-                "GET /interim HTTP/1.1",
-            ]
+        && forwarded == wanted
         && errors == [2]
         && stopped
     {

@@ -277,9 +277,9 @@ async fn serve<P: LocalProviders>(
     mut mouth: Mouth<P>,
 ) {
     let mut reader = Reader::new(Kind::Request);
+    // The exchange that the connection serves. Which ones it serves depends on who is faster.
     let mut who = "backend of nobody".to_owned();
     let mut asked: Option<(usize, usize, Tally)> = None;
-    let mut served = 0;
     let end = loop {
         match reader.next(|_| false) {
             Err(error) => {
@@ -288,12 +288,9 @@ async fn serve<P: LocalProviders>(
             }
             Ok(Some(Part::Head(head))) => {
                 let (client, n) = numbers(&head.start[1]);
-                if served == 0 {
-                    who = format!("backend of {client}.{n}");
-                    ear.pace = clients[client].paces.backend;
-                }
-                served += 1;
-                world.say(&who, format!("{client}.{n}: {}", words(&head)));
+                who = format!("backend of {client}.{n}");
+                ear.pace = clients[client].paces.backend;
+                world.say(&who, words(&head));
                 world.hear_the_id(&who, (client, n), &head);
                 asked = Some((client, n, Tally::new(tag(client, n))));
                 let exchange = &clients[client].exchanges[n];
@@ -310,7 +307,7 @@ async fn serve<P: LocalProviders>(
             }
             Ok(Some(Part::End(_))) => {
                 let (client, n, body) = asked.take().expect("an end has a head");
-                world.weigh(&who, format!("{client}.{n}: {body}, whole"), &body);
+                world.weigh(&who, format!("{body}, whole"), &body);
                 let its = &clients[client];
                 let exchange = &its.exchanges[n];
                 let answer = answer(client, n, exchange);
@@ -338,9 +335,12 @@ async fn serve<P: LocalProviders>(
             }
             Ok(None) => match ear.hear().await {
                 Ok(bytes) => reader.push(bytes),
+                // It rests, maybe since another exchange than the last one here on the other
+                // runtime.
+                Err(Ending::End) if asked.is_none() => return,
                 Err(end) => {
-                    if let Some((client, n, body)) = &asked {
-                        world.weigh(&who, format!("{client}.{n}: {body}, cut"), body);
+                    if let Some((.., body)) = &asked {
+                        world.weigh(&who, format!("{body}, cut"), body);
                     }
                     break end.to_string();
                 }

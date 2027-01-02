@@ -431,6 +431,7 @@ mod tests {
     use kawa::{Block, BodySize, Flags, Pair, ParsingPhase, StatusLine, Store};
 
     use super::*;
+    use crate::protocol::kawa_h1::editor::HttpContext;
 
     /// Read a process-local counter by raw key, treating an absent key as 0.
     fn proxy_counter(key: &str) -> i64 {
@@ -845,6 +846,56 @@ mod tests {
             let (events, result, _kawa) = decode_block(&mut pool, Kind::Request, headers, true);
             assert_eq!(result, Err((H2Error::ProtocolError, false)), "{label}");
             assert_eq!(rejection_keys(&events), [reason], "{label}");
+        }
+    }
+
+    /// Without a `content-length`, the body of a request in HTTP/2 is only known once
+    /// `HttpContext::on_request_headers` has run. The connection to the backend is
+    /// private (`HttpContext::makes_connection_private`) all the same, since the
+    /// question is asked when the request is written.
+    ///
+    /// TO SEE THIS RED: write the answer in `HttpContext::record_sent_request`, and have
+    /// `HttpContext::makes_connection_private` give it.
+    #[test]
+    fn the_body_of_a_get_in_http2_makes_its_connection_private() {
+        let get = request_with(b"accept", b"*/*");
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut encoded = Vec::new();
+        for field in get {
+            encoder.encode_header_into(field, &mut encoded);
+        }
+        for (end_stream, is_private) in [(true, false), (false, true)] {
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let mut kawa = make_generic_kawa(&mut pool, Kind::Request);
+            let mut context = HttpContext::new(
+                rusty_ulid::Ulid::generate(),
+                rusty_ulid::Ulid::generate(),
+                crate::Protocol::HTTPS,
+                "127.0.0.1:443".parse().expect("an address"),
+                None,
+                "SOZUBALANCEID".to_owned(),
+                "Sozu-Id".to_owned(),
+                false,
+                false,
+            );
+            let (_, read) = handle_header(
+                &mut crate::protocol::mux::hpack::Decoder::new(),
+                &mut Prioriser::default(),
+                1,
+                &mut kawa,
+                &encoded,
+                end_stream,
+                &mut context,
+                crate::protocol::mux::h2::MAX_HEADER_LIST_SIZE as u32,
+                u32::MAX,
+                false,
+            );
+            assert_eq!(read, Ok(()));
+            assert_eq!(
+                context.makes_connection_private(&kawa),
+                is_private,
+                "END_STREAM: {end_stream}"
+            );
         }
     }
 

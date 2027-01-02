@@ -3,13 +3,14 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
     time::Duration,
 };
 
 use moonpool_walk::Rng;
 
 use super::{
-    Act, BACKENDS, CLUSTERS, Changes, Check, FRONTS, Finale, Gets, HOSTS, HTTP_CLUSTERS,
+    Act, BACKENDS, CLUSTERS, Changes, Check, Exchange, FRONTS, Finale, Gets, HOSTS, HTTP_CLUSTERS,
     HTTP_FRONTS, Hold, MOST_CLIENTS, Mood, Order, Room, Rule, Says, Source, Verdict, fails_closed,
     speaks_http,
 };
@@ -21,6 +22,7 @@ impl Changes {
         let mut model = Model {
             proxied: self.proxied,
             room: self.room,
+            is_short_of_connections: self.is_short_of_connections(),
             has_checks: self.checks,
             ..Model::default()
         };
@@ -69,16 +71,22 @@ struct Kept {
     listener: Listener,
 }
 
-/// A connection of a session to a backend.
+/// A connection of the worker to a backend.
 #[derive(Clone, Copy, Debug)]
 struct Line {
     cluster: usize,
     backend: usize,
-    /// The backend was removed since.
+    /// The first one that came over it.
+    opened_by: Exchange,
+    /// The backend was removed while it served: it ends behind the answer. One of TCP goes
+    /// on.
     is_retired: bool,
-    /// While it served, so the connection ends behind the answer. One that rested ends when
-    /// its client does something, and one of TCP goes on.
-    ends: bool,
+}
+
+impl Line {
+    fn leads_to(&self) -> (usize, usize) {
+        (self.cluster, self.backend)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -90,7 +98,11 @@ struct Client {
     counted_in: BTreeSet<usize>,
     /// The same for its network, which only counts who asks while it has a limit.
     network_counted_in: BTreeSet<usize>,
-    lines: Vec<Line>,
+    /// What serves it, until its answer is whole.
+    line: Option<Line>,
+    /// Where the last connection led that it gave back. An order that closes sessions finds a
+    /// client at rest by it.
+    answered_by: Option<(usize, usize)>,
     /// The cluster of its last request.
     asks: Option<usize>,
     kept: Option<Kept>,
@@ -149,10 +161,14 @@ pub struct Model {
     most_per_source: u64,
     most_per_network: u64,
     clients: BTreeMap<usize, Client>,
+    /// The connections that wait for the next request to their backend, whoever asks. The
+    /// last one that served is at the end, and serves first.
+    at_rest: Vec<Line>,
     /// How many clients there were.
     came: usize,
     patches: u64,
     room: Option<Room>,
+    is_short_of_connections: bool,
     /// The worker refused somebody, and accepts nobody until it has room.
     is_shut: bool,
     outside: Vec<Outside>,
@@ -162,6 +178,9 @@ pub struct Model {
     now: usize,
     /// What comes next, whatever is drawn.
     next: Vec<Act>,
+    /// The client that a worker which stops serves now, and whether its connection to the
+    /// backend waits for the next one behind the answer.
+    last: Option<(usize, bool)>,
 }
 
 impl Model {
@@ -251,18 +270,22 @@ impl Model {
         acts
     }
 
-    /// The last acts, behind the [`Self::rest`].
-    pub fn end(&mut self, finale: Finale, rng: &mut Rng) -> Vec<Act> {
+    /// The last acts, behind the [`Self::rest`] and before [`Self::serves_a_last_one`].
+    pub fn end(&mut self, finale: Finale) -> Vec<Act> {
         let mut acts = Vec::new();
         if finale != Finale::Quiet {
-            self.stops(finale, rng, &mut acts);
+            self.stops(finale, &mut acts);
             return acts;
         }
         // Who leaves lets others in.
         while let Some((&client, its)) = self.clients.iter().next() {
             let is_last = its.at == At::Waits && its.is_told_to_close;
             let is_mute = its.at == At::IsMute;
+            let is_answered = its.at == At::Waits && !is_last;
             acts.extend(Self::last_words(client, its, is_last));
+            if is_answered {
+                self.gives_back(client);
+            }
             if is_mute {
                 self.makes_buffers();
             }
@@ -288,7 +311,7 @@ impl Model {
     }
 
     /// The worker stops while clients are there.
-    fn stops(&mut self, finale: Finale, rng: &mut Rng, acts: &mut Vec<Act>) {
+    fn stops(&mut self, finale: Finale, acts: &mut Vec<Act>) {
         // It gives up a client that has been quiet for two seconds, and nobody knows how long
         // an act takes on a busy machine, or with a health check.
         let few = if self.has_checks { 0 } else { 5 };
@@ -313,6 +336,7 @@ impl Model {
             goes_on: some_go_on,
         });
         if at_once {
+            self.clients.clear();
             return;
         }
         let outside = self.outside.iter().filter(|its| !its.is_gone);
@@ -321,30 +345,53 @@ impl Model {
         let over: Vec<_> = over.map(|(client, _)| *client).collect();
         self.clients.retain(|client, _| !over.contains(client));
         acts.extend(over.into_iter().map(Act::Loses));
+        // Who is between two requests counts for no limit until the next one.
+        let is_between =
+            |its: &&mut Client| its.has_asked && matches!(its.at, At::Rests | At::AsksHalf(_));
+        for its in self.clients.values_mut().filter(is_between) {
+            its.counted_in.clear();
+            its.network_counted_in.clear();
+        }
         if finale == Finale::SoftThenHard {
             acts.extend(some_go_on.then_some(Act::Stops {
                 at_once: true,
                 goes_on: false,
             }));
-            return;
+            self.clients.clear();
         }
-        while let Some((&client, its)) = self.clients.iter().next() {
-            match its.at {
-                // Its time may be over by then, with health checks.
-                At::Rests | At::AsksHalf(_) if its.has_asked && self.has_checks => {
-                    acts.extend(Self::last_words(client, its, false));
-                }
-                At::Rests | At::AsksHalf(_) => acts.extend(self.asks_once(client, rng)),
-                // Who could not be told so may ask once more, in the time that is left.
-                At::Waits
-                    if its.has_head && !its.is_told_to_close && self.listener_of(its).drains =>
-                {
-                    acts.extend(Self::last_words(client, its, false));
-                }
-                _ => acts.extend(Self::last_words(client, its, its.at == At::Waits)),
+    }
+
+    /// What the next client does that a worker which stops still serves. The one before it is
+    /// done: what served it is known by now.
+    pub fn serves_a_last_one(&mut self, rng: &mut Rng) -> Option<Vec<Act>> {
+        if let Some((client, rests)) = self.last.take() {
+            let line = self.clients.remove(&client).and_then(|its| its.line);
+            self.at_rest
+                .extend(line.filter(|line| rests && !line.is_retired));
+        }
+        let (&client, its) = self.clients.iter().next()?;
+        let drains = self.listener_of(its).drains;
+        let may_go_on = drains && !its.is_told_to_close;
+        // The next request of a client that was between two tells the backend to close, and
+        // the first one of a client does not. A session that has no time left closes its own.
+        let rests = match its.at {
+            At::Waits => may_go_on,
+            At::Rests | At::AsksHalf(_) => may_go_on && !its.has_asked,
+            At::IsMute | At::Streams | At::Talks => false,
+        };
+        self.last = Some((client, rests));
+        Some(match its.at {
+            // Its time may be over by then, with health checks.
+            At::Rests | At::AsksHalf(_) if its.has_asked && self.has_checks => {
+                Self::last_words(client, its, false).collect()
             }
-            self.clients.remove(&client);
-        }
+            At::Rests | At::AsksHalf(_) => self.asks_once(client, rng).collect(),
+            // Who could not be told so may ask once more, in the time that is left.
+            At::Waits if its.has_head && may_go_on => {
+                Self::last_words(client, its, false).collect()
+            }
+            _ => Self::last_words(client, its, its.at == At::Waits).collect(),
+        })
     }
 
     /// The first request of `client` is also its last one: the worker stops.
@@ -366,7 +413,8 @@ impl Model {
             }
         };
         // Behind a page of Sōzu, it is gone already.
-        let is_there = self.clients.contains_key(&client);
+        let its = self.clients.get_mut(&client);
+        let is_there = its.map(|its| its.at = At::Waits).is_some();
         std::iter::once(act).chain(is_there.then_some(Act::Loses(client)))
     }
 
@@ -481,7 +529,8 @@ impl Model {
         let http = rng.chance(3, 5);
         let cluster = self.any_cluster(rng, http);
         let backend = rng.below(BACKENDS as u64) as usize;
-        let lines: Vec<_> = self.clients.values().flat_map(|its| &its.lines).collect();
+        let lines = self.clients.values().filter_map(|its| its.line.as_ref());
+        let lines: Vec<_> = lines.chain(&self.at_rest).collect();
         let line = rng.pick(&lines).filter(|_| rng.chance(1, 2));
         let (its, at) = line.map_or((cluster, backend), |line| (line.cluster, line.backend));
         let rule = {
@@ -640,7 +689,7 @@ impl Model {
                     return Says::MainRefuses;
                 }
                 self.out.remove(&(cluster, backend));
-                self.retire(|line| (line.cluster, line.backend) == (cluster, backend));
+                self.retire(|line| line.leads_to() == (cluster, backend));
             }
             // Who was counted stays counted.
             Order::LimitSources(most) => self.most_per_source = most,
@@ -649,12 +698,14 @@ impl Model {
             Order::AskLimitOfNetworks => return Says::Limit(self.most_per_network),
             Order::LimitAttempts(_) => {}
             Order::CloseSessions(cluster, backend) => {
-                let is_one = |line: &Line| {
-                    line.cluster == cluster && backend.is_none_or(|backend| line.backend == backend)
-                };
+                let is_one =
+                    |(its, at)| its == cluster && backend.is_none_or(|backend| backend == at);
+                // Nobody has these, and nobody counts them.
+                self.at_rest.retain(|line| !is_one(line.leads_to()));
                 let (mut closed, mut draining) = (0, 0);
                 self.clients.retain(|_, client| {
-                    if !client.lines.iter().any(is_one) {
+                    let line = client.line.as_ref().map(Line::leads_to);
+                    if !line.or(client.answered_by).is_some_and(is_one) {
                         return true;
                     }
                     client.is_told_to_close = client.at == At::Waits;
@@ -760,13 +811,26 @@ impl Model {
         Act::Turns(backend, mood)
     }
 
+    /// The backends of some connections were removed.
     fn retire(&mut self, is_one: impl Fn(&Line) -> bool) {
-        for client in self.clients.values_mut() {
-            let lines = client.lines.iter_mut().filter(|line| !line.is_retired);
-            for line in lines.filter(|line| is_one(line)) {
-                line.is_retired = true;
-                line.ends = client.at == At::Waits && client.asks == Some(line.cluster);
-            }
+        self.at_rest.retain(|line| !is_one(line));
+        let lines = self
+            .clients
+            .values_mut()
+            .filter_map(|its| its.line.as_mut());
+        for line in lines.filter(|line| is_one(line)) {
+            line.is_retired = true;
+        }
+    }
+
+    /// The answer to `client` is whole. What served it waits for anybody.
+    fn gives_back(&mut self, client: usize) {
+        let its = self.clients.get_mut(&client).expect("it is there");
+        its.at = At::Rests;
+        // One whose backend left closes, and nobody is found by it.
+        if let Some(line) = its.line.take().filter(|line| !line.is_retired) {
+            its.answered_by = Some(line.leads_to());
+            self.at_rest.push(line);
         }
     }
 
@@ -822,14 +886,6 @@ impl Model {
                 asks,
             });
         }
-        // A connection to a backend counts too, far behind what is drawn here.
-        let has_slots = |room: Room| self.count() + self.lines() < 2 * room.most + 10;
-        if !self
-            .room
-            .is_none_or(|room| room.is_of_buffers || has_slots(room))
-        {
-            return None;
-        }
         self.came += 1;
         if self.is_full() && !self.evicts_somebody() {
             self.is_shut = true;
@@ -864,7 +920,8 @@ impl Model {
             at,
             counted_in: BTreeSet::new(),
             network_counted_in: BTreeSet::new(),
-            lines: Vec::new(),
+            line: None,
+            answered_by: None,
             asks: None,
             kept: None,
             is_told_to_close: false,
@@ -1001,9 +1058,6 @@ impl Model {
         let its = self.clients.get_mut(&client).expect("one of them");
         its.acted = self.now;
         its.has_spoken = true;
-        if speaks_http(its.front) {
-            its.lines.retain(|line| line.ends || !line.is_retired);
-        }
         let resets = rng.chance(1, 2);
         let its = &self.clients[&client];
         let rules = its.kept.as_ref().map_or(&self.rules, |kept| &kept.rules);
@@ -1082,16 +1136,15 @@ impl Model {
                 if rng.chance(1, 5) {
                     return Some(self.leaves(client, true));
                 }
-                its.at = At::Rests;
-                its.lines.retain(|line| !line.ends);
                 let is_last = its.is_told_to_close;
-                if is_last {
-                    self.clients.remove(&client);
+                match is_last {
+                    true => drop(self.clients.remove(&client)),
+                    false => self.gives_back(client),
                 }
                 Act::GetsTheRest { client, is_last }
             }
             At::Streams => {
-                its.at = At::Rests;
+                self.gives_back(client);
                 Act::Meets(client)
             }
             At::Talks => {
@@ -1111,10 +1164,10 @@ impl Model {
 
     /// Have a client that streams get everything.
     fn meet_somebody(&mut self) -> Option<Act> {
-        let mut clients = self.clients.iter_mut();
-        let (client, its) = clients.find(|(_, its)| its.at == At::Streams)?;
-        its.at = At::Rests;
-        Some(Act::Meets(*client))
+        let mut clients = self.clients.iter();
+        let (&client, _) = clients.find(|(_, its)| its.at == At::Streams)?;
+        self.gives_back(client);
+        Some(Act::Meets(client))
     }
 
     /// What `client` gets for a request to what `rule` says.
@@ -1162,16 +1215,11 @@ impl Model {
             return Gets::Page(429);
         }
         let mut backends = self.clusters.get(&cluster).cloned().unwrap_or_default();
-        // One that is open and that rests is used again, whatever its backend became.
-        let its = &self.clients[&client];
-        let mut lines = its.lines.iter();
-        let open = lines.find(|line| line.cluster == cluster && !line.is_retired);
-        let open = open.map(|line| line.backend);
         let is_well = |backend: &usize| !self.out.contains(&(cluster, *backend));
         if backends.iter().any(is_well) || fails_closed(cluster) {
             backends.retain(is_well);
         }
-        if backends.is_empty() && open.is_none() {
+        if backends.is_empty() {
             self.clients.remove(&client);
             return Gets::Page(503);
         }
@@ -1181,25 +1229,57 @@ impl Model {
             its.network_counted_in.insert(cluster);
         }
         its.asks = Some(cluster);
-        open.map_or(Gets::From(backends), Gets::Again)
+        let over = |backend| {
+            let lines = self.at_rest.iter().rev();
+            let lines = lines.filter(|line| line.leads_to() == (cluster, backend));
+            lines.map(|line| line.opened_by).collect()
+        };
+        Gets::From(backends.into_iter().map(|its| (its, over(its))).collect())
     }
 
-    /// The worker opened a connection to `backend` for the last request of `client`.
-    pub fn is_served_by(&mut self, client: usize, backend: usize) {
+    /// The connection at rest that serves first.
+    fn last_at_rest(&self, cluster: usize, backend: usize) -> Option<usize> {
+        let mut lines = self.at_rest.iter();
+        lines.rposition(|line| line.leads_to() == (cluster, backend))
+    }
+
+    /// The last request of `client` came to `backend`, over the connection that this exchange
+    /// opened.
+    pub fn is_served_by(&mut self, client: usize, backend: usize, opened_by: Exchange) {
         // It left already where the last acts are known at once.
-        let Some(its) = self.clients.get_mut(&client) else {
+        let Some(asks) = self.clients.get(&client).map(|its| its.asks) else {
             return;
         };
-        its.lines.push(Line {
-            cluster: its.asks.expect("it asked"),
+        let line = Line {
+            cluster: asks.expect("it asked"),
             backend,
+            opened_by,
             is_retired: false,
-            ends: false,
-        });
+        };
+        if let Some(last) = self.last_at_rest(line.cluster, backend) {
+            match self.at_rest[last].opened_by == opened_by {
+                true => drop(self.at_rest.remove(last)),
+                // The worker was short of connections: it closed this one, and before that
+                // those which rested for longer.
+                false => drop(self.at_rest.drain(..=last)),
+            }
+        }
+        let its = self.clients.get_mut(&client).expect("it is there");
+        let is_answered = its.at == At::Rests;
+        its.line = Some(line);
+        if is_answered {
+            self.gives_back(client);
+        }
     }
 
     /// How many connections the worker has to the backends.
-    pub fn lines(&self) -> usize {
-        self.clients.values().map(|its| its.lines.len()).sum()
+    pub fn lines(&self) -> RangeInclusive<usize> {
+        let clients = self.clients.values();
+        let serve = clients.filter(|its| its.line.is_some()).count();
+        let all = serve + self.at_rest.len();
+        match self.is_short_of_connections {
+            true => serve..=all,
+            false => all..=all,
+        }
     }
 }

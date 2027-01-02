@@ -6,7 +6,7 @@ use sozu_differential::{
     conversation::{backend, client, counts, http},
 };
 
-use crate::{GET, answers, asks, exchange, is_told, ok};
+use crate::{GET, answers, asks, exchange, is_told, ok, still_serves};
 
 const ACTIVE: &str = "http.active_requests";
 
@@ -149,7 +149,8 @@ pub fn all() -> Vec<Conversation> {
             "client_that_a_worker_forgets_about",
             [
                 exchange(client(0), backend(0)),
-                vec![client(0).hears_the_end(), backend(0).hears_a_close()],
+                vec![client(0).hears_the_end()],
+                still_serves(0),
             ]
             .concat(),
         )

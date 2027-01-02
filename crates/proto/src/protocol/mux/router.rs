@@ -1,14 +1,14 @@
 //! Backend routing and connection reuse for the mux layer.
 //!
 //! [`Router`] owns the map of token -> backend [`Connection`] and centralises
-//! the logic for picking (or opening) the right backend for an incoming
-//! request. The H2 reuse strategy prefers the least-loaded non-draining
-//! connection of the target cluster; H1 falls back to keep-alive reuse.
+//! the logic for finding the cluster of an incoming request, and an open
+//! connection of the session that takes it. The H2 reuse strategy prefers the
+//! least-loaded non-draining connection; H1 takes one that waits for a request.
 //!
 //! ## Determinism (nothing mandates a tie-break order; issue #1338 does)
 //!
 //! [`Router::backends`] used to be a `HashMap<Token, _>`, and
-//! `Router::plan_connect` scans it with a plain `for (token, backend) in
+//! `Router::open_connection` scans it with a plain `for (token, connection) in
 //! &self.backends` loop, in the map's iteration order — seeded per-`HashMap`
 //! (`RandomState`), so **which backend served a request was non-deterministic
 //! across process restarts**, for the identical set of backend connections and
@@ -78,7 +78,7 @@
 //! to `BTreeMap`'s `O(log n)` (the inline slot adds one comparison), and
 //! `Mux::ready` does one `get_mut`
 //! per backend event through `EndpointClient`. Every iteration site —
-//! `Router::plan_connect`'s scan, `Mux::reschedule`, the two
+//! `Router::open_connection`'s scan, `Mux::reschedule`, the two
 //! `Mux::ready` sweeps — already walks all `n` and keeps its `O(n)`. At the
 //! default ceiling (`n <= 100`) a lookup is ~7 `usize` comparisons against one
 //! SipHash-1-3 of a `usize` plus a bucket probe, which is not expected to be
@@ -115,7 +115,7 @@ use sozu_command::{
 use super::DebugEvent;
 use super::{
     BackendId, BackendStatus, Connection, Context, GenericHttpStream, GlobalStreamId, Position,
-    StreamState,
+    StreamState, Tie,
 };
 use crate::{
     BackendConnectionError, FrontendFromRequestError, L7ListenerHandler, ListenerHandler,
@@ -479,14 +479,14 @@ impl<'a> RoutingView<'a> {
             .unwrap_or(self.max_connection_attempts)
     }
 
-    /// Answer the pool-reuse scan's question "is this connection's backend
+    /// Answer the question of `Router::decide_after_gate` "is this connection's backend
     /// still configured?" with `retired`.
     ///
     /// A backend connection names its cluster by id, and a cluster id outlives
     /// a `RemoveCluster` followed by an `AddCluster` of the same id, as it
     /// outlives a `RemoveBackend`. Only the embedder can tell whether the
     /// backend behind a [`BackendId`] is still part of the configuration, so
-    /// the reuse scan asks it here and never reuses a connection whose backend
+    /// the decision asks it here and never reuses a connection whose backend
     /// is retired: that connection drains the streams it carries and takes no
     /// new one.
     pub(super) fn with_backend_retired(mut self, retired: &'a dyn Fn(&BackendId) -> bool) -> Self {
@@ -606,15 +606,15 @@ pub(super) enum IpGateVerdict {
 /// [`Router::commit_dialed`] here.
 #[derive(Debug)]
 pub(super) enum ConnectPlan {
-    /// The stream was attached to a backend connection the router already
-    /// held, and nothing is left to perform. Carries no token on purpose: the
+    /// The stream was attached to the connection that is tied to its client, and
+    /// nothing is left to perform. Carries no token on purpose: the
     /// attach is complete, so there is no binding a later edit could reuse to
     /// ask a question this variant has already answered — the discipline
     /// `H2WritableStateTarget::Flush` set by carrying no `bool`.
     Attached,
-    /// No connection could be reused. The embedder must select a backend,
-    /// dial it, build the `Connection`, register it, and hand the result
-    /// back to [`Router::commit_dialed`].
+    /// The embedder must select a backend, and put the request on a connection to
+    /// it: one that is open ([`Router::attach`]), or else a new one, which it dials,
+    /// builds, registers and hands back to [`Router::commit_dialed`].
     Dial {
         /// The cluster routing resolved for this stream.
         cluster_id: ClusterId,
@@ -628,10 +628,9 @@ pub(super) enum ConnectPlan {
 /// The backend connections of one session, keyed and iterated by [`Token`].
 ///
 /// A session almost always holds exactly one backend connection, and a
-/// `Connection<SessionTcpStream>` is about 1.7 KiB. A `BTreeMap` stores its
-/// values inline in 11-slot leaves, so the first insertion into one allocated
-/// ~18.8 KiB to hold that single connection (#1610). The lowest-token
-/// connection therefore lives inline in `first`, and only the others reach
+/// `BTreeMap` stores its values inline in 11-slot leaves: the first insertion
+/// into one allocates eleven connections to hold that single one (#1610). The
+/// lowest-token connection therefore lives inline in `first`, and only the others reach
 /// the `BTreeMap`: one backend costs no allocation at all, and every point
 /// operation stays `O(log n)` for the multi-backend sessions the module
 /// header sizes.
@@ -707,7 +706,11 @@ impl<Back: transport::Transport> BackendConnections<Back> {
     pub fn remove(&mut self, token: &Token) -> Option<Connection<Back>> {
         match &self.first {
             Some((first, _)) if first == token => {
-                let removed = std::mem::replace(&mut self.first, self.rest.pop_first());
+                let removed = self.first.take();
+                // Most often there is no other one, and no reason to copy one.
+                if !self.rest.is_empty() {
+                    self.first = self.rest.pop_first();
+                }
                 removed.map(|(_, connection)| connection)
             }
             _ => self.rest.remove(token),
@@ -826,7 +829,8 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
     /// Decide what this stream needs, without performing any of it.
     ///
     /// Routing, the cluster gate, the per-(cluster, source-IP) limit and the
-    /// pool-reuse scan all happen here. Dialling, the slab session and the
+    /// connection that is tied to its client all happen here. The selection of
+    /// a backend, the other open connections, dialling, the slab session and the
     /// epoll registration do not: those are the embedder's, and this answers
     /// a [`ConnectPlan`] asking for them instead of reaching a
     /// `Rc<RefCell<dyn ProxySession>>` to do them itself.
@@ -941,6 +945,7 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
         // copy, moves into `HttpContext::cluster_id`; everything after this
         // borrows or re-counts it, the embedder's gate included (#1583).
         let replaying = stream.front.consumed;
+        let mut cluster = None;
         if !replaying && !retried {
             let (front_ref, stream_context_ref) = {
                 let stream_split = &mut *stream;
@@ -954,7 +959,8 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
             // retry or a replay does not route again and reuses this key, as
             // it reuses the cluster.
             let context = &stream.context;
-            let key = view.cluster(&routed).and_then(|cluster| {
+            cluster = view.cluster(&routed);
+            let key = cluster.and_then(|cluster| {
                 affinity_key(
                     cluster,
                     &stream.front,
@@ -987,8 +993,8 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
             cluster_max_connections_per_ip,
             cluster_retry_after,
             cluster_max_connections_per_subnet,
-        ) = view
-            .cluster(cluster_id)
+        ) = cluster
+            .or_else(|| view.cluster(cluster_id))
             .map(|cluster| {
                 (
                     cluster.sticky_session,
@@ -1116,14 +1122,20 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
         )
     }
 
-    /// Everything the decision does once the gate has answered: the pool
-    /// reuse scan, and the dial request when nothing is reusable.
+    /// Everything the decision does once the gate has answered: put the request on the
+    /// connection that is for this client alone, or ask for a backend.
     ///
     /// One body shared by both the gated and the ungated entry, so the two
     /// cannot drift — the thing a split like this most easily gets wrong.
     ///
     /// The cluster is read from the stream's `HttpContext`, where
     /// `plan_connect` stored the routed id, rather than handed in as a copy.
+    ///
+    /// A connection that is tied to its client ([`Tie::Client`]) serves that client before
+    /// anything is selected: the backend knows him there, and on no other one. Any other
+    /// request gets its backend first and its connection after, wherever that one comes from
+    /// (`Mux::connect_to_backend`), and so does one that failed on such a connection
+    /// ([`Stream::wants_new_connection`]).
     fn decide_after_gate<L: ListenerHandler + L7ListenerHandler>(
         &mut self,
         stream_id: GlobalStreamId,
@@ -1141,190 +1153,154 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
             );
             return Err(BackendConnectionError::MaxSessionsMemory);
         };
-
-        /*
-        H2 connecting strategy (least-loaded):
-        - look at every backend connection
-        - among connected backends for this cluster, pick the one with the fewest active streams
-        - fall back to a connecting backend with room for one more stream if no connected one exists
-        - if no backend is to reuse, ask the router for a socket to the "next in line" backend
-
-        H1 strategy: reuse the first KeepAlive backend for this cluster that
-        has no unexamined input.
-
-        Either way, a connection whose backend has left the configuration is
-        never reused, even when a cluster of the same id is configured again.
-         */
-
-        let mut reuse_token = None;
-        let mut best_h2_stream_count = usize::MAX;
-        for (token, backend) in &self.backends {
-            match (h2, backend.position()) {
-                (_, Position::Server) => {
-                    error!(
-                        "{} Backend connection unexpectedly behaves like a server",
-                        log_module_context!(stream_context)
-                    );
-                    continue;
-                }
-                (_, Position::Client(_, _, BackendStatus::Disconnecting)) => {}
-                // The cluster id matches, the backend no longer does.
-                (_, Position::Client(other_cluster_id, backend, _))
-                    if other_cluster_id == cluster_id && view.is_retired(backend) => {}
-
-                (true, Position::Client(other_cluster_id, _, BackendStatus::Connected)) => {
-                    // One whose backend has closed its side stays only to deliver
-                    // what it had sent (`Connection::has_buffer_pressure`).
-                    if other_cluster_id == cluster_id
-                        && !backend.is_draining()
-                        && !backend.peer_closed()
-                    {
-                        // Pick the non-draining H2 connection with the fewest active streams
-                        let Connection::H2(h2c) = backend else {
-                            continue;
-                        };
-                        let stream_count = h2c.core.stream_count();
-                        if stream_count
-                            >= h2c.core.peer_settings.settings_max_concurrent_streams as usize
-                        {
-                            continue;
-                        }
-                        if stream_count < best_h2_stream_count {
-                            best_h2_stream_count = stream_count;
-                            reuse_token = Some(*token);
-                        }
-                    }
-                }
-                (true, Position::Client(other_cluster_id, _, BackendStatus::Connecting(_))) => {
-                    // Only use a connecting backend if no connected one was
-                    // found, and only while it has room for one more stream:
-                    // the same capacity check as the `Connected` arm. Streams
-                    // attached before the backend's SETTINGS arrive count
-                    // against the default limit, and `ConnectionH2::start_stream`
-                    // refuses the one past it, which would answer 503 where a
-                    // second dial can serve it.
-                    if other_cluster_id == cluster_id
-                        && best_h2_stream_count == usize::MAX
-                        && let Connection::H2(h2c) = backend
-                        && h2c.core.stream_count()
-                            < h2c.core.peer_settings.settings_max_concurrent_streams as usize
-                    {
-                        reuse_token = Some(*token)
-                    }
-                }
-                (true, Position::Client(other_cluster_id, _, BackendStatus::KeepAlive)) => {
-                    if other_cluster_id == cluster_id && matches!(backend, Connection::H2(_)) {
-                        error!(
-                            "{} ConnectionH2 unexpectedly behaves like H1 with KeepAlive",
-                            log_module_context!(stream_context)
-                        );
-                    }
-                }
-
-                (false, Position::Client(old_cluster_id, _, BackendStatus::KeepAlive)) => {
-                    // An idle connection with an input edge recorded is
-                    // passed over: what the edge announces was sent before
-                    // this request, so it is not its response (RFC 9112
-                    // §9.2). The dead-backend sweep of `Mux::ready_inner`
-                    // (`crates/proto/src/protocol/mux/mod.rs`) examines the edge later
-                    // in this pass and closes the connection or clears it.
-                    if old_cluster_id == cluster_id && !backend.has_unexamined_input() {
-                        reuse_token = Some(*token);
-                        break;
-                    }
-                }
-                // can't bundle H1 streams together
-                (false, Position::Client(_, _, BackendStatus::Connected))
-                | (false, Position::Client(_, _, BackendStatus::Connecting(_))) => {}
-            }
-        }
+        // A connection whose backend has left the configuration is never reused, even
+        // when a cluster of the same id is configured again.
+        let is_private = |its_cluster: &ClusterId, backend: &BackendId| {
+            let is_known_there = backend.tie == Tie::Client;
+            is_known_there && its_cluster == cluster_id && !view.is_retired(backend)
+        };
+        let private = if context.streams[stream_id].wants_new_connection(h2) {
+            None
+        } else {
+            self.open_connection(h2, is_private)
+        };
         trace!(
-            "{} connect: (stick={}, h2={}) -> (reuse={:?})",
+            "{} connect: (stick={}, h2={}) -> (private={:?})",
             log_module_context!(stream_context),
             frontend_should_stick,
             h2,
-            reuse_token
+            private
         );
-
-        if let Some(token) = reuse_token {
-            // Pool reuse: an existing backend connection (H2 multiplex slot or
-            // H1 keep-alive socket) is being reattached to this stream. Pair
-            // with `backend.pool.miss` below — together they describe the
-            // pool's hit/miss ratio. Counted before any commit so the metric
-            // is consistent with the trace log.
-            incr!(names::backend::POOL_HIT);
-            trace!(
-                "{} reused backend: {:#?}",
-                log_module_context!(stream_context),
-                self.backends.get(&token)
-            );
-            // Link backend to stream for the reused connection path. We check
-            // that the backend can accept a new stream before committing any
-            // per-stream state.
-            let Some(backend_conn) = self.backends.get_mut(&token) else {
-                error!(
-                    "{} reused backend token {:?} missing from backends map",
-                    log_module_context!(stream_context),
-                    token
-                );
-                return Err(BackendConnectionError::MaxSessionsMemory);
-            };
-            if !backend_conn.start_stream(stream_id, context) {
-                // Use `context.http_context(stream_id)` instead of reusing
-                // `stream_context`: `start_stream` above takes `&mut
-                // context`, which reborrows the slab mutably and ends any
-                // outstanding `stream_context` reference. A fresh shared
-                // borrow via the accessor is borrow-check clean.
-                error!(
-                    "{} Backend rejected stream start (max concurrent streams reached)",
-                    log_module_context!(context.http_context(stream_id))
-                );
-                return Err(BackendConnectionError::MaxSessionsMemory);
-            }
-            // For reused backends: set context fields and metrics lifecycle.
-            // Both values are read off the connection's own `BackendId`; the id
-            // is an `Rc` clone, not a heap copy (#1579). They are identity,
-            // immutable for the life of the registry entry: the answer the
-            // registry borrow used to give, without the core holding the handle.
-            if let Some(backend_conn) = self.backends.get(&token)
-                && let Position::Client(_, backend, _) = backend_conn.position()
-            {
-                let stream = &mut context.streams[stream_id];
-                stream.context.backend_id = Some(Rc::clone(&backend.backend_id));
-                stream.context.backend_address = Some(backend.address);
-                stream.metrics.backend_id = Some(Rc::clone(&backend.backend_id));
-                stream.metrics.backend_start();
-                stream.metrics.backend_connected();
-            }
-            context.link_stream(stream_id, token);
+        if let Some(token) = private {
+            self.attach(stream_id, context, token)?;
             return Ok(ConnectPlan::Attached);
         }
-
-        // New-backend path: no reusable connection was found (no live H2
-        // multiplex slot for this cluster, no H1 keep-alive socket), so a
-        // fresh TCP dial and full backend handshake have to follow.
-        //
-        // Pool miss, counted here rather than after the dial so the count
-        // includes attempts that fail at backend selection
-        // (`BackendError::NoBackendForCluster`, etc.) — every miss is a slot
-        // we did not save. Pair with `backend.pool.hit` above. The dial
-        // itself may still fail, in which case `backend.pool.size` is never
-        // bumped but the miss is already counted.
-        incr!(names::backend::POOL_MISS);
-
-        // Everything past this point was the embedder's work all along: the
-        // selection, the `connect(2)`, `set_nodelay`, the slab session, the
-        // epoll registration and their rollback. It now reads that way.
-        // `Mux::ready_inner` performs it in the same order and calls back
-        // into `Router::commit_dialed`.
-        //
-        // The new connection's `Position::Client` shares the routed id: the
-        // plan carries a handle on it and `Mux::attach_dialed` moves it there.
+        // The plan carries a handle on the routed id, which the connection of this request
+        // names if it is a new one.
         Ok(ConnectPlan::Dial {
             cluster_id: cluster_id.clone(),
             h2,
             frontend_should_stick,
         })
+    }
+
+    /// The connection of this session, among those to a backend that `leads_there`
+    /// accepts, that takes one more request now: HTTP/2 when `h2` says so, HTTP/1.1
+    /// otherwise.
+    ///
+    /// - HTTP/2: of the established connections, the one with the fewest streams, and the
+    ///   lowest token on a tie. Without any, one that is being dialled, with room for
+    ///   one more stream.
+    /// - HTTP/1.1: the first one that waits for a request and has no unexamined input.
+    pub(super) fn open_connection(
+        &self,
+        h2: bool,
+        leads_there: impl Fn(&ClusterId, &BackendId) -> bool,
+    ) -> Option<Token> {
+        let mut found = None;
+        let mut fewest_streams = usize::MAX;
+        for (token, connection) in &self.backends {
+            let Position::Client(cluster_id, backend, status) = connection.position() else {
+                error!(
+                    "{} Backend connection unexpectedly behaves like a server",
+                    log_module_context!()
+                );
+                continue;
+            };
+            if !leads_there(cluster_id, backend) {
+                continue;
+            }
+            match (connection, status) {
+                // An idle connection with an input edge recorded is passed
+                // over: what the edge announces was sent before this request,
+                // so it is not its response (RFC 9112 §9.2). The dead-backend
+                // sweep of `Mux::ready_inner`
+                // (`crates/proto/src/protocol/mux/mod.rs`) examines the edge
+                // later in this pass and closes the connection or clears it.
+                (Connection::H1(_), BackendStatus::KeepAlive)
+                    if !h2 && !connection.has_unexamined_input() =>
+                {
+                    return Some(*token);
+                }
+                (Connection::H2(h2c), BackendStatus::Connected | BackendStatus::Connecting(_))
+                    if h2 =>
+                {
+                    let streams = h2c.core.stream_count();
+                    // Those of a connection that is being dialled count against the
+                    // default limit until the SETTINGS of the backend arrive, and
+                    // `ConnectionH2::start_stream` refuses the one past it.
+                    let limit = h2c.core.peer_settings.settings_max_concurrent_streams as usize;
+                    let is_established = matches!(status, BackendStatus::Connected);
+                    // One whose backend has closed its side stays only to deliver
+                    // what it had sent (`Connection::has_buffer_pressure`).
+                    let is_ending = connection.is_draining() || connection.peer_closed();
+                    if streams >= limit || is_established && is_ending {
+                        continue;
+                    }
+                    if is_established && streams < fewest_streams {
+                        fewest_streams = streams;
+                        found = Some(*token);
+                    } else if !is_established && fewest_streams == usize::MAX {
+                        found = Some(*token);
+                    }
+                }
+                _ => {}
+            }
+        }
+        debug_assert!(
+            found.is_none_or(|token| self.backends.contains_key(&token)),
+            "a request goes on a connection that the session has"
+        );
+        found
+    }
+
+    /// Put the request of `stream_id` on `token`, a connection of this session that is open
+    /// already ([`Self::open_connection`], or one that was at rest in the worker).
+    ///
+    /// It counts `backend.pool.hit`. `backend.pool.miss` counts the requests that find
+    /// none (`Mux::connect_to_backend`, `crates/proto/src/protocol/mux/mod.rs`).
+    pub(super) fn attach<L: ListenerHandler + L7ListenerHandler>(
+        &mut self,
+        stream_id: GlobalStreamId,
+        context: &mut Context<L>,
+        token: Token,
+    ) -> Result<(), BackendConnectionError> {
+        incr!(names::backend::POOL_HIT);
+        let Some(connection) = self.backends.get_mut(&token) else {
+            error!(
+                "{} reused backend token {:?} missing from backends map",
+                log_module_context!(context.http_context(stream_id)),
+                token
+            );
+            return Err(BackendConnectionError::MaxSessionsMemory);
+        };
+        trace!(
+            "{} reused backend: {:#?}",
+            log_module_context!(context.http_context(stream_id)),
+            connection
+        );
+        // Before any per-stream state is committed.
+        if !connection.start_stream(stream_id, context) {
+            error!(
+                "{} Backend rejected stream start (max concurrent streams reached)",
+                log_module_context!(context.http_context(stream_id))
+            );
+            return Err(BackendConnectionError::MaxSessionsMemory);
+        }
+        // Both values are read off the connection's own `BackendId`; the id
+        // is an `Rc` clone, not a heap copy (#1579). They are identity,
+        // immutable for the life of the registry entry: the answer the
+        // registry borrow used to give, without the core holding the handle.
+        if let Position::Client(_, backend, _) = connection.position() {
+            let stream = &mut context.streams[stream_id];
+            stream.context.backend_id = Some(Rc::clone(&backend.backend_id));
+            stream.context.backend_address = Some(backend.address);
+            stream.metrics.backend_id = Some(Rc::clone(&backend.backend_id));
+            stream.metrics.backend_start();
+            stream.metrics.backend_connected();
+        }
+        context.link_stream(stream_id, token);
+        Ok(())
     }
 
     /// Take ownership of a backend connection the embedder dialled, built and
@@ -1810,10 +1786,10 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
     /// Takes no proxy handle either: the backend set arrives as `selector`, a
     /// capability borrowed for this one call (see [`BackendSelector`]).
     ///
-    /// Returns the chosen backend, reserved but not dialled: the caller
-    /// connects to [`BackendId::address`] (#1684).
+    /// Returns the chosen backend. Nothing is dialled: the caller puts the request on a
+    /// connection that is open, or connects to [`BackendId::address`] (#1684).
     pub fn backend_from_request(
-        &mut self,
+        &self,
         cluster_id: &str,
         frontend_should_stick: bool,
         context: &mut HttpContext,
@@ -1859,8 +1835,7 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
 }
 
 /// The worker's backend set, as the one capability
-/// [`Router::backend_from_request`] needs from it: pick a backend and reserve
-/// a connection on it.
+/// [`Router::backend_from_request`] needs from it: pick a backend.
 ///
 /// Question 12 of [#1340](https://github.com/sozu-proxy/sozu/issues/1340)
 /// asked for a borrowed view of backend load state, "the same shape"
@@ -1874,18 +1849,18 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
 /// that fits is the UDP core's `BackendSource` (`crates/proto/src/protocol/udp/mod.rs`),
 /// a `&mut dyn` the core calls and the embedder implements.
 ///
-/// # Selection reserves, a failed dial releases
+/// # A dial reserves, a failed dial releases
 ///
-/// The selector returns a backend and no socket: the embedder dials
-/// [`BackendId::address`] itself, which is what lets a selector exist without
-/// an OS socket type (#1684). What keeps the load balancer honest is that
-/// selecting **reserves**: the embedder's selector raises the chosen
-/// backend's `active_connections` under the same borrow as the choice
-/// (`BackendMap::reserve_backend`), so the second stream linking in the same
-/// pass weighs the first one's connection before it has been dialled, exactly
-/// as it weighed the connection `Backend::try_connect` used to count at the
-/// dial. A `connect(2)` that fails releases the reservation through the
-/// ledger (`BackendChange::DialFailed`), and LIFECYCLE §9 invariant 14's
+/// The selector returns a backend and no socket: the embedder puts the request on
+/// an open connection to it, or dials [`BackendId::address`] itself, which is
+/// what lets a selector exist without an OS socket type (#1684). What keeps the
+/// load balancer honest is that the embedder takes its decision before the next
+/// selection: a connection at rest is in use from then on
+/// (`Backend::resume_connection`), and a dial is **reserved** before it begins: it
+/// raises `active_connections` of the chosen backend (`BackendMap::reserve_chosen`),
+/// so the second stream linking in the same pass weighs the first one's
+/// connection before it has been dialled. A `connect(2)` that fails releases the
+/// reservation through the ledger (`BackendChange::DialFailed`), and LIFECYCLE §9 invariant 14's
 /// drain before each selection applies it before anything reads the counters
 /// again. A dial that connects but is abandoned before its connection is
 /// registered — no buffer for an H2 client, a refused stream start, a failed
@@ -1907,7 +1882,7 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
 /// lent; the `Rc<RefCell<dyn L7Proxy>>` this replaced was `'static` and
 /// `Clone`, and nothing stopped it being stored.
 pub trait BackendSelector {
-    /// Select a backend of `cluster_id` and reserve a connection on it.
+    /// Select a backend of `cluster_id` for one request.
     ///
     /// Under [`Affinity::Sticky`] the result carries the cookie value to
     /// answer with, read from the chosen backend under the same borrow as the
@@ -2268,7 +2243,7 @@ fn apply_request_rewrites_and_headers(
     // `HttpContext::on_response_headers` accepts a backend 101 only when the
     // request asks, and only when the 101 names protocols it offers (RFC
     // 9110 §7.8).
-    context.record_upgrade_request(kawa);
+    context.record_sent_request(kawa);
 }
 
 /// Copy a per-frontend response-edit slice into the per-stream
@@ -5420,11 +5395,14 @@ mod backend_selection_order_tests {
             http::parser::Method,
             mux::{
                 BackendId, BackendRegistry, BackendStatus, Connection, Context, MuxSetup, Position,
-                StreamState,
+                StreamState, Tie,
                 buffer_source::PoolBufferSource,
                 h2::{self, H2ConnectionConfig},
                 h2_flood_detector::H2FloodConfig,
-                router::{ConnectPlan, ConnectStep, IpGateVerdict, RoutingView},
+                own_connection,
+                router::{
+                    BackendConnections, ConnectPlan, ConnectStep, IpGateVerdict, RoutingView,
+                },
                 shared::{EndStreamAction, end_stream_decision},
             },
         },
@@ -5453,6 +5431,55 @@ mod backend_selection_order_tests {
         }
     }
 
+    /// The one backend of a cluster, which every connection that is staged for a session
+    /// leads to ([`staged_backend`]), and the registry of that session.
+    struct OneBackend {
+        backend: Rc<RefCell<Backend>>,
+        registry: BackendRegistry,
+    }
+
+    impl Default for OneBackend {
+        fn default() -> Self {
+            let address = "127.0.0.1:2".parse().expect("backend address must parse");
+            let backend = Backend::new("test-backend", address, None, None, None);
+            OneBackend {
+                backend: Rc::new(RefCell::new(backend)),
+                registry: BackendRegistry::default(),
+            }
+        }
+    }
+
+    /// What a request gets from the connections that its session holds: the plan, then,
+    /// once the backend is selected, the first step of `Mux::connect_to_backend`.
+    fn planned(
+        router: &mut Router,
+        stream_id: crate::protocol::mux::GlobalStreamId,
+        context: &mut Context<HttpListener>,
+        view: &RoutingView<'_>,
+        known: &OneBackend,
+    ) -> Result<ConnectPlan, BackendConnectionError> {
+        let plan = router.plan_connect(stream_id, context, view).map(decided)?;
+        on_an_open_connection(router, stream_id, context, known, plan)
+    }
+
+    /// [`planned`], once the router has decided.
+    fn on_an_open_connection(
+        router: &mut Router,
+        stream_id: crate::protocol::mux::GlobalStreamId,
+        context: &mut Context<HttpListener>,
+        known: &OneBackend,
+        plan: ConnectPlan,
+    ) -> Result<ConnectPlan, BackendConnectionError> {
+        let ConnectPlan::Dial { h2, .. } = &plan else {
+            return Ok(plan);
+        };
+        let Some(token) = own_connection(router, &known.registry, *h2, &known.backend) else {
+            return Ok(plan);
+        };
+        router.attach(stream_id, context, token)?;
+        Ok(ConnectPlan::Attached)
+    }
+
     /// Staged deliberately out of order and non-contiguous, so a green run
     /// cannot be an artefact of insertion order or of a dense key space.
     const STAGED_TOKENS: [usize; 4] = [23, 7, 41, 13];
@@ -5466,7 +5493,7 @@ mod backend_selection_order_tests {
     const H2_AUTHORITY: &str = "h2.backend-order.example.com";
     const H1_AUTHORITY: &str = "h1.backend-order.example.com";
 
-    /// Which arm of `Router::plan_connect`'s scan the staged backends land in.
+    /// Which arm of `Router::open_connection` the staged backends land in.
     enum Staged {
         /// `Position::Client(_, _, BackendStatus::Connected)` on an H2
         /// connection — the least-loaded arm, strict `<`, first-at-minimum.
@@ -5561,21 +5588,13 @@ mod backend_selection_order_tests {
     fn staged_backend(
         pool: &Rc<RefCell<Pool>>,
         staged: &Staged,
-        backend_registry: &mut BackendRegistry,
+        known: &mut OneBackend,
     ) -> (Connection<SessionTcpStream>, std::net::TcpStream) {
         let (socket, peer) = super::super::test_support::connected_socket();
-        let backend_address: SocketAddr =
-            "127.0.0.1:2".parse().expect("backend address must parse");
-        let backend = Rc::new(RefCell::new(Backend::new(
-            "test-backend",
-            backend_address,
-            None,
-            None,
-            None,
-        )));
         // Through the embedder's table, exactly as a real dial does: the
         // handle stops here and the connection carries the opaque id.
-        let backend = backend_registry.id_for(&backend);
+        let backend = known.registry.id_for(&known.backend);
+        let backend_address = backend.address;
         let session_ulid = Ulid::generate();
         let socket = SessionTcpStream::new(socket, session_ulid, Some(backend_address));
         let mut connection = match staged {
@@ -5612,6 +5631,32 @@ mod backend_selection_order_tests {
         (connection, peer)
     }
 
+    /// A session that gives one of its connections away keeps the others, in the order
+    /// of their tokens.
+    ///
+    /// TO SEE THIS RED: in `BackendConnections::remove`, leave `first` empty.
+    #[test]
+    fn the_connections_of_a_session_stay_in_order_when_one_leaves() {
+        let fixture = routing_fixture();
+        let mut known = OneBackend::default();
+        let mut connections = BackendConnections::new();
+        let mut peers = Vec::new();
+        for token in [9, 7, 8, 6] {
+            let staged = staged_backend(&fixture.pool, &Staged::KeepAliveH1, &mut known);
+            assert!(connections.insert(Token(token), staged.0).is_none());
+            peers.push(staged.1);
+        }
+        let mut left = vec![6, 7, 8, 9];
+        for leaves in [6, 8, 7, 9] {
+            assert!(connections.remove(&Token(leaves)).is_some(), "{leaves}");
+            assert!(connections.remove(&Token(leaves)).is_none(), "{leaves}");
+            left.retain(|token| *token != leaves);
+            let tokens: Vec<usize> = connections.keys().map(|token| token.0).collect();
+            assert_eq!(tokens, left, "without {leaves}");
+            assert_eq!(connections.is_empty(), left.is_empty());
+        }
+    }
+
     /// Stage [`STAGED_TOKENS`] into a FRESH [`Router`] — a fresh `RandomState`
     /// in the pre-image — drive one `Router::plan_connect`, and report the token it
     /// attached the stream to.
@@ -5640,23 +5685,20 @@ mod backend_selection_order_tests {
         }
 
         let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
-        let mut backend_registry = BackendRegistry::default();
+        let mut known = OneBackend::default();
         let mut peers = Vec::with_capacity(STAGED_TOKENS.len());
         for token in STAGED_TOKENS {
-            let (connection, peer) = staged_backend(pool, staged, &mut backend_registry);
+            let (connection, peer) = staged_backend(pool, staged, &mut known);
             peers.push(peer);
             router.backends.insert(Token(token), connection);
         }
 
-        // Every staged backend is reusable, so the plan must be `Attached`:
-        // the router completed the attach itself and asked the embedder for
-        // nothing. A `Dial` here would mean the reuse scan missed, which is
+        // Every staged backend is reusable, so the plan must be `Attached`. A
+        // `Dial` here would mean that `Router::open_connection` missed, which is
         // the failure this harness exists to catch.
         let proxy_ref = fixture.proxy.borrow();
         let view = RoutingView::new(proxy_ref.clusters(), proxy_ref.kind());
-        let plan = router
-            .plan_connect(stream_id, &mut context, &view)
-            .map(decided)
+        let plan = planned(&mut router, stream_id, &mut context, &view, &known)
             .expect("the router must reuse one of the staged backends");
         assert!(
             matches!(plan, ConnectPlan::Attached),
@@ -5671,17 +5713,7 @@ mod backend_selection_order_tests {
 
     /// Drive one `Router::plan_connect` against a single staged connection of
     /// the `staged` arm, whose backend is retired when `retired` is set, and
-    /// return the plan.
-    fn plan_against_one_staged(
-        fixture: &RoutingFixture,
-        staged: &Staged,
-        retired: bool,
-    ) -> (ConnectPlan, StreamState) {
-        plan_against_one_prepared(fixture, staged, retired, |_| {})
-    }
-
-    /// [`plan_against_one_staged`], with `prepare` applied to the staged
-    /// connection before the router sees it.
+    /// return the plan. `prepare` is applied to the connection before the router sees it.
     fn plan_against_one_prepared(
         fixture: &RoutingFixture,
         staged: &Staged,
@@ -5708,69 +5740,127 @@ mod backend_selection_order_tests {
             stream.context.method = Some(Method::Get);
         }
         let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
-        let mut backend_registry = BackendRegistry::default();
-        let (mut connection, _peer) = staged_backend(&fixture.pool, staged, &mut backend_registry);
+        let mut known = OneBackend::default();
+        let (mut connection, _peer) = staged_backend(&fixture.pool, staged, &mut known);
         prepare(&mut connection);
         if retired {
             // What `BackendList::remove_backend` and `BackendMap::remove_cluster`
             // do to the handle the session's registry still holds.
-            let Position::Client(_, backend, _) = connection.position() else {
-                unreachable!("a staged backend is a client connection")
-            };
-            backend_registry
-                .handle(backend)
-                .expect("the staged backend was interned")
-                .borrow_mut()
-                .set_closing();
+            known.backend.borrow_mut().set_closing();
         }
         router.backends.insert(Token(LOWEST_TOKEN), connection);
-        let is_retired = |backend: &BackendId| backend_registry.is_retired(backend);
+        let is_retired = |backend: &BackendId| known.registry.is_retired(backend);
         let proxy_ref = fixture.proxy.borrow();
         let view = RoutingView::new(proxy_ref.clusters(), proxy_ref.kind())
             .with_backend_retired(&is_retired);
-        let plan = router
-            .plan_connect(stream_id, &mut context, &view)
-            .map(decided)
+        let plan = planned(&mut router, stream_id, &mut context, &view, &known)
             .expect("routing must resolve the staged cluster");
         (plan, context.streams[stream_id].state)
     }
 
-    /// The pool-reuse scan skips a connection whose backend has left the
-    /// configuration, in each of its three reusable arms: H2 `Connected`, H2
-    /// `Connecting` and H1 `KeepAlive`. The same connection with a live
+    /// What ties `connection` to the session that holds it.
+    fn tie(connection: &mut Connection<SessionTcpStream>) -> &mut Tie {
+        match connection.position_mut() {
+            Position::Client(_, backend, _) => &mut backend.tie,
+            Position::Server => unreachable!("a staged backend is a client connection"),
+        }
+    }
+
+    /// A connection whose backend has left the configuration takes no request, in each of
+    /// the three reusable arms of `Router::open_connection`: H2 `Connected`, H2
+    /// `Connecting` and H1 `KeepAlive`. Nor does one that is tied to its client, whom that
+    /// backend alone knows. The same connection with a live
     /// backend is reused, so a `Dial` here is the skip and not a scan that
     /// would have missed anyway.
+    ///
+    /// TO SEE THIS RED: drop `!registry.is_retired(held)` in `own_connection`
+    /// (`crates/proto/src/protocol/mux/mod.rs`). Or, for the one that is tied to its
+    /// client, `!view.is_retired(backend)` in `Router::decide_after_gate`.
     #[test]
     fn a_retired_backend_connection_is_never_reused() {
         let fixture = routing_fixture();
-        for (staged, arm) in [
+        let arms = [
             (Staged::ConnectedH2, "H2 Connected"),
             (Staged::ConnectingH2, "H2 Connecting"),
             (Staged::KeepAliveH1, "H1 KeepAlive"),
-        ] {
-            let (plan, state) = plan_against_one_staged(&fixture, &staged, false);
+        ];
+        let arms = arms.iter();
+        for ((staged, arm), its_tie) in arms.flat_map(|it| [(it, Tie::None), (it, Tie::Client)]) {
+            let prepare = |connection: &mut Connection<_>| *tie(connection) = its_tie;
+            let (plan, state) = plan_against_one_prepared(&fixture, staged, false, prepare);
             assert!(
                 matches!(plan, ConnectPlan::Attached),
-                "premise, {arm}: a connection to a live backend is reused, got {plan:?}"
+                "premise, {arm}, {its_tie:?}: a connection to a live backend is reused, got {plan:?}"
             );
             assert_eq!(state, StreamState::Linked(Token(LOWEST_TOKEN)));
 
-            let (plan, state) = plan_against_one_staged(&fixture, &staged, true);
+            let (plan, state) = plan_against_one_prepared(&fixture, staged, true, prepare);
             assert!(
                 matches!(&plan, ConnectPlan::Dial { cluster_id, .. } if &**cluster_id == staged.cluster()),
-                "{arm}: a connection to a retired backend must not be reused, got {plan:?}"
+                "{arm}, {its_tie:?}: a connection to a retired backend must not be reused, got {plan:?}"
             );
             assert_eq!(
                 state,
                 StreamState::Link,
-                "{arm}: the stream must not be linked to the retired connection"
+                "{arm}, {its_tie:?}: the stream must not be linked to the retired connection"
             );
         }
     }
 
-    /// RFC 9112 §9.2: the pool-reuse scan passes over an idle H1 connection
+    /// Only the connection where a backend knows the client gets his request before any
+    /// selection. One whose backend left a request without an answer is as any other that
+    /// the session holds: the request goes there when its backend is selected.
+    ///
+    /// TO SEE THIS RED: in `Router::decide_after_gate`, take `Tie::Unheard` for
+    /// `Tie::Client`. All the requests of a client go to the backend that left him without
+    /// an answer.
+    #[test]
+    fn only_a_connection_that_knows_the_client_comes_before_the_selection() {
+        let fixture = routing_fixture();
+        for staged in [Staged::ConnectedH2, Staged::KeepAliveH1] {
+            for (its_tie, comes_first) in [
+                (Tie::None, false),
+                (Tie::Unheard, false),
+                (Tie::Client, true),
+            ] {
+                let mut context = Context::new(
+                    Ulid::generate(),
+                    Rc::downgrade(&fixture.pool),
+                    fixture.listener.clone(),
+                    None,
+                    "127.0.0.1:80".parse().expect("an address"),
+                );
+                let stream_id = linkable_stream(&mut context, &staged);
+                let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+                let mut known = OneBackend::default();
+                let (mut connection, _peer) = staged_backend(&fixture.pool, &staged, &mut known);
+                *tie(&mut connection) = its_tie;
+                router.backends.insert(Token(LOWEST_TOKEN), connection);
+                let proxy = fixture.proxy.borrow();
+                let view = RoutingView::new(proxy.clusters(), proxy.kind());
+
+                let step = router.plan_connect(stream_id, &mut context, &view);
+                let plan = step.map(decided).expect("the cluster is known");
+                assert_eq!(
+                    matches!(plan, ConnectPlan::Attached),
+                    comes_first,
+                    "{its_tie:?}: {plan:?}"
+                );
+                let plan =
+                    on_an_open_connection(&mut router, stream_id, &mut context, &known, plan);
+                assert!(
+                    matches!(plan, Ok(ConnectPlan::Attached)),
+                    "{its_tie:?}: its backend is selected, {plan:?}"
+                );
+                let state = context.streams[stream_id].state;
+                assert_eq!(state, StreamState::Linked(Token(LOWEST_TOKEN)));
+            }
+        }
+    }
+
+    /// RFC 9112 §9.2: `Router::open_connection` passes over an idle H1 connection
     /// that has an input edge recorded. Whatever the edge announces reached
-    /// the socket before the request the scan is placing, so it cannot be
+    /// the socket before the request that is being placed, so it cannot be
     /// that request's response; attached, the request would read it as one.
     /// The dead-backend sweep of `Mux::ready_inner` examines the edge later
     /// in the same pass; until then the request is dialled a connection of
@@ -5781,8 +5871,8 @@ mod backend_selection_order_tests {
     /// connection is unaffected: it reads what an idle peer sends (SETTINGS,
     /// PING), and a recorded READABLE says nothing against it.
     ///
-    /// TO SEE THIS RED: drop `&& !backend.has_unexamined_input()` from the
-    /// H1 `KeepAlive` arm of `Router::plan_connect`. The stream is then
+    /// TO SEE THIS RED: drop `&& !connection.has_unexamined_input()` from the
+    /// H1 `KeepAlive` arm of `Router::open_connection`. The stream is then
     /// `Attached` to the connection whose input nobody examined.
     #[test]
     fn a_pooled_connection_with_unexamined_input_is_never_reused() {
@@ -5827,8 +5917,8 @@ mod backend_selection_order_tests {
     /// connection may stay for a while to deliver what it had sent
     /// (`Connection::has_buffer_pressure`), and nothing is written to it any more.
     ///
-    /// TO SEE THIS RED: drop `&& !backend.peer_closed()` from the H2 `Connected`
-    /// arm of `Router::decide_after_gate`.
+    /// TO SEE THIS RED: drop `|| connection.peer_closed()` from
+    /// `Router::open_connection`.
     #[test]
     fn a_connection_whose_h2_backend_closed_is_never_reused() {
         let fixture = routing_fixture();
@@ -5858,8 +5948,8 @@ mod backend_selection_order_tests {
             (Staged::ConnectingH2, "H2 Connecting", false),
             (Staged::KeepAliveH1, "H1 KeepAlive", true),
         ] {
-            let mut backend_registry = BackendRegistry::default();
-            let (connection, _peer) = staged_backend(&fixture.pool, &staged, &mut backend_registry);
+            let mut known = OneBackend::default();
+            let (connection, _peer) = staged_backend(&fixture.pool, &staged, &mut known);
             assert_eq!(
                 connection.idle_pooled_backend().is_some(),
                 idle,
@@ -5888,9 +5978,8 @@ mod backend_selection_order_tests {
     /// Among the open HTTP/2 connections to its cluster, a request takes the one with
     /// the fewest requests, whatever the order in which they were opened.
     ///
-    /// TO SEE THIS RED: in the H2 `Connected` arm of `Router::decide_after_gate`, drop
-    /// `stream_count < best_h2_stream_count`: the last connection takes every request. Or
-    /// turn it round: the busiest one does.
+    /// TO SEE THIS RED: in `Router::open_connection`, drop `streams < fewest_streams`: the
+    /// last connection takes every request. Or turn it round: the busiest one does.
     #[test]
     fn a_request_takes_the_least_loaded_h2_connection() {
         let staged = Staged::ConnectedH2;
@@ -5905,11 +5994,10 @@ mod backend_selection_order_tests {
                 .expect("test public address must parse"),
         );
         let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
-        let mut backend_registry = BackendRegistry::default();
+        let mut known = OneBackend::default();
         let mut peers = Vec::new();
         for (token, requests) in [(7, 3), (13, 2), (23, 0), (41, 1)] {
-            let (mut connection, peer) =
-                staged_backend(&fixture.pool, &staged, &mut backend_registry);
+            let (mut connection, peer) = staged_backend(&fixture.pool, &staged, &mut known);
             for _ in 0..requests {
                 let stream_id = linkable_stream(&mut context, &staged);
                 assert!(connection.start_stream(stream_id, &mut context));
@@ -5923,8 +6011,8 @@ mod backend_selection_order_tests {
         let view = RoutingView::new(proxy_ref.clusters(), proxy_ref.kind());
         let taken = [(); 7].map(|()| {
             let stream_id = linkable_stream(&mut context, &staged);
-            let plan = router.plan_connect(stream_id, &mut context, &view);
-            let plan = plan.map(decided).expect("every connection has room");
+            let plan = planned(&mut router, stream_id, &mut context, &view, &known);
+            let plan = plan.expect("every connection has room");
             assert!(matches!(plan, ConnectPlan::Attached), "got {plan:?}");
             match context.streams[stream_id].state {
                 StreamState::Linked(token) => token.0,
@@ -5939,9 +6027,7 @@ mod backend_selection_order_tests {
     /// the peer is assumed to allow is not reused, whether the connection is
     /// `Connected` or still `Connecting`.
     ///
-    /// The `Connected` arm of the reuse scan skips a connection at its
-    /// `settings_max_concurrent_streams`; the `Connecting` fallback has no
-    /// such check and attaches every further stream of the cluster to the
+    /// Without that check, every further stream of the cluster goes on the
     /// connection until `ConnectionH2::start_stream` refuses it, which the
     /// router turns into `MaxSessionsMemory` and the caller into a 503. The
     /// limit of a connection still `Connecting` is the default, because the
@@ -5952,12 +6038,8 @@ mod backend_selection_order_tests {
     /// the connection, which is the state 100 attached streams reach with the
     /// default.
     ///
-    /// To SEE THIS RED: in the `Connecting` arm of the scan in
-    /// `Router::decide_after_gate`, replace the
-    /// `let Connection::H2(h2c) = backend` condition and the
-    /// `h2c.core.stream_count() < ...settings_max_concurrent_streams` check
-    /// that follows it with `matches!(backend, Connection::H2(_))`, as it was
-    /// before the fix. The `H2 Connecting` round then fails with "a connection
+    /// To SEE THIS RED: in `Router::open_connection`, ask for `is_established` beside
+    /// `streams >= limit`. The `H2 Connecting` round then fails with "a connection
     /// at its stream limit must not be reused, a second connection must be
     /// dialed, got Err(MaxSessionsMemory)".
     #[test]
@@ -5977,9 +6059,8 @@ mod backend_selection_order_tests {
                     .expect("test public address must parse"),
             );
             let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
-            let mut backend_registry = BackendRegistry::default();
-            let (mut connection, _peer) =
-                staged_backend(&fixture.pool, &staged, &mut backend_registry);
+            let mut known = OneBackend::default();
+            let (mut connection, _peer) = staged_backend(&fixture.pool, &staged, &mut known);
             let Connection::H2(h2c) = &mut connection else {
                 unreachable!("an H2 arm stages an H2 connection")
             };
@@ -5991,9 +6072,7 @@ mod backend_selection_order_tests {
 
             // Premise: with room left, the connection is reused.
             let first = linkable_stream(&mut context, &staged);
-            let plan = router
-                .plan_connect(first, &mut context, &view)
-                .map(decided)
+            let plan = planned(&mut router, first, &mut context, &view, &known)
                 .expect("routing must resolve the staged cluster");
             assert!(
                 matches!(plan, ConnectPlan::Attached),
@@ -6007,9 +6086,7 @@ mod backend_selection_order_tests {
             // The connection now holds one stream, the limit it is assumed to
             // allow: the next stream needs another connection.
             let second = linkable_stream(&mut context, &staged);
-            let plan = router
-                .plan_connect(second, &mut context, &view)
-                .map(decided);
+            let plan = planned(&mut router, second, &mut context, &view, &known);
             assert!(
                 matches!(
                     &plan,
@@ -6729,7 +6806,7 @@ mod backend_selection_order_tests {
     /// #1579: the routing decision for a request that reuses a pooled
     /// backend connection allocates nothing of its own, in steady state.
     ///
-    /// The reuse branch of `Router::decide_after_gate` stamps the stream's
+    /// `Router::attach` stamps the stream's
     /// `HttpContext` and `SessionMetrics` with the id the connection's
     /// `BackendId` carries. That id is an `Rc<str>`, so the stamp is a
     /// reference-count increment; a `String` copy there costs one heap
@@ -6778,27 +6855,30 @@ mod backend_selection_order_tests {
             .create_stream(Ulid::generate(), 65_535)
             .expect("the test pool must hand out a stream");
         context.streams[stream_id].context.method = Some(Method::Get);
-        // Where `Router::plan_connect` leaves the routed cluster for the
-        // decision to read.
+        // What `Router::plan_connect` leaves for the decision to read: the request
+        // that waits for a connection, its cluster and its attempt.
+        context.streams[stream_id].state = StreamState::Link;
         context.streams[stream_id].context.cluster_id = Some(H1_CLUSTER.into());
+        context.streams[stream_id].attempts = 1;
 
         let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
-        let mut backend_registry = BackendRegistry::default();
-        let (connection, _peer) =
-            staged_backend(&fixture.pool, &Staged::KeepAliveH1, &mut backend_registry);
+        let mut known = OneBackend::default();
+        let (connection, _peer) = staged_backend(&fixture.pool, &Staged::KeepAliveH1, &mut known);
         router.backends.insert(backend_token, connection);
 
         // Released as `ConnectionH1::end_stream` releases a terminated
         // response on a keep-alive backend, then the ledger drained as the
         // next Mux pass drains it.
-        let backend_registry = &backend_registry;
+        let known = &known;
         let release = |router: &mut Router, context: &mut Context<HttpListener>| {
             assert_eq!(
                 context.streams[stream_id].state,
                 StreamState::Linked(backend_token)
             );
             context.unlink_stream(stream_id);
-            backend_registry.apply_all(&mut context.backend_deltas, &fixture.backends);
+            known
+                .registry
+                .apply_all(&mut context.backend_deltas, &fixture.backends);
             context.streams[stream_id].forget_upstream_replay();
             context.streams[stream_id].state = StreamState::Link;
             let Some(Connection::H1(h1)) = router.backends.get_mut(&backend_token) else {
@@ -6812,13 +6892,14 @@ mod backend_selection_order_tests {
         // The worker's retired-backend check rides the decision, so it is
         // measured with it.
         let clusters = HashMap::new();
-        let retired = |backend: &super::BackendId| backend_registry.is_retired(backend);
+        let retired = |backend: &super::BackendId| known.registry.is_retired(backend);
         let view = RoutingView::new(&clusters, ListenerType::Http).with_backend_retired(&retired);
         // One request through the routing decision.
         let decision = |router: &mut Router, context: &mut Context<HttpListener>| -> usize {
             let before = allocations();
-            let plan =
-                router.decide_after_gate(stream_id, black_box(&mut *context), &view, false, false);
+            let plan = router
+                .decide_after_gate(stream_id, black_box(&mut *context), &view, false, false)
+                .and_then(|plan| on_an_open_connection(router, stream_id, context, known, plan));
             let allocated = allocations() - before;
             assert!(
                 matches!(plan, Ok(ConnectPlan::Attached)),
@@ -6938,9 +7019,9 @@ mod backend_selection_order_tests {
                 stream.context.method = Some(Method::Get);
             }
             let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
-            let mut backend_registry = BackendRegistry::default();
+            let mut known = OneBackend::default();
             let (connection, _peer) =
-                staged_backend(&fixture.pool, &Staged::KeepAliveH1, &mut backend_registry);
+                staged_backend(&fixture.pool, &Staged::KeepAliveH1, &mut known);
             router.backends.insert(backend_token, connection);
             let proxy_ref = fixture.proxy.borrow();
             let view = RoutingView::new(proxy_ref.clusters(), proxy_ref.kind());
@@ -6982,13 +7063,19 @@ mod backend_selection_order_tests {
                         plan.expect("the gate is unlimited, so the stream is admitted")
                     }
                 };
+                let before = allocations();
+                let plan = on_an_open_connection(router, stream_id, context, &known, plan)
+                    .expect("the keep-alive socket takes the request");
+                allocated += allocations() - before;
                 assert!(
                     matches!(plan, ConnectPlan::Attached),
                     "the keep-alive socket must be reused, got {plan:?}"
                 );
                 let before = allocations();
                 context.unlink_stream(stream_id);
-                backend_registry.apply_all(&mut context.backend_deltas, &fixture.backends);
+                known
+                    .registry
+                    .apply_all(&mut context.backend_deltas, &fixture.backends);
                 allocated += allocations() - before;
                 let stream = &mut context.streams[stream_id];
                 stream.forget_upstream_replay();
@@ -7118,7 +7205,7 @@ mod backend_selection_order_tests {
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(ListenSession {
             protocol: Protocol::HTTPListen,
         }));
-        Mux::<mio::net::TcpStream, HttpListener>::dial_backend(
+        Mux::<mio::net::TcpStream, HttpListener>::connect_to_backend(
             &mut router,
             &mut backend_registry,
             &fixture.backends,
@@ -7315,7 +7402,7 @@ mod backend_selection_order_tests {
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(ListenSession {
             protocol: Protocol::HTTPListen,
         }));
-        let dialed = Mux::<mio::net::TcpStream, HttpListener>::dial_backend(
+        let dialed = Mux::<mio::net::TcpStream, HttpListener>::connect_to_backend(
             &mut router,
             &mut backend_registry,
             &fixture.backends,
@@ -7497,10 +7584,10 @@ mod backend_selection_order_tests {
         use crate::test_allocations::allocations;
 
         let fixture = routing_fixture();
-        let mut backend_registry = BackendRegistry::default();
+        let mut known = OneBackend::default();
         let mut staged = |router: &mut Router, token: usize| {
             let (connection, peer) =
-                staged_backend(&fixture.pool, &Staged::KeepAliveH1, &mut backend_registry);
+                staged_backend(&fixture.pool, &Staged::KeepAliveH1, &mut known);
             let before = allocations();
             let replaced = router.backends.insert(Token(token), connection);
             let allocated = allocations() - before;
@@ -7669,8 +7756,8 @@ mod backend_selection_order_tests {
         }
     }
 
-    /// A request on its first attempt, attached by [`Router::plan_connect`] to
-    /// the one pooled HTTP/1.1 connection of the router.
+    /// A request on its first attempt, attached to the one pooled HTTP/1.1 connection of
+    /// the router ([`planned`]).
     fn attached_to_a_pooled_connection(
         fixture: &RoutingFixture,
     ) -> (Router, Context<HttpListener>, usize, std::net::TcpStream) {
@@ -7694,13 +7781,12 @@ mod backend_selection_order_tests {
             stream.context.method = Some(Method::Get);
         }
         let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
-        let (connection, peer) = staged_backend(
-            &fixture.pool,
-            &Staged::KeepAliveH1,
-            &mut BackendRegistry::default(),
-        );
+        let mut known = OneBackend::default();
+        let (connection, peer) = staged_backend(&fixture.pool, &Staged::KeepAliveH1, &mut known);
         router.backends.insert(Token(LOWEST_TOKEN), connection);
-        let plan = plan_again(&mut router, &mut context, stream_id, fixture)
+        let proxy = fixture.proxy.borrow();
+        let view = RoutingView::new(proxy.clusters(), proxy.kind());
+        let plan = planned(&mut router, stream_id, &mut context, &view, &known)
             .expect("the first attempt must be planned");
         assert!(
             matches!(plan, ConnectPlan::Attached),
@@ -7713,7 +7799,8 @@ mod backend_selection_order_tests {
         (router, context, stream_id, peer)
     }
 
-    /// Plan one more attempt for `stream_id`, under the clusters of the proxy.
+    /// Plan one more attempt for `stream_id`, under the clusters of the proxy, in a session
+    /// that has no connection left.
     fn plan_again(
         router: &mut Router,
         context: &mut Context<HttpListener>,
@@ -7722,7 +7809,7 @@ mod backend_selection_order_tests {
     ) -> Result<ConnectPlan, BackendConnectionError> {
         let proxy = fixture.proxy.borrow();
         let view = RoutingView::new(proxy.clusters(), proxy.kind());
-        router.plan_connect(stream_id, context, &view).map(decided)
+        planned(router, stream_id, context, &view, &OneBackend::default())
     }
 
     /// The pooled connection of [`attached_to_a_pooled_connection`] closes
@@ -7800,8 +7887,8 @@ mod backend_selection_order_tests {
     /// A request that goes on a connection already open counts in `backend.pool.hit`, and
     /// one that needs a new connection in `backend.pool.miss`.
     ///
-    /// TO SEE THIS RED: in `Router::decide_after_gate`, drop either increment, or swap the
-    /// two.
+    /// TO SEE THIS RED: drop the increment of `Router::attach` or that of
+    /// `Mux::connect_to_backend`, or swap the two.
     #[test]
     fn a_reused_connection_counts_as_a_hit_and_a_new_one_as_a_miss() {
         let counts =
@@ -7821,6 +7908,24 @@ mod backend_selection_order_tests {
             matches!(plan, Ok(ConnectPlan::Dial { .. })),
             "premise: no connection is pooled any more, got {plan:?}"
         );
+        // The cluster has no backend, so that nothing is dialled: the request still
+        // found no connection.
+        let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(ListenSession {
+            protocol: Protocol::HTTPListen,
+        }));
+        let connected = MemoryMux::connect_to_backend(
+            &mut router,
+            &mut BackendRegistry::default(),
+            &fixture.backends,
+            stream_id,
+            &mut context,
+            &session,
+            &fixture.proxy,
+            H1_CLUSTER.into(),
+            false,
+            false,
+        );
+        assert!(connected.is_err(), "premise: {connected:?}");
         assert_eq!(moved(), [1, 1]);
     }
 
@@ -8124,7 +8229,7 @@ mod backend_selector_tests {
     const STICKY_B: &str = "sticky-b";
 
     /// Two backends under `policy` on connections. The addresses are never
-    /// dialled: selection reserves, and only a caller of the selector connects.
+    /// dialled: a caller of the selector reserves, and connects.
     /// `LeastLoaded` is the default because round-robin would alternate
     /// whatever the counters said, and a test that passes without reading the
     /// load observes nothing.
@@ -8195,6 +8300,8 @@ mod backend_selector_tests {
             let mut selector = RegistrySelector {
                 backends: &mut backends,
                 registry: &mut self.registry,
+                router: &self.router,
+                h2: false,
                 now: self.now,
                 exclude: &[],
             };
@@ -8207,6 +8314,12 @@ mod backend_selector_tests {
                 Some(&*backend.backend_id),
                 "the request must be stamped with the backend it was reserved on"
             );
+            // No connection is open here, so the request needs a new one.
+            let chosen = self.registry.handle(&backend);
+            let chosen = chosen.expect("an id this fixture minted must resolve");
+            backends
+                .reserve_chosen(CLUSTER, chosen)
+                .expect("a backend that was chosen takes a connection");
             backend
         }
 
@@ -8225,12 +8338,12 @@ mod backend_selector_tests {
     /// Two streams linking in one pass must spread under `LeastLoaded`, and
     /// no dial happens in between.
     ///
-    /// The second selection reads `active_connections`, which only the first
-    /// selection's reservation can have raised: nothing here connects, and no
-    /// delta drain runs. So this holds only if selecting reserves under the
-    /// same borrow as the choice (#1684). A selector that stopped reserving —
-    /// counting the connection at the dial instead — would send both streams
-    /// to `backend-a`.
+    /// The second selection reads `active_connections`, which only the
+    /// reservation behind the first one can have raised: nothing here connects, and no
+    /// delta drain runs. So this holds only if a request that opens a connection
+    /// reserves it before the next selection (`Mux::connect_to_backend`, #1684).
+    /// Counting the connection once it is dialled would send both streams to
+    /// `backend-a`.
     ///
     /// TO SEE THIS RED: make `Backend::reserve_connection` return `Ok(())`
     /// without calling `inc_connections`.
@@ -8535,7 +8648,7 @@ mod backend_selector_tests {
                 SocketAddr::from(([127, 0, 0, 1], 9503)),
             ),
         };
-        let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+        let router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
         let mut context = request(None);
 
         // Warm-up: the first stamp fills the slot the later ones overwrite.
@@ -9051,7 +9164,7 @@ mod upgrade_request_tests {
     /// included: an edit that deletes `Upgrade` or `Connection` withdraws
     /// the upgrade, and edits that add both ask for one.
     ///
-    /// TO SEE THIS RED: drop the `HttpContext::record_upgrade_request`
+    /// TO SEE THIS RED: drop the `HttpContext::record_sent_request`
     /// re-read at the end of `apply_request_rewrites_and_headers`; the
     /// deletions keep the callback's `true` and the additions its `false`.
     #[test]
@@ -9112,7 +9225,7 @@ mod upgrade_request_tests {
     /// too, and is announced in the head, which is closed by then. The backend
     /// connection closes when, and only when, the request that leaves says so.
     ///
-    /// TO SEE THIS RED: drop the `HttpContext::record_upgrade_request`
+    /// TO SEE THIS RED: drop the `HttpContext::record_sent_request`
     /// re-read at the end of `apply_request_rewrites_and_headers`; have
     /// `record_upgrade_request` forget the close it announced, or keep it
     /// whatever the edits left; or have
@@ -9158,6 +9271,57 @@ mod upgrade_request_tests {
                 field(&lines, "connection"),
                 expected.iter().collect::<Vec<_>>(),
                 "{fields:?} {edits:?}: {lines:?}"
+            );
+        }
+    }
+
+    /// What lets the backend close, and what authenticates its connection, is what the
+    /// backend is sent, after the edits of the operator.
+    ///
+    /// TO SEE THIS RED: drop the `HttpContext::record_sent_request` re-read at the end
+    /// of `apply_request_rewrites_and_headers`, or have it add to what it recorded
+    /// before the edits.
+    #[test]
+    fn operator_request_edits_decide_what_ties_or_closes_the_backend_connection() {
+        const NTLM: &str = "Authorization: NTLM abc\r\n";
+        const CLOSE: &str = "Connection: close\r\n";
+        // (fields, edits, the backend may close, the connection is authenticated)
+        for (fields, edits, may_close, authenticates) in [
+            ("", vec![edit("X-Tenant", "acme")], false, false),
+            (NTLM, vec![edit("X-Tenant", "acme")], false, true),
+            (NTLM, vec![edit("Authorization", "")], false, false),
+            (
+                NTLM,
+                vec![
+                    edit("Authorization", ""),
+                    edit("Authorization", "Basic abc"),
+                ],
+                false,
+                false,
+            ),
+            (
+                "",
+                vec![edit("Authorization", "Negotiate abc")],
+                false,
+                true,
+            ),
+            (CLOSE, vec![edit("X-Tenant", "acme")], true, false),
+            (CLOSE, vec![edit("Connection", "")], false, false),
+            ("", vec![edit("Connection", "close")], true, false),
+        ] {
+            let mut pool = Pool::with_capacity(1, 1, 4096);
+            let request = format!("GET / HTTP/1.1\r\nHost: example.com\r\n{fields}\r\n");
+            let (mut kawa, mut context) = parsed(&mut pool, request.as_bytes());
+            assert_eq!(
+                (context.backend_may_close, context.authenticates_connection),
+                (fields == CLOSE, fields == NTLM),
+                "premise"
+            );
+            apply_request_rewrites_and_headers(&mut kawa, &mut context, None, None, &edits);
+            assert_eq!(
+                (context.backend_may_close, context.authenticates_connection),
+                (may_close, authenticates),
+                "{fields:?} {edits:?}"
             );
         }
     }

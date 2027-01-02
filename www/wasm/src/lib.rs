@@ -56,6 +56,11 @@ mod backends {
         pub fn peak_ewma_connection(&mut self, _now: Instant) -> f64 {
             0.0
         }
+
+        /// No connection of the garden is ever at rest.
+        pub fn connections_in_use(&self) -> usize {
+            self.active_connections
+        }
     }
 }
 

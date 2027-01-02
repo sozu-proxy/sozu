@@ -485,6 +485,21 @@ impl Stream {
         }
     }
 
+    /// Whether the attempt of this request that runs asks for a connection that served
+    /// nothing yet: over HTTP/1.1, one that follows another attempt. When a backend
+    /// restarts, all that it had at rest is dead at once, and each dead connection would
+    /// cost an attempt, the request being sent again when it closes without an answer
+    /// ([`Self::can_replay_on_fresh_upstream`]). Over HTTP/2 (`h2`) it is not, so it may
+    /// join the others of its session wherever there is room.
+    pub(super) fn wants_new_connection(&self, h2: bool) -> bool {
+        debug_assert!(self.attempts > 0, "an attempt is counted before it is made");
+        debug_assert!(
+            self.state == StreamState::Link,
+            "only a request without a connection looks for one"
+        );
+        !h2 && self.attempts > 1
+    }
+
     /// Returns true when both front and back kawa buffers are in a terminal
     /// or initial state with no pending data. Used during shutdown to skip
     /// streams that have already completed their work.

@@ -15,7 +15,7 @@ use sozu_sim::{
 };
 
 use super::{
-    Ear, Mouth, Shared, Side, Stream, Tally, World,
+    Ear, Ending, Mouth, Shared, Side, Stream, Tally, World,
     http::{host, numbers, padding, tag, words},
     speech, wire,
 };
@@ -563,7 +563,16 @@ async fn hear_calls<P: LocalProviders>(
     for (client, n, tally) in coming.values() {
         world.weigh(&serves(*client, *n), "cut".to_owned(), tally);
     }
-    world.say(&whose, story + &end);
+    let rests = coming.is_empty() && story.is_empty();
+    let is_heard =
+        end == Ending::End.to_string() && line.change(|its| its.endpoint.is_acknowledged());
+    if calls.served.is_http2() && rests && !is_heard {
+        world.is_torn.set(true);
+    }
+    // One that rests may have served somebody else last on the other runtime.
+    if !rests || end != Ending::End.to_string() {
+        world.say(&whose, story + &end);
+    }
 }
 
 /// Answer to the call `n` of a client, which came on `stream`.
@@ -587,8 +596,8 @@ async fn answer<P: LocalProviders>(
                 .calls
                 .change(|its| _ = its.settled.insert((client, n)));
         }
-        // The worker asks again on each connection that it kept, as long as they close
-        // without an answer, so each other call gives its one back first.
+        // The worker asks again when this connection was at rest before, and over HTTP/2 the
+        // other calls are on this one: they end first.
         Some(Mishap::BackendLeaves(code)) => {
             world.calls.until(is_alone).await;
             return line.change(|its| its.give_up(stream, code));

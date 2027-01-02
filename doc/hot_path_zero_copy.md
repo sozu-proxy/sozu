@@ -232,7 +232,7 @@ The access log's `client_rtt` and `server_rtt` are the only consumers of
   The operator accepted sampling the RTT once per connection and side.
   `memoized_rtt` (`crates/proto/src/protocol/mux/mod.rs`) keeps the connection's first
   sample, taken at its first logged request, and every later line repeats it; a
-  backend connection keeps its sample across keep-alive reuse. The value no
+  backend connection keeps its sample for all the requests that it carries. The value no
   longer follows the kernel's smoothed RTT during the connection. Measured on H1
   keep-alive, two runs each: **11.55 / 11.55 → 9.65 / 9.65 system calls per
   request** (TLS 11.85 / 11.85 → 9.95 / 9.95), `getsockopt` 2.00 → 0.10;
@@ -494,6 +494,14 @@ allocations count as per-request ones.
   `debug_assertions` build records into it: **about 49 200 bytes and one
   allocation less per connection**, 58 % of the bytes an H1 request
   allocated.
+- **A backend connection outlives its client
+  ([#124](https://github.com/sozu-proxy/sozu/issues/124)).** A client that
+  connects for one request finds a connection at rest, when the backend keeps
+  its connections: no `socket`, `connect`, `setsockopt`, `epoll_ctl` nor `close` on
+  the backend side. Counted by callgrind on a release build, one request per
+  connection costs **197 072 → 175 848 instructions** (−10.8 %). A client that
+  keeps its connection pays for the choice of a backend at each request and for
+  the way to rest and back: **86 113 → 89 303** (+3.7 %), with no system call more.
 - **The first backend connection is inline
   ([#1612](https://github.com/sozu-proxy/sozu/pull/1612)).** Inserting the first
   backend into `Router::backends` allocated a whole `BTreeMap` leaf, eleven
@@ -684,16 +692,20 @@ tokens and a second `Host` line (CleverCloud/kawa#31, `kawa_h1/LIFECYCLE.md`
   preface. Such a stream is now retired with no frame.
 
 **Scope.** The dynamic-table desync, the re-link and the idle-stream reset all
-act on one H2 **backend** connection. A backend connection belongs to one `Mux`
-session — `Router::backends` is a field of `Mux::router` — and is never shared
-with another client connection: it carries the concurrent streams of one
-frontend connection only. The damage therefore stays within one frontend
+act on one H2 **backend** connection. When they were found, a backend connection
+belonged to one `Mux` session until it closed, and carried the streams of one
+frontend connection only. The damage therefore stayed within one frontend
 connection: a request of that connection could be rebuilt with fields another
 request of the same connection had inserted, or all of its streams could be
-lost. It reaches a different user only behind an intermediary that multiplexes
+lost. It reached a different user only behind an intermediary that multiplexes
 several users' requests on one frontend connection to Sōzu. Some pull-request
 descriptions and issues of this work called it "cross-client"; that overstated
 it, and the CHANGELOG entries now say it as above.
+
+Since [#124](https://github.com/sozu-proxy/sozu/issues/124) the clients of a worker
+have a backend connection one after the other, and its HPACK tables outlive each
+of them. A defect of this kind would now cross from one client to the next, so what
+may come to rest (`ConnectionH2::is_at_rest`) is as strict as what may be sent.
 
 ### 4.3 HTTP/2 flow control and draining
 
@@ -769,7 +781,7 @@ and, in a command of its own, `cargo test -p kawa --lib` for HPACK.
 | No `recv` that can only answer `EAGAIN` | `frames_sharing_one_record_cost_one_recv`, `a_short_handshake_read_stops_without_an_eagain`, `the_upgraded_frontend_reads_only_when_a_read_is_due`, `after_a_short_read_new_bytes_raise_a_new_edge`, `data_and_fin_in_one_edge_keep_readable_until_the_eof_is_read` |
 | The server preface is one write, the final GOAWAY and `close_notify` one more | `server_preface_settings_window_update_and_ack_share_one_write`, `the_final_goaway_and_close_notify_leave_in_one_tls_write` |
 | No `EPOLL_CTL_DEL` before a session socket's last close | `closed_sessions_leave_their_sockets_to_close`, `close_leaves_backend_sockets_to_their_last_close` |
-| An H1 backend connection is pooled with no system call unless an input edge is recorded, then with one `recv(MSG_PEEK)` | `a_backend_that_sent_bytes_past_its_response_is_not_pooled` (probe count per case), `a_pooled_connection_reports_what_its_backend_sent_while_idle` |
+| An H1 backend connection comes to rest with no system call unless an input edge is recorded, then with one `recv(MSG_PEEK)` | `a_backend_that_sent_bytes_past_its_response_is_not_pooled` (probe count per case), `a_pooled_connection_reports_what_its_backend_sent_while_idle` |
 | No `shutdown(2)` once the peer has closed | `mux_close_skips_the_backend_shutdown_once_the_backend_closed`, `https_close_skips_the_frontend_shutdown_once_the_client_closed` |
 | No per-connection `getpeername` or `TCP_NODELAY` | `a_steady_state_accepted_socket_inherits_nodelay_and_its_peer_address` |
 | A splice pipe pair returns to the pool only when both pipes are empty | `a_splice_pipe_returned_with_bytes_in_flight_is_never_reused`, `an_empty_splice_pipe_is_reused`, `the_splice_pipe_pool_is_bounded` (compiled with `--features splice`), `test_tcp_request_bytes_left_in_the_pipe_never_reach_the_next_session`, `test_tcp_response_bytes_left_in_the_pipe_never_reach_the_next_session`, `test_tcp_proxy_successive_sessions_keep_their_own_bytes` (`e2e`) |

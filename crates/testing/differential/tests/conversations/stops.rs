@@ -381,7 +381,8 @@ fn requests() -> Vec<Conversation> {
 /// A connection that a soft stop leaves idle counts neither for `max_connections_per_ip` nor
 /// for `max_connections_per_subnet`, as if it had been closed. Its next request counts again:
 /// with one place, whoever asks first has it, and the other is told 429. A PROXY header says
-/// that both clients are on the same address.
+/// that both clients are on the same address. They share the connection to the backend, which
+/// stays at rest until the worker ends.
 fn slots() -> Vec<Conversation> {
     let (begun, rest) = GET.split_at(20);
     let on_one_address = |request: &str| [room::comes_from(1), request.into()].concat();
@@ -404,42 +405,31 @@ fn slots() -> Vec<Conversation> {
         [
             vec![
                 client(1).sends(rest),
-                backend(1).hears_head("GET / HTTP/1.1\r\n"),
+                backend(0).hears_head("GET / HTTP/1.1\r\n"),
             ],
-            answers(backend(1), client(1)),
+            answers(backend(0), client(1)),
             vec![
                 client(1).hears_the_end(),
-                backend(1).hears_the_end(),
                 client(0).hears_the_end(),
                 backend(0).hears_the_end(),
             ],
         ]
         .concat()
     };
-    let has_the_only_place = |its: Step, by: Who, others: Step, other: Who| {
+    let has_the_only_place = |its: Step, others: Step, other: Who| {
         [
-            vec![its, by.hears_head("GET / HTTP/1.1\r\n"), others],
+            vec![its, backend(0).hears_head("GET / HTTP/1.1\r\n"), others],
             is_told(other, "HTTP/1.1 429 "),
         ]
         .concat()
     };
     let lost = [
-        has_the_only_place(
-            client(1).sends(rest),
-            backend(1),
-            client(0).sends(GET),
-            client(0),
-        ),
-        answers(backend(1), client(1)),
+        has_the_only_place(client(1).sends(rest), client(0).sends(GET), client(0)),
+        answers(backend(0), client(1)),
     ]
     .concat();
     let took_again = [
-        has_the_only_place(
-            client(0).sends(GET),
-            backend(0),
-            client(1).sends(rest),
-            client(1),
-        ),
+        has_the_only_place(client(0).sends(GET), client(1).sends(rest), client(1)),
         answers(backend(0), client(0)),
     ]
     .concat();

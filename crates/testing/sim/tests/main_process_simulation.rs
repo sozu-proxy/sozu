@@ -220,6 +220,8 @@ const NUMBERS_GO_ON: &str = "the next main process goes on with the numbers of t
 const ONE_TOO_MANY: &str = "somebody who comes for the events is turned away, one too many";
 const SERVED_BY_HEIR: &str = "a visitor waits for the worker that replaces the one it came to";
 const FINISHED: &str = "a worker serves its visitors before it leaves";
+const AT_REST: &str = "a worker keeps a connection to a server when nobody is there";
+const PASSED_ON: &str = "a visitor gets the connection that another one gave back";
 const OUTLIVES: &str = "a TCP session goes on while its worker leaves";
 const CUT_OFF: &str = "a TCP session is cut once the time of its listener is over";
 const SERVED_LAST: &str = "a visitor asks a worker that leaves for something, and has it";
@@ -439,6 +441,8 @@ impl Model for World {
             STOPPED_ALREADY,
             SERVED_BY_HEIR,
             FINISHED,
+            AT_REST,
+            PASSED_ON,
             OUTLIVES,
             CUT_OFF,
             SERVED_LAST,

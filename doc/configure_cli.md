@@ -236,7 +236,8 @@ sozu --config /etc/sozu/config.toml cluster h2 disable --id <my_cluster_id>
 ```
 
 This queries the current cluster configuration, updates the `http2` flag, and re-applies it
-to all workers without affecting other cluster settings.
+to all workers without affecting other cluster settings. The next request to a backend closes
+the connections at rest that speak the other version.
 
 ## Set the backend connection attempt budget
 
@@ -300,8 +301,8 @@ Removing a cluster also removes every frontend (HTTP, HTTPS, TCP and UDP) and ev
 that names it, in the main process state and in every worker. A request to one of its
 hostnames then gets the listener's 404, unless another cluster's wildcard or catch-all route
 also covers that hostname: that route then serves it. A new connection on one of its TCP
-listeners is closed. A session established before the removal keeps its backend connection
-until it closes. A frontend that names no cluster (a deny or answer route) stays, even on the
+listeners is closed. The backend connections at rest close at once, and one that serves a
+request, or a TCP or WebSocket session, closes when this ends. A frontend that names no cluster (a deny or answer route) stays, even on the
 removed cluster's hostname.
 
 There is no separate `frontend … remove` or `backend remove` to send afterwards. Sent anyway,
@@ -332,7 +333,9 @@ sozu --config /etc/sozu/config.toml cluster close-sessions --id <my_cluster_id> 
 ```
 
 Every worker closes the sessions that hold a backend connection to the cluster, connecting or
-connected. `--backend-id` and `--address` narrow it to one backend; given together, a backend
+connected, and those that wait for their next request and whose last one the cluster answered.
+It also closes the backend connections of the cluster that are at rest. `--backend-id` and
+`--address` narrow it to one backend; given together, a backend
 must match both. The configuration does not change: the cluster and its backends keep
 routing, so a client that reconnects is served again, by whichever backend the load balancer
 picks. To stop routing to a backend, remove it first, then close its sessions.
@@ -351,8 +354,10 @@ Each session closes the way a soft stop closes it, without waiting for the rest:
   the session drains without bound, as it does on a soft stop.
 
 A session counts as one of the cluster's while it holds a backend connection to it. An HTTP/2
-session multiplexing several clusters is closed by a request naming any of them; a keep-alive
-session whose backend connection already closed is not selected. UDP flows are not closed.
+session multiplexing several clusters is closed by a request naming any of them. An HTTP
+session that holds none, between two requests, counts for the cluster and the backend that
+answered its last one. The backend connections at rest belong to no
+session, so they are in neither number below. UDP flows are not closed.
 
 The answer gives, per worker, how many sessions closed at once and how many are draining:
 

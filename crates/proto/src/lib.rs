@@ -108,7 +108,7 @@ use sozu_command::{
 };
 use tls::CertificateResolverError;
 
-use crate::{metrics::names, router::RouteResult};
+use crate::{metrics::names, protocol::mux::idle_backends::IdleBackends, router::RouteResult};
 
 /// Anything that can be registered in mio (subscribe to kernel events)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +124,9 @@ pub enum Protocol {
     Channel,
     Metrics,
     Timer,
+    /// The backend connections that no session holds
+    /// ([`protocol::mux::idle_backends::IdleBackends`]).
+    IdleBackends,
 }
 
 /// trait that must be implemented by listeners and client sessions
@@ -1324,6 +1327,16 @@ pub trait L7Proxy<S> {
     /// stream-granular `(cluster_id, ip)` entries and consult the
     /// `cluster_ip_at_limit` gate before each backend connect.
     fn sessions(&self) -> Rc<RefCell<crate::server::SessionManager>>;
+
+    /// The backend connections at rest of the worker, which its sessions share. `None` for
+    /// a proxy that has no worker: each session then keeps those that it opened, and
+    /// closes them.
+    fn idle_backends(&self) -> Option<Rc<RefCell<IdleBackends<S>>>>
+    where
+        S: transport::Transport,
+    {
+        None
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

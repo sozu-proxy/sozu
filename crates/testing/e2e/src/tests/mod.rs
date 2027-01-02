@@ -29,6 +29,7 @@ mod access_log_tests;
 mod affinity_key_tests;
 mod backend_failover_tests;
 mod backend_max_connections_tests;
+mod backend_pool_tests;
 mod client_forwarding_headers_tests;
 mod close_sessions_tests;
 mod cluster_ip_limit_tests;

@@ -9,7 +9,10 @@
 mod health;
 mod model;
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use moonpool_walk::Rng;
 
@@ -102,6 +105,12 @@ impl Changes {
             ..Changes::draw(rng)
         }
     }
+
+    /// Whether the worker may close a connection to a backend that rests, whenever it is
+    /// short of descriptors: it has as few as its clients need.
+    pub fn is_short_of_connections(&self) -> bool {
+        self.room.is_some_and(|room| !room.is_of_buffers)
+    }
 }
 
 /// Whether a cluster serves nobody once all its backends are out. It uses them all
@@ -191,15 +200,19 @@ pub enum Hold {
     Everything,
     /// It writes the head and half of the body, and waits.
     TheRest,
+    /// It writes all of it but the last byte, and waits.
+    TheEnd,
 }
+
+/// A client and the number of its request.
+pub type Exchange = (usize, usize);
 
 /// What a client gets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Gets {
-    /// One of these backends, over a new connection of the worker.
-    From(BTreeSet<usize>),
-    /// This one, over the connection that served the client before.
-    Again(usize),
+    /// One of these backends, over the first connection of the worker that is there among
+    /// those that these exchanges opened, whoever they were with, or else over a new one.
+    From(BTreeMap<usize, Vec<Exchange>>),
     /// A page of Sōzu, which then closes the connection.
     Page(u16),
     /// The end of its connection.
@@ -278,7 +291,9 @@ pub enum Act {
         client: usize,
         is_last: bool,
     },
-    /// A client asks for something long, and reads it while others act.
+    /// A client asks for something long, and reads it while others act. Its backend keeps the
+    /// last byte until then ([`Hold::TheEnd`]): real sockets may hold the rest, and then the
+    /// connection to the backend would serve somebody else.
     Streams {
         client: usize,
         host: usize,

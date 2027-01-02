@@ -251,11 +251,16 @@ To track connections, follow these gauges:
 
 * `sozu.client.connections` for frontend connections
 * `sozu.backend.connections` for backend connections
+* `sozu.backend.pool.idle` for those of them that wait for a request and serve nobody
 * `sozu.http.active_requests` for currently active connections (a keep alive connection that's waiting
 for the next request is marked as not active)
 
-Client connections should always be higher than backend connections, and backend connections should be higher than
-active requests (an inactive session can keep a backend connection around).
+With HTTP/1.1 and TCP clients, client connections should be higher than backend connections in use
+(`sozu.backend.connections` minus `sozu.backend.pool.idle`), since a client that keeps its connection and asks for nothing
+holds none. An HTTP/2 client can use several at once. Connections at rest outlive their clients, for `back_timeout` at
+most, so the total can be higher than the number of clients behind a burst. Why connections at rest close is in `sozu.backend.pool.evicted.<reason>`: many `hung_up` say that the
+backends close their connections earlier than `back_timeout`, and many `pressure` that the worker lacks descriptors
+(`max_connections`).
 
 These metrics are closely linked to resource usage, which is tracked by the following:
 
@@ -265,9 +270,9 @@ one per backend connection. So the number of connections should always be close 
 A listener holds its slot for its whole lifetime — from `add-listener` to `remove-listener`, whether it is currently
 activated or not — so a deactivated listener still counts for one, and `remove-listener` is what gives the slot back.
 `sozu.slab.listener_entries` counts those listener slots. A UDP flow holds a slot too, until it ends
-(`sozu.udp.active_flows`). Neither is charged to the accept gate nor to the room sized for connections, so subtract
-both from `sozu.slab.entries` before comparing it with the connections: a worker holding thousands of listeners and no
-connection is idle, not full.
+(`sozu.udp.active_flows`), and so does a backend connection at rest (`sozu.backend.pool.idle`). None of them is charged
+to the accept gate nor to the room sized for connections, so subtract the three from `sozu.slab.entries` before comparing
+it with the connections in use: a worker holding thousands of listeners and no connection is idle, not full.
 * `sozu.buffer.in_use` (renamed from `sozu.buffer.number`): number of buffers used in the buffer pool. Inactive sessions and requests for which we send
 a default answer (400, 404, 413, 503 HTTP errors) do not use buffers. Active HTTP sessions use one buffer (except
 in pipelining mode), WebSocket sessions use two buffers. So the number of buffers should always be lower than the

@@ -110,6 +110,12 @@ fn drained_to_close(stream: &mut TcpStream, deadline: Duration) -> bool {
     false
 }
 
+/// The address of the worker on the connection `client_id` of `backend`: two
+/// requests that come from the same one share a connection.
+fn peer_of(backend: &SyncBackend, client_id: usize) -> Option<SocketAddr> {
+    backend.clients.get(&client_id)?.peer_addr().ok()
+}
+
 /// Read bytes from `stream` until one line ends or `deadline` passes, and
 /// return the status code of the HTTP/1 status line read.
 fn status_within(stream: &mut TcpStream, deadline: Duration) -> Option<u16> {
@@ -340,8 +346,8 @@ fn tcp_backends_without_a_cap_serve_every_connection() {
 
 /// An HTTP cluster whose default caps each of its two backends at one
 /// connection: two requests the backends hold take one backend each, the
-/// third is answered `503` without a dial, and a backend whose connection
-/// closed serves the next request.
+/// third is answered `503` without a dial, and a backend whose connection is at
+/// rest serves the next request on it, whoever sends it.
 fn try_http_backends_at_their_cap_answer_503() -> State {
     let front_address = create_local_address();
     let (config, listeners, state) = Worker::empty_config();
@@ -415,9 +421,9 @@ fn try_http_backends_at_their_cap_answer_503() -> State {
         return State::Fail;
     }
 
-    // The first backend answers and its client leaves: the worker closes the
-    // client's session, with the pooled backend connection it held, and the
-    // backend serves the next request.
+    // The first backend answers and its client leaves. The worker keeps the
+    // connection to the backend, and the next request takes it: the cap of one
+    // leaves no room for another.
     backends[first_backend].receive(0);
     backends[first_backend].send(0);
     if first.receive_response(STEP).is_none() {
@@ -425,18 +431,17 @@ fn try_http_backends_at_their_cap_answer_503() -> State {
         return State::Fail;
     }
     first.disconnect();
-    let Some(stream) = backends[first_backend].clients.get_mut(&0) else {
-        return State::Fail;
-    };
-    if !drained_to_close(stream, STEP) {
-        println!("the worker never closed the first backend connection");
-        return State::Fail;
-    }
+    let at_rest = peer_of(&backends[first_backend], 0);
     let mut fourth = Client::new("fourth", front_address, request);
     fourth.connect();
     fourth.send();
     if !accept_within(&mut backends[first_backend], 3, STEP) {
         println!("the freed backend did not take the next request");
+        return State::Fail;
+    }
+    let taken = peer_of(&backends[first_backend], 3);
+    if at_rest.is_none() || taken != at_rest {
+        println!("the next request came from {taken:?}, the connection at rest is {at_rest:?}");
         return State::Fail;
     }
     backends[first_backend].receive(3);

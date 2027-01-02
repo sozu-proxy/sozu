@@ -760,7 +760,11 @@ impl<N: Network> HealthChecker<N> {
         // (`HEALTH_CHECK_PORT_UNIX_REFUSED`), nor does the verification of an
         // address (`HEALTH_CHECK_TLS_IP_UNIX_REFUSED`).
         let dialed = match backend.upgrade() {
-            Some(backend) => network.dial(address, backend.borrow().unix_path.as_deref()),
+            Some(backend) => {
+                // Nobody holds a backend while it dials (`Network::make_room_with`).
+                let unix_path = backend.borrow().unix_path.clone();
+                network.dial(address, unix_path.as_deref())
+            }
             None => Err(io::ErrorKind::NotFound.into()),
         };
         let mut stream = dialed.map_err(|e| {

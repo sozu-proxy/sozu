@@ -160,6 +160,17 @@ pub trait Endpoint {
         true
     }
 
+    /// A stream that the other side gave up on before it read that this one did.
+    fn crossed_reset(&mut self) -> Option<u32> {
+        None
+    }
+
+    /// Whether the other side may send a request, as far as it knows: an HTTP/2 server may
+    /// say that it takes none for now (`SETTINGS_MAX_CONCURRENT_STREAMS`).
+    fn takes_requests(&self) -> bool {
+        true
+    }
+
     /// The frame that the other side is in the middle of once it has read `at` bytes: its
     /// stream, and how much of it is still to come. HTTP/1.1 has no frames.
     fn frame_at(&self, _at: usize) -> Option<(u32, usize)> {

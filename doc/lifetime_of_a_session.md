@@ -746,35 +746,44 @@ shared with the route table
 Basic-auth check (`check_basic`, `crates/proto/src/protocol/mux/auth.rs`) runs here. The
 per-(cluster, source-IP) admission gate, `consult_ip_gate`
 (`crates/proto/src/protocol/mux/mod.rs`), tracks the session under that same shared id.
-Then `Router::decide_after_gate` either reuses a backend connection the session
-already holds or asks for a dial.
+Then `Router::decide_after_gate` puts the request on the connection that only this
+client may use, if the session has one (§6.6), or asks for a backend.
 
-### 6.3 Connect, or reuse, a backend
+### 6.3 Choose a backend, then a connection to it
 
-A session's backend connections live in its own `Router::backends`
-(`BackendConnections`: the first connection inline, the others in a
-`BTreeMap`). A keep-alive H1 backend whose previous response completed is
-reused, unless its backend was removed from the cluster since, with no system call and no liveness probe; a request that finds the
-reused connection already closed by the backend is replayed on a fresh one,
-from a copy of the bytes it sent (`ReplayOnFreshBackend`, `mux/LIFECYCLE.md`
-§8.5). Keeping that copy costs one allocation per request on a reused
-connection (the replay capture of `ConnectionH1::capture_request`).
+Each request chooses its backend: the sticky cookie first, then the policy of the
+cluster. `Mux::connect_to_backend` then takes the first of these connections to that
+backend, with no liveness probe:
+
+1. one that the session holds already, an HTTP/2 one with room for a stream
+   (`Router::open_connection`);
+2. the one that came to rest last in the worker, whichever client used it before
+   (`IdleBackends::check_out`, `crates/proto/src/protocol/mux/idle_backends.rs`):
+   no system call;
+3. a new one.
+
+A session holds its connections in `Router::backends` (`BackendConnections`: the
+first one inline, the others in a `BTreeMap`). A request that finds its HTTP/1.1
+connection closed by the backend is sent again on a new one, from a copy of the
+bytes it sent (`ReplayOnFreshBackend`, `mux/LIFECYCLE.md` §8.5). Keeping that copy
+costs one allocation per request on a connection that
+served before (the replay capture of `ConnectionH1::capture_request`).
 
 A connection whose backend sent bytes no request asked for is not reused: past
-the end of a response it is closed instead of pooled, and while idle it is
-closed in the pass that reports the bytes (RFC 9112 §9.2, `mux/LIFECYCLE.md`
-§3.2). Otherwise those bytes would answer the next request written to it. The
-check reads the readiness the poller already recorded, and asks the socket,
+the end of a response it is closed instead of kept, and while at rest it is
+closed in the turn that reports the bytes, before any session runs (RFC 9112 §9.2,
+`mux/LIFECYCLE.md` §3.2). Otherwise those bytes would answer the next request
+written to it, which may be that of another client. The check reads the readiness the poller already recorded, and asks the socket,
 with one `recv(MSG_PEEK)`, only when an input edge is recorded with no
 request outstanding; a response that ended on a short read costs nothing
 more.
 
-Otherwise `Mux::dial_backend` lends the router a `BackendSelector` for one call;
-`BackendSelector::select` picks a backend through the cluster's
+To choose, `Mux::connect_to_backend` lends the router a `BackendSelector` for one
+call; `BackendSelector::select` picks a backend through the cluster's
 load-balancing policy over a borrowed `Candidates` view (no candidate `Vec`, no
 `Rc` clone but the chosen one,
-[#1557](https://github.com/sozu-proxy/sozu/pull/1557)) and reserves a
-connection on it, and `Mux::dial_backend` then connects it
+[#1557](https://github.com/sozu-proxy/sozu/pull/1557)). A new connection is
+reserved on it, and `Mux::dial_backend` connects it
 ([#1684](https://github.com/sozu-proxy/sozu/issues/1684)). Under `HRW` or
 `MAGLEV` the policy is handed the client affinity key `Router::plan_connect`
 derived when it routed the request: the hash of the cluster's `affinity_header`
@@ -857,8 +866,21 @@ carries the previous request's `Set-Cookie`
 request's id, minted by `Context::next_request_id` from the pass's wall-clock
 snapshot and the session's seeded RNG — no system call, no allocation
 ([#1635](https://github.com/sozu-proxy/sozu/pull/1635)) — while the session id,
-the TLS state, the forwarding hop and the backend connection stay. A request
+the TLS state and the forwarding hop stay. A request
 already pipelined behind the first is parsed, routed and edited on its own.
+
+The backend connection does not stay with the client. Once its exchange is over,
+`Mux::rest_backends` (`crates/proto/src/protocol/mux/mod.rs`) gives it to the worker,
+at the end of the pass or as the session closes. It is **at rest** there, in
+`IdleBackends`: open, in the epoll set, without a buffer. The next request to its
+backend takes it, from any client. Otherwise it closes after `back_timeout`, when
+its backend ends it, or when the worker needs its descriptor.
+
+Some connections stay with their client and close with it: one that the client
+authenticated with NTLM or Negotiate, one that carried a body its method gives no
+meaning to, and an HTTP/2 one that left a request without any answer. "Shared backend
+connections" in [`configure.md`](./configure.md) has the whole rule, and
+`mux/LIFECYCLE.md` §3.4 how it is held.
 
 ### 6.7 What a request still costs
 
@@ -877,6 +899,11 @@ intentrace and an `LD_PRELOAD` descriptor tracer, method in
 There is no `shutdown(2)` when the peer has already closed (§11), no
 `EPOLL_CTL_DEL`, no `getpeername(2)`, no per-connection `setsockopt` on the
 frontend and no read that ends in `EAGAIN`.
+
+The test backend speaks HTTP/1.0 and closes after each response. With one that keeps
+its connections, a client that sends one request per connection finds one at rest
+([#124](https://github.com/sozu-proxy/sozu/issues/124)): the `socket`, `connect`,
+`setsockopt`, `epoll_ctl` and `close` of the backend side are gone from its request.
 
 ## 7. HTTP/2 request lifecycle
 
@@ -920,9 +947,10 @@ backend connection are the H1 ones (§6.2, §6.3).
 
 The H2 frontend's streams share the session's backend connections: H1
 backends carry one request at a time, an H2 backend multiplexes the
-concurrent streams of this one frontend connection. A backend connection
-belongs to one `Mux` session (`Mux::router`) and is never shared with another
-client connection.
+concurrent streams of this one frontend connection. While it has a stream, a
+backend connection belongs to one `Mux` session (`Mux::router`), and never
+carries the streams of two client connections at once. Once it has none, it goes
+to rest and another client may have it (§6.6).
 
 `H2Shell::write_streams` prepares each stream's frames, then writes the output
 queue followed by the stream's `kawa.out` blocks as `IoSlice`s into one
@@ -1488,7 +1516,10 @@ A session whose connection is still opening is not asked yet.
   `SoftStopDrain::for_http1`. Until the deadline of an idle connection nothing calls
   `Mux::shutting_down`: the event loop serves the session as usual. The next response
   to start announces `Connection: close` (`HttpContext::closing`), and the connection
-  ends behind it. A response whose head was read before the stop cannot say so. Its
+  ends behind it. Its request says so to the backend too, so an HTTP/1.1 connection that
+  it took at rest closes behind the answer
+  ([`mux/LIFECYCLE.md`](../crates/proto/src/protocol/mux/LIFECYCLE.md) §3.4). A response
+  whose head was read before the stop cannot say so. Its
   connection goes back to `StreamState::Idle`, and
   `ConnectionH1::closes_after_next` marks the request behind it. So does the connection
   of a first request that is answered in the turn that brings it, before the next pass.
@@ -1514,7 +1545,9 @@ When the last session is gone the worker answers the main process and leaves
 its event loop, flushing the log backends first so a `file://` access log keeps
 its buffered records ([#1554](https://github.com/sozu-proxy/sozu/pull/1554)).
 "The last session" is a slab length test: `Worker::shut_down_sessions` finishes
-once the slab holds no more entries than `Worker::base_sessions_count`, the
+once the slab, its backend connections at rest left out
+(`SessionManager::slots_besides_idle`), holds no more entries than
+`Worker::base_sessions_count`, the
 slots that are not client sessions: the channel, timer and metrics slots
 reserved when the worker is built, and one slot per added listener, which the
 drain never closes (`ListenSession` and `UdpListenerSession` both answer `false`
@@ -1628,15 +1661,19 @@ minimum set to read a session's life from a dashboard:
 - `accept_queue.backpressure`, `accept_queue.saturated_seconds` — binary
   backpressure and time-integrated saturation (`SessionManager::check_limits`,
   `SessionManager::decr`, the `ACCEPT_SATURATION_TICK` block of `Worker::turn`).
-- `backend.pool.size` — open backend connections (`+1` in
-  `Mux::attach_dialed`; `-1` in `Mux::close` for the backends still open at
-  session teardown, in `Connection::pre_close_client_bookkeeping` for a backend
+- `backend.pool.size` — open backend connections, those at rest included (`+1` in
+  `Mux::attach_dialed`; `-1` in `IdleBackends::close_idle` for one that closes at
+  rest, in `Mux::close` for the backends that the session still holds at
+  its teardown, in `Connection::pre_close_client_bookkeeping` for a backend
   closed through `Connection::close` — the dead-backend sweep of
   `Mux::ready_inner` included — in `Mux::attach_dialed`'s rollback when the
   mio registration of a new backend socket fails, in `Pipe::close` for the one
   connection a WebSocket upgrade moves into its pipe, and in
-  `Mux::release_backend_connections_except` for the other connections the
-  session still pools when it upgrades).
+  `Mux::release_backend_connections_except` for the other connections that the
+  session still holds when it upgrades and that cannot rest).
+- `backend.pool.idle`, `backend.pool.evicted.<reason>` — the connections at rest
+  (`IdleBackends::publish`, once per turn) and why they close
+  (`IdleBackends::close_idle`).
 - `requests`, `bytes_in`, `bytes_out`, `backend_response_time`,
   `backend_header_time` — per-cluster and per-backend counters and timings
   (`names::backend`, `crates/proto/src/metrics/names.rs`). A raw TCP session that a

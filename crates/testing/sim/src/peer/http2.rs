@@ -133,6 +133,8 @@ pub struct Http2 {
     settled: bool,
     block: Option<Block>,
     events: VecDeque<Event>,
+    /// The streams that both sides reset, this one first.
+    crossed: VecDeque<u32>,
 
     out: VecDeque<u8>,
     written: usize,
@@ -184,6 +186,7 @@ impl Http2 {
             settled: false,
             block: None,
             events: VecDeque::new(),
+            crossed: VecDeque::new(),
             out: VecDeque::new(),
             written: 0,
             settled_at: None,
@@ -436,9 +439,9 @@ impl Http2 {
             Content::Reset(code) => {
                 let known = self.streams.get_mut(&stream);
                 let known = known.ok_or(Malformed(format!("RST_STREAM on idle {stream}")))?;
-                if !known.reset {
-                    known.reset = true;
-                    self.events.push_back(Event::Reset(stream, code));
+                match std::mem::replace(&mut known.reset, true) {
+                    false => self.events.push_back(Event::Reset(stream, code)),
+                    true => self.crossed.push_back(stream),
                 }
             }
             Content::Settings(_) if frame.has(ACK) => self.read_acknowledgement()?,
@@ -798,6 +801,14 @@ impl Endpoint for Http2 {
 
     fn is_acknowledged(&self) -> bool {
         self.pings == 0 && self.announced.is_empty()
+    }
+
+    fn crossed_reset(&mut self) -> Option<u32> {
+        self.crossed.pop_front()
+    }
+
+    fn takes_requests(&self) -> bool {
+        self.ours.max_concurrent_streams > 0
     }
 
     fn frame_at(&self, at: usize) -> Option<(u32, usize)> {

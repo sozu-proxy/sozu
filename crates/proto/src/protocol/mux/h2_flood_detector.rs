@@ -778,6 +778,76 @@ impl H2FloodDetector {
         detector
     }
 
+    /// Judge the peer by the limits of another listener from now on. What was counted
+    /// stays: it is about the peer, whoever it serves.
+    ///
+    /// A limit that this count has reached already is not for this connection: its next
+    /// frame would end the request of a session that did nothing. It keeps the one that it
+    /// was within so far.
+    ///
+    /// The limit on the size of a header list stays too. The peer was told it
+    /// (`SETTINGS_MAX_HEADER_LIST_SIZE`, RFC 9113 §6.5.2), and may use all of it.
+    pub(super) fn adopt_limits(&mut self, config: H2FloodConfig) {
+        fn limit<T: Ord>(count: T, so_far: T, next: T) -> T {
+            if count < next { next } else { so_far.max(next) }
+        }
+        debug_assert!(
+            self.continuation_count == 0 && self.accumulated_header_size == 0,
+            "no header block goes from a session to another"
+        );
+        let so_far = self.config;
+        self.config = H2FloodConfig {
+            max_rst_stream_per_window: limit(
+                self.rst_stream_count,
+                so_far.max_rst_stream_per_window,
+                config.max_rst_stream_per_window,
+            ),
+            max_ping_per_window: limit(
+                self.ping_count,
+                so_far.max_ping_per_window,
+                config.max_ping_per_window,
+            ),
+            max_settings_per_window: limit(
+                self.settings_count,
+                so_far.max_settings_per_window,
+                config.max_settings_per_window,
+            ),
+            max_empty_data_per_window: limit(
+                self.empty_data_count,
+                so_far.max_empty_data_per_window,
+                config.max_empty_data_per_window,
+            ),
+            max_window_update_stream0_per_window: limit(
+                self.window_update_stream0_count,
+                so_far.max_window_update_stream0_per_window,
+                config.max_window_update_stream0_per_window,
+            ),
+            max_glitch_count: limit(
+                self.glitch_count,
+                so_far.max_glitch_count,
+                config.max_glitch_count,
+            ),
+            max_rst_stream_lifetime: limit(
+                self.total_rst_received_lifetime,
+                so_far.max_rst_stream_lifetime,
+                config.max_rst_stream_lifetime,
+            ),
+            max_rst_stream_abusive_lifetime: limit(
+                self.total_abusive_rst_received_lifetime,
+                so_far.max_rst_stream_abusive_lifetime,
+                config.max_rst_stream_abusive_lifetime,
+            ),
+            max_rst_stream_emitted_lifetime: limit(
+                self.total_rst_streams_emitted_lifetime,
+                so_far.max_rst_stream_emitted_lifetime,
+                config.max_rst_stream_emitted_lifetime,
+            ),
+            max_header_list_size: so_far.max_header_list_size,
+            ..config
+        };
+        self.debug_assert_invariants();
+    }
+
     /// Current configured thresholds — a cheap `Copy` out, not a reference,
     /// so callers cannot smuggle a `&mut` in through it. Backs the SETTINGS
     /// `SETTINGS_HEADER_TABLE_SIZE` cap, the `pkawa::handle_header` budget
@@ -2620,5 +2690,74 @@ mod tests {
         assert_eq!(config.max_header_table_size(), 22);
         assert_eq!(config.max_header_fields(), 23);
         assert_eq!(config.stream_refusal_percent(), 24);
+    }
+
+    /// The limits of another listener judge what was counted so far. Each one that the
+    /// peer has reached already stays as it was, and so does the one that it was told.
+    ///
+    /// TO SEE THIS RED: in `H2FloodDetector::adopt_limits`, take every limit of the new
+    /// listener, or compare one of them with the count of another.
+    #[test]
+    fn the_limits_of_another_listener_keep_the_counts() {
+        /// The limits that have a count, each one apart from the others.
+        const COUNTED: [u32; 9] = [0, 1, 2, 3, 4, 5, 20, 7, 8];
+        fn limits(first: u32) -> H2FloodConfig {
+            let wide = |nth: usize| Some(u64::from(first + COUNTED[nth]));
+            H2FloodConfig::from_optional(
+                Some(first),
+                Some(first + 1),
+                Some(first + 2),
+                Some(first + 3),
+                Some(first + 4),
+                Some(first + 9),
+                Some(first + 5),
+                wide(6),
+                wide(7),
+                wide(8),
+                Some(first + 10),
+                Some(first + 11),
+                Some(first + 12),
+                Some(first + 13),
+            )
+        }
+        let now = Instant::now();
+        let (so_far, next) = (limits(100), limits(50));
+        // Each count in turn has reached its next limit, the others are just below.
+        for reached in std::iter::once(None).chain((0..COUNTED.len()).map(Some)) {
+            let mut detector = H2FloodDetector::new(so_far, now);
+            let count = |nth| 50 + COUNTED[nth] - u32::from(reached != Some(nth));
+            detector.rst_stream_count = count(0);
+            detector.ping_count = count(1);
+            detector.settings_count = count(2);
+            detector.empty_data_count = count(3);
+            detector.window_update_stream0_count = count(4);
+            detector.glitch_count = count(5);
+            detector.total_rst_received_lifetime = count(6).into();
+            detector.total_abusive_rst_received_lifetime = count(7).into();
+            detector.total_rst_streams_emitted_lifetime = count(8).into();
+
+            detector.adopt_limits(next);
+
+            let kept = |nth| match reached == Some(nth) {
+                true => 100 + COUNTED[nth],
+                false => 50 + COUNTED[nth],
+            };
+            let expected = H2FloodConfig {
+                max_rst_stream_per_window: kept(0),
+                max_ping_per_window: kept(1),
+                max_settings_per_window: kept(2),
+                max_empty_data_per_window: kept(3),
+                max_window_update_stream0_per_window: kept(4),
+                max_glitch_count: kept(5),
+                max_rst_stream_lifetime: kept(6).into(),
+                max_rst_stream_abusive_lifetime: kept(7).into(),
+                max_rst_stream_emitted_lifetime: kept(8).into(),
+                max_header_list_size: so_far.max_header_list_size,
+                ..next
+            };
+            assert_eq!(detector.config(), expected, "{reached:?} is reached");
+            assert_eq!(detector.ping_count, count(1), "the count stays");
+            assert!(detector.check_flood(now).is_none(), "{reached:?}");
+        }
     }
 }

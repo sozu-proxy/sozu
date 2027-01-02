@@ -43,8 +43,10 @@ use crate::{
     L7ListenerHandler, ListenerHandler, Protocol, Readiness, SessionMetrics, Token,
     protocol::mux::{
         BackendChange, BackendDelta, BackendStatus, Context, DebugEvent, DebugHistory, Endpoint,
-        GenericHttpStream, GlobalStreamId, MuxResult, Observation, Position, Stream, StreamId,
-        StreamState, converter, forcefully_terminate_answer,
+        GenericHttpStream, GlobalStreamId, MuxResult, Observation, Position, SessionLink, Stream,
+        StreamId, StreamState,
+        buffer_source::{BufferSource, ConnectionBuffer},
+        converter, forcefully_terminate_answer,
         h2_close::{self, CloseAction, FinalizeAction, TlsFlushPhase},
         h2_control_tx,
         h2_drain::{self, GracefulDrainDecision},
@@ -57,7 +59,8 @@ use crate::{
         shared::{
             ERROR_GOAWAY_LINGER_MAX_BYTES, ERROR_GOAWAY_LINGER_TIMEOUT, EndStreamAction,
             LINGER_MAX_BYTES, Linger, LingerRead, ShellEndpoint, drain_discard,
-            drain_tls_close_notify, h2_end_stream_decision, record_close_notify,
+            drain_tls_close_notify, h2_end_stream_decision, has_nothing_announced,
+            record_close_notify,
         },
         update_readiness_after_read, update_readiness_after_write,
     },
@@ -879,7 +882,11 @@ pub struct ConnectionH2 {
     /// `Self::header_reassembly`; see that field's doc and
     /// `kawa::h2::header_block` for why, and LIFECYCLE.md invariant 24 for
     /// the bugs the two splits close.
-    pub zero: GenericHttpStream,
+    ///
+    /// A backend connection at rest gives it back to the pool of the worker
+    /// (`Self::release_buffer`), and holds it again before its next pass
+    /// (`Self::hold_buffer`).
+    pub zero: ConnectionBuffer,
     /// The single ordered output queue, sent before any stream frame: each control
     /// frame, the unsent rest of the one stream frame a partial write cut, and the
     /// frames a SETTINGS ACK must not overtake, all whole. See `h2_output.rs`.
@@ -1129,7 +1136,7 @@ impl std::fmt::Debug for ConnectionH2 {
             .field("peer_settings", &self.peer_settings)
             .field("peer_address", &self.peer_address)
             .field("streams", self.stream_table.streams())
-            .field("zero", &self.zero.storage.meter(20))
+            .field("zero", &self.zero)
             .field(
                 "header_reassembly_in_progress",
                 &self.header_reassembly.is_in_progress(),
@@ -1532,7 +1539,7 @@ pub enum H2ReadOutcome {
 /// and `Context::debug` stay borrowable while the buffer this returns is live,
 /// which a method returning a borrow of all of `*self` would forbid.
 fn read_buffer<'a>(
-    zero: &'a mut GenericHttpStream,
+    zero: &'a mut ConnectionBuffer,
     streams: &'a mut [Stream],
     position: &Position,
     stream_id: H2StreamId,
@@ -1803,7 +1810,7 @@ pub enum H2ForceDisconnectTarget {
 /// [`H2StreamId::Zero`] resolves to the connection-level scratch for
 /// totality; no [`H2WriteTarget::Transmit`] names it.
 fn write_buffer<'a>(
-    zero: &'a mut GenericHttpStream,
+    zero: &'a mut ConnectionBuffer,
     streams: &'a mut [Stream],
     position: &Position,
     stream_id: H2StreamId,
@@ -1826,7 +1833,7 @@ fn write_buffer<'a>(
 /// frame's header into this frame's payload.
 #[inline]
 fn read_space<'a>(
-    zero: &'a mut GenericHttpStream,
+    zero: &'a mut ConnectionBuffer,
     streams: &'a mut [Stream],
     position: &Position,
     stream_id: H2StreamId,
@@ -2267,7 +2274,7 @@ impl ConnectionH2 {
         readiness_interest: sozu_command::ready::Ready,
         now: Instant,
     ) -> Option<Self> {
-        let buffer = buffers.checkout()?;
+        let zero = ConnectionBuffer::checkout(buffers)?;
         let local_settings = H2Settings {
             settings_max_concurrent_streams: connection_config.max_concurrent_streams,
             // The limit that `flood_config` enforces on a header block, so that the
@@ -2313,7 +2320,7 @@ impl ConnectionH2 {
             parked_data: 0,
             connection_window_enlarged: false,
             drain: h2_drain::H2DrainState::new(graceful_shutdown_deadline),
-            zero: kawa::Kawa::new(kawa::Kind::Request, kawa::Buffer::new(buffer)),
+            zero,
             output: h2_output::H2Output::default(),
             reads_wait_for_output: false,
             header_reassembly: HeaderBlockAccumulator::new(),
@@ -2348,6 +2355,154 @@ impl ConnectionH2 {
             now,
             pending_force_disconnect: None,
         })
+    }
+
+    /// Whether nothing of a session is left on this backend connection, so that another
+    /// session may have it: it carries no stream and takes one more, it is between two
+    /// frames in both directions, nothing it announced waits for an answer, and no end has
+    /// begun.
+    ///
+    /// What the backend knows of the connection may be anything: its settings, its
+    /// windows, a dynamic table size still to announce, an acknowledgement that it owes.
+    fn is_at_rest(&self) -> bool {
+        let is_connected = matches!(
+            self.position,
+            Position::Client(_, _, BackendStatus::Connected)
+        );
+        if !is_connected || !self.stream_table.is_empty() {
+            return false;
+        }
+        let is_between_frames = matches!(self.state, H2State::Header)
+            && self.stream_table.expect_read() == Some((H2StreamId::Zero, 9))
+            && !self.zero.has_bytes()
+            && self.bytes.zero_bytes_read == 0
+            && !self.header_reassembly.is_in_progress()
+            && self.discarded_field_block.is_none()
+            && self.pending_discarded_block.is_none();
+        let owes_nothing = self.stream_table.expect_write().is_none()
+            && self.output.is_empty()
+            && !self.reads_wait_for_output
+            && !self.control_tx.has_pending()
+            && self.flow_control.pending_window_updates_is_empty()
+            && !self.parked_header_block
+            && self.parked_data == 0;
+        let is_ending = self.drain.draining()
+            || self.input_ended
+            || self.close_notify_sent
+            || self.pending_force_disconnect.is_some()
+            || !matches!(self.linger, Linger::Off);
+        // `Self::start_stream` refuses the next request otherwise.
+        let takes_a_stream = self.peer_settings.settings_max_concurrent_streams > 0
+            && next_stream_id(self.last_stream_id, true).is_some();
+        takes_a_stream
+            && is_between_frames
+            && owes_nothing
+            && !is_ending
+            && has_nothing_announced(&self.readiness)
+    }
+
+    /// Serve the session of `link` from now on. Only a connection at rest
+    /// ([`Self::is_at_rest`]) that holds a buffer ([`Self::hold_buffer`]) may change
+    /// session.
+    ///
+    /// What was announced to the backend stays as the listener that dialed it had it,
+    /// even when the listener of `link` has other settings: the backend relies on it.
+    fn rebind(&mut self, link: &SessionLink) {
+        debug_assert!(self.is_at_rest(), "the last session is done with it");
+        debug_assert!(self.zero.is_held(), "its first pass may read");
+        // Without `..`: whoever adds a field decides here what a new session makes of it.
+        let Self {
+            session_ulid,
+            position,
+            timeout_duration,
+            timeout_deadline,
+            stream_idle_timeout,
+            stream_read_grace,
+            late_read,
+            reads_without_event,
+            flood_detector,
+            drain,
+            now,
+            // The backend knows them, or was told them.
+            hpack: _,
+            last_stream_id: _,
+            local_settings: _,
+            peer_settings: _,
+            flow_control: _,
+            pending_table_size_update: _,
+            connection_window_enlarged: _,
+            settings_sent_at: _,
+            settings_ack_read_until: _,
+            connection_config: _,
+            max_pending_window_updates: _,
+            control_tx: _,
+            // They describe the connection, whoever it serves.
+            peer_address: _,
+            readiness: _,
+            bytes: _,
+            last_gauge_snapshot: _,
+            metric_events: _,
+            ready_incremental_streams: _,
+            kernel_refused_write: _,
+            // At rest, checked above, or empty without a stream.
+            state: _,
+            stream_table: _,
+            scheduler: _,
+            parked_header_block: _,
+            parked_data: _,
+            zero: _,
+            output: _,
+            reads_wait_for_output: _,
+            header_reassembly: _,
+            discarded_field_block: _,
+            pending_discarded_block: _,
+            close_notify_sent: _,
+            pending_force_disconnect: _,
+            linger: _,
+            input_ended: _,
+            // Only a frontend connection uses them.
+            idle_covers_dials: _,
+            refuse_count_window: _,
+            refuse_window_start: _,
+            mcs_backpressure_applied: _,
+            flood_refused_streams: _,
+            flood_refusal_ignored: _,
+            linger_timeout: _,
+            graceful_goaway: _,
+        } = self;
+        if let Position::Client(_, backend, _) = position {
+            backend.rebind(&link.backend);
+        }
+        *session_ulid = link.session_ulid;
+        *timeout_duration = link.timeout_duration;
+        *timeout_deadline = link.now.checked_add(link.timeout_duration);
+        *stream_idle_timeout = link.stream_idle_timeout;
+        *stream_read_grace = link.stream_read_grace;
+        // They were about the streams of the last session.
+        (*late_read, *reads_without_event) = (None, false);
+        *now = link.now;
+        flood_detector.adopt_limits(link.flood_config);
+        drain.set_deadline(link.graceful_shutdown_deadline);
+        debug_assert!(self.is_at_rest(), "it waits for a stream");
+    }
+
+    /// Give the read buffer back to the pool of the worker. A connection at rest has
+    /// nothing in it, and may stay so for minutes. Its gauges say so too: they follow the
+    /// write passes, and its last stream ended behind one.
+    fn release_buffer(&mut self) {
+        debug_assert!(
+            self.is_at_rest(),
+            "a connection in use reads in its next pass"
+        );
+        self.zero.release();
+        self.gauge_connection_state();
+        debug_assert!(self.is_at_rest(), "a buffer is no part of the rest");
+    }
+
+    /// Hold a read buffer, taken from `buffers` when it was given back, and answer
+    /// whether there is one. Without it, the connection may not be read nor written.
+    fn hold_buffer(&mut self, buffers: &mut dyn BufferSource) -> bool {
+        self.zero.hold(buffers)
     }
 
     fn expect_header(&mut self) {
@@ -3177,6 +3332,9 @@ impl ConnectionH2 {
         {
             self.arm_timeout();
         }
+        if matches!(outcome, H2ReadOutcome::Filled { size, .. } if size > 0) {
+            self.position.hear_backend();
+        }
         let skipping = self.skipping_orphaned_payload();
         if let H2ReadOutcome::Filled {
             status: SocketResult::Closed | SocketResult::Error,
@@ -3954,6 +4112,9 @@ impl ConnectionH2 {
                             is_incremental,
                             incremental_peer_count,
                         );
+                        // Before the first byte leaves: a session that dies from
+                        // here on closes it.
+                        self.position.keep_for_client(parts.context, kawa);
                         kawa.prepare(&mut converter);
                         // sozu-proxy/sozu#1632: what a backend connection
                         // encoded belongs to it (its stream id, its HPACK
@@ -6006,6 +6167,11 @@ impl ConnectionH2 {
             } else {
                 H2Error::Cancel
             };
+            if let Some(stream) = stream
+                && !never_opened
+            {
+                self.position.keep_unanswered(stream);
+            }
             let queued_before = self.control_tx.lifetime_queued();
             let silent = never_opened || closed;
             if !silent {
@@ -7913,6 +8079,8 @@ impl ConnectionH2 {
             // the client may be waiting for the 100 it replaced.
             requeue_continue(parts.rbuffer);
         }
+        // The challenge of a backend can tie its connection as the credentials do.
+        self.position.keep_for_client(parts.context, parts.wbuffer);
         self.metric_events.extend(header_events);
         if self.header_reassembly.is_in_progress() {
             self.header_reassembly.finish();
@@ -8556,7 +8724,7 @@ impl ConnectionH2 {
     /// while never reading cannot grow [`Self::output`] past this, the stream
     /// frames in it aside ([`Self::output_is_full`]).
     fn output_read_cap(&self) -> usize {
-        self.zero.storage.capacity()
+        self.zero.capacity()
     }
 
     /// Whether [`Self::output_read_cap`] is reached. The stream frames in the queue
@@ -9380,6 +9548,9 @@ impl ConnectionH2 {
                         && stream.front.is_terminated()
                         && stream.front.is_completed();
                     let opened_on_the_wire = stream.front.consumed;
+                    if opened_on_the_wire {
+                        self.position.keep_unanswered(stream);
+                    }
                     #[cfg(debug_assertions)]
                     let queued_before = self.output.len();
                     if opened_on_the_wire
@@ -10443,6 +10614,54 @@ impl<Front: transport::Transport> H2Shell<Front> {
         let _ = self.settled(MuxResult::Continue);
     }
 
+    /// [`ConnectionH2::is_at_rest`], and neither a read nor a write found that the
+    /// connection failed.
+    pub(super) fn is_at_rest(&self) -> bool {
+        self.core.is_at_rest()
+            && !self.write_failed
+            && !self.socket.was_reset()
+            && !self.tls_wants_write()
+    }
+
+    /// [`ConnectionH2::rebind`], and the socket names the new session too. The sample of
+    /// the round-trip time stays: it is about the backend.
+    pub(super) fn rebind(&mut self, link: &SessionLink) {
+        debug_assert!(
+            self.io_slices.is_empty(),
+            "no buffer of the last session is named between two passes"
+        );
+        self.core.rebind(link);
+        self.socket.rename_session(link.session_ulid);
+        debug_assert!(self.is_at_rest(), "another session may have it");
+    }
+
+    /// [`ConnectionH2::release_buffer`].
+    pub(super) fn release_buffer(&mut self) {
+        self.core.release_buffer();
+        self.record_pending_metrics();
+    }
+
+    /// [`ConnectionH2::hold_buffer`].
+    pub(super) fn hold_buffer(&mut self, buffers: &mut dyn BufferSource) -> bool {
+        self.core.hold_buffer(buffers)
+    }
+
+    /// The answer to a pass over a connection that gave its buffer back and took none:
+    /// whoever runs the pass forgot [`Self::hold_buffer`]. The connection has nowhere to
+    /// read into, so it closes.
+    #[cold]
+    fn close_without_buffer(&mut self) -> MuxResult {
+        error!(
+            "{} H2 connection closed: a pass began without a buffer to read into",
+            log_context!(self.core)
+        );
+        debug_assert!(
+            self.core.zero.is_held(),
+            "a pass needs the buffer that was given back"
+        );
+        self.force_disconnect()
+    }
+
     /// Drive one frontend read pass.
     ///
     /// The core lives in `Self::poll_read_target` and `Self::handle_read`,
@@ -10458,6 +10677,9 @@ impl<Front: transport::Transport> H2Shell<Front> {
         E: Endpoint,
         L: ListenerHandler + L7ListenerHandler,
     {
+        if !self.core.zero.is_held() {
+            return self.close_without_buffer();
+        }
         if self.core.is_lingering() {
             // Entry point: adopt the mux's snapshot, as `poll_read_target`
             // would. `graceful_shutdown_deadline_elapsed` reads it, and a
@@ -10646,6 +10868,9 @@ impl<Front: transport::Transport> H2Shell<Front> {
         E: Endpoint,
         L: ListenerHandler + L7ListenerHandler,
     {
+        if !self.core.zero.is_held() {
+            return self.close_without_buffer();
+        }
         if self.core.is_lingering() {
             // Entry point: adopt the mux's snapshot, as `writable_inner` does.
             self.core.adopt_now(context.now);
@@ -10934,7 +11159,7 @@ pub(super) mod tests {
         protocol::{
             kawa_h1::editor::HttpContext,
             mux::{
-                BackendChange, BackendDelta, Connection,
+                BackendChange, BackendDelta, Connection, Tie,
                 buffer_source::PoolBufferSource,
                 connection::EndpointClient,
                 test_support::{TestListener, connected_socket, test_context},
@@ -11660,6 +11885,8 @@ pub(super) mod tests {
             request_has_trailers: false,
             response_has_two_framings: false,
             upgrade_closes_backend: false,
+            backend_may_close: false,
+            authenticates_connection: false,
             client_is_http10: false,
             sticky_session_found: None,
             method: None,
@@ -13673,11 +13900,11 @@ pub(super) mod tests {
     /// A socket that takes at most `budget` bytes, then answers
     /// `WouldBlock`, and keeps every byte it took in `wire`, in order: what
     /// the peer would read. Reads are served from `inbound`.
-    struct PacedSocket {
+    pub(in crate::protocol::mux) struct PacedSocket {
         stream: mio::net::TcpStream,
         budget: usize,
-        wire: Vec<u8>,
-        inbound: std::collections::VecDeque<u8>,
+        pub(in crate::protocol::mux) wire: Vec<u8>,
+        pub(in crate::protocol::mux) inbound: std::collections::VecDeque<u8>,
     }
 
     impl PacedSocket {
@@ -18054,6 +18281,8 @@ pub(super) mod tests {
                 address: "127.0.0.1:1".parse().expect("a literal socket address"),
                 metric_incarnation: Default::default(),
                 observe: sozu_command::proto::command::ObserveMode::Connect,
+                dial_generation: 0,
+                tie: Tie::None,
             },
             BackendStatus::Connected,
         );
@@ -19811,7 +20040,7 @@ pub(super) mod tests {
         let mut mux = crate::protocol::mux::Mux {
             configured_frontend_timeout: Duration::from_secs(10),
             frontend_token: Token(0),
-            frontend: Connection::H2(connection),
+            frontend: Connection::H2(Box::new(connection)),
             router,
             context,
             session_ulid: Ulid::generate(),
@@ -21061,7 +21290,7 @@ pub(super) mod tests {
     }
 
     /// Serialise one frame header followed by `payload`.
-    fn orphan_frame(
+    pub(in crate::protocol::mux) fn orphan_frame(
         frame_type: u8,
         flags: u8,
         stream_id: u32,
@@ -23497,6 +23726,111 @@ pub(super) mod tests {
             Vec::<u8>::new(),
             "and nothing reaches the backend"
         );
+    }
+
+    /// A request that ties its connection to its client does so when it leaves, not when
+    /// it is answered: the session may die between the two.
+    ///
+    /// TO SEE THIS RED: in [`ConnectionH2::poll_write_target`], drop the call of
+    /// [`Position::keep_for_client`].
+    #[test]
+    fn a_request_ties_its_connection_before_its_answer() {
+        for authenticates in [false, true] {
+            let mut linked = backend_with_a_linked_stream(
+                H2State::Header,
+                BackendStatus::Connected,
+                Ready::READABLE | Ready::HUP | Ready::ERROR,
+            );
+            queue_request(&mut linked.context, linked.gid);
+            let exchange = &mut linked.context.streams[linked.gid].context;
+            exchange.authenticates_connection = authenticates;
+            let received = drive_and_read_backend(
+                &mut linked.connection,
+                &mut linked.peer,
+                &mut linked.context,
+                &mut linked.router,
+            );
+            assert!(!received.is_empty(), "premise: the request left");
+            let Position::Client(_, backend, _) = &linked.connection.core.position else {
+                unreachable!("it leads to a backend");
+            };
+            assert_eq!(backend.tie == Tie::Client, authenticates);
+        }
+    }
+
+    /// A request that the backend got is given up, by Sōzu or by its client. When nothing
+    /// of its answer came, no other client gets the connection: the backend may be gone
+    /// without a word, and the next one would wait as long. Anything that the backend says
+    /// next, as the acknowledgement of a PING, tells that it is there. The connection may
+    /// serve anybody when the answer had begun, and when the backend never got the request.
+    /// An answer that came whole may be marked in error too: its client broke the stream
+    /// before it read the end.
+    ///
+    /// TO SEE THIS RED: leave out the call of [`Position::keep_unanswered`] in
+    /// [`ConnectionH2::end_stream`], or in [`ConnectionH2::cancel_timed_out_streams`]. Or
+    /// that of [`Position::hear_backend`] in [`ConnectionH2::handle_read`].
+    #[test]
+    fn a_request_given_up_without_an_answer_ties_its_connection_until_the_backend_speaks() {
+        let in_error = || kawa::ParsingPhase::Error {
+            marker: kawa::ParsingPhaseMarker::StatusLine,
+            kind: kawa::ParsingErrorKind::Consuming { index: 0 },
+        };
+        let cases = [
+            (false, kawa::ParsingPhase::StatusLine, false, false),
+            (true, kawa::ParsingPhase::StatusLine, false, true),
+            (true, kawa::ParsingPhase::Body, false, false),
+            (true, in_error(), false, true),
+            (true, in_error(), true, false),
+        ];
+        for is_idle in [false, true] {
+            for (is_sent, answer, is_whole, is_unheard) in cases {
+                let mut linked = backend_with_a_linked_stream(
+                    H2State::Header,
+                    BackendStatus::Connected,
+                    Ready::READABLE | Ready::HUP | Ready::ERROR,
+                );
+                let (connection, context) = (&mut linked.connection, &mut linked.context);
+                context.streams[linked.gid].front.consumed = is_sent;
+                context.streams[linked.gid].back.parsing_phase = answer;
+                context.streams[linked.gid].back_received_end_of_stream = is_whole;
+                match is_idle {
+                    true => {
+                        context.now += Duration::from_secs(31);
+                        let mut endpoint = EndpointClient(&mut linked.router);
+                        connection.cancel_timed_out_streams(context, &mut endpoint);
+                    }
+                    false => connection.end_stream(linked.gid, context),
+                }
+                assert!(
+                    connection.core.stream_table.is_empty(),
+                    "premise: the request is given up"
+                );
+                let tie = |position: &Position| match position {
+                    Position::Client(_, backend, _) => backend.tie,
+                    Position::Server => unreachable!("it leads to a backend"),
+                };
+                let wanted = if is_unheard { Tie::Unheard } else { Tie::None };
+                assert_eq!(
+                    tie(&connection.core.position),
+                    wanted,
+                    "idle: {is_idle}, sent: {is_sent}, answer: {answer:?}, whole: {is_whole}"
+                );
+                let ping = [&[0, 0, 8, 6, 0, 0, 0, 0, 0][..], &[7; 8]].concat();
+                linked.peer.write_all(&ping).expect("a PING is sent");
+                let received = drive_and_read_backend(
+                    connection,
+                    &mut linked.peer,
+                    context,
+                    &mut linked.router,
+                );
+                assert!(!received.is_empty(), "premise: the PING was read");
+                assert_eq!(
+                    tie(&connection.core.position),
+                    Tie::None,
+                    "the backend is there"
+                );
+            }
+        }
     }
 
     /// sozu-proxy/sozu#1631, frontend-error form (found by the adversarial
@@ -27399,7 +27733,7 @@ pub(super) mod tests {
         let mut mux = crate::protocol::mux::Mux {
             configured_frontend_timeout: Duration::from_secs(30),
             frontend_token,
-            frontend: crate::protocol::mux::Connection::H2(connection),
+            frontend: crate::protocol::mux::Connection::H2(Box::new(connection)),
             router: Router::new(Duration::from_secs(30), Duration::from_secs(30)),
             // No streams at all, so the per-stream loop leaves `should_close`
             // true and `should_write` false, which is the only combination
@@ -29980,6 +30314,8 @@ pub(super) mod tests {
                 address: "127.0.0.1:1".parse().expect("a literal socket address"),
                 metric_incarnation: Default::default(),
                 observe: sozu_command::proto::command::ObserveMode::Connect,
+                dial_generation: 0,
+                tie: Tie::None,
             },
             BackendStatus::Connected,
         );
@@ -30073,6 +30409,445 @@ pub(super) mod tests {
                 !accepted,
                 "a size out of range, and no other, is answered with a GOAWAY"
             );
+        }
+    }
+
+    // ── A backend connection that serves one session after the other ──────
+
+    /// What the second session says of the backend of [`paced_backend`].
+    fn link_to_another_session(now: Instant) -> SessionLink {
+        let mut backend = crate::protocol::mux::BackendId::new(
+            7,
+            Rc::from("relink-backend"),
+            "127.0.0.1:2".parse().expect("backend address must parse"),
+        );
+        backend.observe = sozu_command::proto::command::ObserveMode::Layer7;
+        SessionLink {
+            session_ulid: Ulid::generate(),
+            backend,
+            timeout_duration: Duration::from_secs(7),
+            now,
+            stream_idle_timeout: Duration::from_secs(11),
+            stream_read_grace: Duration::from_secs(2),
+            flood_config: H2FloodConfig::default(),
+            graceful_shutdown_deadline: Some(Duration::from_secs(3)),
+        }
+    }
+
+    /// Read what the backend sent, then write what the connection owes it.
+    fn read_then_write(
+        connection: &mut H2Shell<PacedSocket>,
+        context: &mut Context<TestListener>,
+        router: &mut Router,
+    ) {
+        connection.core.readiness.event.insert(Ready::READABLE);
+        for _ in 0..16 {
+            if !connection.core.readiness.filter_interest().is_readable() {
+                break;
+            }
+            connection.readable(context, EndpointClient(router));
+        }
+        connection.core.readiness.event.insert(Ready::WRITABLE);
+        connection.writable(context, EndpointClient(router));
+        assert!(
+            connection.socket.inbound.is_empty(),
+            "premise: everything was read"
+        );
+    }
+
+    /// Send a request of a new session and read its answer, a HEADERS frame alone that
+    /// holds `block`. Gives the fields of the answer, those that Sōzu adds included.
+    fn exchange_for_a_new_session(
+        connection: &mut H2Shell<PacedSocket>,
+        pool: &Rc<RefCell<Pool>>,
+        stream_id: StreamId,
+        block: &[u8],
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut context = test_context(pool);
+        let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+        let gid = context
+            .create_stream(Ulid::generate(), 1 << 16)
+            .expect("test context must create a stream");
+        queue_backend_request(&mut context, gid, b"key");
+        context.streams[gid].state = StreamState::Linked(Token(1));
+        assert!(
+            connection.start_stream(gid, &mut context),
+            "the connection takes the request"
+        );
+        connection.core.readiness.event.insert(Ready::WRITABLE);
+        connection.writable(&mut context, EndpointClient(&mut router));
+        assert_eq!(
+            peer_header_blocks(&connection.socket.wire).0.last(),
+            Some(&(stream_id, true)),
+            "the connection takes the next stream, and its backend reads the request"
+        );
+        assert!(!connection.is_at_rest(), "a request waits for its answer");
+
+        connection.socket.inbound.extend(orphan_frame(
+            1,
+            parser::FLAG_END_HEADERS | parser::FLAG_END_STREAM,
+            stream_id,
+            block.len() as u32,
+            block,
+        ));
+        read_then_write(connection, &mut context, &mut router);
+        let answer = &context.streams[gid].back;
+        assert!(answer.is_terminated(), "premise: the answer came whole");
+        let bytes = answer.storage.buffer();
+        let fields = answer
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                kawa::Block::Header(kawa::Pair { key, val }) => {
+                    Some((key.data(bytes).to_vec(), val.data(bytes).to_vec()))
+                }
+                _ => None,
+            })
+            .collect();
+        connection.end_stream(gid, &mut context);
+        fields
+    }
+
+    /// A connection that served a session, at rest and with its buffer, and the pool of
+    /// that buffer. The backend has indexed `x-probe: one` in its answer.
+    fn connection_at_rest() -> (H2Shell<PacedSocket>, Rc<RefCell<Pool>>) {
+        let pool = make_pool_for_invariant_16();
+        let mut connection = paced_backend(&pool, usize::MAX);
+        let mut block = vec![0x88, 0x40, 7];
+        block.extend_from_slice(b"x-probe");
+        block.push(3);
+        block.extend_from_slice(b"one");
+        exchange_for_a_new_session(&mut connection, &pool, 1, &block);
+        assert!(connection.is_at_rest(), "nothing of the session is left");
+        (connection, pool)
+    }
+
+    /// [`connection_at_rest`], for the tests of the pool that keeps such connections.
+    pub(in crate::protocol::mux) fn idle_connection() -> (Connection<PacedSocket>, Rc<RefCell<Pool>>)
+    {
+        let (connection, pool) = connection_at_rest();
+        (Connection::H2(Box::new(connection)), pool)
+    }
+
+    /// Another session gets the connection as its backend knows it, and under its own
+    /// name. The second request goes on stream 3 and names the fields of the first one
+    /// by their index, and so does the answer of the backend.
+    ///
+    /// TO SEE THIS RED: in [`ConnectionH2::rebind`], begin one of the parts that are kept
+    /// anew, `*last_stream_id = 0` for instance. The backend then gets a second stream 1:
+    /// `the connection takes the next stream, and its backend reads the request`.
+    #[test]
+    fn another_session_gets_the_connection_as_its_backend_knows_it() {
+        let (mut connection, pool) = connection_at_rest();
+        let last_session = connection.core.session_ulid;
+        let link = link_to_another_session(connection.core.now + Duration::from_secs(60));
+        let settings = format!(
+            "{:?} {:?}",
+            connection.core.local_settings, connection.core.peer_settings
+        );
+
+        connection.rebind(&link);
+
+        let core = &connection.core;
+        assert_eq!(core.session_ulid, link.session_ulid);
+        assert_eq!(core.now, link.now);
+        assert_eq!(core.timeout_duration, link.timeout_duration);
+        assert_eq!(core.poll_timeout(), Some(link.now + link.timeout_duration));
+        assert_eq!(core.stream_idle_timeout, link.stream_idle_timeout);
+        assert_eq!(core.stream_read_grace, link.stream_read_grace);
+        assert!(
+            matches!(&core.position, Position::Client(cluster, backend, BackendStatus::Connected)
+                if &**cluster == "relink-cluster" && *backend == link.backend),
+            "it charges the slot of the new session: {:?}",
+            core.position
+        );
+        let line = log_context!(core);
+        assert!(
+            line.contains(&link.session_ulid.to_string())
+                && !line.contains(&last_session.to_string()),
+            "its log lines name the new session alone: {line}"
+        );
+        assert_eq!(
+            format!("{:?} {:?}", core.local_settings, core.peer_settings),
+            settings,
+            "both sides hold to what they announced"
+        );
+
+        // `:status 200`, then the field that the backend indexed for the first session.
+        let fields = exchange_for_a_new_session(&mut connection, &pool, 3, &[0x88, 0xBE]);
+        assert!(
+            fields.contains(&(b"x-probe".to_vec(), b"one".to_vec())),
+            "an index of the backend means what it meant: {fields:?}"
+        );
+        let sizes: Vec<usize> = peer_frames(&connection.socket.wire)
+            .expect("whole frames on the wire")
+            .iter()
+            .filter(|(kind, ..)| *kind == 1)
+            .map(|(.., payload)| payload.len())
+            .collect();
+        assert!(
+            sizes[1] < sizes[0],
+            "the second request names the fields of the first: {sizes:?}"
+        );
+        assert!(connection.is_at_rest(), "a third session may have it");
+    }
+
+    /// The new session has its own listener, and its limits. One that the backend has
+    /// passed under the last session is not for this connection: its next frame would end
+    /// the request of a client who did nothing.
+    ///
+    /// TO SEE THIS RED: in `H2FloodDetector::adopt_limits`
+    /// (`crates/proto/src/protocol/mux/h2_flood_detector.rs`), take every limit of the new
+    /// session: the connection that had two PINGs refuses the third one.
+    #[test]
+    fn a_connection_is_judged_by_the_limits_of_its_new_session() {
+        let two_pings = |list_size| {
+            H2FloodConfig::from_optional(
+                None,
+                Some(2),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                list_size,
+                None,
+                None,
+                None,
+            )
+        };
+        let (mut connection, pool) = connection_at_rest();
+        let mut context = test_context(&pool);
+        let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+        for _ in 0..2 {
+            connection.socket.inbound.extend(orphan_ping());
+            read_then_write(&mut connection, &mut context, &mut router);
+        }
+        let mut link = link_to_another_session(connection.core.now);
+        link.flood_config = two_pings(None);
+        connection.rebind(&link);
+        connection.socket.inbound.extend(orphan_ping());
+        read_then_write(&mut connection, &mut context, &mut router);
+        assert!(connection.is_at_rest(), "{:?}", connection.core.state);
+
+        let (mut connection, pool) = connection_at_rest();
+        let announced = connection.core.local_settings.settings_max_header_list_size;
+        let mut link = link_to_another_session(connection.core.now);
+        link.flood_config = two_pings(Some(announced / 2));
+        connection.rebind(&link);
+        assert_eq!(
+            connection
+                .core
+                .flood_detector
+                .config()
+                .max_header_list_size(),
+            announced,
+            "the backend was told how long its headers may be"
+        );
+
+        // Two PINGs are within the limit of the new session, the third one is not. The
+        // default limit is 100.
+        let mut context = test_context(&pool);
+        let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+        for (nth, is_accepted) in [(1, true), (2, true), (3, false)] {
+            connection.socket.inbound.extend(orphan_ping());
+            read_then_write(&mut connection, &mut context, &mut router);
+            assert_eq!(
+                connection.is_at_rest(),
+                is_accepted,
+                "PING {nth}: {:?}",
+                connection.core.state
+            );
+        }
+    }
+
+    /// What a backend says between two sessions is answered, and the connection is at
+    /// rest again. Not after the GOAWAY of its backend, nor once anything was announced
+    /// that nobody has read.
+    #[test]
+    fn a_connection_is_at_rest_once_its_backend_has_its_answer() {
+        let (mut connection, pool) = connection_at_rest();
+        let mut context = test_context(&pool);
+        let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+
+        connection.socket.inbound.extend(orphan_ping());
+        connection.core.readiness.event.insert(Ready::READABLE);
+        assert!(!connection.is_at_rest(), "something is to be read");
+        for _ in 0..16 {
+            if !connection.core.readiness.event.is_readable() {
+                break;
+            }
+            connection.readable(&mut context, EndpointClient(&mut router));
+        }
+        assert!(!connection.is_at_rest(), "the PING waits for its answer");
+        connection.core.readiness.event.insert(Ready::WRITABLE);
+        connection.writable(&mut context, EndpointClient(&mut router));
+        assert!(connection.is_at_rest(), "{:?}", connection.core);
+
+        for event in [Ready::HUP, Ready::ERROR, Ready::WRITE_CLOSED] {
+            connection.core.readiness.event.insert(event);
+            assert!(!connection.is_at_rest(), "{event:?} was announced");
+            connection.core.readiness.event.remove(event);
+        }
+
+        // GOAWAY(last stream 1, NO_ERROR).
+        connection
+            .socket
+            .inbound
+            .extend(orphan_frame(7, 0, 0, 8, &[0, 0, 0, 1, 0, 0, 0, 0]));
+        read_then_write(&mut connection, &mut context, &mut router);
+        assert!(!connection.is_at_rest(), "the backend takes no more stream");
+    }
+
+    /// One at a time, what a session may leave behind keeps the connection from another.
+    #[test]
+    fn a_connection_with_something_left_of_its_session_is_not_at_rest() {
+        fn status(connection: &mut H2Shell<PacedSocket>, status: BackendStatus) {
+            if let Position::Client(_, _, current) = &mut connection.core.position {
+                *current = status;
+            }
+        }
+        type Leave = fn(&mut H2Shell<PacedSocket>);
+        let left: [(&str, Leave); 27] = [
+            ("a frontend", |c| c.core.position = Position::Server),
+            ("a close", |c| status(c, BackendStatus::Disconnecting)),
+            ("a dial", |c| {
+                let since = c.core.now;
+                status(c, BackendStatus::Connecting(since));
+            }),
+            ("a stream", |c| {
+                let now = c.core.now;
+                c.core.stream_table.register(3, 0, now);
+            }),
+            ("no room for a stream", |c| {
+                c.core.peer_settings.settings_max_concurrent_streams = 0;
+            }),
+            ("no stream id", |c| c.core.last_stream_id = STREAM_ID_MAX),
+            ("a dropped frame", |c| c.core.state = H2State::Discard),
+            ("half a frame header", |c| {
+                c.core
+                    .stream_table
+                    .set_expect_read(Some((H2StreamId::Zero, 4)));
+            }),
+            ("bytes of a frame", |c| {
+                c.core.zero.storage.fill(1);
+            }),
+            ("bytes to count", |c| c.core.bytes.zero_bytes_read = 9),
+            ("half a header block", |c| {
+                c.core.header_reassembly.begin(b"\x88");
+            }),
+            ("a refused header block", |c| {
+                c.core.discarded_field_block = Some((3, DiscardedFieldBlock::New { flags: 0 }));
+            }),
+            ("half a refused header block", |c| {
+                c.core.pending_discarded_block = Some((3, vec![0x88]));
+            }),
+            ("a cut frame", |c| {
+                c.core
+                    .stream_table
+                    .set_expect_write(Some(H2StreamId::Other { id: 1, gid: 0 }));
+            }),
+            ("a queued frame", |c| c.core.output.push(&orphan_ping())),
+            ("a full output", |c| c.core.reads_wait_for_output = true),
+            ("a queued reset", |c| {
+                c.core
+                    .control_tx
+                    .enqueue_rst(None, &mut c.core.readiness, 3, H2Error::Cancel);
+            }),
+            ("a queued credit", |c| {
+                c.core.flow_control.queue_window_update(0, 1, 1);
+            }),
+            ("a header block to send", |c| {
+                c.core.parked_header_block = true;
+            }),
+            ("a body to send", |c| c.core.parked_data = 1),
+            ("a drain", |c| c.core.drain.enter_final_goaway()),
+            ("the end of the input", |c| c.core.input_ended = true),
+            ("a close_notify", |c| c.core.close_notify_sent = true),
+            ("a disconnection", |c| {
+                c.core.pending_force_disconnect = Some(H2ForceDisconnectTarget::Client);
+            }),
+            ("a linger", |c| {
+                c.core.linger = Linger::Pending {
+                    deadline: c.core.now,
+                };
+            }),
+            ("an event", |c| {
+                c.core.readiness.event.insert(Ready::READABLE);
+            }),
+            ("a failed write", |c| c.write_failed = true),
+        ];
+        for (what, leave) in left {
+            let (mut connection, _pool) = connection_at_rest();
+            leave(&mut connection);
+            assert!(!connection.is_at_rest(), "{what} is left");
+        }
+
+        // What concerns the connection alone does not count.
+        let (mut connection, _pool) = connection_at_rest();
+        connection.core.settings_sent_at = Some(connection.core.now);
+        connection.core.pending_table_size_update = Some(0);
+        connection.core.readiness.event.insert(Ready::WRITABLE);
+        assert!(connection.is_at_rest(), "the backend is owed nothing");
+    }
+
+    /// A connection at rest uses no buffer of the worker. It takes one again before its
+    /// next pass. Without any, it stays as it is, and a pass closes it.
+    ///
+    /// TO SEE THIS RED: drop the check of the buffer from [`H2Shell::readable`], and build
+    /// without debug assertions: `a worker of production does not stop`.
+    #[test]
+    fn a_connection_at_rest_gives_its_buffer_back() {
+        let (mut connection, pool) = connection_at_rest();
+        let mut buffers = PoolBufferSource::new(Rc::downgrade(&pool));
+        let free = pool.borrow().available();
+        let limit = connection.core.output_read_cap();
+
+        connection.release_buffer();
+        assert_eq!(pool.borrow().available(), free + 1);
+        assert!(connection.is_at_rest(), "it can still change session");
+        assert_eq!(connection.core.output_read_cap(), limit);
+        assert!(format!("{connection:?}").contains("none held"));
+
+        let taken: Vec<_> = std::iter::from_fn(|| buffers.checkout()).collect();
+        assert!(!connection.hold_buffer(&mut buffers), "none is free");
+        assert!(connection.is_at_rest(), "a refusal changes nothing");
+        drop(taken);
+        assert!(connection.hold_buffer(&mut buffers));
+        assert!(connection.hold_buffer(&mut buffers), "it holds one already");
+        assert_eq!(pool.borrow().available(), free, "and takes no second one");
+        connection.rebind(&link_to_another_session(connection.core.now));
+        exchange_for_a_new_session(&mut connection, &pool, 3, &[0x88]);
+        assert!(connection.is_at_rest());
+
+        // The passes of a caller that forgot to take one.
+        for is_read in [true, false] {
+            let (mut connection, pool) = connection_at_rest();
+            let mut context = test_context(&pool);
+            let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+            connection.release_buffer();
+            let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if is_read {
+                    connection.readable(&mut context, EndpointClient(&mut router))
+                } else {
+                    connection.writable(&mut context, EndpointClient(&mut router))
+                }
+            }));
+            if cfg!(debug_assertions) {
+                assert!(pass.is_err(), "the assertion names the mistake");
+            } else {
+                assert!(pass.is_ok(), "a worker of production does not stop");
+                assert!(
+                    matches!(
+                        connection.core.position,
+                        Position::Client(_, _, BackendStatus::Disconnecting)
+                    ) && connection.core.readiness.event.is_hup(),
+                    "it closes the connection"
+                );
+            }
         }
     }
 }

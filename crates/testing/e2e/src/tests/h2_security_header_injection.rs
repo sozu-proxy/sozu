@@ -818,7 +818,9 @@ fn test_h2_response_trailers_behind_a_full_buffer_h2_client() {
 ///
 /// How much a socket holds is the kernel's to say, so the bodies grow by steps
 /// shorter than the trailers: for one of them, the buffer has no room left when
-/// the trailers come.
+/// the trailers come. Each length gets a worker of its own: the mock backend
+/// answers one request per connection, and the worker would give the connection
+/// of a client to the next one.
 ///
 /// TO SEE THIS RED: as [`try_h2_request_trailers_behind_a_full_buffer`]. A
 /// client gets a body without its end.
@@ -830,10 +832,11 @@ fn try_h2_response_trailers_behind_a_full_buffer_h1_client() -> State {
     }
     let end = h1_end_with(&trailers);
     assert!(end.len() > STEP);
-    let (mut worker, backend, mut h1_backend, front_addr) =
-        setup_h1_front_with("H2-TRAILER-FULL-RESPONSE-H1", shrink_send_buffer);
+    let mut stopped = true;
     let mut cut_short = Vec::new();
     for length in (1..=6).map(|steps| steps * STEP) {
+        let (mut worker, backend, mut h1_backend, front_addr) =
+            setup_h1_front_with("H2-TRAILER-FULL-RESPONSE-H1", shrink_send_buffer);
         let content = "d".repeat(length);
         answer_at_once(&backend, content.as_bytes(), &trailers);
         let asked = backend.connections_received();
@@ -867,12 +870,14 @@ fn try_h2_response_trailers_behind_a_full_buffer_h1_client() -> State {
         if dechunk(body).as_deref() != Some(&content) || !body.ends_with(&end) {
             cut_short.push((length, body.len()));
         }
+        drop(client);
+        drop(backend);
+        h1_backend.stop_and_get_aggregator();
+        worker.soft_stop();
+        stopped &= worker.wait_for_server_stop();
     }
     println!("full buffer, H1 client: bodies cut short {cut_short:?}");
-    drop(backend);
-    h1_backend.stop_and_get_aggregator();
-    worker.soft_stop();
-    if worker.wait_for_server_stop() && cut_short.is_empty() {
+    if stopped && cut_short.is_empty() {
         State::Success
     } else {
         State::Fail

@@ -345,7 +345,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
     where
         Front: std::fmt::Debug,
         L: L7ListenerHandler,
-        Dialed: transport::Transport + std::fmt::Debug + Into<Back>,
+        Dialed: transport::Transport + std::fmt::Debug + Into<Back> + 'static,
     {
         // What the two sides still have to get, before anything is given up for it.
         let handed = mux.context.streams.pop().ok_or(UpgradeError::NoStream);

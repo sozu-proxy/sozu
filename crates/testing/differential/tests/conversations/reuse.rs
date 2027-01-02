@@ -7,6 +7,14 @@ use sozu_differential::{
 
 use crate::{A_MOMENT, GET, POST_CHUNKED, answers, asks, exchange, is_told, ok};
 
+/// Its backend closed one connection at rest, and the order that ends the conversation
+/// closes another one.
+const HUNG_UP: &[(&str, i64)] = &[
+    ("backend.pool.evicted", 2),
+    ("backend.pool.evicted.hung_up", 1),
+    ("backend.pool.evicted.ordered", 1),
+];
+
 pub fn all() -> Vec<Conversation> {
     [kept(), not_kept(), sent_again()].concat()
 }
@@ -31,7 +39,15 @@ fn kept() -> Vec<Conversation> {
             "both_connections_are_kept",
             [twice(), twice(), twice()].concat(),
         )
-        .ends_with_counts(&[("backend.pool.hit", 2), ("backend.pool.miss", 1)]),
+        .ends_with_counts(&[
+            ("backend.pool.hit", 2),
+            ("backend.pool.miss", 1),
+            // It waits for the next client, until the order that ends the conversation.
+            ("backend.pool.evicted", 1),
+            ("backend.pool.evicted.ordered", 1),
+            ("backend.pool.size", 0),
+            ("backend.pool.idle", 0),
+        ]),
         http(
             "answer_without_a_body_keeps_its_connection",
             [
@@ -85,15 +101,11 @@ fn kept() -> Vec<Conversation> {
         ),
         http(
             "many_requests_of_two_clients",
-            [
-                exchange(client(0), backend(0)),
-                exchange(client(1), backend(1)),
-                (0..30)
-                    .flat_map(|n| exchange(client(n % 2), backend(n % 2)))
-                    .collect(),
-            ]
-            .concat(),
-        ),
+            (0..32)
+                .flat_map(|n| exchange(client(n % 2), backend(0)))
+                .collect(),
+        )
+        .ends_with_counts(&[("backend.pool.hit", 31), ("backend.pool.miss", 1)]),
         http(
             "request_pipelined_behind_an_early_answer",
             [
@@ -223,7 +235,12 @@ fn not_kept() -> Vec<Conversation> {
             ]
             .concat(),
         )
-        .ends_with_counts(&[("served backend.unsolicited_data", 1)]),
+        .ends_with_counts(&[
+            ("served backend.unsolicited_data", 1),
+            ("backend.pool.evicted", 2),
+            ("backend.pool.evicted.unusable", 1),
+            ("backend.pool.evicted.ordered", 1),
+        ]),
         http(
             "idle_backend_that_ends",
             [
@@ -232,7 +249,8 @@ fn not_kept() -> Vec<Conversation> {
                 next(),
             ]
             .concat(),
-        ),
+        )
+        .ends_with_counts(HUNG_UP),
         http(
             "idle_backend_that_resets",
             [
@@ -241,7 +259,8 @@ fn not_kept() -> Vec<Conversation> {
                 next(),
             ]
             .concat(),
-        ),
+        )
+        .ends_with_counts(HUNG_UP),
     ]
 }
 

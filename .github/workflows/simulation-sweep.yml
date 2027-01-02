@@ -126,6 +126,7 @@ jobs:
           - {harness: command_channel_walk, knob: COMMAND_CHANNEL, seeds: 8192, steps: 1500}
           - {harness: pool_walk, knob: POOL, seeds: 65536, steps: 400}
           - {harness: checkout_walk, knob: CHECKOUT, seeds: 32768, steps: 400}
+          - {harness: idle_pool_walk, knob: IDLE_POOL, seeds: 65536, steps: 600}
           - {harness: kawa_h1_walk, knob: KAWA_H1, seeds: 16384, steps: 600}
           - {harness: kawa_hpack_walk, knob: KAWA_HPACK, seeds: 8192, steps: 200}
           - {harness: kawa_h2_walk, knob: KAWA_H2, seeds: 16384, steps: 400}

@@ -34,6 +34,11 @@ impl SessionSlab {
         self.turn += 1;
     }
 
+    /// The number of the turn that runs: one more than that of the turn before.
+    pub fn turn(&self) -> u64 {
+        self.turn
+    }
+
     /// Whether the socket that `token` names was in the epoll set when
     /// `epoll_wait` returned, so whether an event of its result can be for it.
     pub fn was_polled(&self, token: Token) -> bool {
@@ -66,6 +71,24 @@ impl SessionSlab {
         };
         *replaced = session;
         self.take_note_of(key);
+        true
+    }
+
+    /// Give the socket of `key` to `owner`. It is the same socket as before, so its
+    /// events in the result that the worker walks are still true, and go to `owner`.
+    /// [`Self::replace`] is for another socket, and drops them. Returns whether there
+    /// was one: a vacant key stays vacant.
+    pub fn set_owner(&mut self, key: usize, owner: SharedSession) -> bool {
+        let was_polled = self.was_polled(Token(key));
+        let Some(owned) = self.sessions.get_mut(key) else {
+            return false;
+        };
+        *owned = owner;
+        debug_assert_eq!(
+            self.was_polled(Token(key)),
+            was_polled,
+            "a socket that changes owner stays in the epoll set as it was"
+        );
         true
     }
 
@@ -204,6 +227,32 @@ mod tests {
 
         sessions.begin_turn();
         assert!(sessions.was_polled(first) && sessions.was_polled(second));
+    }
+
+    /// A socket changes owner while a result is walked: its event is still to come, and
+    /// is for the new owner. The one of a socket that opened since is for nobody,
+    /// whoever has it by then.
+    ///
+    /// To SEE THIS RED: have `SessionSlab::set_owner` take note of the key, as
+    /// `SessionSlab::replace` does.
+    #[test]
+    fn a_socket_keeps_its_events_when_it_changes_owner() {
+        let mut sessions = SessionSlab::from(Slab::new());
+        let known = Token(sessions.insert(session()));
+        sessions.begin_turn();
+        let new = Token(sessions.insert(session()));
+
+        let owner = session();
+        assert!(sessions.set_owner(known.0, owner.clone()));
+        assert!(sessions.set_owner(new.0, owner.clone()));
+        assert!(Rc::ptr_eq(&sessions[known.0], &owner));
+        assert!(sessions.was_polled(known), "its event is still to come");
+        assert!(!sessions.was_polled(new), "it was not in the epoll set");
+
+        let vacant = sessions.vacant_key();
+        assert!(!sessions.set_owner(vacant, owner));
+        assert!(!sessions.contains(vacant), "nobody owns a vacant key");
+        assert_eq!(sessions.len(), 2);
     }
 
     /// What `SessionManager::new` is given: a slab that may hold sessions.

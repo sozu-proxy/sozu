@@ -358,6 +358,12 @@ gap = "No test of the initial state. `router::backend_selection_order_tests::a_r
 runtimes = ["both_connections_are_kept"]
 
 [[behaviour]]
+name = "The backend connections at rest are counted in backend.pool.idle, and each one that closes there in backend.pool.evicted and under its reason"
+tests = []
+gap = "The initial state kept no connection for another client. `idle_backends::tests::every_close_at_rest_gives_back_what_the_connection_took` came with them, and holds the eight reasons."
+runtimes = ["both_connections_are_kept", "back_timeout_between_two_requests", "idle_backend_that_ends", "idle_backend_that_speaks", "removed_backend_whose_connection_rests", "sessions_of_a_backend_that_are_closed"]
+
+[[behaviour]]
 name = "A request that used up its backend connection attempts is counted in backend.connect.retries_exhausted"
 tests = []
 gap = "No test of the initial state. `router::backend_selection_order_tests::a_request_that_used_all_its_attempts_is_counted_once` proves it since."

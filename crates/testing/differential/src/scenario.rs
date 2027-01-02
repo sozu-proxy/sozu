@@ -11,7 +11,7 @@ use sozu_command_lib::proto::command::ListenerType;
 use sozu_sim::tls::Offer;
 
 use crate::{
-    calls::{self, Calls},
+    calls::{self, Calls, Mishap},
     changes::Changes,
     conversation::{Conversation, Does, Front, Refused},
     flows::{BRIEF, Flows},
@@ -96,6 +96,46 @@ impl Traffic {
             Traffic::Http2(calls) => calls.callers.iter().any(|its| its.header.is_some()),
             _ => false,
         }
+    }
+
+    /// Whether several clients ask the same backend at the same time, and get the connections
+    /// that the others give back.
+    pub(crate) fn shares_connections(&self) -> bool {
+        match self {
+            Traffic::Http(clients) => clients.len() > 1,
+            Traffic::Http2(calls) => calls.callers.len() > 1,
+            Traffic::Tcp(..)
+            | Traffic::Written(_)
+            | Traffic::Changed(_)
+            | Traffic::Flows(_)
+            | Traffic::Losses(_) => false,
+        }
+    }
+
+    /// Whether a backend stops in the middle of a call, beside others of the same client.
+    pub(crate) fn has_a_silent_backend(&self) -> bool {
+        self.has_a_mishap(|its| matches!(its, Mishap::Silence | Mishap::SilenceInside))
+    }
+
+    /// Whether a client gives up, before its answer, a call that leaves the connection to the
+    /// backend open.
+    pub(crate) fn has_a_call_given_up(&self) -> bool {
+        self.is_served_in_http2() && self.has_a_mishap(|its| matches!(its, Mishap::ClientLeaves(_)))
+    }
+
+    /// Whether `is_it` holds for what happens to a call over HTTP/2.
+    fn has_a_mishap(&self, is_it: impl Fn(Mishap) -> bool) -> bool {
+        let Traffic::Http2(calls) = self else {
+            return false;
+        };
+        let callers = calls.callers.iter();
+        let mut all = callers.flat_map(|its| its.waves.iter().flatten());
+        all.any(|call| call.mishap.is_some_and(&is_it))
+    }
+
+    /// Whether their backend speaks HTTP/2.
+    pub(crate) fn is_served_in_http2(&self) -> bool {
+        matches!(self, Traffic::Http2(calls) if calls.served.is_http2())
     }
 
     /// What the worker listens for.

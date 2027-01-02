@@ -50,8 +50,13 @@
 //!   stream ids rather than octets, and it is already bounded by the
 //!   concurrent-stream admission gate that decides how many ids can exist.
 
-use std::{cell::RefCell, rc::Weak};
+use std::{
+    cell::RefCell,
+    ops::{Deref, DerefMut},
+    rc::Weak,
+};
 
+use super::GenericHttpStream;
 use crate::{
     admission::BUFFERS_PER_SESSION,
     pool::{Checkout, Pool},
@@ -85,6 +90,21 @@ pub trait BufferSource {
     /// for a source that has nothing to take back.
     fn can_be_refilled(&self) -> bool {
         false
+    }
+}
+
+/// One buffer, taken beforehand for whoever needs it next: a request looks for it before
+/// it takes a connection, which could not be read without one.
+#[derive(Default)]
+pub(crate) struct OneBuffer(pub(crate) Option<Checkout>);
+
+impl BufferSource for OneBuffer {
+    fn checkout(&mut self) -> Option<Checkout> {
+        self.0.take()
+    }
+
+    fn scratch(&mut self) -> Option<Vec<u8>> {
+        None
     }
 }
 
@@ -126,6 +146,101 @@ impl BufferSource for PoolBufferSource {
             let pool = pool.borrow();
             pool.can_be_refilled && pool.available() < BUFFERS_PER_SESSION
         })
+    }
+}
+
+/// The buffer that an HTTP/2 connection reads into (`ConnectionH2::zero`,
+/// `crates/proto/src/protocol/mux/h2.rs`). A connection at rest gives it back to its
+/// source ([`Self::release`]) and takes one again before it reads or writes
+/// ([`Self::hold`]).
+///
+/// It stands for the message it holds, through [`Deref`]. To read a buffer that was
+/// given back is an error of the program, which the entry points of the connection
+/// answer before anything reads it (`H2Shell::readable`, `H2Shell::writable`).
+pub struct ConnectionBuffer {
+    held: Option<GenericHttpStream>,
+    /// Remembered while no buffer is held: the limit of the queued output
+    /// (`ConnectionH2::output_read_cap`) is one buffer's worth.
+    capacity: usize,
+}
+
+impl ConnectionBuffer {
+    /// `None` when `buffers` is momentarily out.
+    pub fn checkout(buffers: &mut dyn BufferSource) -> Option<Self> {
+        let mut buffer = Self {
+            held: None,
+            capacity: 0,
+        };
+        buffer.hold(buffers).then_some(buffer)
+    }
+
+    /// Take a buffer unless one is held, and answer whether one is. A refusal changes
+    /// nothing.
+    pub fn hold(&mut self, buffers: &mut dyn BufferSource) -> bool {
+        if self.held.is_none()
+            && let Some(checkout) = buffers.checkout()
+        {
+            let buffer = kawa::Buffer::new(checkout);
+            self.capacity = buffer.capacity();
+            self.held = Some(kawa::Kawa::new(kawa::Kind::Request, buffer));
+            debug_assert!(self.capacity > 0, "a buffer has room for something");
+            debug_assert!(!self.has_bytes(), "a buffer starts empty");
+        }
+        self.is_held()
+    }
+
+    /// Give the buffer back. Nothing may be in it: the bytes would be lost.
+    pub fn release(&mut self) {
+        debug_assert!(!self.has_bytes(), "bytes were read and not used yet");
+        self.held = None;
+        debug_assert!(
+            !self.is_held() && self.capacity > 0,
+            "only the size of the buffer is left"
+        );
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Whether bytes were read into it and not used yet.
+    pub fn has_bytes(&self) -> bool {
+        self.held
+            .as_ref()
+            .is_some_and(|message| !message.storage.is_empty())
+    }
+
+    /// The size of the buffer, held or not.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+}
+
+/// How full it is, or that none is held.
+impl std::fmt::Debug for ConnectionBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.held {
+            Some(message) => std::fmt::Debug::fmt(&message.storage.meter(20), f),
+            None => f.write_str("none held"),
+        }
+    }
+}
+
+impl Deref for ConnectionBuffer {
+    type Target = GenericHttpStream;
+
+    fn deref(&self) -> &GenericHttpStream {
+        self.held
+            .as_ref()
+            .expect("a connection at rest takes a buffer before it reads or writes")
+    }
+}
+
+impl DerefMut for ConnectionBuffer {
+    fn deref_mut(&mut self) -> &mut GenericHttpStream {
+        self.held
+            .as_mut()
+            .expect("a connection at rest takes a buffer before it reads or writes")
     }
 }
 
@@ -177,5 +292,37 @@ mod tests {
             source.checkout().is_none(),
             "a dropped pool must refuse, not panic",
         );
+    }
+
+    /// The buffer goes back to the pool, and its size is still known. A source that is out
+    /// changes nothing.
+    #[test]
+    fn a_connection_buffer_goes_back_and_is_taken_again() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(1, 1, 4096)));
+        let mut source = PoolBufferSource::new(Rc::downgrade(&pool));
+        let mut buffer = ConnectionBuffer::checkout(&mut source).expect("a free buffer");
+        assert!(
+            ConnectionBuffer::checkout(&mut source).is_none(),
+            "the only one is taken"
+        );
+        let capacity = buffer.capacity();
+        assert_eq!(capacity, buffer.storage.capacity());
+
+        buffer.storage.space()[..3].copy_from_slice(b"abc");
+        buffer.storage.fill(3);
+        assert!(buffer.has_bytes());
+        buffer.storage.consume(3);
+        assert!(!buffer.has_bytes());
+
+        buffer.release();
+        assert!(!buffer.is_held() && !buffer.has_bytes());
+        assert_eq!(buffer.capacity(), capacity);
+        let other = source.checkout().expect("the buffer is free again");
+        assert!(!buffer.hold(&mut source), "none is free");
+        assert!(!buffer.is_held());
+        assert_eq!(buffer.capacity(), capacity);
+        drop(other);
+        assert!(buffer.hold(&mut source) && buffer.is_held());
+        assert!(buffer.storage.is_empty(), "it comes back empty");
     }
 }

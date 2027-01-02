@@ -50,6 +50,20 @@ pub fn all() -> Vec<Conversation> {
         )
         .beside(&[Other::Serves])
         .is_logged(&["to BACKEND 0 (served/other-1)", "to BACKEND (served/only)"]),
+        // Each request is a turn of `ROUND_ROBIN`, and takes the connection that rests there.
+        http(
+            "requests_of_one_client_over_two_backends",
+            (0..6)
+                .flat_map(|n| exchange(client(0), backend(n % 2)))
+                .collect(),
+        )
+        .beside(&[Other::Serves])
+        .ends_with_counts(&[
+            ("backend.pool.hit", 4),
+            ("backend.pool.miss", 2),
+            // Both were at rest when the conversation ended.
+            ("backend.pool.evicted.ordered", 2),
+        ]),
         http(
             "removed_backend_whose_connection_rests",
             [
@@ -62,6 +76,11 @@ pub fn all() -> Vec<Conversation> {
             .concat(),
         )
         .beside(&[Other::Serves])
+        .ends_with_counts(&[
+            ("backend.pool.evicted", 2),
+            ("backend.pool.evicted.removed", 1),
+            ("backend.pool.evicted.ordered", 1),
+        ])
         .is_logged(&["to BACKEND (served/only)", "to BACKEND 0 (served/other-1)"]),
         // Its answer was on its way.
         http(

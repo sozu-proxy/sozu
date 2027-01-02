@@ -45,10 +45,10 @@ fn holds_seven_buffers(config: &mut ServerConfig) {
 /// A client whose connection is open asks for three things in one write, once the worker stops.
 /// Idle connections hold the buffers of the last two. The worker closes them as it reads the
 /// second one, and refuses nothing. Nobody has the last two hosts, so each of them costs the
-/// client a page, and no connection that the two runtimes could open in another order.
+/// client a page, and no connection that the two runtimes could open in another order. The
+/// first one goes on the connection at rest that served the idle clients.
 fn burst() -> Conversation {
-    let idle = |n: usize| crate::exchange(client(n), backend(n));
-    let has_ended = |n: usize| vec![client(n).hears_the_end(), backend(n).hears_the_end()];
+    let idle = |n: usize| crate::exchange(client(n), backend(0));
     let is_told = |stream: u32| {
         let its = client(2).on(stream);
         vec![its.hears_head("HTTP/2 404"), its.hears_a_page()]
@@ -69,18 +69,18 @@ fn burst() -> Conversation {
                         ],
                         is_told(3),
                         is_told(5),
-                        has_ended(0),
-                        has_ended(1),
                         vec![
-                            backend(2).hears_head("GET / HTTP/1.1"),
-                            backend(2).sends(ok(4) + "fine"),
+                            client(0).hears_the_end(),
+                            client(1).hears_the_end(),
+                            backend(0).hears_head("GET / HTTP/1.1"),
+                            backend(0).sends(ok(4) + "fine"),
                             its.hears_head("HTTP/2 200"),
                             its.hears("fine"),
                             its.hears_the_end(),
                             client(2).hears_go_away(ANY_STREAM, NO_ERROR),
                             client(2).hears_go_away(5, NO_ERROR),
                             client(2).hears_the_end(),
-                            backend(2).hears_a_close(),
+                            backend(0).hears_a_close(),
                         ],
                     ]
                     .concat(),
@@ -107,8 +107,8 @@ fn clients() -> Vec<Conversation> {
                     client(0).hears_go_away(1, NO_ERROR),
                     // The worker waits for the end of its side, which does not come.
                     client(0).hears_the_end(),
-                    backend(0).hears_a_close(),
                 ],
+                exchange(client(1).on(1), backend(0).on(3)),
             ]
             .concat(),
         )
@@ -121,11 +121,8 @@ fn clients() -> Vec<Conversation> {
                 asks(its, theirs),
                 vec![client(0).goes_away(0, NO_ERROR), client(0).is_read()],
                 answers(theirs, its, &speech(SOME)),
-                vec![
-                    client(0).hears_the_end(),
-                    client(0).ends(),
-                    backend(0).hears_a_close(),
-                ],
+                vec![client(0).hears_the_end(), client(0).ends()],
+                exchange(client(1).on(1), backend(0).on(3)),
             ]
             .concat(),
         )
@@ -155,7 +152,8 @@ fn clients() -> Vec<Conversation> {
                 asks(its, theirs),
                 vec![client(0).is_read(), client(0).ends(), wait(A_MOMENT)],
                 answers(theirs, its, &speech(SOME)),
-                vec![client(0).hears_the_end(), backend(0).hears_a_close()],
+                vec![client(0).hears_the_end()],
+                exchange(client(1).on(1), backend(0).on(3)),
             ]
             .concat(),
         )

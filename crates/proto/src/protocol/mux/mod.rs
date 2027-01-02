@@ -154,6 +154,8 @@ mod h2_scheduler;
 mod h2_stream_table;
 mod h2_write_pass;
 mod hpack_state;
+pub mod idle_backends;
+pub mod idle_pool;
 pub mod parser;
 mod pkawa;
 pub mod router;
@@ -185,7 +187,9 @@ pub(crate) use crate::protocol::mux::answers::{
     forcefully_terminate_answer, set_default_answer, set_default_answer_after,
     set_default_answer_with_retry_after,
 };
+use crate::protocol::mux::buffer_source::OneBuffer;
 use crate::protocol::mux::connection::{EndpointClient, EndpointServer};
+use crate::protocol::mux::idle_backends::IdleBackends;
 pub(crate) use crate::protocol::mux::shared::drain_tls_close_notify;
 pub use crate::protocol::mux::{
     answers::terminate_default_answer,
@@ -428,6 +432,31 @@ pub struct BackendId {
     /// passive layer-4/7 detection pays nothing per response. A change of
     /// `observe` reaches the connections dialled after it.
     observe: ObserveMode,
+    /// `Backend::dial_generation` when this connection was dialled. Once the backend is
+    /// dialled another way, no other session may have the connection
+    /// ([`idle_backends::IdleConnection`]).
+    dial_generation: u64,
+    /// What ties this connection to the session that holds it.
+    tie: Tie,
+}
+
+/// What keeps a connection to a backend out of the pool of the worker. The strongest one
+/// stays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Tie {
+    /// Nothing: once it is at rest, whoever asks next may have it.
+    #[default]
+    None,
+    /// The backend received a request that ended without an answer, and said nothing since:
+    /// it may be gone without a word ([`Position::keep_unanswered`]). The session still uses
+    /// the connection when its next request goes to this backend, which is selected first as
+    /// for any request. The next byte of the backend unties it
+    /// ([`Position::hear_backend`]).
+    Unheard,
+    /// The backend knows the client of this session there
+    /// ([`Position::keep_for_client`]). The requests of that client go there before any
+    /// selection, and those of no other one ever do.
+    Client,
 }
 
 impl BackendId {
@@ -447,6 +476,8 @@ impl BackendId {
             address,
             metric_incarnation: Default::default(),
             observe: ObserveMode::Connect,
+            dial_generation: 0,
+            tie: Tie::None,
         }
     }
 
@@ -487,10 +518,89 @@ impl BackendId {
         self.metric_incarnation = incarnation;
     }
 
+    /// Name the same backend as the registry of another session does: `minted` is what
+    /// that registry answers for it. The slot is the one to charge from now on, and
+    /// `observe` that of the selection which chose the connection.
+    ///
+    /// The metrics lifetime stays the one that the connection was opened in: its close
+    /// takes back what its open added to the gauges, and both have to name the same one.
+    fn rebind(&mut self, minted: &BackendId) {
+        debug_assert_eq!(
+            (&self.backend_id, self.address),
+            (&minted.backend_id, minted.address),
+            "a connection never changes backend"
+        );
+        debug_assert_eq!(
+            self.dial_generation, minted.dial_generation,
+            "a session takes a connection that leads where a new one would"
+        );
+        debug_assert_eq!(
+            self.tie,
+            Tie::None,
+            "a connection tied to its session never leaves it"
+        );
+        let opened_in = self.metric_incarnation;
+        self.slot = minted.slot;
+        self.observe = minted.observe;
+        debug_assert_eq!(
+            self.metric_incarnation, opened_in,
+            "the close of the connection is counted where its open was"
+        );
+    }
+
     /// The slot this id names. Module-private on purpose — see [`Mux::backend`]
     /// for the crate-visible resolution path.
     fn slot(&self) -> BackendSlot {
         self.slot
+    }
+}
+
+/// What a backend connection takes from the session that it serves next
+/// ([`Connection::rebind`]).
+///
+/// The rest of the connection belongs to its backend and stays: the bytes counted, the
+/// HTTP/2 settings announced to it, its HPACK tables, its stream ids, its windows.
+#[derive(Clone, Debug)]
+pub struct SessionLink {
+    /// The session that the log lines name, those of the socket included.
+    pub session_ulid: Ulid,
+    /// The backend of the connection, as the registry of the new session names it.
+    pub backend: BackendId,
+    /// How long the backend may stay silent: the `back_timeout` of the listener.
+    pub timeout_duration: Duration,
+    /// The clock of the pass that hands the connection over. The deadline of
+    /// `timeout_duration` counts from it, as after a connect.
+    pub now: Instant,
+    /// HTTP/2: how long a stream may stay silent.
+    pub stream_idle_timeout: Duration,
+    /// HTTP/2: how long a silent stream may stay until what its peer sent is read.
+    pub stream_read_grace: Duration,
+    /// HTTP/2: the limits of the listener on what a peer may send. What was counted on
+    /// the connection so far still counts.
+    pub flood_config: H2FloodConfig,
+    /// HTTP/2: how long a soft stop waits for the streams of the connection.
+    pub graceful_shutdown_deadline: Option<Duration>,
+}
+
+impl SessionLink {
+    /// What the session of `router` and `context` gives to a connection to `backend`, as
+    /// its registry names it.
+    fn new<Back, L>(router: &Router<Back>, context: &Context<L>, backend: BackendId) -> Self
+    where
+        Back: transport::Transport + Debug,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let listener = context.listener.borrow();
+        SessionLink {
+            session_ulid: context.session_ulid,
+            backend,
+            timeout_duration: router.configured_backend_timeout,
+            now: context.now,
+            stream_idle_timeout: listener.get_h2_stream_idle_timeout(),
+            stream_read_grace: listener.get_h2_stream_read_grace(),
+            flood_config: listener.get_h2_flood_config(),
+            graceful_shutdown_deadline: listener.get_h2_graceful_shutdown_deadline(),
+        }
     }
 }
 
@@ -571,10 +681,29 @@ pub enum Observation {
 /// are. Nothing hands a `&Rc<RefCell<Backend>>` out of here except
 /// [`Mux::backend`], whose one caller is the WebSocket upgrade.
 #[derive(Debug, Default)]
-pub(crate) struct BackendRegistry(Vec<RegistryEntry>);
+pub(crate) struct BackendRegistry {
+    entries: Vec<RegistryEntry>,
+    /// How many of `entries` keep their backend ([`RegistryEntry::kept`]).
+    kept: usize,
+    /// The backend of the last connection that this session gave to the pool of the
+    /// worker. A client at rest holds no connection, and a `CloseSessions` order finds
+    /// it by this one (`Mux::targets`), also once the backend is gone.
+    last_rested: Option<BackendSlot>,
+    /// Whether this session keeps its connections until it closes, instead of giving them
+    /// to the pool. It was ordered to end (`Mux::shutting_down`): whoever drains a
+    /// backend, or stops the worker, wants to see them gone. Or its proxy has no pool,
+    /// which only a test without a worker makes.
+    keeps_connections: bool,
+}
 
 /// One slot of the [`BackendRegistry`]: the handle, plus the [`BackendId`]
 /// identity fields read from it once, when it was interned.
+///
+/// The session keeps the backend as long as it has a connection to it, and no longer
+/// ([`BackendRegistry::release_unused`]). Each request chooses a backend, so a client that
+/// stays has been to all of them, and a backend that is removed ends with its last
+/// connection: its `Drop` says `RemovedBackendHasNoConnections`. The slot of a backend
+/// that is gone names the next one ([`BackendRegistry::intern`]).
 ///
 /// The cached `backend_id` is what keeps `BackendRegistry::id_for`
 /// allocation-free on every dial after a backend's first (#1564). It cannot go
@@ -583,19 +712,24 @@ pub(crate) struct BackendRegistry(Vec<RegistryEntry>);
 /// which takes a new slot with its own entry.
 #[derive(Debug)]
 struct RegistryEntry {
-    handle: Rc<RefCell<Backend>>,
+    /// The backend, if anybody keeps it.
+    handle: Weak<RefCell<Backend>>,
+    /// The same one, when this session keeps it.
+    kept: Option<Rc<RefCell<Backend>>>,
     backend_id: Rc<str>,
     address: SocketAddr,
     /// The cluster the backend belongs to, which labels what the drain
     /// publishes for it ([`BackendChange::DialFailed`],
     /// [`BackendChange::Observed`]). Bound by [`BackendRegistry::bind_cluster`]
-    /// on the dial; a backend belongs to one cluster for the life of its
-    /// `Rc`, so it never changes once set.
+    /// once the backend is selected, before a request goes on any connection to it; a
+    /// backend belongs to one cluster for the life of its `Rc`, so it never changes once
+    /// set.
     cluster_id: Option<ClusterId>,
 }
 
 impl BackendRegistry {
-    /// Name `backend` with a slot, reusing the one it already has.
+    /// Name `backend` with a slot, reusing the one it already has, and keep it until
+    /// [`Self::release_unused`] finds no connection to it.
     ///
     /// Identity is `Rc::ptr_eq`, not the backend's id or address: two dials
     /// separated by a reload that replaced the registry entry are two
@@ -608,32 +742,92 @@ impl BackendRegistry {
     /// session and backend; that copy and the table's own growth are the only
     /// allocations this path makes.
     fn intern(&mut self, backend: &Rc<RefCell<Backend>>) -> BackendSlot {
-        match self
-            .0
-            .iter()
-            .position(|known| Rc::ptr_eq(&known.handle, backend))
-        {
-            Some(slot) => BackendSlot(slot),
-            None => {
-                let (backend_id, address) = {
-                    let borrow = backend.borrow();
-                    (Rc::from(borrow.backend_id.as_str()), borrow.address)
-                };
-                // A session almost always dials one backend: its first entry
-                // sizes the table for exactly one instead of four (#1610),
-                // and a second distinct backend grows it as usual.
-                if self.0.capacity() == 0 {
-                    self.0.reserve_exact(1);
-                }
-                self.0.push(RegistryEntry {
-                    handle: backend.clone(),
-                    backend_id,
-                    address,
-                    cluster_id: None,
-                });
-                BackendSlot(self.0.len() - 1)
+        let slot = self.slot_of(backend).unwrap_or_else(|| self.name(backend));
+        let entry = &mut self.entries[slot.0];
+        if entry.kept.is_none() {
+            entry.kept = Some(Rc::clone(backend));
+            self.kept += 1;
+        }
+        debug_assert!(
+            entry
+                .kept
+                .as_ref()
+                .is_some_and(|it| Rc::ptr_eq(it, backend)),
+            "a slot names one backend as long as it is there"
+        );
+        slot
+    }
+
+    /// Give `backend`, which has no slot, that of a backend that is gone, or a new one.
+    ///
+    /// Nothing names the former one any more: the session has no connection to it, and a
+    /// charge is applied before the next selection. But `last_rested` keeps its own.
+    fn name(&mut self, backend: &Rc<RefCell<Backend>>) -> BackendSlot {
+        let (backend_id, address) = {
+            let borrow = backend.borrow();
+            (Rc::from(borrow.backend_id.as_str()), borrow.address)
+        };
+        let entry = RegistryEntry {
+            handle: Rc::downgrade(backend),
+            kept: None,
+            backend_id,
+            address,
+            cluster_id: None,
+        };
+        let is_free = |(slot, known): (usize, &RegistryEntry)| {
+            known.handle.strong_count() == 0 && self.last_rested != Some(BackendSlot(slot))
+        };
+        if let Some(slot) = self.entries.iter().enumerate().position(is_free) {
+            debug_assert!(self.entries[slot].kept.is_none(), "a kept backend is there");
+            self.entries[slot] = entry;
+            return BackendSlot(slot);
+        }
+        // A session almost always dials one backend: its first entry
+        // sizes the table for exactly one instead of four (#1610),
+        // and a second distinct backend grows it as usual.
+        if self.entries.capacity() == 0 {
+            self.entries.reserve_exact(1);
+        }
+        self.entries.push(entry);
+        BackendSlot(self.entries.len() - 1)
+    }
+
+    /// The slot of `backend`, `None` when this session never chose it.
+    fn slot_of(&self, backend: &Rc<RefCell<Backend>>) -> Option<BackendSlot> {
+        let mut entries = self.entries.iter();
+        entries
+            .position(|known| std::ptr::eq(known.handle.as_ptr(), Rc::as_ptr(backend)))
+            .map(BackendSlot)
+    }
+
+    /// Keep the backends that one of `connections` leads to, and no other. Every charge was
+    /// applied ([`Self::apply_all`]), and no selection is under way.
+    fn release_unused<Back: transport::Transport + Debug>(
+        &mut self,
+        connections: &router::BackendConnections<Back>,
+    ) {
+        if self.kept == 0 {
+            return;
+        }
+        for (slot, entry) in self.entries.iter_mut().enumerate() {
+            let leads_there = |connection: &Connection<Back>| {
+                matches!(connection.position(), Position::Client(_, backend, _)
+                    if backend.slot() == BackendSlot(slot))
+            };
+            if entry.kept.is_some() && !connections.iter().any(|(_, it)| leads_there(it)) {
+                entry.kept = None;
+                self.kept -= 1;
             }
         }
+        debug_assert_eq!(
+            self.kept,
+            self.entries.iter().filter(|it| it.kept.is_some()).count(),
+            "the count is that of the table"
+        );
+        debug_assert!(
+            self.kept <= connections.len(),
+            "a session keeps a backend for a connection to it"
+        );
     }
 
     /// Build the core's view of a backend it is about to be handed.
@@ -642,27 +836,29 @@ impl BackendRegistry {
     /// session it clones the id cached in its slot and allocates nothing.
     fn id_for(&mut self, backend: &Rc<RefCell<Backend>>) -> BackendId {
         let slot = self.intern(backend);
-        let entry = &self.0[slot.0];
+        let entry = &self.entries[slot.0];
         BackendId {
             slot,
             backend_id: entry.backend_id.clone(),
             address: entry.address,
             metric_incarnation: Default::default(),
             observe: ObserveMode::Connect,
+            dial_generation: backend.borrow().dial_generation,
+            tie: Tie::None,
         }
     }
 
     /// Record that `backend` belongs to `cluster_id`, for the labels of what
     /// the drain publishes about it. A reference-count increment, once per
-    /// dial; the first one sets it and the others find it set.
+    /// selection; the first one sets it and the others find it set.
     fn bind_cluster(&mut self, backend: &BackendId, cluster_id: &ClusterId) {
-        if let Some(entry) = self.0.get_mut(backend.slot().0)
+        if let Some(entry) = self.entries.get_mut(backend.slot().0)
             && entry.cluster_id.is_none()
         {
             entry.cluster_id = Some(cluster_id.clone());
         }
         debug_assert!(
-            self.0
+            self.entries
                 .get(backend.slot().0)
                 .is_none_or(|entry| entry.cluster_id.as_deref() == Some(&**cluster_id)),
             "a backend belongs to one cluster for the life of its registry entry"
@@ -670,7 +866,7 @@ impl BackendRegistry {
     }
 
     fn get(&self, slot: BackendSlot) -> Option<&Rc<RefCell<Backend>>> {
-        self.0.get(slot.0).map(|entry| &entry.handle)
+        self.entries.get(slot.0)?.kept.as_ref()
     }
 
     /// Resolve one of the core's opaque [`BackendId`]s to the registry handle
@@ -686,23 +882,45 @@ impl BackendRegistry {
     /// moved `Mux::frontend` out by the time it needs it; a field access
     /// borrows disjointly where a `&self` method on `Mux` could not.
     ///
-    /// `None` cannot happen for an id this session minted — the table never
-    /// shrinks — so a caller treats it as the desync it would be.
+    /// `None` cannot happen for the id of a connection that this session has, which
+    /// keeps its backend ([`Self::release_unused`]), so a caller treats it as the desync
+    /// it would be.
     pub(crate) fn handle(&self, backend: &BackendId) -> Option<&Rc<RefCell<Backend>>> {
         self.get(backend.slot())
     }
 
-    /// Whether the backend `backend` names has left the configuration.
+    /// Whether the backend `backend` names has left the configuration, or is dialled
+    /// another way since ([`Backend::dial_generation`]).
     ///
     /// `BackendList::remove_backend` and `BackendMap::remove_cluster`
     /// (`crates/proto/src/backends.rs`) mark a backend `Closing` as they drop it, and
-    /// the registry still holds that very `Rc`. A backend added again later,
-    /// even at the same address, is a new `Rc` in a new slot, so a
-    /// connection dialled to the old one stays retired. Reads one `RefCell`
+    /// the registry still holds that very `Rc`, as `backend` is the one of a connection. A
+    /// backend added again later, even at the same address, is a new `Rc` in another slot,
+    /// so a connection dialled to the old one stays retired. Reads one `RefCell`
     /// borrow and allocates nothing.
     pub(crate) fn is_retired(&self, backend: &BackendId) -> bool {
-        self.get(backend.slot())
-            .is_some_and(|handle| handle.borrow().status != crate::backends::BackendStatus::Normal)
+        let Some(entry) = self.entries.get(backend.slot().0) else {
+            return false;
+        };
+        debug_assert!(
+            entry.kept.is_some(),
+            "{backend:?} has a connection, so it is kept"
+        );
+        entry.kept.as_ref().is_none_or(|handle| {
+            let handle = handle.borrow();
+            handle.status != crate::backends::BackendStatus::Normal
+                || handle.dial_generation != backend.dial_generation
+        })
+    }
+
+    /// Whether `target` selects the connection that this session gave back last.
+    fn last_rested_matches(&self, target: &crate::SessionTarget) -> bool {
+        let last = self.last_rested.and_then(|slot| self.entries.get(slot.0));
+        last.is_some_and(|entry| {
+            entry.cluster_id.as_ref().is_some_and(|cluster_id| {
+                target.matches(cluster_id, Some(&entry.backend_id), Some(entry.address))
+            })
+        })
     }
 
     /// Perform every accounting change in `deltas`, in the order they were
@@ -731,18 +949,21 @@ impl BackendRegistry {
     /// site live here now: this is where both halves are observable, and one
     /// copy covers every emitter instead of each carrying its own.
     fn apply(&self, delta: BackendDelta, backends: &RefCell<BackendMap>) {
-        let Some(entry) = self.0.get(delta.slot.0) else {
-            // Unreachable while the vector only grows, which it does. Report
+        let entry = self.entries.get(delta.slot.0);
+        let Some((entry, handle)) = entry.and_then(|entry| Some((entry, entry.kept.as_ref()?)))
+        else {
+            // Unreachable: a session keeps the backend until each charge is applied
+            // (`BackendRegistry::release_unused`). Report
             // rather than panic: losing one charge is a drifting gauge, and
             // dropping a session over it would be worse.
             error!(
-                "{} backend accounting delta {:?} names a slot this session never minted",
+                "{} backend accounting delta {:?} names a backend this session does not keep",
                 log_module_context!(),
                 delta
             );
             return;
         };
-        let mut backend = entry.handle.borrow_mut();
+        let mut backend = handle.borrow_mut();
         match delta.change {
             BackendChange::StreamsStarted(count) => {
                 let before = backend.active_requests;
@@ -843,7 +1064,7 @@ impl BackendRegistry {
             return;
         }
         let cluster_id = entry.cluster_id.as_deref();
-        // Unbound only before the backend's first dial: `-` then.
+        // Unbound only before the first request that goes to the backend: `-` then.
         let cluster_label = cluster_id.unwrap_or("-");
         match outcome.transition.describe() {
             None => {}
@@ -887,6 +1108,68 @@ impl Debug for Position {
 }
 
 impl Position {
+    /// Keep this connection to a backend for the client that `exchange` is with, when what
+    /// goes over it ties it to that client
+    /// ([`HttpContext::makes_connection_private`]). `request` is about to be written to
+    /// the backend, or was, and its answer came: either of them can tie it. Nothing unties
+    /// it. Nothing to do on the connection of a client.
+    fn keep_for_client<T: kawa::AsBuffer>(
+        &mut self,
+        exchange: &HttpContext,
+        request: &kawa::Kawa<T>,
+    ) {
+        if let Position::Client(_, backend, _) = self {
+            if exchange.makes_connection_private(request) {
+                backend.tie = Tie::Client;
+            }
+            debug_assert!(
+                backend.tie == Tie::Client || !exchange.authenticates_connection,
+                "no other client may use the identity of this one"
+            );
+        }
+    }
+
+    /// Keep this connection to a backend out of the pool when `exchange`, whose request the
+    /// backend received, ends and nothing of the response came, until the backend says
+    /// something ([`Self::hear_backend`]). It may be gone without a word (a machine that lost
+    /// its power, a path that drops packets), and only a new connection tells. Shared, this
+    /// one would be handed to every next client, and each of them would wait until the same
+    /// deadline. A response in error says nothing either, unless it came whole: Sōzu marks
+    /// one so when it gives the request up, whatever came (`forcefully_terminate_answer`).
+    /// Nothing to do on the connection of a client, nor over HTTP/1.1, where such a
+    /// connection is closed.
+    fn keep_unanswered(&mut self, exchange: &Stream) {
+        if let Position::Client(_, backend, _) = self {
+            let response = &exchange.back;
+            let is_unanswered = !exchange.back_received_end_of_stream
+                && (response.is_initial() || response.is_error());
+            let before = backend.tie;
+            if is_unanswered {
+                backend.tie = before.max(Tie::Unheard);
+            }
+            debug_assert!(
+                backend.tie != Tie::None || !is_unanswered,
+                "no other client may wait for a backend that says nothing"
+            );
+            debug_assert!(backend.tie >= before, "a request that ends unties nothing");
+        }
+    }
+
+    /// The backend of this connection said something: it is there, which is all that a
+    /// request without an answer made doubtful ([`Self::keep_unanswered`]). Nothing to do
+    /// on the connection of a client.
+    fn hear_backend(&mut self) {
+        if let Position::Client(_, backend, _) = self
+            && backend.tie == Tie::Unheard
+        {
+            backend.tie = Tie::None;
+        }
+        debug_assert!(
+            !matches!(self, Position::Client(_, backend, _) if backend.tie == Tie::Unheard),
+            "a backend that speaks is there"
+        );
+    }
+
     fn is_server(&self) -> bool {
         match self {
             Position::Client(..) => false,
@@ -2502,7 +2785,7 @@ impl<
 impl<
     Front: transport::Transport + std::fmt::Debug,
     L: ListenerHandler + L7ListenerHandler,
-    Back: transport::Transport + std::fmt::Debug,
+    Back: transport::Transport + std::fmt::Debug + 'static,
 > Mux<Front, L, Back>
 {
     /// Consume the wheel entry that delivered a timeout and say whether it was
@@ -2745,16 +3028,17 @@ impl<
     }
 
     /// Whether the last `Mux::timeout` left work that only `Mux::ready` can do and
-    /// that no socket event will announce: a dial that failed, a request the
-    /// timeout answered, whose frames still hold the frontend back, the
-    /// RST_STREAM that tells an HTTP/2 backend that its request is over, a linger that
-    /// it started behind a GOAWAY, a read that decides whether an HTTP/2 client
-    /// acknowledged the SETTINGS in time, or a session to close, whose time is over or
-    /// whose client ended its stream and waits for nothing more. The session answers
-    /// `ProxySession::needs_ready_pass` with this, and `Worker::timeout` then runs the
-    /// pass.
+    /// that no socket event will announce: a backend connection to give back, a dial
+    /// that failed, a request the timeout answered, whose frames still hold the
+    /// frontend back, the RST_STREAM that tells an HTTP/2 backend that its request is
+    /// over, a linger that it started behind a GOAWAY, a read that decides whether an
+    /// HTTP/2 client acknowledged the SETTINGS in time, or a session to close, whose
+    /// time is over or whose client ended its stream and waits for nothing more. The
+    /// session answers `ProxySession::needs_ready_pass` with this, and
+    /// `Worker::timeout` then runs the pass.
     pub fn needs_ready_pass(&self) -> bool {
         self.has_pending_backend_failure()
+            || self.backend_at_rest().is_some()
             || self.abandoned_request().is_some()
             || self.has_backend_to_write()
             || self.timeouts.is_over
@@ -3057,7 +3341,7 @@ impl<
 impl<
     Front: transport::Transport + std::fmt::Debug,
     L: ListenerHandler + L7ListenerHandler,
-    Back: transport::Transport + std::fmt::Debug,
+    Back: transport::Transport + std::fmt::Debug + 'static,
 > SessionState<Back> for Mux<Front, L, Back>
 {
     /// Thin wrapper over `Mux::ready_inner` whose only job is to run
@@ -3070,11 +3354,13 @@ impl<
         proxy: Rc<RefCell<dyn L7Proxy<Back>>>,
         metrics: &mut SessionMetrics,
     ) -> SessionResult {
-        let result = self.ready_inner(session, proxy, metrics);
+        let result = self.ready_inner(session, Rc::clone(&proxy), metrics);
         self.apply_backend_deltas();
         if result == SessionResult::Continue {
             self.bound_client_that_holds_output();
+            self.rest_backends(&proxy);
         }
+        self.backend_registry.release_unused(&self.router.backends);
         self.reschedule();
         // The pass is over: slots it recycled give their buffers back now,
         // not when this connection next opens a stream, which may be never.
@@ -3097,6 +3383,7 @@ impl<
     fn timeout(&mut self, token: Token, metrics: &mut SessionMetrics) -> StateResult {
         let result = self.timeout_inner(token, metrics);
         self.apply_backend_deltas();
+        self.backend_registry.release_unused(&self.router.backends);
         self.reschedule();
         // A timeout recycles streams too (the stream idle deadline, the
         // frontend timeout): same release as on the way out of `Mux::ready`.
@@ -3206,6 +3493,17 @@ impl<
         self.timeouts.frontend = TimeoutContainer::new_empty(self.timeouts.frontend.duration());
         self.timeouts.backends.clear();
 
+        // The others can serve the next client. Over HTTP/2, the pass that read the end of an
+        // answer may be the one that closes this session, and did not see that nothing
+        // comes behind.
+        if !self.backend_registry.keeps_connections {
+            for connection in self.router.backends.values_mut() {
+                if connection.serves_nobody() {
+                    idle_backends::hear_out(connection, &mut self.context);
+                }
+            }
+        }
+        self.rest_backends(&proxy);
         self.close_backend_connections(&proxy, None);
 
         // The session is going away, so this is the last chance to settle the
@@ -3218,29 +3516,35 @@ impl<
     /// and can change a core deadline, so it owes the wheel a reschedule on
     /// every exit.
     fn shutting_down(&mut self) -> SessionIsToBeClosed {
+        self.backend_registry.keeps_connections = true;
         let result = self.shutting_down_inner();
         // The session closes now: nothing reads its client after this.
         if let (true, Connection::H1(h1)) = (result, &mut self.frontend) {
             h1.discard_unread_input();
         }
         self.apply_backend_deltas();
+        self.backend_registry.release_unused(&self.router.backends);
         self.reschedule();
         result
     }
 
     /// A mux session is targeted when one of its backend connections,
     /// connecting or connected, is: an H2 frontend multiplexing several
-    /// clusters is targeted by each of them.
+    /// clusters is targeted by each of them. So is one that holds none any more, by the
+    /// backend whose connection it gave back last: that one answered its last request.
     fn targets(&self, target: &crate::SessionTarget) -> bool {
-        self.router
-            .backends
-            .iter()
-            .any(|(_, connection)| match connection.position() {
-                Position::Client(cluster_id, backend, _) => {
-                    target.matches(cluster_id, Some(&backend.backend_id), Some(backend.address))
-                }
-                Position::Server => false,
-            })
+        let holds_one =
+            self.router
+                .backends
+                .iter()
+                .any(|(_, connection)| match connection.position() {
+                    Position::Client(cluster_id, backend, _) => {
+                        target.matches(cluster_id, Some(&backend.backend_id), Some(backend.address))
+                    }
+                    Position::Server => false,
+                });
+        holds_one
+            || self.router.backends.is_empty() && self.backend_registry.last_rested_matches(target)
     }
 
     /// Two buffers per stream slot, recycled ones included, and the one each
@@ -3260,10 +3564,10 @@ impl<
 
     /// The two buffers of a new stream slot, unless the connection is HTTP/1,
     /// which keeps its only one, or has one to recycle; and the one of an
-    /// HTTP/2 backend connection, unless the session is connected to a backend
-    /// already, which the next request most often goes to as well. One that goes
-    /// elsewhere asks for its buffer when it finds none
-    /// (`Context::dial_lacks_buffer`).
+    /// HTTP/2 backend connection, unless the session had a connection to a backend
+    /// before, which the next request most often goes to as well, over HTTP/1.1 for
+    /// instance. One that goes elsewhere, or over HTTP/2, asks for its buffer when it
+    /// finds none (`Context::dial_lacks_buffer`).
     ///
     /// None once the client is read to the end: only a request takes a buffer.
     /// A frontend that stops reading, for want of room in a stream or in its
@@ -3279,7 +3583,7 @@ impl<
                 .streams
                 .iter()
                 .any(|stream| stream.state == StreamState::Recycle);
-        let new_backend = dial_waits || http2_backends && self.router.backends.is_empty();
+        let new_backend = dial_waits || http2_backends && !self.had_backend();
         2 * usize::from(new_slot) + usize::from(new_backend)
     }
 }
@@ -3291,7 +3595,7 @@ impl<
 impl<
     Front: transport::Transport + std::fmt::Debug,
     L: ListenerHandler + L7ListenerHandler,
-    Back: transport::Transport + std::fmt::Debug,
+    Back: transport::Transport + std::fmt::Debug + 'static,
 > Mux<Front, L, Back>
 {
     /// Hand back the slots, and their pool buffers, that the pass just ended
@@ -3462,11 +3766,7 @@ impl<
                     // Going through the ledger rather than mutating here is
                     // what lets the invariant-14 balance be read off one
                     // stream of deltas — see `Mux::apply_backend_deltas`.
-                    let (slot, backend_id, metric_incarnation) = (
-                        backend.slot(),
-                        backend.backend_id.clone(),
-                        backend.metric_incarnation(),
-                    );
+                    let slot = backend.slot();
                     // A dial that has not completed charged nothing to
                     // `active_requests`: its streams are charged at the
                     // connect edge in `Mux::ready_inner`, so releasing them
@@ -3489,24 +3789,7 @@ impl<
                         slot,
                         change: BackendChange::ConnectionClosed,
                     });
-                    gauge_add!(names::backend::CONNECTIONS, -1);
-                    // Second `-1` site for `backend.pool.size` (the first is
-                    // in `connection.rs::pre_close_client_bookkeeping`). This
-                    // path runs during session teardown when the frontend
-                    // session iterates the backends map directly without
-                    // routing through `Connection::close`. Both `-1` sites
-                    // mirror the single `+1` in router.rs::connect and the
-                    // matching `backend.connections, -1` calls already
-                    // present here, so symmetry follows from
-                    // `backend.connections` correctness.
-                    gauge_add!(names::backend::POOL_SIZE, -1);
-                    gauge_add!(
-                        names::backend::CONNECTIONS_PER_BACKEND,
-                        -1,
-                        Some(cluster_id),
-                        Some(&backend_id),
-                        metric_incarnation
-                    );
+                    connection::uncount_backend_connection(cluster_id, backend);
                     trace!(
                         "{} connection (session) closed: {:?}",
                         log_context_lite!(self),
@@ -3544,8 +3827,83 @@ impl<
         kept: Option<Token>,
         proxy: &Rc<RefCell<dyn L7Proxy<Back>>>,
     ) {
+        self.rest_backends(proxy);
         self.close_backend_connections(proxy, kept);
         self.apply_backend_deltas();
+    }
+
+    /// Whether this session has a connection to a backend, or gave one to the pool.
+    fn had_backend(&self) -> bool {
+        !self.router.backends.is_empty() || self.backend_registry.last_rested.is_some()
+    }
+
+    /// A backend connection of this session that waits for a request, which may be that
+    /// of any other session: the next pass gives it back ([`Self::rest_backends`]).
+    fn backend_at_rest(&self) -> Option<Token> {
+        if self.backend_registry.keeps_connections {
+            return None;
+        }
+        let mut backends = self.router.backends.iter();
+        let at_rest = backends.find(|(_, backend)| backend.is_at_rest());
+        at_rest.map(|(token, _)| *token)
+    }
+
+    /// Give the backend connections that this session is done with to the pool of the
+    /// worker, where the next request to their backend finds them
+    /// ([`IdleBackends::check_in`]). Those in use, and those that are tied to the client
+    /// ([`Connection::is_at_rest`]), stay. A session that was ordered to end keeps them
+    /// all: they close with it.
+    ///
+    /// A connection leaves with nothing of this session: neither a stream, nor a timer,
+    /// nor a charge on its backend that is still to be applied.
+    fn rest_backends(&mut self, proxy: &Rc<RefCell<dyn L7Proxy<Back>>>) {
+        let mut next = self.backend_at_rest();
+        if next.is_none() {
+            return;
+        }
+        let Some(idle_backends) = proxy.borrow().idle_backends() else {
+            self.backend_registry.keeps_connections = true;
+            return;
+        };
+        self.apply_backend_deltas();
+        while let Some(token) = next {
+            debug_assert!(
+                (self.context.backend_streams.get(&token)).is_none_or(|ids| ids.is_empty()),
+                "{token:?} leaves a session that still has a stream on it"
+            );
+            self.context.backend_streams.remove(&token);
+            // Dropping the handle cancels its entry in the wheel.
+            drop(self.timeouts.backends.remove(&token));
+            let position = self.router.backends.get(&token).map(Connection::position);
+            let known = match position {
+                Some(Position::Client(cluster_id, backend, _)) => {
+                    let handle = self.backend_registry.handle(backend);
+                    handle.map(|handle| (cluster_id, backend.slot(), Rc::clone(handle)))
+                }
+                Some(Position::Server) | None => None,
+            };
+            let Some((cluster_id, slot, handle)) = known else {
+                debug_assert!(false, "{token:?} leads to a backend that nobody chose");
+                self.router.backends.remove(&token);
+                next = self.backend_at_rest();
+                continue;
+            };
+            // A limit is one connection at least: the only one is never above it.
+            let limit = match handle.borrow().active_connections {
+                0 | 1 => None,
+                _ => (self.backends.borrow()).connection_limit(cluster_id, &handle.borrow()),
+            };
+            self.backend_registry.last_rested = Some(slot);
+            if let Some(connection) = self.router.backends.remove(&token) {
+                let expires = self.context.now + self.router.configured_backend_timeout;
+                IdleBackends::check_in(&idle_backends, &handle, limit, token, expires, connection);
+            }
+            next = self.backend_at_rest();
+        }
+        debug_assert!(
+            self.backend_at_rest().is_none(),
+            "each of them went to the pool"
+        );
     }
 
     /// Release the streams and backends of an H2 frontend that lingers after
@@ -3632,29 +3990,32 @@ impl<
         );
     }
 
-    /// Fulfil a [`router::ConnectPlan::Dial`]: select a backend, dial it,
-    /// build the connection, register it, and hand it to
-    /// `Router::commit_dialed`.
+    /// Fulfil a [`router::ConnectPlan::Dial`]: select a backend, then put the request of
+    /// `stream_id` on the first of these that there is:
     ///
-    /// This is the embedder half of Question 6's split
-    /// ([#1340](https://github.com/sozu-proxy/sozu/issues/1340)). Every step
-    /// here reaches something the core has no business holding — the
-    /// `BackendMap`, a `connect(2)`, `setsockopt`, the session slab, the mio
-    /// registry — and the order is the one `Router::plan_connect` used, unchanged.
+    /// 1. a connection that this session holds to that backend, and that takes one more
+    ///    request (`own_connection`);
+    /// 2. one at rest in the worker ([`IdleBackends::check_out`]);
+    /// 3. a new one ([`Self::dial_backend`]), which alone raises what the backend has
+    ///    open.
     ///
-    /// The one side-effect taken before the dial is the reservation selection
-    /// raises on the backend (`active_connections += 1`,
-    /// `BackendMap::reserve_backend`), and this function releases it on
-    /// every exit that returns `Err`: a failed `connect(2)` through
-    /// `BackendChange::DialFailed`, which also records the backend's
-    /// failure, and every later exit — all of [`Self::attach_dialed`]'s —
-    /// through one `BackendChange::ConnectionClosed`, which records none,
-    /// because there the backend did not fail (#1713).
+    /// A connection at rest may be dead, and the next one just as much, so a request that
+    /// was lost on one goes on a new one: the second step is for its first attempt only,
+    /// and the first one too over HTTP/1.1 ([`Stream::wants_new_connection`]), unless
+    /// the backend may have no more.
+    ///
+    /// The backend comes first, so it is the one that the client's cookie names or that
+    /// the policy of the cluster picks, whatever is open to the others. At its
+    /// `max_connections`, a backend is picked as long as one of the two first steps can
+    /// serve ([`BackendMap::select_for_request`]).
+    ///
+    /// `Context::dial_lacks_buffer` is set when an HTTP/2 connection needs a buffer to
+    /// read into and there is none. Nothing was taken then, and the request can wait.
     ///
     /// Taken as free functions over `&mut` fields rather than `&mut self` so
     /// the caller can keep its `&mut self.context` binding across the call.
     #[allow(clippy::too_many_arguments)]
-    fn dial_backend(
+    fn connect_to_backend(
         router: &mut Router<Back>,
         backend_registry: &mut BackendRegistry,
         backends: &RefCell<BackendMap>,
@@ -3669,15 +4030,16 @@ impl<
         frontend_should_stick: bool,
     ) -> Result<(), BackendConnectionError> {
         // One `borrow_mut` of the worker's `BackendMap` for exactly the
-        // selection and its reservation, and no longer: nothing else on this
-        // path borrows the map, and the `RefMut` drops before the dial and
-        // before `add_session` and `register_socket` borrow the proxy below.
-        let mut backend = {
+        // selection, and no longer: nobody may hold it while a connection of
+        // the pool moves.
+        let selected = {
             let mut backends = backends.borrow_mut();
             let stream = &mut context.streams[stream_id];
             let mut selector = RegistrySelector {
                 backends: &mut backends,
                 registry: backend_registry,
+                router,
+                h2,
                 now: context.now,
                 exclude: &stream.tried_backends,
             };
@@ -3686,7 +4048,15 @@ impl<
                 frontend_should_stick,
                 &mut stream.context,
                 &mut selector,
-            )?
+            )
+        };
+        let mut backend = match selected {
+            Ok(backend) => backend,
+            Err(error) => {
+                // No connection was there for it: see `backend.pool.miss` below.
+                incr!(names::backend::POOL_MISS);
+                return Err(error);
+            }
         };
         backend.set_metric_incarnation(
             context.streams[stream_id]
@@ -3694,27 +4064,135 @@ impl<
                 .cluster_metrics_incarnation(),
         );
         backend_registry.bind_cluster(&backend, &cluster_id);
+        let Some(handle) = backend_registry.handle(&backend).cloned() else {
+            error!(
+                "{} selected backend names a slot this session never minted: {:?}",
+                log_module_context!(context.http_context(stream_id)),
+                backend
+            );
+            return Err(BackendConnectionError::MaxSessionsMemory);
+        };
 
-        // Selection reserved a connection on `backend`; the dial is ours
-        // (#1684). A `connect(2)` that fails releases that reservation and
-        // records the failure through the ledger, which the drain before the
-        // next selection applies — the backend is then exactly where a failed
-        // `Backend::try_connect` used to leave it.
+        let own = own_connection(router, backend_registry, h2, &handle);
+        let wants_new = context.streams[stream_id].wants_new_connection(h2);
+        if let Some(token) = own.filter(|_| !wants_new) {
+            return router.attach(stream_id, context, token);
+        }
+
+        // Taken before anything else: a connection without a buffer would be closed as
+        // soon as it is read.
+        let mut buffer = OneBuffer::default();
+        if h2 {
+            buffer.0 = context.buffers.checkout();
+        }
+        if h2 && buffer.0.is_none() {
+            // The request may go elsewhere, once there is a buffer.
+            let http_context = &mut context.streams[stream_id].context;
+            http_context.backend_id = None;
+            http_context.backend_address = None;
+            context.dial_lacks_buffer = true;
+            return Err(BackendConnectionError::MaxBuffers);
+        }
+
+        let idle_backends = proxy.borrow().idle_backends();
+        let has_idle = handle.borrow().idle_connections > 0;
+        if let Some(idle_backends) = idle_backends.filter(|_| has_idle) {
+            if context.streams[stream_id].attempts == 1 {
+                let link = SessionLink::new(router, context, backend.clone());
+                let taken =
+                    idle_backends
+                        .borrow_mut()
+                        .check_out(&handle, session, h2, &link, &mut buffer);
+                if let Some((token, connection)) = taken {
+                    router.backends.insert(token, connection);
+                    return router.attach(stream_id, context, token);
+                }
+            }
+            // A backend at its cap was picked for what it has at rest, and the request
+            // takes none of that: one of them closes in favor of the new connection.
+            let limit = backends
+                .borrow()
+                .connection_limit(&cluster_id, &handle.borrow());
+            let room_for_one = limit.map(|limit| limit.saturating_sub(1));
+            idle_backends.borrow_mut().settle(&handle, room_for_one);
+        }
+        // It may have no more, and was picked for the one that this session holds.
+        if let Some(token) = own
+            && !backends
+                .borrow()
+                .has_connection_room(&cluster_id, &handle.borrow())
+        {
+            return router.attach(stream_id, context, token);
+        }
+        // It was the last one, maybe, and the new connection asks for its own.
+        drop(buffer);
+
+        // No open connection serves this request. `backend.pool.hit`, its
+        // counterpart (`Router::attach`), and this one give together the ratio of
+        // the requests that saved a dial. Counted here rather than behind the
+        // dial, so it includes those whose dial fails: `backend.pool.size` is never
+        // bumped then.
+        incr!(names::backend::POOL_MISS);
+        backends
+            .borrow()
+            .reserve_chosen(&cluster_id, &handle)
+            .map_err(BackendConnectionError::Backend)?;
+        Self::dial_backend(
+            router,
+            backend_registry,
+            stream_id,
+            context,
+            session,
+            proxy,
+            cluster_id,
+            h2,
+            backend,
+        )
+    }
+
+    /// Dial `backend`, on which [`Self::connect_to_backend`] has just reserved a
+    /// connection, build the connection, register it, and hand it to
+    /// `Router::commit_dialed`.
+    ///
+    /// This is the embedder half of Question 6's split
+    /// ([#1340](https://github.com/sozu-proxy/sozu/issues/1340)). Every step
+    /// here reaches something the core has no business holding — a `connect(2)`,
+    /// `setsockopt`, the session slab, the mio registry — and the order is the one
+    /// `Router::plan_connect` used, unchanged.
+    ///
+    /// The one side-effect taken before the dial is that reservation
+    /// (`active_connections += 1`, `BackendMap::reserve_chosen`), and this
+    /// function releases it on every exit that returns `Err`: a failed `connect(2)`
+    /// through `BackendChange::DialFailed`, which also records the backend's
+    /// failure, and every later exit — all of [`Self::attach_dialed`]'s —
+    /// through one `BackendChange::ConnectionClosed`, which records none,
+    /// because there the backend did not fail (#1713).
+    #[allow(clippy::too_many_arguments)]
+    fn dial_backend(
+        router: &mut Router<Back>,
+        backend_registry: &BackendRegistry,
+        stream_id: GlobalStreamId,
+        context: &mut Context<L>,
+        session: &Rc<RefCell<dyn ProxySession>>,
+        proxy: &Rc<RefCell<dyn L7Proxy<Back>>>,
+        cluster_id: sozu_command::state::ClusterId,
+        h2: bool,
+        backend: BackendId,
+    ) -> Result<(), BackendConnectionError> {
+        // The reservation is taken; the dial is ours (#1684). A `connect(2)`
+        // that fails releases that reservation and records the failure through
+        // the ledger, which the drain before the next selection applies — the
+        // backend is then exactly where a failed `Backend::try_connect` used to
+        // leave it.
         // A backend with a `unix_path` is dialed over that UNIX socket, and
         // TCP_NODELAY means nothing there. An id without a registry handle
-        // (an embedder's own selector) names a TCP backend.
-        let (dialed, nodelay) = {
-            let handle = backend_registry
-                .handle(&backend)
-                .map(|handle| handle.borrow());
-            let unix_path = handle
-                .as_ref()
-                .and_then(|handle| handle.unix_path.as_deref());
-            let dialed = proxy
-                .borrow()
-                .dial(context.session_ulid, backend.address, unix_path);
-            (dialed, unix_path.is_none())
-        };
+        // (an embedder's own selector) names a TCP backend. Nobody holds a backend while
+        // it dials (`Network::make_room_with`, `crates/proto/src/transport.rs`).
+        let unix_path = (backend_registry.handle(&backend))
+            .and_then(|handle| handle.borrow().unix_path.clone());
+        let nodelay = unix_path.is_none();
+        let dialed =
+            (proxy.borrow()).dial(context.session_ulid, backend.address, unix_path.as_deref());
         let socket = match dialed {
             Ok(socket) => socket,
             Err(io_error) => {
@@ -3876,11 +4354,11 @@ impl<
         stream.metrics.backend_id = stream.context.backend_id.clone();
         gauge_add!(names::backend::CONNECTIONS, 1);
         // `backend.pool.size` mirrors `backend.connections` exactly: one entry
-        // per `Router::backends` token. The `-1` partners live in
-        // `connection.rs::pre_close_client_bookkeeping` (graceful close), in
-        // `Mux::close` (session teardown) and, for the one connection a
-        // WebSocket upgrade moves out of the map, in `Pipe::close`
-        // (`crates/proto/src/protocol/pipe.rs`). Symmetric pairing with every
+        // per `Router::backends` token. The `-1` partner is
+        // `connection::uncount_backend_connection`, for the graceful close, the
+        // session teardown and a connection at rest, and `Pipe::close`
+        // (`crates/proto/src/protocol/pipe.rs`) for the one connection a
+        // WebSocket upgrade moves out of the map. Symmetric pairing with every
         // decrement site is the only defence against the gauge underflow
         // class of bug fixed by ff401b54 / aadb3fa4.
         gauge_add!(names::backend::POOL_SIZE, 1);
@@ -4006,7 +4484,7 @@ impl<
         let mut room_was_made = std::mem::take(&mut self.context.dial_lacks_buffer)
             || matches!(self.frontend, Connection::H1(_))
                 && self.frontend.readiness().event.is_readable()
-                && self.router.backends.is_empty();
+                && !self.had_backend();
 
         // A linger decided outside this function (a timeout, a soft stop)
         // releases at the next pass; see the call after the frontend write.
@@ -4060,8 +4538,8 @@ impl<
         trace!("{} {:?}", log_context!(self), start);
         // Set once the inner loop has spent its budget and waits for the
         // client. The outer loop then re-enters the inner one at most once
-        // more, for a stream this sweep just linked (an attached pooled
-        // backend is armed by a synthetic event no epoll edge repeats), and
+        // more, for a stream this sweep just linked (an open connection
+        // is armed by a synthetic event no epoll edge repeats), and
         // that iteration stops at the spent budget without counting or
         // logging the same limit again.
         let mut budget_spent = false;
@@ -4159,7 +4637,10 @@ impl<
                     // the borrow below; `Connection::unsolicited_input`
                     // answers `Nothing`, with no system call, for every
                     // connection that has no input edge recorded and for
-                    // every connection that is not idle in the pool.
+                    // every connection that carries a request. The pool of the
+                    // worker asks the same of the connections that it holds
+                    // (`IdleBackends::begin_turn`,
+                    // `crates/proto/src/protocol/mux/idle_backends.rs`).
                     let unsolicited = client.unsolicited_input();
                     let answered_and_closed = answered_and_closed_while_connecting(client);
                     let readiness = client.readiness_mut();
@@ -4598,10 +5079,10 @@ impl<
                     }
                 }
 
-                // A pooled connection whose backend left the configuration
-                // is never reused (`Router::decide_after_gate`); once it
-                // carries no stream it has nothing left to do, so drop it
-                // rather than leave it idle until the session ends. The HUP
+                // A connection whose backend left the configuration is never
+                // reused (`Router::decide_after_gate`), nor given to the pool;
+                // once it carries no stream it has nothing left to do, so drop
+                // it rather than leave it idle until the session ends. The HUP
                 // `force_disconnect` raises sends it through the dead-backend
                 // sweep above on the next iteration, which releases its
                 // connection on the backend and lets a `Closing` backend
@@ -4722,6 +5203,10 @@ impl<
                 }
             }
 
+            // The next request of a client can take the connection of the one before.
+            if !self.context.pending_links.is_empty() {
+                self.rest_backends(&proxy);
+            }
             let context = &mut self.context;
             let mut dirty = false;
             // The requests behind one that waits for a buffer wait with it.
@@ -4779,8 +5264,7 @@ impl<
                 let view = router::RoutingView::new(proxy_ref.clusters(), proxy_ref.kind())
                     .with_backend_retired(&retired)
                     .with_max_connection_attempts(max_connection_attempts);
-                let mut lacks_buffer = false;
-                match self
+                let linked = self
                     .router
                     .plan_connect(stream_id, context, &view)
                     .and_then(|step| match step {
@@ -4816,19 +5300,11 @@ impl<
                     })
                     .and_then(|plan| match plan {
                         router::ConnectPlan::Attached => Ok(()),
-                        // Asked before the dial: a connection without a buffer
-                        // would be closed as soon as the backend accepts it.
-                        router::ConnectPlan::Dial { h2: true, .. }
-                            if context.buffers.checkout().is_none() =>
-                        {
-                            lacks_buffer = true;
-                            Err(BackendConnectionError::MaxBuffers)
-                        }
                         router::ConnectPlan::Dial {
                             cluster_id,
                             h2,
                             frontend_should_stick,
-                        } => Self::dial_backend(
+                        } => Self::connect_to_backend(
                             &mut self.router,
                             &mut self.backend_registry,
                             &self.backends,
@@ -4840,7 +5316,9 @@ impl<
                             h2,
                             frontend_should_stick,
                         ),
-                    }) {
+                    });
+                let lacks_buffer = std::mem::take(&mut context.dial_lacks_buffer);
+                match linked {
                     Ok(_) => {
                         // The next request may wait for its own buffer.
                         room_was_made = false;
@@ -5512,9 +5990,10 @@ impl<
             }
             // A backend's timer bounds the inactivity of the streams linked to
             // it, and the loop below is its whole handling: it answers or
-            // reaps each of them. A pooled H2 connection whose last stream has
-            // ended keeps the deadline that stream's last byte armed
-            // (`ConnectionH1` clears its own when the response terminates;
+            // reaps each of them. An H2 connection that this session keeps for
+            // its client (`Position::keep_for_client`) has, once its last
+            // stream ended, the deadline that the last byte of that stream
+            // armed (`ConnectionH1` clears its own when the response terminates;
             // an H2 connection carries many streams and has no such edge), so
             // the deadline elapses with nothing linked. There is then nothing
             // to answer or reap, and the shared tail below, which closes the
@@ -5524,7 +6003,7 @@ impl<
             //
             // `consume_timer_entry` has already cleared the elapsed deadline,
             // and `Mux::reschedule` cancels its wheel entry on the way out.
-            // The idle connection stays pooled without a timer, as an H1
+            // The idle connection stays without a timer, as an H1
             // keep-alive connection does, and the first write that moves a
             // stream's bytes on it arms the deadline again
             // (`ConnectionH2::handle_write` in `crates/proto/src/protocol/mux/h2.rs`).
@@ -5587,11 +6066,11 @@ impl<
                 // End the backend's stream while `Stream::back` still holds
                 // what the backend sent, before an arm below replaces it with
                 // an answer. `ConnectionH1::end_stream`
-                // (`crates/proto/src/protocol/mux/h1.rs`) pools the connection when
+                // (`crates/proto/src/protocol/mux/h1.rs`) keeps the connection when
                 // the response is terminated. Called after the 504 was
                 // installed, it read the 504 as the backend's own whole
-                // response and pooled a connection whose request the backend
-                // had not answered: the session's next request was written
+                // response and kept a connection whose request the backend
+                // had not answered: the next request, of any client, was written
                 // behind it and read its late answer.
                 #[cfg(debug_assertions)]
                 debug_assert_h1_owns_stream(backend, stream_id);
@@ -5603,7 +6082,7 @@ impl<
                             Position::Client(_, _, BackendStatus::KeepAlive)
                         ),
                     "backend {token:?} still owes stream {stream_id} an answer and was \
-                     pooled for the session's next request"
+                     kept for the next request"
                 );
                 if settled {
                     trace!(
@@ -5693,16 +6172,16 @@ impl<
             //
             // Work attached to this backend AFTERWARDS does not depend on
             // this site either, and since the adapter landed it no longer even
-            // depends on the connection doing I/O: a pooled backend stays in
+            // depends on the connection doing I/O: a kept backend stays in
             // `router.backends`, so `Mux::reschedule` keeps its handle armed at
             // whatever deadline the core holds, every pass. (`arm_timeout()` at
             // the top of `ConnectionH1::{readable,writable}` and in
             // `ConnectionH2::{handle_write,handle_headers_frame}` pushes that
             // deadline out on the first pass that moves a stream's bytes — not
             // on every pass, LIFECYCLE §9 invariant 9 — but nothing hangs on
-            // it.) That is what covers the pool-reuse branch of
-            // `Router::plan_connect` never arming a timeout, unlike the fresh-dial
-            // branch. The early return above drops an idle pooled H2
+            // it.) That is what covers `Router::attach`
+            // never arming a timeout, unlike the fresh-dial
+            // branch. The early return above drops an idle H2
             // connection's elapsed deadline without re-arming it, so a stream
             // linked to that connection afterwards has no backend timer until
             // the first pass that moves its bytes arms one.
@@ -6079,13 +6558,17 @@ impl<
 /// this session's registry, lent together for one selection.
 ///
 /// It is the one place a registry handle becomes an opaque [`BackendId`]: the
-/// backend is chosen and reserved by the `BackendMap`, named by the session's
-/// table, and the `Rc` goes no further. Everything past
-/// [`router::BackendSelector::select`] — the dial in `Mux::dial_backend`, and
-/// every `Position::Client` built from it — holds the id, never the handle.
-struct RegistrySelector<'a> {
+/// backend is chosen by the `BackendMap`, named by the session's table, and the core
+/// never sees the `Rc`. Every `Position::Client` built from it holds the id, never the
+/// handle.
+struct RegistrySelector<'a, Back: transport::Transport> {
     backends: &'a mut BackendMap,
     registry: &'a mut BackendRegistry,
+    /// The connections of this session: a backend at its `max_connections` can still
+    /// take a request on one of them.
+    router: &'a Router<Back>,
+    /// Whether the cluster speaks HTTP/2.
+    h2: bool,
     /// The pass's clock sample, [`Context::now`]: selection judges backoff
     /// windows and connection-time decay against it rather than reading a
     /// clock (#1684).
@@ -6096,27 +6579,46 @@ struct RegistrySelector<'a> {
     exclude: &'a [std::net::SocketAddr],
 }
 
-impl router::BackendSelector for RegistrySelector<'_> {
+/// The connection that this session holds to `backend`, and that takes one more request
+/// now ([`Router::open_connection`]). Not one that was dialled before `backend` moved.
+fn own_connection<Back: transport::Transport + Debug>(
+    router: &Router<Back>,
+    registry: &BackendRegistry,
+    h2: bool,
+    backend: &Rc<RefCell<Backend>>,
+) -> Option<Token> {
+    if router.backends.is_empty() {
+        return None;
+    }
+    let slot = registry.slot_of(backend)?;
+    router.open_connection(h2, |_, held| {
+        held.slot() == slot && !registry.is_retired(held)
+    })
+}
+
+impl<Back: transport::Transport + Debug> router::BackendSelector for RegistrySelector<'_, Back> {
     fn select(
         &mut self,
         cluster_id: &str,
         affinity: router::Affinity<'_>,
         key: Option<u64>,
     ) -> Result<router::SelectedBackend, BackendError> {
-        let handle = match affinity {
-            router::Affinity::Sticky(Some(cookie)) => {
-                self.backends.reserve_sticky_backend_excluding(
-                    cluster_id,
-                    cookie,
-                    key,
-                    self.now,
-                    self.exclude,
-                )?
-            }
-            router::Affinity::Sticky(None) | router::Affinity::Unpinned => self
-                .backends
-                .reserve_backend_excluding(cluster_id, key, self.now, self.exclude)?,
+        let cookie = match affinity {
+            router::Affinity::Sticky(cookie) => cookie,
+            router::Affinity::Unpinned => None,
         };
+        let registry = &*self.registry;
+        let has_stream_room = |backend: &Rc<RefCell<Backend>>| {
+            own_connection(self.router, registry, self.h2, backend).is_some()
+        };
+        let handle = self.backends.select_for_request(
+            cluster_id,
+            cookie,
+            key,
+            self.now,
+            self.exclude,
+            &has_stream_room,
+        )?;
         let sticky_session = match affinity {
             router::Affinity::Sticky(_) => Some(handle.borrow().sticky_cookie().to_owned()),
             router::Affinity::Unpinned => None,
@@ -6125,12 +6627,12 @@ impl router::BackendSelector for RegistrySelector<'_> {
         // The cluster's `observe`, as the backend applies it now: what the
         // core records on this connection for passive detection.
         backend.observe = handle.borrow().passive_detection().observe;
-        // The id names the handle the map just reserved, not a copy of it.
+        // The id names the handle the map just chose, not a copy of it.
         debug_assert!(
             self.registry
                 .get(backend.slot())
                 .is_some_and(|known| Rc::ptr_eq(known, &handle)),
-            "the minted id must resolve to the very backend that was reserved"
+            "the minted id must resolve to the very backend that was chosen"
         );
         Ok(router::SelectedBackend {
             backend,
@@ -6461,7 +6963,7 @@ mod tests {
             .expect("the client may still send after the GOAWAY");
         std::thread::sleep(Duration::from_millis(20));
 
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
         let mut context = test_context(&pool);
         let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
         context.now = Instant::now();
@@ -6562,7 +7064,7 @@ mod tests {
             "the GOAWAY is queued"
         );
 
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
         let mut context = test_context(&pool);
         let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
         let before = Instant::now();
@@ -6714,7 +7216,7 @@ mod tests {
         let mut mux = Mux {
             configured_frontend_timeout: Duration::from_secs(10),
             frontend_token: Token(0),
-            frontend: Connection::H2(h2),
+            frontend: Connection::H2(Box::new(h2)),
             router: Router::new(Duration::from_secs(30), Duration::from_secs(30)),
             context,
             session_ulid: Ulid::generate(),
@@ -7010,7 +7512,7 @@ mod tests {
         let mut mux = Mux {
             configured_frontend_timeout: Duration::from_secs(10),
             frontend_token: Token(0),
-            frontend: Connection::H2(h2),
+            frontend: Connection::H2(Box::new(h2)),
             router: Router::new(Duration::from_secs(30), Duration::from_secs(30)),
             context,
             session_ulid: Ulid::generate(),
@@ -7087,7 +7589,7 @@ mod tests {
             deadline: linger_started + Duration::from_secs(60),
             remaining: shared::LINGER_MAX_BYTES,
         };
-        let frontend = Connection::H2(h2);
+        let frontend = Connection::H2(Box::new(h2));
         assert!(frontend.is_lingering(), "premise: the session lingers");
 
         let mut mux = Mux {
@@ -7171,7 +7673,7 @@ mod tests {
         let armed_at = Instant::now();
         h2.core.state = H2State::Header;
         h2.core.drain.__test_arm_draining(armed_at);
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
 
         let mut context = test_context(&pool);
         context.now = armed_at;
@@ -7772,7 +8274,7 @@ mod tests {
         let armed_at = Instant::now() - Duration::from_secs(60);
         h2.core.state = H2State::Header;
         h2.core.drain.__test_arm_draining(armed_at);
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
 
         let mut context = test_context(&pool);
         // Freeze the snapshot at the instant the budget was armed, as a
@@ -7849,7 +8351,7 @@ mod tests {
         // can keep the session open.
         h2.core.state = H2State::Header;
         h2.core.drain.__test_arm_draining(Instant::now());
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
 
         let mut context = test_context(&pool);
         let stream_id = context
@@ -9290,7 +9792,7 @@ mod tests {
         )
         .expect("a pool with free buffers must yield an H2 connection");
 
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
         let Connection::H2(h2) = &mut frontend else {
             unreachable!("frontend was built as H2")
         };
@@ -9478,7 +9980,7 @@ mod tests {
     /// assertion carries no size literal.
     ///
     /// TO SEE THIS RED: drop the `reserve_exact(1)` in
-    /// `BackendRegistry::intern`. The first entry then allocates four
+    /// `BackendRegistry::name`. The first entry then allocates four
     /// `RegistryEntry` slots.
     #[test]
     fn the_first_interned_backend_sizes_the_registry_for_one() {
@@ -9507,6 +10009,56 @@ mod tests {
             "the first interned backend must size the registry for one entry"
         );
         assert_eq!(&*id.backend_id, "interned-first");
+    }
+
+    /// The configuration adds and removes a backend 1,000 times while one client stays, and
+    /// each of them serves it once. The session keeps none of them, and its table does not
+    /// grow. What the last one was called stays known, for a `CloseSessions` order.
+    ///
+    /// TO SEE THIS RED: in `BackendRegistry::name`, never take the slot of a backend that is
+    /// gone. The table ends with 1,000 entries.
+    #[test]
+    fn a_registry_keeps_no_backend_that_is_gone() {
+        let no_connection =
+            router::BackendConnections::<crate::transport::MemoryTransport>::default();
+        let mut registry = BackendRegistry::default();
+        for round in 0..1000 {
+            let backend = Rc::new(RefCell::new(Backend::new(
+                &format!("round-{round}"),
+                SocketAddr::from(([127, 0, 0, 1], 7005)),
+                None,
+                None,
+                None,
+            )));
+            let id = registry.id_for(&backend);
+            registry.bind_cluster(&id, &ClusterId::from("reloaded"));
+            assert!(
+                registry
+                    .handle(&id)
+                    .is_some_and(|it| Rc::ptr_eq(it, &backend))
+            );
+            registry.last_rested = Some(id.slot());
+            registry.release_unused(&no_connection);
+            assert_eq!(
+                Rc::strong_count(&backend),
+                1,
+                "it is that of the configuration"
+            );
+            drop(backend);
+            let name = |backend_id: &str| crate::SessionTarget {
+                cluster_id: "reloaded".to_owned(),
+                backend_id: Some(backend_id.to_owned()),
+                address: None,
+            };
+            assert!(registry.last_rested_matches(&name(&format!("round-{round}"))));
+            assert!(!registry.last_rested_matches(&name("round-none")));
+        }
+        assert_eq!(registry.kept, 0);
+        assert!(
+            registry.entries.len() <= 2,
+            "{} entries",
+            registry.entries.len()
+        );
     }
 
     /// #1985: what the core observes on a backend connection reaches the
@@ -11424,7 +11976,7 @@ mod tests {
         mux: &mut super::Mux<Front, test_support::TestListener, Back>,
     ) where
         Front: transport::Transport + std::fmt::Debug,
-        Back: transport::Transport + std::fmt::Debug,
+        Back: transport::Transport + std::fmt::Debug + 'static,
     {
         let deadline = Some(Instant::now() - Duration::from_millis(1));
         match &mut mux.frontend {
@@ -11930,7 +12482,7 @@ mod tests {
         )
         .expect("a pool with free buffers must yield an H2 connection");
         h2.core.state = H2State::Header;
-        mux_over(pool, Connection::H2(h2))
+        mux_over(pool, Connection::H2(Box::new(h2)))
     }
 
     /// The same bound on an HTTP/2 connection, for the records TLS holds and,
@@ -13142,7 +13694,7 @@ mod tests {
             Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
-        let mut mux = mux_over(&pool, Connection::H2(h2));
+        let mut mux = mux_over(&pool, Connection::H2(Box::new(h2)));
         let unread = |mux: &Mux<MeteredSocket, _>| {
             mux.frontend
                 .socket()
@@ -14236,7 +14788,7 @@ mod tests {
         let mux = Mux {
             configured_frontend_timeout: STAGED_FRONT_TIMEOUT,
             frontend_token: Token(0),
-            frontend: Connection::H2(h2),
+            frontend: Connection::H2(Box::new(h2)),
             router: Router::new(STAGED_BACK_TIMEOUT, Duration::from_secs(3)),
             context: test_context(pool),
             session_ulid: Ulid::generate(),
@@ -14383,7 +14935,7 @@ mod tests {
         )
         .expect("a pool with free buffers must yield an H2 connection");
         h2.core.state = H2State::Header;
-        Connection::H2(h2)
+        Connection::H2(Box::new(h2))
     }
 
     /// The H1 backend connections of `mux` that still name a stream slot.

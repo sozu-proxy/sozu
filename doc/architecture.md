@@ -133,7 +133,8 @@ Each `Stream` transitions through states as it processes a request/response pair
 
 - **Idle**: Stream allocated but no request yet. In H2, streams in this state can be
   recycled from a previous request.
-- **Link**: Request headers fully parsed, waiting for the `Router` to connect to a backend.
+- **Link**: Request headers fully parsed, waiting for a backend and for a connection to it: one
+  of the session, one at rest in the worker, or a new one.
 - **Linked(Token)**: Connected to a backend identified by `Token`. Data flows bidirectionally.
 - **Unlinked**: Backend disconnected and the request cannot be retried. A default error
   response (502/503/504) is generated.
@@ -399,8 +400,12 @@ crates/proto/src/protocol/mux/
 │                            and the MUX-PKAWA log lines
 ├── connection.rs            Connection enum dispatching H1/H2, plus the two
 │                            Endpoint adaptors
-├── router.rs                Backend connection map, reuse strategy, and
+├── router.rs                The backend connections of a session, and
 │                            Router::plan_connect's routing decision
+├── idle_pool.rs             Which backend connection at rest serves or closes: a
+│                            sans-io core
+├── idle_backends.rs         The backend connections at rest of a worker, which its
+│                            sessions share: sockets, slab entries, counts
 ├── stream.rs                Stream / StreamState / StreamParts, the front/back kawa
 │                            pair, bidirectional end-of-stream flags, replay capture
 ├── buffer_source.rs         BufferSource trait and PoolBufferSource: where the core
