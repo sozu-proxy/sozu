@@ -139,8 +139,8 @@ pub enum Order {
     Activate(usize),
     Deactivate(usize),
     /// Change a listener. One of HTTP calls the field that names a request `x-named-<n>`
-    /// from there on, and one of TCP lets its sessions go on when the worker stops, if the
-    /// number is odd.
+    /// from there on. When the worker stops, one of TCP lets its sessions go on, and one of
+    /// HTTP waits for the next request of its clients, if the number is odd.
     Patch(usize, u64),
     AddCluster(usize),
     RemoveCluster(usize),

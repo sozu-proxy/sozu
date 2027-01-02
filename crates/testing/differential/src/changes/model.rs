@@ -57,7 +57,8 @@ enum At {
 #[derive(Clone, Copy, Debug, Default)]
 struct Listener {
     listens: bool,
-    /// Its sessions of TCP go on when the worker stops.
+    /// Its sessions of TCP go on when the worker stops, and its clients of HTTP may stay
+    /// between two requests. One of HTTP does so unless it is told otherwise.
     drains: bool,
 }
 
@@ -95,6 +96,8 @@ struct Client {
     kept: Option<Kept>,
     /// The worker closes its connection behind the answer that comes.
     is_told_to_close: bool,
+    /// It has the head of the answer that it waits for, which does not say that.
+    has_head: bool,
     /// The worker heard something from it.
     has_spoken: bool,
     /// The worker had a whole request from it.
@@ -299,6 +302,8 @@ impl Model {
         let goes_on = |its: &Client| match its.at {
             At::Waits => true,
             At::Talks => self.listener_of(its).drains,
+            // Its listener has no say in the first request, and has one in the next ones.
+            _ if its.has_asked => self.listener_of(its).drains,
             _ => its.is_to_ask_first(),
         };
         let at_once = finale == Finale::Hard;
@@ -325,7 +330,17 @@ impl Model {
         }
         while let Some((&client, its)) = self.clients.iter().next() {
             match its.at {
+                // Its time may be over by then, with health checks.
+                At::Rests | At::AsksHalf(_) if its.has_asked && self.has_checks => {
+                    acts.extend(Self::last_words(client, its, false));
+                }
                 At::Rests | At::AsksHalf(_) => acts.extend(self.asks_once(client, rng)),
+                // Who could not be told so may ask once more, in the time that is left.
+                At::Waits
+                    if its.has_head && !its.is_told_to_close && self.listener_of(its).drains =>
+                {
+                    acts.extend(Self::last_words(client, its, false));
+                }
                 _ => acts.extend(Self::last_words(client, its, its.at == At::Waits)),
             }
             self.clients.remove(&client);
@@ -333,6 +348,7 @@ impl Model {
     }
 
     /// The first request of `client` is also its last one: the worker stops.
+    /// The next one of a client that was between two requests is too.
     fn asks_once(&mut self, client: usize, rng: &mut Rng) -> impl Iterator<Item = Act> + use<> {
         let its = &self.clients[&client];
         let act = if let At::AsksHalf(rule) = its.at {
@@ -513,7 +529,11 @@ impl Model {
                 if self.listeners.contains_key(&front) {
                     return Says::MainRefuses;
                 }
-                self.listeners.insert(front, Listener::default());
+                let listener = Listener {
+                    listens: false,
+                    drains: speaks_http(front),
+                };
+                self.listeners.insert(front, listener);
             }
             Order::RemoveListener(front) => {
                 let Some(listener) = self.listeners.remove(&front) else {
@@ -848,6 +868,7 @@ impl Model {
             asks: None,
             kept: None,
             is_told_to_close: false,
+            has_head: false,
             has_spoken,
             has_asked: false,
             acted: self.now,
@@ -1037,6 +1058,7 @@ impl Model {
                         && let Some(its) = self.clients.get_mut(&client)
                     {
                         its.at = At::Waits;
+                        its.has_head = hold == Hold::TheRest;
                     }
                     Act::Asks {
                         client,

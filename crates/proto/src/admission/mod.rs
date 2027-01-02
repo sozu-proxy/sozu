@@ -133,6 +133,21 @@ struct InHand<S> {
     missing: Room,
 }
 
+/// What a stopping worker does with the HTTP/1.1 connections that are between two
+/// requests, which it may leave open for one more (`SoftStopDrain::for_http1` in
+/// `crates/proto/src/lib.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdleGrace {
+    /// It keeps none.
+    #[default]
+    None,
+    /// It keeps some, which hold this many buffers of the pool.
+    Holds(usize),
+    /// A client lacked room while it kept some: it closed them all, and keeps none until
+    /// it is gone.
+    Over,
+}
+
 /// The connections that wait for a session, and the listeners that wait for
 /// the accept gate. `S` is the socket of a connection.
 pub struct Admission<S> {
@@ -165,6 +180,7 @@ pub struct Admission<S> {
     /// session was created since. Spares a worker whose pool is short with no
     /// one to blame a walk of its slab at each event.
     pub(crate) no_silent_holder: bool,
+    idle_grace: IdleGrace,
     in_hand: Option<InHand<S>>,
     /// Whether this pass has met a connection it could not serve: the others
     /// wait for the next one.
@@ -182,6 +198,7 @@ impl<S> Admission<S> {
             deferred: false,
             gate_look_at: None,
             no_silent_holder: false,
+            idle_grace: IdleGrace::None,
             in_hand: None,
             pass_is_over: false,
         }
@@ -477,7 +494,16 @@ impl<S> Admission<S> {
             }
         };
 
-        let verdict = self.make_room_for_a_session(missing_before, worker, sessions);
+        // A stopping worker gives a TCP connection no session (`Worker::create_sessions`):
+        // it makes no room for it either.
+        let verdict = if worker.shutting_down
+            && connection.protocol == Protocol::TCPListen
+            && !sessions.has_room_for_a_session(worker.free_buffers)
+        {
+            Verdict::Refuse
+        } else {
+            self.make_room_for_a_session(missing_before, worker, sessions)
+        };
         if let Verdict::Evict {
             tokens,
             round,
@@ -627,9 +653,10 @@ impl<S> Admission<S> {
     /// evicted only with `evict_on_queue_full`, least recently active first,
     /// and only once no silent one can make room, not even one accepted during
     /// this turn, save a few new clients that keep their session
-    /// ([`SessionManager::newcomers_spared`]). Nothing is evicted during a soft
-    /// stop: it defeats the shutting-down semantics and is wasted work on a
-    /// worker that is winding down.
+    /// ([`SessionManager::newcomers_spared`]). None of them is evicted during a
+    /// soft stop: it defeats the shutting-down semantics and is wasted work on a
+    /// worker that is winding down. Only the connections that the stop left open
+    /// for one more request are closed then, all of them: see [`IdleGrace`].
     ///
     /// The eligibility cutoff is [`WorkerFacts::turn_start`]: a session
     /// accepted before it has had that poll to show its first bytes, one
@@ -641,7 +668,7 @@ impl<S> Admission<S> {
     /// cap and for the pool; the slab can be further over its gate than one
     /// round covers, since backend connections take slots without asking.
     fn make_room_for_a_session(
-        &self,
+        &mut self,
         missing_before: Option<Room>,
         worker: WorkerFacts,
         sessions: &SessionManager,
@@ -649,9 +676,6 @@ impl<S> Admission<S> {
         let missing = sessions.missing_room(worker.free_buffers);
         if missing == Room::default() {
             return Verdict::Admit;
-        }
-        if worker.shutting_down {
-            return Verdict::Refuse;
         }
         // Each session chosen gives something back. Should one not, closing
         // others would not help either.
@@ -661,14 +685,17 @@ impl<S> Admission<S> {
             return Verdict::Refuse;
         }
 
-        let round = sessions.sessions_to_evict(
-            missing,
-            sessions.eviction_batch(worker.pool_capacity),
-            self.evict_on_queue_full,
-            sessions.newcomers_spared(worker.pool_capacity),
-            None,
-            worker.turn_start,
-        );
+        let round = match worker.shutting_down {
+            true => self.end_the_idle_grace(None, sessions),
+            false => sessions.sessions_to_evict(
+                missing,
+                sessions.eviction_batch(worker.pool_capacity),
+                self.evict_on_queue_full,
+                sessions.newcomers_spared(worker.pool_capacity),
+                None,
+                worker.turn_start,
+            ),
+        };
         match round {
             EvictionRound::Close(tokens, round) => Verdict::Evict {
                 tokens,
@@ -684,7 +711,7 @@ impl<S> Admission<S> {
                 Verdict::Defer
             }
             EvictionRound::Nothing => {
-                if self.evict_on_queue_full {
+                if self.evict_on_queue_full && !worker.shutting_down {
                     // Informational, not an invariant break: the worker may be
                     // at boot, or every session is a system protocol
                     // (Channel/Metrics/Timer/listeners) and is ineligible.
@@ -707,6 +734,9 @@ impl<S> Admission<S> {
     /// it opens an HTTP/2 connection to a backend. By then, silent connections
     /// accepted meanwhile could hold the whole pool: the session was closed,
     /// or its request refused, for clients that had asked for nothing.
+    ///
+    /// A stopping worker has the connections that it left open between two requests
+    /// to close, and no other one ([`IdleGrace`]).
     pub fn may_lack_buffers(&self, session: &dyn ProxySession, worker: WorkerFacts) -> bool {
         let buffers = session.buffers_to_serve(worker.http2_backends);
         debug_assert!(
@@ -715,8 +745,48 @@ impl<S> Admission<S> {
         );
         worker.free_buffers < buffers
             && session.silent_since().is_none()
-            && !worker.shutting_down
-            && (!self.no_silent_holder || self.evicts_active_sessions_for(session))
+            && match worker.shutting_down {
+                true => matches!(self.idle_grace, IdleGrace::Holds(_)),
+                false => !self.no_silent_holder || self.evicts_active_sessions_for(session),
+            }
+    }
+
+    pub fn idle_grace(&self) -> IdleGrace {
+        self.idle_grace
+    }
+
+    /// A pass of a stop left connections open between two requests, and they hold
+    /// `buffers` of the pool. It leaves none once [`IdleGrace::Over`].
+    pub fn left_idle(&mut self, buffers: usize) {
+        if self.idle_grace != IdleGrace::Over {
+            self.idle_grace = match buffers {
+                0 => IdleGrace::None,
+                _ => IdleGrace::Holds(buffers),
+            };
+        }
+    }
+
+    /// Close what the stop left open between two requests, if it does, and leave none
+    /// open from now on. The client `asking` has sent a request, and stays.
+    fn end_the_idle_grace(
+        &mut self,
+        asking: Option<Token>,
+        sessions: &SessionManager,
+    ) -> EvictionRound {
+        if !matches!(self.idle_grace, IdleGrace::Holds(_)) {
+            return EvictionRound::Nothing;
+        }
+        self.idle_grace = IdleGrace::Over;
+        sessions.kept_idle(asking)
+    }
+
+    /// The buffers that a request can have: those that are `free`, and the ones of the
+    /// connections that a stopping worker closes for it.
+    pub(crate) fn buffers_to_lend(&self, free: usize) -> usize {
+        match self.idle_grace {
+            IdleGrace::Holds(buffers) => free + buffers,
+            IdleGrace::None | IdleGrace::Over => free,
+        }
     }
 
     /// Whether active sessions may be closed for `session`. With
@@ -730,8 +800,8 @@ impl<S> Admission<S> {
     /// One round of sessions to close, so that the pool has the buffers that
     /// serving the client of `session` may take: the silent ones, then, with
     /// `evict_on_queue_full` and for a session that holds no more buffers than a
-    /// new one, the least recently active ones. `None` once the pool has them, or
-    /// once no one is left to close.
+    /// new one, the least recently active ones; or all that [`IdleGrace`] is about.
+    /// `None` once the pool has them, or once no one is left to close.
     pub fn evictions_to_serve(
         &mut self,
         session: &dyn ProxySession,
@@ -748,15 +818,18 @@ impl<S> Admission<S> {
             ..Room::default()
         };
         let token = session.frontend_token();
-        let round = sessions.sessions_to_evict(
-            missing,
-            sessions.eviction_batch(worker.pool_capacity),
-            self.evicts_active_sessions_for(session),
-            // This client has spoken: it goes before any that has not.
-            0,
-            Some(token),
-            worker.turn_start,
-        );
+        let round = match worker.shutting_down {
+            true => self.end_the_idle_grace(Some(token), sessions),
+            false => sessions.sessions_to_evict(
+                missing,
+                sessions.eviction_batch(worker.pool_capacity),
+                self.evicts_active_sessions_for(session),
+                // This client has spoken: it goes before any that has not.
+                0,
+                Some(token),
+                worker.turn_start,
+            ),
+        };
         match round {
             EvictionRound::Close(tokens, round) => {
                 debug_assert!(
@@ -1291,7 +1364,8 @@ mod tests {
                 round,
                 Evictions {
                     silent: 1,
-                    active: 0
+                    active: 0,
+                    idle: 0
                 }
             );
             worker.close(&tokens);

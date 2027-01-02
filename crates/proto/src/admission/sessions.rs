@@ -218,11 +218,13 @@ pub struct Evictions {
     pub(super) silent: usize,
     /// Least recently active sessions, taken only with `evict_on_queue_full`.
     pub(super) active: usize,
+    /// Sessions that a soft stop had left open for one more HTTP/1.1 request.
+    pub(super) idle: usize,
 }
 
 impl Evictions {
     pub(super) fn closed(&self) -> usize {
-        self.silent + self.active
+        self.silent + self.active + self.idle
     }
 
     /// Count the evictions, and log them with what they were for.
@@ -235,11 +237,13 @@ impl Evictions {
             count!(names::sessions::EVICTED_SILENT, self.silent as i64);
         }
         warn!(
-            "evicted {} sessions {}: {} whose client had sent nothing, {} least recently active",
+            "evicted {} sessions {}: {} whose client had sent nothing, {} least recently active, \
+             {} left open between two requests by a soft stop",
             self.closed(),
             purpose,
             self.silent,
-            self.active
+            self.active,
+            self.idle
         );
     }
 }
@@ -248,6 +252,7 @@ impl std::ops::AddAssign for Evictions {
     fn add_assign(&mut self, round: Evictions) {
         self.silent += round.silent;
         self.active += round.active;
+        self.idle += round.idle;
     }
 }
 
@@ -597,9 +602,10 @@ impl SessionManager {
     /// rollback, which restores its gauges and slab entry but not the
     /// slot. The split moved no ordering: the claim still precedes all
     /// six. `Self::untrack_all_cluster_ip` is the only release, and
-    /// session teardown is its only caller — the
+    /// session teardown calls it — the
     /// `L7Proxy::remove_session` impls on `HttpProxy` / `HttpsProxy` for
-    /// the mux, `TcpSession::close` for raw TCP.
+    /// the mux, `TcpSession::close` for raw TCP — as does a soft stop, for the
+    /// connections that it leaves idle (`Worker::shut_down_sessions`).
     /// An unpaired claim reads like an oversight; it is not one, and
     /// sozu-proxy/sozu#1521 is where the reasoning was measured rather
     /// than assumed. Do not pair a release with those exits as part of a
@@ -790,8 +796,9 @@ impl SessionManager {
     }
 
     /// Drain every slot held by `token` — per-IP AND per-subnet — and
-    /// apply the matching decrements. Called on session teardown only —
-    /// there is no per-stream untrack because the limit is
+    /// apply the matching decrements. Called on session teardown, and by a
+    /// soft stop for a connection that it leaves idle: its next request takes
+    /// a slot again. There is no per-stream untrack because the limit is
     /// per-connection, not per-stream. Removes empty inner maps so the
     /// outer `connections_per_cluster_ip` does not retain
     /// `(cluster_id, empty_map)` orphans across cluster lifetimes.
@@ -1754,6 +1761,7 @@ impl SessionManager {
         let evictions = Evictions {
             silent: silent_taken.len(),
             active: active_taken.len(),
+            idle: 0,
         };
         // Pair: the round closes at least one session and at most `count`
         // distinct ones, and reaches past the silent ones only with
@@ -1774,6 +1782,32 @@ impl SessionManager {
              {newcomers} of them newcomers"
         );
         EvictionRound::Close(tokens, evictions)
+    }
+
+    /// All the connections that a soft stop left open for one more request
+    /// ([`ProxySession::is_kept_idle`]) but that of `asking`, for a stopping worker
+    /// that lacks room. Each is asked as at a pass of the stop that leaves it no time, and
+    /// goes on if it has something to finish first ([`ProxySession::shutting_down`]).
+    pub(super) fn kept_idle(&self, asking: Option<Token>) -> EvictionRound {
+        let closes = |session: &RefCell<dyn ProxySession>| {
+            let token = session.borrow().frontend_token();
+            let closes = Some(token) != asking
+                && session.borrow().is_kept_idle()
+                && session.borrow_mut().shutting_down();
+            closes.then_some(token)
+        };
+        let sessions = self.slab.iter();
+        let tokens: HashSet<Token> = sessions
+            .filter_map(|(_, session)| closes(session))
+            .collect();
+        let evictions = Evictions {
+            idle: tokens.len(),
+            ..Evictions::default()
+        };
+        match tokens.is_empty() {
+            true => EvictionRound::Nothing,
+            false => EvictionRound::Close(tokens, evictions),
+        }
     }
 }
 

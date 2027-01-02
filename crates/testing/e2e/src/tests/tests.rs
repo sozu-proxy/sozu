@@ -41,8 +41,8 @@ use crate::{
     sched::{Patience, current_tid, run_queue_delay},
     sozu::worker::Worker,
     tests::{
-        State, provide_port, provide_unbound_port, repeat_until_error_or, setup_async_test,
-        setup_sync_test,
+        State, close_idle_connections_at_once, provide_port, provide_unbound_port,
+        repeat_until_error_or, setup_async_test, setup_sync_test,
     },
 };
 
@@ -699,6 +699,8 @@ pub fn try_backend_stop(nb_requests: usize, zombie: Option<u32>) -> State {
         }
     }
 
+    // It would keep an idle session open for a while.
+    client.disconnect();
     worker.soft_stop();
     let success = worker.wait_for_server_stop();
     let backend2_aggregator = backend2.stop_and_get_aggregator();
@@ -909,6 +911,10 @@ pub fn try_issue_810_timeout() -> State {
         false,
     );
     let mut backend = backends.pop().unwrap();
+    // The time that an idle connection has is no struggle.
+    if !close_idle_connections_at_once(&mut worker, front_address) {
+        return State::Undecided;
+    }
 
     let mut client = Client::new(
         "client",
@@ -1974,24 +1980,20 @@ pub fn try_upgrade_keepalive_reconnect() -> State {
     let mut new_worker = worker.upgrade("UPGRADE-KA-NEW");
     thread::sleep(Duration::from_millis(200));
 
-    // Try sending on the old keep-alive connection
-    // The old worker is soft-stopping and should close idle sessions
-    let old_conn_result = client.send();
-    if old_conn_result.is_some() {
-        // If send succeeded, try to get a response
-        // The old worker may or may not process this
-        match client.receive() {
-            Some(msg) => {
-                println!("old connection still works during drain: {msg}");
-                // This means old worker accepted one more request during drain
-                // That's acceptable behavior
-            }
-            None => {
-                println!("old connection closed by draining worker (expected)");
-            }
+    // Send on the old keep-alive connection
+    // The old worker is soft-stopping: it serves one more request on an idle session,
+    // and says that the connection closes
+    client.send();
+    backend.receive(0);
+    backend.send(0);
+    match client.receive() {
+        Some(msg) if msg.contains("\r\nConnection: close\r\n") => {
+            println!("old connection served during drain: {msg}");
         }
-    } else {
-        println!("old connection already closed (expected)");
+        other => {
+            println!("the draining worker did not announce the close: {other:?}");
+            return State::Fail;
+        }
     }
 
     // Reconnect to the new worker — this must always work
@@ -2016,6 +2018,8 @@ pub fn try_upgrade_keepalive_reconnect() -> State {
         }
     }
 
+    // It would keep an idle session open for a while.
+    client.disconnect();
     new_worker.soft_stop();
     if !worker.wait_for_server_stop() {
         return State::Fail;
@@ -2859,7 +2863,10 @@ const MSG_CLOSE_RESPONSE_BUDGET: Duration = Duration::from_secs(1);
 /// is sent, at least: the client's own socket timeout, `EVENT_BUDGET`, is longer
 /// and paces the read.
 const MSG_CLOSE_IDLE_WINDOW: Duration = Duration::from_millis(300);
-/// How long `SoftStop` has to close that session.
+/// How long `SoftStop` leaves that session open for its next request: the default of
+/// `drain_timeout_seconds` for an idle HTTP/1.1 connection.
+const MSG_CLOSE_IDLE_DRAIN: Duration = Duration::from_secs(5);
+/// How long `SoftStop` has to close that session, once that time is over.
 const MSG_CLOSE_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 /// How long the worker thread then has to terminate.
 const MSG_CLOSE_JOIN_BUDGET: Duration = Duration::from_secs(10);
@@ -2875,7 +2882,10 @@ const MSG_CLOSE_JOIN_BUDGET: Duration = Duration::from_secs(10);
 /// reached.
 fn abandon_worker(mut worker: Worker, reason: String) -> State {
     println!("{reason}");
-    worker.hard_stop();
+    // It may be leaving already, when a soft stop went before.
+    if let Err(error) = worker.try_hard_stop() {
+        println!("the worker takes no order any more: {error}");
+    }
     if let Err(cleanup) = stop_worker_within(worker, MSG_CLOSE_JOIN_BUDGET) {
         println!("could not reclaim the worker after the failure above: {cleanup}");
     }
@@ -2883,9 +2893,9 @@ fn abandon_worker(mut worker: Worker, reason: String) -> State {
 }
 
 /// A keep-alive exchange completes and leaves the frontend session open and
-/// idle, then a `SoftStop` must close that session *cleanly*: a bare
-/// half-close, with no extra byte on the wire, followed by the worker actually
-/// terminating.
+/// idle, then a `SoftStop` must leave it open for `MSG_CLOSE_IDLE_DRAIN`, then
+/// close that session *cleanly*: a bare half-close, with no extra byte on the
+/// wire, followed by the worker actually terminating.
 ///
 /// "HTTP error on close" is what this test is named after and what it now
 /// observes. Four distinct regressions are in scope:
@@ -2908,16 +2918,15 @@ fn abandon_worker(mut worker: Worker, reason: String) -> State {
 /// (`crates/proto/src/http.rs`) from `Worker::shut_down_sessions` (`crates/proto/src/server.rs`):
 /// a quiesced, unlinked H1 stream must report that it can stop.
 ///
-/// KNOWN LIMITATION: [`confirm_open_and_idle`] proves the session was open at
-/// the *end* of its window, and `SoftStop` is only sent afterwards. A frontend
-/// that closed inside that remaining gap would still read as a pass, so the
-/// close is attributable to `SoftStop` rather than proved to be caused by it.
-/// Nothing else is in flight at that point, which is what makes the
-/// attribution sound in practice; a black-box test cannot do better than a
-/// lower bound here, and the bound is what turns a vacuous EOF into evidence.
+/// [`confirm_open_and_idle`] proves the session was open at the *end* of its
+/// window, and `SoftStop` is only sent afterwards. A frontend that closed inside
+/// that remaining gap has not stayed open for `MSG_CLOSE_IDLE_DRAIN`, and fails.
 ///
-/// To SEE THIS RED, three recipes, one per check:
+/// To SEE THIS RED, four recipes, one per check:
 ///
+/// - in `crates/command/src/config.rs` set `DEFAULT_IDLE_DRAIN_TIMEOUT` to `3` —
+///   the lower bound reports "SoftStop left the idle keep-alive session open for
+///   3.065131379s only";
 /// - in `ConnectionH1::handle_write` (`crates/proto/src/protocol/mux/h1.rs`) invert the
 ///   `if stream.context.keep_alive_frontend` arm that resets the slot to
 ///   `Idle` — sozu then closes every frontend after one response, and the
@@ -3021,13 +3030,23 @@ fn try_msg_close() -> State {
         );
     }
 
+    let soft_stop_sent = Instant::now();
     worker.soft_stop();
 
     // The session was open and idle at the end of the window above, so this
-    // half-close is attributable to SoftStop. Not *necessarily* caused by it:
-    // see the known limitation in the doc comment.
-    match read_until(&mut client, MSG_CLOSE_SHUTDOWN_BUDGET, |_| false) {
-        ReadOutcome::Closed(trailing) if trailing.is_empty() => {}
+    // half-close is attributable to SoftStop.
+    let budget = MSG_CLOSE_IDLE_DRAIN + MSG_CLOSE_SHUTDOWN_BUDGET;
+    match read_until(&mut client, budget, |_| false) {
+        ReadOutcome::Closed(trailing) if trailing.is_empty() => {
+            // The worker counts from the order, which it has after it was sent.
+            let open_for = soft_stop_sent.elapsed();
+            if open_for < MSG_CLOSE_IDLE_DRAIN {
+                return abandon_worker(
+                    worker,
+                    format!("SoftStop left the idle keep-alive session open for {open_for:?} only"),
+                );
+            }
+        }
         ReadOutcome::Closed(trailing) => {
             return abandon_worker(
                 worker,
@@ -3042,7 +3061,7 @@ fn try_msg_close() -> State {
             return abandon_worker(
                 worker,
                 format!(
-                    "SoftStop did not close the idle keep-alive session within {MSG_CLOSE_SHUTDOWN_BUDGET:?}, trailing bytes: {trailing:?}"
+                    "SoftStop did not close the idle keep-alive session within {budget:?}, trailing bytes: {trailing:?}"
                 ),
             );
         }

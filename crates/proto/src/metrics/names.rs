@@ -677,6 +677,9 @@ pub mod server {
     /// WebSocket sessions (`ws://` and `wss://`) a soft stop keeps forwarding
     /// under their listener's `drain_timeout_seconds`, counted the same way.
     pub const DRAIN_WEBSOCKET_SESSIONS: &str = "server.drain.websocket_sessions";
+    /// HTTP/1.1 connections between two requests that a soft stop leaves open
+    /// under their listener's `drain_timeout_seconds`, counted the same way.
+    pub const DRAIN_HTTP1_SESSIONS: &str = "server.drain.http1_sessions";
 }
 
 /// Generic session-level counters.

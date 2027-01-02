@@ -535,6 +535,17 @@ silent sessions remain to be evicted, instead of waiting for 10% of the
 sessions to close on their own. `sessions.evicted` counts every eviction,
 `sessions.evicted_silent` the silent ones among them.
 
+A worker that stops evicts none of these sessions. It has others to close: the idle
+HTTP/1.1 connections that it left open for one more request ("Idle HTTP/1.1" in §12).
+The first client that lacks room while there are some ends that for all of them (`IdleGrace`,
+`crates/proto/src/admission/mod.rs`), be it a connection of the accept queue, a session
+that `Admission::may_lack_buffers` holds back, or an HTTP/2 stream in the middle of a
+read (`Context::stream_lacks_buffers`, `crates/proto/src/protocol/mux/mod.rs`). Each of
+them is asked `ProxySession::shutting_down` first, as at its deadline: what its client has
+sent is read, so that the close does not reset the connection, and one whose request had
+been announced in the same turn stays and is served (`SessionManager::kept_idle`). A TCP
+connection of the queue gets no session then, and closes nobody.
+
 ### 3.4 Zombie detection
 
 A periodic "zombie checker" pass (`Worker::zombie_check`) walks the slab and
@@ -1418,9 +1429,11 @@ A session whose connection is still opening is not asked yet.
   connection, whose stream the keep-alive branch of `ConnectionH1::handle_write`
   returned to `StreamState::Idle`, closes on the next call
   (`Mux::shutting_down_inner` waits only for `Linked` and non-quiesced
-  `Unlinked` streams). The linked stream is marked `closing`, so its response
-  announces `Connection: close` only while the backend response headers are
-  not parsed yet (`HttpContext::on_response_headers`; once parsed they are
+  `Unlinked` streams). A soft stop makes that call for an idle connection only
+  once its time is over, see "Idle HTTP/1.1" below. The linked stream is marked
+  `closing`, so its response announces `Connection: close` only while the
+  backend response headers are not parsed yet
+  (`HttpContext::on_response_headers`; once parsed they are
   forwarded as received), and `ConnectionH1::handle_write` closes the
   frontend once that response is sent, with a linger when the client is still
   sending its request, as for any early response. A client that stops reading it does not
@@ -1460,10 +1473,35 @@ A session whose connection is still opening is not asked yet.
   pass (`TcpListener::drain_timeout`, `HttpListener::drain_timeout`,
   `HttpsListener::drain_timeout`), through the `Rc` the session holds, so a
   patch of the listener counts for the sessions that drain. Each pass sets
-  `server.drain.tcp_sessions` and `server.drain.websocket_sessions` to the
-  sessions still draining, counted afresh rather than decremented so they
-  cannot underflow, and logs at `info` once when the drain starts and on every
-  pass whose deadline closes sessions.
+  `server.drain.tcp_sessions`, `server.drain.websocket_sessions` and
+  `server.drain.http1_sessions` to the sessions still draining, counted afresh
+  rather than decremented so they cannot underflow, and logs at `info` once when
+  the drain starts and on every pass whose deadline closes sessions.
+- **Idle HTTP/1.1.** A connection between two requests drains under the same option,
+  which means five seconds when it is absent (`HttpListener::idle_drain_timeout`,
+  `HttpsListener::idle_drain_timeout`). It had at least one request, and has none under
+  way, or the head of the next one in part. An opening connection is not one: it has
+  the time of `Worker::first_request_by` alone, and closes once that is over
+  (`ProxySession::awaits_first_request`). On every pass `HttpSession::soft_stop_drain`
+  and `HttpsSession::soft_stop_drain` ask the multiplexer what the client is doing
+  (`Mux::announce_last_exchange`), and give the answer to
+  `SoftStopDrain::for_http1`. Until the deadline of an idle connection nothing calls
+  `Mux::shutting_down`: the event loop serves the session as usual. The next response
+  to start announces `Connection: close` (`HttpContext::closing`), and the connection
+  ends behind it. A response whose head was read before the stop cannot say so. Its
+  connection goes back to `StreamState::Idle`, and
+  `ConnectionH1::closes_after_next` marks the request behind it. So does the connection
+  of a first request that is answered in the turn that brings it, before the next pass.
+  At the deadline `Mux::shutting_down` decides as it does without a drain, with one
+  exception: an idle connection whose socket has bytes is left one turn of the event
+  loop, once, so that a request whose end is there is served. `last_turn` holds the
+  instant of the pass that granted it. A response that began before the stop and is
+  still under way at the deadline ends its connection: the deadline bounds the stop. A
+  request that its client pipelined behind it gets no answer: the client sees the
+  connection close after the first response, and can safely send the second request
+  again if it is idempotent. All of this lasts while the worker has room for its other
+  clients (§3.3): once one lacked some, the worker closes the idle connections, and each
+  pass closes those that become idle.
 - **UDP.** The listener session is not a connection and answers `false`; the
   soft stop is `UdpProxy::notify`'s `SoftStop` arm, and it is active. It puts
   every flow manager in `Drain` (no new flow is admitted), then closes every

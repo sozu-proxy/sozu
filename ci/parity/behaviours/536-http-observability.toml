@@ -329,6 +329,12 @@ tests = [
 runtimes = ["tcp_session_that_drains", "tunnel_that_drains"]
 
 [[behaviour]]
+name = "The server.drain.http1_sessions gauge counts the HTTP/1.1 connections between two requests that a soft stop leaves open"
+tests = []
+gap = "The initial state left none open. `the_idle_http1_connections_are_counted_and_close_together` and `test_drain_closes_the_idle_clients_at_their_deadline` came with the gauge."
+runtimes = ["request_on_an_idle_connection_that_drains"]
+
+[[behaviour]]
 name = "A large transfer that keeps progressing leaves http.infinite_loop.error at zero"
 tests = [
   "sozu_e2e::tests::large_response_tests::test_large_download_backend_pause_longer_than_front_timeout_plain",

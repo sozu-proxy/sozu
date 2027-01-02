@@ -2004,8 +2004,8 @@ impl World {
     }
 
     /// The visitors who left without an answer had to: their worker was cut short, or their
-    /// listener closed. HTTP/1.1 also lets a server close a connection on which it waits for
-    /// a request, and one may be on its way.
+    /// listener closed. HTTP/1.1 also lets a server close a connection on which it waited for
+    /// a request for too long, and one may be on its way.
     pub fn check_losses(&self) {
         let workers = self.machine.workers.borrow();
         let mut street = self.machine.street.borrow_mut();
@@ -2019,7 +2019,7 @@ impl World {
                     workers.get(&number).is_none_or(is_cut_short)
                         || loss.is_turned_away
                         || loss.is_sent_away
-                        || (loss.is_regular && !loss.is_read)
+                        || (loss.was_quiet && !loss.is_read)
                 }
             };
             assert!(has_to, "nobody answers: {loss:?}");

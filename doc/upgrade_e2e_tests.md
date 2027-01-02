@@ -326,7 +326,9 @@ Client₂            │                                │
 ### 5. `try_upgrade_keepalive_reconnect` — Idle connection behavior
 
 Tests what happens to an idle keep-alive connection (no in-flight request) when
-the worker upgrades. The old worker's soft-stop should close idle sessions.
+the worker upgrades. The old worker leaves it open for `drain_timeout_seconds`, 5
+seconds when unset: a request that comes meanwhile is served and its answer
+announces the close. Then the old worker closes it.
 
 ```
 Client          Old Worker       New Worker       Backend
@@ -339,7 +341,7 @@ Client          Old Worker       New Worker       Backend
   │    (keep-alive)│                                │
   │          ┌─────┤                                │
   │          │ UPGRADE                              │
-  │          │  SoftStop → closes idle sessions     │
+  │          │  SoftStop → idle sessions drain      │
   │          └─────┤               ┌────────┐       │
   │                │               │  ready │       │
   │                │               └────────┘       │

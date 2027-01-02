@@ -131,6 +131,12 @@ impl<P: LocalProviders> Listens<'_, P> {
                 }
                 endpoint.head(stream, *start, fields, *is_all);
             }
+            Act::AsksAtOnce(requests) => {
+                for (stream, host) in requests {
+                    let fields = [("host", (*host).to_owned())];
+                    endpoint.head(*stream, ["GET", "/", "HTTP/1.1"], &fields, true);
+                }
+            }
             Act::Body(bytes, end) => {
                 endpoint.body(stream, bytes, end.as_deref());
                 while self.has_more_to_say(mouth, stream).await? {

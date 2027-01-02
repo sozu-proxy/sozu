@@ -180,7 +180,7 @@ fn buffers() -> Vec<Conversation> {
 }
 
 /// The PROXY header of a client of this host.
-fn comes_from(host: u8) -> Vec<u8> {
+pub fn comes_from(host: u8) -> Vec<u8> {
     let source = SocketAddr::from(([198, 51, 100, host], 4000));
     let front = SocketAddr::from(([203, 0, 113, 9], 443));
     opening::proxy_header(opening::PROXY, source, front, &[])

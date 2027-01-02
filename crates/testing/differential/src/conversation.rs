@@ -49,6 +49,7 @@ pub struct Conversation {
     pub(crate) has: fn(&mut ServerConfig),
     /// How often the worker looks for sessions where nothing happens, in seconds.
     pub(crate) looks_for_zombies: Option<u32>,
+    pub(crate) arrives_whole: bool,
     /// What each line of the access log has, or that nobody looks.
     pub(crate) logs: Option<Vec<&'static str>>,
     /// What the worker counted once nobody is left.
@@ -106,6 +107,7 @@ pub fn http(name: &'static str, steps: Vec<Step>) -> Conversation {
         refused: Refused::AtOnce,
         has: |_| {},
         looks_for_zombies: None,
+        arrives_whole: false,
         others: Vec::new(),
         logs: None,
         counts: Vec::new(),
@@ -205,6 +207,13 @@ impl Conversation {
     pub fn where_zombies_last(mut self, seconds: u32) -> Self {
         self.looks_for_zombies = Some(seconds);
         self.waits_for_a_deadline = true;
+        self
+    }
+
+    /// On a network that brings each write in one part. They all do on real sockets, and one
+    /// in two at most does on Moonpool.
+    pub fn where_a_write_arrives_whole(mut self) -> Self {
+        self.arrives_whole = true;
         self
     }
 
@@ -400,6 +409,8 @@ pub enum Act {
     /// It writes a head: the words of the first line that HTTP/1.1 has, the fields, and
     /// whether nothing follows.
     Head([&'static str; 3], Vec<(&'static str, String)>, bool),
+    /// It asks for `/` of these hosts, each on its stream, in one write.
+    AsksAtOnce(Vec<(u32, &'static str)>),
     /// It writes a piece of a body, and the trailers behind the last one, as the windows allow.
     Body(Vec<u8>, Option<Vec<(&'static str, String)>>),
     /// The same, for as long as the worker lets it.
@@ -592,6 +603,12 @@ impl Who {
     /// Speak HTTP/2 with these settings, in that style.
     pub fn speaks(self, settings: Settings, style: Style) -> Step {
         self.on(0).does(Act::Speaks(settings, style))
+    }
+
+    /// Ask for `/` of these hosts, each on its stream, in one write: the worker reads them
+    /// together.
+    pub fn asks_at_once(self, requests: &[(u32, &'static str)]) -> Step {
+        self.on(0).does(Act::AsksAtOnce(requests.to_vec()))
     }
 
     /// Write `size` bytes at a time from now on.

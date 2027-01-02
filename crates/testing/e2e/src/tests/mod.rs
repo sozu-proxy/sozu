@@ -128,7 +128,8 @@ use std::{io::stdin, net::SocketAddr};
 use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
-        ActivateListener, Cluster, ListenerType, Request, ServerConfig, request::RequestType,
+        ActivateListener, Cluster, ListenerType, Request, ResponseStatus, ServerConfig,
+        UpdateHttpListenerConfig, request::RequestType,
     },
     scm_socket::Listeners,
     state::ConfigState,
@@ -303,6 +304,23 @@ pub fn setup_sync_test<S: Into<String>>(
         })
         .collect::<Vec<_>>();
     (worker, backends)
+}
+
+/// Have a soft stop close the idle HTTP/1.1 connections of the HTTP listener `front` at
+/// once, for a test whose subject is not the time that they have by default.
+pub fn close_idle_connections_at_once(worker: &mut Worker, front: SocketAddr) -> bool {
+    worker.send_proxy_request_type(RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+        address: front.into(),
+        drain_timeout_seconds: Some(0),
+        ..Default::default()
+    }));
+    let id = worker.command_id.last.to_owned();
+    while let Some(response) = worker.read_proxy_response() {
+        if response.id == id {
+            return response.status == ResponseStatus::Ok as i32;
+        }
+    }
+    false
 }
 
 /// The requirement `total` expresses, phrased so it stays true and

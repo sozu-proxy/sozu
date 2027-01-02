@@ -474,9 +474,41 @@ runtimes = [
 ]
 
 [[behaviour]]
-name = "A soft stop closes an idle kept-alive HTTP/1.1 connection without writing anything to it, then the worker stops"
+# Florentin Dubois (FlorentinDUBOIS) approved this change in advance (2027-01-01).
+# Until then: "A soft stop closes an idle kept-alive HTTP/1.1 connection without writing anything to it, then the worker stops".
+name = "A soft stop closes an idle kept-alive HTTP/1.1 connection without writing anything to it once its listener's drain_timeout_seconds (5 s when absent) has passed, then the worker stops"
 tests = ["sozu_e2e::tests::tests::test_msg_close"]
-runtimes = ["idle_connection_when_the_worker_stops"]
+runtimes = [
+  "idle_connection_when_the_worker_stops",
+  "idle_connection_that_does_not_drain",
+]
+
+[[behaviour]]
+name = "A soft stop leaves the HTTP/1.1 connections between two requests open for drain_timeout_seconds, five seconds when it is not set, and answers what they send with Connection: close"
+tests = []
+gap = "The initial state closed them on the first pass, and a client that sent its next request at that moment lost it. `test_drain_serves_the_next_request_of_an_idle_client`, `test_drain_closes_the_idle_clients_at_their_deadline` and `an_upgrade_under_load_cuts_no_request` came with the change."
+runtimes = [
+  "idle_connection_that_drains",
+  "request_on_an_idle_connection_that_drains",
+  "request_pipelined_as_the_worker_drains",
+]
+
+[[behaviour]]
+name = "An HTTP/1.1 connection that a soft stop leaves idle holds no place among the connections of its address or of its network: the first request of another client from there is served, and its own next request takes a place again, or gets a 429 when none is left"
+tests = []
+gap = "The initial state closed such a connection on the first pass, which gave its place back."
+runtimes = [
+  "slot_of_an_address_when_the_worker_stops",
+  "slot_of_a_network_when_the_worker_stops",
+  "slot_of_an_address_that_an_idle_connection_lost",
+  "slot_of_an_address_that_an_idle_connection_took_again",
+]
+
+[[behaviour]]
+name = "A request whose end is in the socket when an HTTP/1.1 connection between two requests has no time left is served: what waits there gives the connection one more turn of the event loop, once"
+tests = []
+gap = "The initial state left no such time. `a_soft_stop_leaves_one_turn_to_what_waits_in_the_socket`, `a_soft_stop_does_not_wait_for_the_rest_of_a_slow_head` and `a_soft_stop_leaves_one_turn_to_the_records_of_an_https_client` came with it."
+core = true
 
 [[behaviour]]
 name = "An HTTP/1.1 client whose next request arrives as the worker stops still receives the end of the response before it"

@@ -1,6 +1,6 @@
 //! How a connection ends without losing an exchange.
 
-use sozu_command_lib::proto::command::{CloseSessions, request::RequestType};
+use sozu_command_lib::proto::command::{CloseSessions, ServerConfig, request::RequestType};
 use sozu_differential::{
     Conversation,
     conversation::{Step, backend, both, client, http2, https2, order, soft_stop, speech, wait},
@@ -14,7 +14,7 @@ use super::{
     ANY_STREAM, NO_ERROR, PROTOCOL_ERROR, answers, asks, data, exchange, listener,
     messages::PIECES, writes,
 };
-use crate::{A_MOMENT, SECOND};
+use crate::{A_MOMENT, SECOND, ok};
 
 /// What fits in the first window of a stream.
 const SOME: usize = 60_000;
@@ -33,7 +33,66 @@ fn closes_sessions() -> Step {
 }
 
 pub fn all() -> Vec<Conversation> {
-    [clients(), stops()].concat()
+    [clients(), stops(), vec![burst()]].concat()
+}
+
+/// Two requests of two clients over HTTP/1.1, then the connection of one over HTTP/2 and its
+/// first stream: the second stream finds none.
+fn holds_seven_buffers(config: &mut ServerConfig) {
+    (config.min_buffers, config.max_buffers) = (1, 7);
+}
+
+/// A client whose connection is open asks for three things in one write, once the worker stops.
+/// Idle connections hold the buffers of the last two. The worker closes them as it reads the
+/// second one, and refuses nothing. Nobody has the last two hosts, so each of them costs the
+/// client a page, and no connection that the two runtimes could open in another order.
+fn burst() -> Conversation {
+    let idle = |n: usize| crate::exchange(client(n), backend(n));
+    let has_ended = |n: usize| vec![client(n).hears_the_end(), backend(n).hears_the_end()];
+    let is_told = |stream: u32| {
+        let its = client(2).on(stream);
+        vec![its.hears_head("HTTP/2 404"), its.hears_a_page()]
+    };
+    let its = client(2).on(1);
+    http2(
+        "burst_of_requests_behind_idle_connections_when_the_worker_stops",
+        [
+            idle(0),
+            idle(1),
+            vec![
+                client(2).is_read(),
+                soft_stop(
+                    [
+                        vec![
+                            wait(A_MOMENT),
+                            client(2).asks_at_once(&[(1, "served"), (3, "nobody"), (5, "nobody")]),
+                        ],
+                        is_told(3),
+                        is_told(5),
+                        has_ended(0),
+                        has_ended(1),
+                        vec![
+                            backend(2).hears_head("GET / HTTP/1.1"),
+                            backend(2).sends(ok(4) + "fine"),
+                            its.hears_head("HTTP/2 200"),
+                            its.hears("fine"),
+                            its.hears_the_end(),
+                            client(2).hears_go_away(ANY_STREAM, NO_ERROR),
+                            client(2).hears_go_away(5, NO_ERROR),
+                            client(2).hears_the_end(),
+                            backend(2).hears_a_close(),
+                        ],
+                    ]
+                    .concat(),
+                ),
+            ],
+        ]
+        .concat(),
+    )
+    .where_the_worker_has(holds_seven_buffers)
+    .waits_for_a_deadline()
+    // What comes behind the first request in another turn finds a connection that drains.
+    .where_a_write_arrives_whole()
 }
 
 fn clients() -> Vec<Conversation> {

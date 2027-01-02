@@ -782,6 +782,25 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   `a_request_for_another_backend_gets_a_buffer_of_silent_sessions` and
   `each_stream_of_a_client_gets_a_buffer_of_silent_sessions_for_its_backend`.
 
+  An HTTP/2 stream that finds no buffer is refused, except in a worker that stops and
+  has left idle HTTP/1.1 connections open: it closes those first. Before it opens a
+  stream without a recycled slot, `ConnectionH2::handle_header_state` asks
+  `Context::stream_waits_for_buffers`. If the stream has to wait, the frame header goes
+  back to the buffer it was read in, the frontend reads no further, and the pass sets
+  `Context::stream_lacks_buffers`. The session yields, and the worker makes room and runs
+  it again in the same turn (`Worker::stops_short_of_buffers`): the stop goes on by the
+  end of that turn, and refuses the streams that come later. A stream of the same
+  session that ends meanwhile may leave it its slot, and the pass then goes on by itself.
+  Nothing waits once the worker has closed them: what still finds no buffer is refused
+  with `REFUSED_STREAM`, in the turn that reads it. No stream waits in a worker that goes
+  on, nor in one that stops with a `drain_timeout_seconds` of 0. Pinned by
+  `a_stopping_worker_serves_a_burst_of_requests_before_its_idle_connections`,
+  `a_stopping_worker_refuses_the_requests_that_its_idle_connections_leave_no_room_for`,
+  `a_stopping_worker_refuses_a_request_when_its_idle_connections_are_busy_again` and
+  `a_request_waits_for_no_buffer_without_a_stop_nor_without_a_drain`
+  (`crates/proto/src/server.rs`), and on both runtimes by the conversation
+  `burst_of_requests_behind_idle_connections_when_the_worker_stops`.
+
   The pool scan matches a connection by the cluster id in its
   `Position::Client`, and skips one whose backend has left the configuration.
   A cluster id outlives `RemoveCluster` followed by `AddCluster` of the same
@@ -2329,6 +2348,24 @@ hand the tunnel over: the kernel refused that head, so it announces the room to
 `test_drain_keeps_a_websocket_session_upgraded_after_the_soft_stop`
 (`crates/testing/e2e/src/tests/drain_tests.rs`) and by the same simulation.
 
+A soft stop leaves an HTTP/1.1 client between two requests some time to send the next
+one (`SoftStopDrain::for_http1`, `crates/proto/src/lib.rs`), and does not call
+`Mux::shutting_down` before its end. It calls `Mux::announce_last_exchange`, which
+moves no byte and ends nothing: it marks the stream closing while no head of its
+response was read, and the connection with `ConnectionH1::closes_after_next`, which
+`ConnectionH1::handle_write` gives to the next request once
+`HttpContext::reset` made room for it. The stream alone would not do: marked behind
+a head that left already, it closes a connection that announced nothing. Both set
+`HttpContext::closes_after_grace` beside `closing`, so that a page of the operator says
+that the connection closes: no other close changes that page. A client whose
+first request is still to come has the time of §8.3 instead, and `sozu cluster
+close-sessions` gives none. Pinned by
+`a_request_of_a_stopping_worker_is_served_and_ends_its_connection`,
+`a_response_begun_before_the_stop_leaves_its_client_one_more_request`
+(`crates/proto/src/http.rs`) and
+`a_soft_stop_ends_a_request_without_a_backend_at_the_deadline_of_its_client`
+(`crates/proto/src/protocol/mux/mod.rs`).
+
 A backend may answer its 101 before it took the whole request. The client uses the
 new protocol once its request is sent, so the end of that request goes through the
 pipe first (RFC 9110 §7.8). `inherited_bytes` (`crates/proto/src/protocol/pipe.rs`)
@@ -2869,7 +2906,11 @@ shutdown or listener reload. It:
    `LAST_READ_MAX_BYTES`, and starts no request. An idle session does not linger:
    it would hold the worker. What arrives after that read can still reset the
    connection, until the client has acknowledged the response: the worker asks
-   all its sessions before it closes one. Pinned by
+   all its sessions before it closes one. So it does for the idle connections that it
+   closes before their time, for a client that lacks a buffer
+   (`SessionManager::kept_idle`, `crates/proto/src/admission/sessions.rs`). Pinned by
+   `a_stopping_worker_resets_no_connection_that_it_closes_for_another`
+   (`crates/proto/src/server.rs`),
    `a_soft_stop_reads_what_no_event_has_announced_yet`,
    `a_soft_stop_reads_its_client_behind_the_response_it_ends` and
    `a_soft_stop_resets_no_client_over_tls` (`mod.rs`).

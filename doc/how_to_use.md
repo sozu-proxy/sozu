@@ -86,7 +86,11 @@ The old worker pauses ingress after the main has validated all batches, and
 keeps the original sockets open. The replacement initially holds the same
 sockets with ingress paused. It starts reading after its configuration replay
 and readiness check succeed. The old worker drains after the replacement
-confirms activation.
+confirms activation. It leaves its idle HTTP/1.1 connections open for
+`drain_timeout_seconds`, 5 seconds when unset, and answers what they send
+meanwhile with `Connection: close`: their clients come back to the replacement.
+An upgrade from a version before 2.4.0 closes them at once, because the old
+worker is the one that drains.
 
 If the old worker does not send a batch within one `worker_timeout`, the upgrade
 fails and this worker keeps serving. The main closes the copies that come later
@@ -205,7 +209,7 @@ connection is served throughout. The connections that a replaced worker holds en
 | Connection | What happens |
 |------------|--------------|
 | HTTP/1.1, response under way | The response is sent to its end. `sozu upgrade` waits for it, for 60 seconds at least: after that, or after a longer `-t`, it exits with an error while the old worker finishes alone. |
-| HTTP/1.1, idle between two requests | It is closed at once. A client that sends a request at that moment gets no answer, and has to send it again. |
+| HTTP/1.1, idle between two requests | It is closed at once. A client that sends a request at that moment gets no answer, and has to send it again. The new version does not change that, because the worker of 2.3.8 is the one that drains. From 2.4.0 on, an upgrade leaves the connection open for `drain_timeout_seconds`, 5 seconds when unset, and serves the request. |
 | HTTP or HTTPS, just accepted or in its TLS handshake | A worker of 2.3.8 closes it at once, and its client has to connect again. From this version on, it has two seconds to send its first request, which is served: it counts for the next upgrade. |
 | HTTP/2 | It gets a `GOAWAY`. The requests under way have `h2_graceful_shutdown_deadline_seconds` to end, 5 by default, then they are cut. |
 | TCP, WebSocket | It is closed at once. `drain_timeout_seconds` changes that, but 2.3.8 does not know it. Once upgraded, set it with `sozu listener <protocol> update --drain-timeout-seconds`: it counts for the next upgrade. |
@@ -378,7 +382,13 @@ This will make systemd take notice of it, and now you can start the service with
 `sozu shutdown`: the workers stop accepting, finish their sessions, flush their logs and exit, then the
 main process exits. A second `SIGTERM` while the workers still drain turns it into a hard stop, the
 same as `sozu shutdown --hard`. A soft stop waits for sessions to end, and systemd bounds that wait:
-once `TimeoutStopSec` (90 s by default) expires, it sends `SIGKILL` to the whole unit.
+once `TimeoutStopSec` (90 s by default, 45 s on Fedora) expires, it sends `SIGKILL` to the whole unit.
+A stop lasts up to 5 seconds, or the `drain_timeout_seconds` of their listener, if HTTP/1.1
+connections are idle between two requests at the stop or become so during it. That time has to stay below
+`TimeoutStopSec`. New connections are refused while the stop waits.
+Set `drain_timeout_seconds = 0` to close the idle connections at once, or run `sozu shutdown --hard`,
+which cuts the requests under way too. See "Draining TCP and WebSocket sessions on soft stop" in
+`doc/configure.md`.
 
 Shutdown takes over replacements retained by worker upgrades. A replacement
 that may be serving, including a legacy single-frame replacement, receives

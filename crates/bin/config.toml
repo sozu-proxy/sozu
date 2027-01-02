@@ -447,11 +447,17 @@ address = "0.0.0.0:8080"
 
 # How long a WebSocket session keeps forwarding after a soft stop (`sozu
 # shutdown`, or the old worker of an upgrade), in seconds: it ends when a peer
-# closes it, or at this deadline, counted from the soft stop. Other HTTP
-# sessions are not affected. The same key on an HTTPS listener covers wss://.
-# Defaults to 0: the soft stop closes WebSocket sessions at once.
+# closes it, or at this deadline, counted from the soft stop. The same key on an
+# HTTPS listener covers wss://. It is also how long an HTTP/1.1 connection
+# between two requests stays open, so that its client can send one more; that answer
+# says `Connection: close`. A client that has just connected has two seconds for its
+# first request, whatever this key says. When no other worker takes the listener over
+# (`sozu shutdown`, not `sozu upgrade`), new connections are refused meanwhile.
+# Unset, the soft stop closes WebSocket sessions at once and leaves the idle
+# HTTP/1.1 connections 5 seconds. 0 closes both at once. The line below is not the
+# same as leaving it out: it gives the WebSocket sessions 5 seconds too.
 # See "Draining TCP and WebSocket sessions on soft stop" in doc/configure.md.
-# drain_timeout_seconds = 0
+# drain_timeout_seconds = 5
 
 # Example for a HTTPS listener
 [[listeners]]

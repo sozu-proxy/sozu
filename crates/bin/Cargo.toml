@@ -99,6 +99,8 @@ tui-tree-widget      = { workspace = true, optional = true }
 # `term` opens the terminal that a test gives to a command.
 nix = { workspace = true, features = ["term"] }
 regex = { workspace = true }
+# The HTTPS clients of `tests/idle_connections_soft_stop_e2e.rs`.
+rustls = { workspace = true }
 tempfile = { workspace = true }
 # `insta` is gated to `cfg(feature = "tui")` snapshot tests under `crates/bin/src/ctl/top/`.
 # Auditor-locked: keep it on `[dev-dependencies]` only — never a production dep.

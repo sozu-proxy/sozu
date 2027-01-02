@@ -157,6 +157,12 @@ tests = ["h2_simulation::h2_pool_exhaustion_mid_request_refuses_the_stream_not_t
 core = true
 
 [[behaviour]]
+name = "A burst of requests that finds the buffer pool empty while a worker stops waits for the idle HTTP/1.1 connections to close, in the same turn, and none is refused for the buffers that they held"
+tests = []
+gap = "The initial state left no idle connection open during a stop. `a_stopping_worker_serves_a_burst_of_requests_before_its_idle_connections`, `a_stopping_worker_refuses_a_request_when_its_idle_connections_are_busy_again` and `a_request_waits_for_no_buffer_without_a_stop_nor_without_a_drain` came with the change."
+runtimes = ["burst_of_requests_behind_idle_connections_when_the_worker_stops"]
+
+[[behaviour]]
 name = "A release build records no debug history for a session, and allocates nothing for it"
 tests = ["crates/lib/src/protocol/mux/debug.rs::release_history_records_nothing"]
 gap = "This test only compiles without debug assertions, and no pull request tests a release build."

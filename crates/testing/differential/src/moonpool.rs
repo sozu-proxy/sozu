@@ -88,7 +88,9 @@ fn run_here(scenario: &Scenario) -> (Record, Story) {
     let peers = SimProviders::new(world.downgrade(), PEERS);
     let its = SimProviders::new(world.downgrade(), WORKER);
     let network = MoonpoolNetwork::new(its, room.sent, room.received);
-    network.arrive_in_two_parts([0.0, 0.3, 1.0][rng.below(3) as usize]);
+    let in_two_parts = [0.0, 0.3, 1.0][rng.below(3) as usize];
+    let whole = matches!(&scenario.traffic, Traffic::Written(its) if its.arrives_whole);
+    network.arrive_in_two_parts(if whole { 0.0 } else { in_two_parts });
     let world = Rc::new(RefCell::new(world));
     let reset: Rc<dyn Fn(_)> = {
         let world = Rc::clone(&world);

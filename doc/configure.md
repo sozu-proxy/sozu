@@ -581,12 +581,13 @@ drain_timeout_seconds = 120
 ```
 
 - Available on `tcp`, `http` and `https` listeners. On `http` and `https` it
-  applies to WebSocket (upgraded) sessions only: every other HTTP session ends
-  as described above, whatever the value. A `udp` listener refuses a nonzero
-  value when the configuration is loaded, since a soft stop closes its flows at
-  once.
-- Absent or `0`, the default: the session closes on the first pass of the soft
-  stop, exactly as before the key existed.
+  applies to WebSocket (upgraded) sessions and to the HTTP/1.1 connections
+  between two requests: every other HTTP session ends as described above, whatever
+  the value. A `udp` listener refuses a nonzero value when the configuration is
+  loaded, since a soft stop closes its flows at once.
+- Absent or `0`, the default: the TCP or WebSocket session closes on the first
+  pass of the soft stop, exactly as before the key existed. For the HTTP/1.1
+  connections between two requests, absent means 5 seconds.
 - Otherwise the session keeps forwarding both ways until either peer closes it,
   or until `drain_timeout_seconds` have passed since the soft stop reached the
   worker; the worker then closes it. The deadline counts from the soft stop, not
@@ -608,12 +609,79 @@ drain_timeout_seconds = 120
   soft stop, and one that has passed closes them at once.
 - The CLI sets it with `--drain-timeout-seconds` on `sozu listener {tcp,http,https}
   add` and `update`; `sozu listener list` shows it.
-- Two gauges follow a draining worker, `server.drain.tcp_sessions` and
-  `server.drain.websocket_sessions` (see "Infrastructure" under metrics), and the
-  worker logs at `info` when the drain starts, with the number of sessions and
-  the last deadline, and each time a deadline closes sessions, with their count.
+- Three gauges follow a draining worker, `server.drain.tcp_sessions`,
+  `server.drain.websocket_sessions` and `server.drain.http1_sessions` (see
+  "Infrastructure" under metrics), and the worker logs at `info` when the drain
+  starts, with the number of sessions and the last deadline, and each time a deadline
+  closes sessions, with their count.
 - **Upgrade the workers before setting it.** A worker that predates the key
   ignores it and closes these sessions at once, as before.
+
+**Idle HTTP/1.1 connections on soft stop.** HTTP/1.1 has no way to say that an
+idle connection is about to close, so a client that sends its next request at that
+moment loses it. A soft stop therefore leaves the connections that had a request and
+have none under way open for `drain_timeout_seconds`, or for 5 seconds when the
+listener does not set it. A client that has just connected is not one of them: it has
+the two seconds of the beginning of this section for its first request, whatever
+`drain_timeout_seconds` says, and a connection on which it never sent a byte is closed
+after about 50 milliseconds. A worker leaves once both times are over:
+
+- A request that comes meanwhile is served, and its answer carries
+  `Connection: close`: the client opens a new connection for the next one, which
+  the new worker of an upgrade accepts.
+- At the deadline the connections that still wait for a request close. One whose client
+  is in the middle of a request head closes too, unless the rest of that head is in
+  the socket by then: that request is served, as is one that is there whole. This holds
+  for as many sockets as the worker takes from the kernel in one turn, 1,024. When more
+  than that are ready at the deadline, the clients behind them are cut, as all of them
+  were before 2.4.0. A request under way ends as before, however long it takes.
+- This time holds while the worker has buffers to spare. When they run out, the worker
+  stops as it does without it: the first request or connection that lacks a buffer, or a
+  slot among the `max_connections`, while some of these connections are open closes them
+  all at once, and the worker leaves none open until it is gone. One request is enough for
+  that. One whose next request is already waiting to be read is served first. When none is
+  idle at that moment, nothing changes: one that becomes idle later
+  has its time, until somebody lacks room again. A worker has
+  1,000 buffers by default (`max_buffers`) and an idle connection takes two, so 500 idle
+  connections use them all. One client can open that many: no limit per address is set by
+  default (`max_connections_per_ip`). With fewer than four buffers free, the worker may
+  close them for a client that needs fewer than it has: it counts the most that a client
+  who ends its TLS handshake, or an HTTP/2 client that sends something, can need. The
+  closed connections are counted in `sessions.evicted`, and the worker logs how many they
+  are.
+- A connection that is left idle counts neither for `max_connections_per_ip` nor for
+  `max_connections_per_subnet`, as if it were closed. Its next request counts again, and
+  is answered 429 if other connections have taken the places meanwhile.
+- It keeps its connection to its backend, which still counts for the `max_connections` of
+  that backend, or for `max_connections_per_backend`. At that limit, a request of another
+  client during the stop can be answered 503, where a stop that closes the idle
+  connections at once has freed the place. With `drain_timeout_seconds = 0` it does.
+- A request that comes on such a connection is served with the buffers that it holds. With
+  a buffer pool that is nearly empty, a client that comes later can then be refused for
+  want of them, as when any other request is under way.
+- A stop can last up to the 5 seconds if a keep-alive connection is idle at the stop or
+  becomes idle during it. One with many waits once: they all have the same deadline.
+  This holds for `sozu shutdown`, `SIGTERM` and `systemctl stop` too. No worker takes
+  the listeners over then, as the new one of `sozu upgrade` does:
+  **new connections are refused while the stop waits**. To avoid the wait, set
+  `drain_timeout_seconds = 0` on the listener, which closes the idle connections at
+  once and leaves the two seconds of the clients that have just connected, or use
+  `sozu shutdown --hard`, which also cuts the requests under way.
+- systemd kills what is left once `TimeoutStopSec` expires. The 5 seconds fit in its
+  default, 90 seconds (45 on Fedora). Keep a larger `drain_timeout_seconds` below it.
+- A request can still be lost: when its client sends it after the deadline, or when its
+  client ignores `Connection: close`.
+- A client that sends its next request without waiting for the answer to the first one
+  (HTTP pipelining) can lose it too, when the first answer began before the stop and ends
+  after the deadline. That answer could not announce the close. The client sees the
+  connection close after the first answer, and the second request gets no answer. Sōzu
+  sent it to no backend, so the client can send it again, which HTTP allows it to do by
+  itself when the request is idempotent.
+- A client that asks for a WebSocket meanwhile on such a connection gets the ordinary
+  answer of its backend, often an error such as 400 or 426, with `Connection: close`. It
+  has to connect again for its WebSocket. The backend sees the request without `Upgrade`.
+- An upgrade from a version before 2.4.0 gains nothing: the old worker is the one that
+  drains, and it closes its idle connections at once.
 
 **What the command line waits for during a worker upgrade.** The old worker
 answers its `SoftStop` only once its drain is over, so the drain shows up in how
@@ -637,8 +705,11 @@ long an upgrade takes to report:
 - In the main process, the usual upgrade, whose listeners fit one hand-off
   frame, waits for the old worker's answer without a deadline. An upgrade that
   hands its listeners over in batches (more listeners than one frame carries)
-  waits `worker_timeout` only; a longer drain then ends the upgrade with
-  "Source worker <id> did not confirm completion of its soft stop before the
+  waits `worker_timeout` plus the longest drain of the listeners when the old worker
+  was told to stop: 5 seconds for an HTTP or HTTPS listener that does not set
+  `drain_timeout_seconds`, none for such a TCP listener. An old worker that takes
+  longer, for a long response or after a patch that lengthens a drain, ends the upgrade
+  with "Source worker <id> did not confirm completion of its soft stop before the
   deadline", while the new worker serves and the old one keeps draining.
 - A soft `sozu shutdown` ignores `ctl_command_timeout` and waits for every
   drain.
@@ -6590,7 +6661,7 @@ request on, while an open HTTP/1.1 connection keeps the old one until it closes
 | `h2_stream_idle_timeout_seconds`          | `u32`           | per-connection setup | `max(30, back_timeout)` | Per-stream idle timeout (slow-multiplex Slowloris defence). When unset, inherits `back_timeout` floored at 30 s, and a silent stream has the time of its backend connections on top (46.5 s with the defaults, see "The default stream idle timeout"); set explicitly to cap below `back_timeout`. |
 | `h2_stream_read_grace_seconds` | `u32` | per-connection setup | `1` | How long an HTTP/2 stream may stay past its deadline until what its peers already sent is read (see "Streams past their deadline"). `0` = judged at once. At most `h2_stream_idle_timeout_seconds`, or 30 when that is unset. |
 | `h2_graceful_shutdown_deadline_seconds`   | `u32`           | per-connection setup | `5`                     | Forced-close deadline after `GOAWAY(NO_ERROR)` on soft-stop. `0` = wait forever.                                                                             |
-| `drain_timeout_seconds`                   | `u32` (seconds) | at soft stop         | `0`                     | How long a WebSocket session keeps forwarding after a soft stop; `0` closes it at once. Read while the soft stop runs, so it applies to sessions already open, those that are draining included (see "Draining TCP and WebSocket sessions on soft stop") |
+| `drain_timeout_seconds`                   | `u32` (seconds) | at soft stop         | `0` for WebSocket, `5` for idle HTTP/1.1 | How long a WebSocket session keeps forwarding, and an HTTP/1.1 connection between two requests stays open, after a soft stop; `0` closes both at once. Read while the soft stop runs, so it applies to sessions already open, those that are draining included (see "Draining TCP and WebSocket sessions on soft stop") |
 
 #### HTTP-only fields
 
@@ -7210,6 +7281,7 @@ HTTP/1.1 and HTTP/2 code paths unless noted otherwise. The prefix (default
 | `server.live`                         | gauge   | proxy            | `1` while the worker accepts traffic, `0` once a graceful shutdown is requested. Mirrors Envoy `server.live` semantics — L4 health checks (HAProxy / cloud LBs) can poll this gauge to drain a worker before the OS-level termination signal lands                       |
 | `server.drain.tcp_sessions`           | gauge   | proxy            | TCP sessions a soft-stopped worker keeps forwarding under their listener's `drain_timeout_seconds`. Set on every soft-stop pass, to `0` once the last one is gone; absent until the worker is soft-stopped                                                                 |
 | `server.drain.websocket_sessions`     | gauge   | proxy            | WebSocket sessions (HTTP and HTTPS listeners) a soft-stopped worker keeps forwarding under their listener's `drain_timeout_seconds`. Set like `server.drain.tcp_sessions`                                                                                              |
+| `server.drain.http1_sessions`         | gauge   | proxy            | HTTP/1.1 connections between two requests (HTTP and HTTPS listeners) a soft-stopped worker leaves open under their listener's `drain_timeout_seconds`, 5 seconds when it is not set. Set like `server.drain.tcp_sessions`                                             |
 | `buffer.in_use`                       | gauge   | proxy            | Buffers currently checked out of the buffer pool. Renamed from `buffer.number`                                                                                                                                                                                           |
 | `buffer.capacity`                     | gauge   | proxy            | Configured buffer pool capacity                                                                                                                                                                                                                                          |
 | `buffer.usage_percent`                | gauge   | proxy            | `buffer.in_use * 100 / buffer.capacity`                                                                                                                                                                                                                                  |
@@ -7230,7 +7302,7 @@ HTTP/1.1 and HTTP/2 code paths unless noted otherwise. The prefix (default
 | `listener.accepted.https`                             | counter | proxy | Sockets accepted on HTTPS listeners                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `listener.connection_capped`                          | counter | proxy | Accepted sockets dropped unserved by `create_sessions` because the worker was full and no eviction made room: `SessionManager::check_limits` returned `false` (max connections reached or slab at capacity), or the buffer pool had fewer than two buffers free. Once per dropped socket. A socket served after eviction made room is not counted, nor one kept queued for the next event-loop turn because no silent session from an earlier turn was left to evict and some accepted during the current turn were |
 | `client.connect.per_source.bucket_000` … `bucket_255` | counter | proxy | Per-accept counter bucketed by masked source subnet. Source IPs are masked to /24 (IPv4) or /48 (IPv6) and hashed (`DefaultHasher`) into 256 fixed buckets. The bucket noise is intentional: `incr!` requires `&'static str` keys, and a per-IP counter would be unbounded under SYN flood (OWASP A05, NIST SP 800-92). Operators wanting per-IP attribution should pair these counters with structured access logs or a downstream rate-limiter |
-| `sessions.evicted`                                    | counter | proxy | Sessions force-closed to make room for a new connection when the worker is full, or for the request of one already accepted when the pool lacks its buffers, among those that hold what it lacks (a connection, a slab slot or pool buffers): sessions whose client has sent nothing (counted again in `sessions.evicted_silent`) whatever `evict_on_queue_full` says, then, with `evict_on_queue_full = true` only and once no silent session is left but the few new ones it spares, the least recently active ones. Counts the distinct sessions each eviction round closed |
+| `sessions.evicted`                                    | counter | proxy | Sessions force-closed to make room for a new connection when the worker is full, or for the request of one already accepted when the pool lacks its buffers, among those that hold what it lacks (a connection, a slab slot or pool buffers): sessions whose client has sent nothing (counted again in `sessions.evicted_silent`) whatever `evict_on_queue_full` says, then, with `evict_on_queue_full = true` only and once no silent session is left but the few new ones it spares, the least recently active ones. A worker that stops closes none of these, but all the idle HTTP/1.1 connections that it had left open (`drain_timeout_seconds`). Counts the distinct sessions each eviction round closed |
 | `sessions.evicted_silent`                             | counter | proxy | The part of `sessions.evicted` that were sessions whose client had not sent a byte since it was accepted (no PROXY header, ClientHello, h2c preface or request), on an earlier event-loop turn. Evicted first, oldest first, with `evict_on_queue_full` on or off, save the few new ones that this option spares when it is on. A plain TCP session never counts as silent (its backend may speak first); one waiting for a PROXY header or a ClientHello to preread does. A steady rise means connections that hold a slot and send nothing (sozu-proxy/sozu#1960) |
 
 The accept-loop telemetry above does **not** label by listener address. `incr!`

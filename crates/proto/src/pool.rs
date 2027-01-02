@@ -23,6 +23,9 @@ pub struct Pool {
     /// How many buffers to lend before asking the system again for the memory
     /// that it refused. See [`Self::ceiling`].
     loans_before_growth: usize,
+    /// Whether the worker stops and keeps idle connections, which it closes for whoever
+    /// finds no buffer (`IdleGrace` in `crates/proto/src/admission/mod.rs`).
+    pub(crate) can_be_refilled: bool,
 }
 
 impl Pool {
@@ -37,6 +40,7 @@ impl Pool {
             inner,
             buffer_size,
             loans_before_growth: 0,
+            can_be_refilled: false,
         };
         // Post-condition: a fresh pool hands out nothing and respects its
         // capacity ceiling. `grow_to(minimum)` may pre-allocate, but never

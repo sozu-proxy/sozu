@@ -52,7 +52,10 @@
 
 use std::{cell::RefCell, rc::Weak};
 
-use crate::pool::{Checkout, Pool};
+use crate::{
+    admission::BUFFERS_PER_SESSION,
+    pool::{Checkout, Pool},
+};
 
 /// The caller-supplied origin of every buffer the mux core uses.
 ///
@@ -76,6 +79,13 @@ pub trait BufferSource {
     /// a connection that is never built — the same outcome, on the same path,
     /// as [`Self::checkout`] refusing the connection's own buffer.
     fn scratch(&mut self) -> Option<Vec<u8>>;
+
+    /// Whether a stream would find no buffers now, and would once the caller let the
+    /// source make room: a request that waits is then better than one refused. `false`
+    /// for a source that has nothing to take back.
+    fn can_be_refilled(&self) -> bool {
+        false
+    }
 }
 
 /// The [`BufferSource`] the proxy itself runs on: the worker's shared
@@ -109,6 +119,13 @@ impl BufferSource for PoolBufferSource {
 
     fn scratch(&mut self) -> Option<Vec<u8>> {
         Some(Vec::new())
+    }
+
+    fn can_be_refilled(&self) -> bool {
+        self.pool.upgrade().is_some_and(|pool| {
+            let pool = pool.borrow();
+            pool.can_be_refilled && pool.available() < BUFFERS_PER_SESSION
+        })
     }
 }
 

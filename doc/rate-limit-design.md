@@ -144,6 +144,8 @@ Both counters are released from the single existing teardown call,
 `SessionManager::untrack_all_cluster_ip` — a second release entry point
 would be one more thing each of the three protocol close paths could
 forget, and a missed release leaks a slot until worker restart.
+A soft stop makes the same call for the HTTP/1.1 connections that it leaves
+idle: they hold no place until their next request, which takes one again.
 
 The counter lives on the SessionManager rather than a global hashmap
 because of H2 multiplexing: H2 sessions multiplex many streams over

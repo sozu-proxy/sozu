@@ -8387,6 +8387,104 @@ pub(super) mod tests {
         );
     }
 
+    /// A worker that handed its listeners over in several messages is waited for as long as
+    /// they leave its sessions, and one `worker_timeout` more to answer. One that answers in
+    /// time has stopped, and one that does not is reported.
+    ///
+    /// TO SEE THIS RED: in `UpgradeWorkerTask::stop_old_activate_new`
+    /// (`crates/bin/src/command/upgrade.rs`), give `Timeout::Default` to an
+    /// `already_activated` replacement, or `Timeout::None`.
+    #[test]
+    fn a_batched_upgrade_waits_for_the_drain_of_its_old_worker() {
+        use sozu_command_lib::proto::command::{
+            HttpListenerConfig, HttpsListenerConfig, TcpListenerConfig, UpdateTcpListenerConfig,
+        };
+
+        let address = |port| SocketAddress::new_v4(127, 0, 0, 1, port);
+        // What the HTTP and the HTTPS listener say, then what a patch says to the TCP one.
+        for (http, https, tcp, drain) in [
+            (Some(0), None, None, 5),
+            (None, Some(0), Some(3), 5),
+            (Some(0), Some(12), Some(3), 12),
+            (Some(0), Some(0), Some(30), 30),
+            (Some(0), Some(0), None, 0),
+            (Some(u32::MAX), None, None, u32::MAX),
+        ] {
+            for answers in [true, false] {
+                let case = format!("{http:?}, {https:?}, {tcp:?}, answers: {answers}");
+                let mut hub = create_test_hub();
+                hub.server.config.worker_timeout = 10;
+                let http = HttpListenerConfig {
+                    address: address(80),
+                    drain_timeout_seconds: http,
+                    ..Default::default()
+                };
+                let https = HttpsListenerConfig {
+                    address: address(443),
+                    drain_timeout_seconds: https,
+                    ..Default::default()
+                };
+                let listener = TcpListenerConfig {
+                    address: address(25),
+                    ..Default::default()
+                };
+                let patch = UpdateTcpListenerConfig {
+                    address: address(25),
+                    drain_timeout_seconds: tcp,
+                    ..Default::default()
+                };
+                for order in [
+                    RequestType::AddHttpListener(http),
+                    RequestType::AddHttpsListener(https),
+                    RequestType::AddTcpListener(listener),
+                    RequestType::UpdateTcpListener(patch),
+                ] {
+                    let applied = hub.server.state.dispatch(&order.into());
+                    applied.expect("the state takes it");
+                }
+                let (client, mut client_peer) = register_observable_client(&mut hub);
+                let (mut source, _source_scm) =
+                    register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+                let (mut replacement, _replacement_scm) =
+                    register_test_worker(&mut hub.server, 8, 4096, 65536);
+                let activate = start_unacknowledged_replacement_activation(
+                    &mut hub,
+                    client,
+                    (7, 8),
+                    &mut replacement,
+                );
+                let wait = Duration::from_secs(10 + u64::from(drain));
+                let before = Instant::now() + wait;
+                hub.handle_worker_response(8, status_answer(&activate.id, ResponseStatus::Ok));
+                hub.finish_ready_tasks(Instant::now());
+                let after = Instant::now() + wait;
+                let stop = next_listener_handoff_order(&mut hub, &mut source);
+
+                hub.finish_ready_tasks(before - Duration::from_millis(1));
+                assert_eq!(hub.live_task_count(), 1, "{case}: it has time left");
+                if answers {
+                    hub.handle_worker_response(7, status_answer(&stop.id, ResponseStatus::Ok));
+                    hub.finish_ready_tasks(before - Duration::from_millis(1));
+                } else {
+                    hub.finish_ready_tasks(after);
+                }
+                assert_eq!(hub.live_task_count(), 0, "{case}");
+                flush_client_responses(&mut hub, client, &mut client_peer);
+                let replies = crate::command::sessions::extract_messages(&mut client_peer);
+                let last = replies.last().expect("the client has its answer");
+                let (status, text) = match answers {
+                    true => (ResponseStatus::Ok, "Upgrade successful"),
+                    false => (
+                        ResponseStatus::Failure,
+                        "did not confirm completion of its soft stop before the deadline",
+                    ),
+                };
+                assert_eq!(last.status(), status, "{case}: {last:?}");
+                assert!(last.message.contains(text), "{case}: {last:?}");
+            }
+        }
+    }
+
     #[test]
     fn reversible_activation_rejection_fences_but_disconnect_waits_for_exit() {
         for rejected in [true, false] {
