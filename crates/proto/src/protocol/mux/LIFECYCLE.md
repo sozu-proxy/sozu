@@ -1209,11 +1209,11 @@ which one closes, and holds no socket.
 
   An HTTP/1.1 connection that its backend may close never comes to rest
   (`HttpContext::backend_may_close`).
-- **Events.** The worker shows the events of a turn to `IdleBackends::begin_turn`
-  before any session runs, so a request never takes a connection whose end is among
-  them. Over HTTP/2, `hear_out` answers PING and SETTINGS there. An event may not be
-  among them yet in two cases, those of the next two points. Then
-  `IdleBackends::check_out` looks at the socket of the connection
+- **Events.** The worker shows the events of a turn to `IdleBackends::begin_turn` before
+  any session runs, so a request never takes a connection whose end is among them. Over
+  HTTP/2, `hear_out` answers PING and SETTINGS there, unless the backend hung up
+  (invariant 28). An event may not be among them yet in two cases, those of the next two
+  points. Then `IdleBackends::check_out` looks at the socket of the connection
   (`IdleBackends::hear`), and closes it when anything came or when it ended. In every
   other case a checkout costs no system call. What arrives after `epoll_wait` is the
   window that no HTTP/1.1 client can close (§3.2, "Backend attach").
@@ -5155,6 +5155,10 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     never drain: `Connection::drop_output` drops it, and what that backend had
     sent is read to the end (pinned by
     `a_response_whose_h2_backend_left_without_reading_is_delivered`, `mod.rs`).
+    The rest of a cut frame goes with it, and a backend that only ended its own
+    side still reads, so a session that closes then does not hear it out
+    (`Connection::serves_nobody`, pinned by
+    `a_backend_that_hung_up_gets_nothing_behind_a_cut_frame`, `mod.rs`).
     Before #1604, `zero` was both the frame-header input buffer and the
     control-frame output buffer, stream frames were serialised against it
     only through `expect_write`, and a stream removed while parked mid-frame

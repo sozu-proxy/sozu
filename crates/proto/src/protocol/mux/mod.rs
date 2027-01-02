@@ -11233,6 +11233,62 @@ mod tests {
         }
     }
 
+    /// A backend that hung up can have the beginning of a frame: the rest was dropped with all
+    /// that waited for it, and it would take whatever came behind for that rest. So it gets
+    /// nothing more, not even from a session that closes on the end of its response, and
+    /// hears out the backends that serve nobody any more.
+    ///
+    /// TO SEE THIS RED: in `Connection::serves_nobody`, leave the hang-up out. The backend
+    /// gets a WINDOW_UPDATE in the middle of the one that was cut.
+    #[test]
+    fn a_backend_that_hung_up_gets_nothing_behind_a_cut_frame() {
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let block = encoder.encode([(&b":status"[..], &b"200"[..])]);
+        let mut begins = (block.len() as u32).to_be_bytes()[1..].to_vec();
+        begins.extend([1, parser::FLAG_END_HEADERS, 0, 0, 0, 1]);
+        begins.extend_from_slice(&block);
+        let data = |flags| [0, 0, 1, 0, flags, 0, 0, 0, 1, b'*'];
+        begins.extend(data(0));
+        let ends = [data(0), data(parser::FLAG_END_STREAM)].concat();
+
+        for hangs_up in [false, true] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, 16384)));
+            let (mut mux, _) = memory_exchange(&pool, true, true);
+            let backend = memory_backend(&mut mux).socket_handler_mut();
+            let before = backend.sent.len();
+            backend.arrived = begins.clone();
+            backend.room = 5;
+            memory_pass(&mut mux, usize::MAX);
+            let backend = memory_backend(&mut mux);
+            let socket = backend.socket_handler_mut();
+            assert_eq!(socket.sent.len() - before, 5, "premise: a frame is cut");
+
+            // The backend reads again. Its client will ask for nothing more.
+            socket.room = usize::MAX;
+            socket.arrived = ends.clone();
+            socket.ended = hangs_up;
+            if hangs_up {
+                backend.readiness_mut().event.insert(Ready::HUP);
+            }
+            mux.frontend.socket_handler_mut().ended = true;
+            mux.update_readiness(Token(0), Ready::HUP);
+            assert_eq!(memory_turn(&mut mux), SessionResult::Close);
+            let proxy = Rc::new(RefCell::new(RemoveOnlyProxy));
+            mux.close(proxy, &mut SessionMetrics::new(None));
+
+            let client = &mux.frontend.socket_handler_mut().sent;
+            assert!(h2_stream_ended(client, 1), "premise: the response is over");
+            let sent = &memory_backend(&mut mux).socket_handler_mut().sent[before..];
+            if hangs_up {
+                assert_eq!(sent.len(), 5, "nothing comes behind: {sent:?}");
+            } else {
+                let frames = h2_frames(sent);
+                let whole: usize = frames.iter().map(|frame| 9 + frame.3.len()).sum();
+                assert_eq!(whole, sent.len(), "it has whole frames: {sent:?}");
+            }
+        }
+    }
+
     /// An HTTP/2 backend is read while the client still takes an interim head: its
     /// response can come behind that head, and be as long as a buffer all the same.
     ///
