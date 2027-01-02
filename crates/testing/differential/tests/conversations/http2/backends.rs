@@ -140,6 +140,9 @@ pub fn all() -> Vec<Conversation> {
                     backend(0).ends(),
                     first.hears_head("HTTP/2 413"),
                     first.hears_the_end(),
+                    // Until the worker knows that it left, what its client sends still goes
+                    // there, and a request that went there is not sent again.
+                    backend(0).hears_a_close(),
                     first.sends("more"),
                     client(0).is_read(),
                 ],
