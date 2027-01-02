@@ -324,6 +324,8 @@ pub struct Visitor {
     arrived: usize,
     /// This one had then been told to leave, and had read all of it and owed nothing.
     is_idle: bool,
+    /// At the end of that turn, this one had no time left for another question (HTTP/1.1).
+    is_out_of_time: bool,
     pub questions: Vec<Question>,
     /// The stream of the last one that its worker read.
     last_read: u32,
@@ -378,6 +380,7 @@ impl Visitor {
             sent: 0,
             arrived: 0,
             is_idle: false,
+            is_out_of_time: false,
             questions: Vec::new(),
             last_read: 0,
             has_asked: false,
@@ -627,6 +630,7 @@ impl Visitor {
         // What it asked before the turn is for this worker, however late it is.
         let has_come = |sent: usize| sent <= self.arrived;
         let is_owed = |it: &Question| it.is_read() || it.sent.is_some_and(has_come);
+        self.is_out_of_time = is_late;
         self.is_sent_away = is_late && !self.questions.iter().any(is_owed);
         self.is_done |= self.is_sent_away && self.is_idle;
         sometimes!(self.is_sent_away && self.is_idle && drain.is_some(), LET_GO);
@@ -817,21 +821,26 @@ impl Visitor {
     /// Its `connection` is over at the time `now`. Returns what it misses.
     pub fn is_cut(&mut self, connection: &ConnectionView, now: Instant) -> Vec<Loss> {
         let was_quiet = self.moved.is_some_and(|since| now - since >= QUIET);
+        let is_secured = self.tls.as_ref().is_some_and(Handshake::is_over);
         let loss = |question: Option<&Question>| Loss {
             question: question.map(|question| question.number),
             address: self.address,
             worker: self.worker,
             is_turned_away: self.is_turned_away,
-            is_sent_away: self.is_sent_away,
+            // Once the handshake is over, it has to be told the end, whatever the time.
+            is_sent_away: self.is_sent_away && (question.is_some() || !is_secured),
             is_read: self.address == TUNNELS || question.is_none_or(Question::is_read),
             was_quiet,
         };
         let open = self.questions.iter().filter(|it| it.is_open());
         let mut losses: Vec<Loss> = open.map(|question| loss(Some(question))).collect();
-        // Whoever stays may keep quiet for a while, but over HTTP/2. A session of TLS ends with a
-        // word (`close_notify`), so that nobody takes what came for all there was. One of HTTP/2
-        // ends with the last question that the worker looked at.
-        let may_stay = self.stays && self.answered.is_some() && !was_quiet;
+        // Whoever stays may keep quiet for a while, but over HTTP/2. If the worker leaves, that
+        // while may be over in the turn of the last answer, which does not say so when the server
+        // had sent it before. A session of TLS ends with a word (`close_notify`), so that nobody
+        // takes what came for all there was. One of HTTP/2 ends with the last question that the
+        // worker looked at.
+        let has_time = !was_quiet && !self.is_out_of_time;
+        let may_stay = self.stays && self.answered.is_some() && has_time;
         let is_unsaid = match &mut self.tls {
             Some(tls) => {
                 let is_told = !self.is_http2 || self.farewell == Some(self.last_read);

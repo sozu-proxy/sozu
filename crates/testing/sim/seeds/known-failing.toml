@@ -512,6 +512,33 @@ issue = "https://github.com/sozu-proxy/sozu/pull/2337"
 note = "a backend said goodbye with a request on its way: the model took the connection for the one of the client before, whose answer had come before the end of its request"
 
 [[seed]]
+harness = "main_process_simulation"
+seed = "0x51b4961"
+steps = 400
+moonpool = "0.9.0"
+commit = "528b0e293"
+issue = "https://github.com/sozu-proxy/sozu/pull/2338"
+note = "a listener gave no time at a stop, and the last answer left in the turn of the order: the model took the end of this connection for a loss"
+
+[[seed]]
+harness = "main_process_simulation"
+seed = "0x51b56ae"
+steps = 400
+moonpool = "0.9.0"
+commit = "528b0e293"
+issue = "https://github.com/sozu-proxy/sozu/pull/2338"
+note = "the same, at another listener"
+
+[[seed]]
+harness = "main_process_simulation"
+seed = "0x51b54d1"
+steps = 400
+moonpool = "0.9.0"
+commit = "528b0e293"
+issue = "https://github.com/sozu-proxy/sozu/pull/2338"
+note = "the same, when a client orders the stop"
+
+[[seed]]
 harness = "h2_simulation"
 seed = "0xeb616d5d"
 steps = 400
