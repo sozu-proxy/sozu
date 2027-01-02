@@ -449,6 +449,69 @@ issue = "https://github.com/sozu-proxy/sozu/pull/2324"
 note = "a backend died of a request with the next one in its socket: the model answered that one"
 
 [[seed]]
+harness = "http_session_sim"
+seed = "0x41dd9d0"
+steps = 400
+moonpool = "0.9.0"
+commit = "528b0e293"
+issue = "https://github.com/sozu-proxy/sozu/pull/2337"
+note = "a worker that stops closed a client between two requests, for want of a buffer, as the time of that client ended: for the model, it was over"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x41df42e"
+steps = 400
+moonpool = "0.9.0"
+commit = "528b0e293"
+issue = "https://github.com/sozu-proxy/sozu/pull/2337"
+note = "a backend stopped for good in the middle of a frame, with every request over: the model took its connection for one at rest"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x41e35ad"
+steps = 400
+moonpool = "0.9.0"
+commit = "528b0e293"
+issue = "https://github.com/sozu-proxy/sozu/pull/2337"
+note = "the worker was sending a client away for its silence, and read that it broke the rules of HTTP/2: the model wanted it told of that as well"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x41e6eea"
+steps = 400
+moonpool = "0.9.0"
+commit = "528b0e293"
+issue = "https://github.com/sozu-proxy/sozu/pull/2337"
+note = "the same, with a client that the worker was sending away because it stops"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x41e82c6"
+steps = 400
+moonpool = "0.9.0"
+commit = "528b0e293"
+issue = "https://github.com/sozu-proxy/sozu/pull/2337"
+note = "a backend that took the beginning of a request and read no further had a 504: for the model, each piece that the client sent gave it more time"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x41ec849"
+steps = 400
+moonpool = "0.9.0"
+commit = "528b0e293"
+issue = "https://github.com/sozu-proxy/sozu/pull/2337"
+note = "a worker that stops, and is short of buffers, closed a client that had begun its next request: it does not count that one, and the model found it closed too early"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x41ddbf1"
+steps = 400
+moonpool = "0.9.0"
+commit = "528b0e293"
+issue = "https://github.com/sozu-proxy/sozu/pull/2337"
+note = "a backend said goodbye with a request on its way: the model took the connection for the one of the client before, whose answer had come before the end of its request"
+
+[[seed]]
 harness = "h2_simulation"
 seed = "0xeb616d5d"
 steps = 400
