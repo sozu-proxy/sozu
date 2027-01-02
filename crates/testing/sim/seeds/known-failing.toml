@@ -564,3 +564,12 @@ moonpool = "0.9.0"
 commit = "52f765e7c"
 issue = "https://github.com/sozu-proxy/sozu/pull/2341"
 note = "a worker that stopped gave no buffer to a client, and kept one whose answer had just ended"
+
+[[seed]]
+harness = "session_start_walk"
+seed = "0xeb615e24"
+steps = 300
+moonpool = "0.9.0"
+commit = "1d08b8a58"
+issue = "https://github.com/sozu-proxy/sozu/pull/2335"
+note = "an HTTP/1.1 client ended its side 9 bytes short of its body: after its 408 and its own timer, the session stayed with nothing to write"
