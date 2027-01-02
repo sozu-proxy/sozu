@@ -464,7 +464,13 @@ Steps:
    - query verbs (`QueryClusters*`, `QueryCertificatesFromWorkers`,
      `QueryMetrics`, …) go through `query_clusters` / `query_metrics` /
      `query_certificates_from_main` and gather worker responses through
-     a `GatheringTask`.
+     a `GatheringTask`;
+   - `QueryCapabilities` goes through `query_capabilities`
+     (`crates/bin/src/command/capabilities.rs`). Each worker gets the question
+     and a `Status` behind it on the same task. A worker that predates the
+     question says nothing to it, and its answer to the `Status` tells that no
+     other will come: an old worker costs no wait, and counts as one that knows
+     nothing.
 
 Completion contract of `QueryClustersTask::on_finish` (`requests.rs`): it
 answers Success only when the deadline did not fire, every scattered worker

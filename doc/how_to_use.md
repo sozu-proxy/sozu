@@ -200,7 +200,9 @@ Keep the `-t 30000`. When the command stops with `Timeout is reached`, the main 
 can be the new one while the workers are still those of 2.3.8. `sozu status` shows it: each
 running worker must have another id and another pid than before. Upgrade one that was
 left behind with `sozu -c config.toml -t 30000 upgrade --worker <id>`. Do not use an
-option that is new since 2.3.8 before the main process and every worker are replaced.
+option that is new since 2.3.8 before the main process and every worker are replaced:
+[`sozu capabilities`](configure_cli.md#check-which-recent-orders-a-running-sōzu-knows)
+tells whether they are.
 
 **What the clients see.** The new workers take the listening sockets over, so a new
 connection is served throughout. The connections that a replaced worker holds end as in any

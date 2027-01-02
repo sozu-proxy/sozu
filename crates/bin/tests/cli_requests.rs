@@ -23,10 +23,11 @@ use sozu::cli::Args;
 use sozu_command_lib::{
     channel::Channel,
     proto::command::{
-        CertificateAndKey, CertificatesWithFingerprints, Header, HeaderMatchKind, HeaderPosition,
-        HeaderPredicate, HstsConfig, HttpsListenerConfig, ListedFrontends, ListenersList, PathRule,
-        RedirectPolicy, RedirectScheme, ReplaceHttpFrontend, Request, RequestHttpFrontend,
-        Response, ResponseStatus, RulePosition, SocketAddress, TlsVersion, WeightedCluster,
+        AggregatedCapabilities, Capabilities, Capability, CertificateAndKey,
+        CertificatesWithFingerprints, Header, HeaderMatchKind, HeaderPosition, HeaderPredicate,
+        HstsConfig, HttpsListenerConfig, ListedFrontends, ListenersList, PathRule, RedirectPolicy,
+        RedirectScheme, ReplaceHttpFrontend, Request, RequestHttpFrontend, Response,
+        ResponseStatus, RulePosition, SocketAddress, TlsVersion, WeightedCluster,
         request::RequestType, response_content::ContentType,
     },
 };
@@ -652,6 +653,71 @@ fn the_list_of_the_frontends_gives_their_priority() {
     for shown in [r#""priority": 1234"#, r#""priority": -5678"#] {
         assert!(json.contains(shown), "{shown:?} is not in\n{json}");
     }
+}
+
+/// `sozu capabilities` names who does not know a capability, and a worker that said
+/// nothing is one of them. In JSON, its place says that it said nothing.
+///
+/// TO SEE THIS RED: in `describe_capabilities`
+/// (`crates/command/src/proto/display.rs`), take a worker without capabilities for one
+/// that knows them all.
+#[test]
+fn the_capabilities_name_who_does_not_know() {
+    let all = Capabilities::of_this_build;
+    let older = Capabilities {
+        known: vec![Capability::HeaderPredicates.into()],
+    };
+    let workers = [(0, Some(all())), (1, Some(older)), (2, None)];
+    let directory = tempfile::tempdir().expect("tempdir");
+    let printed = |workers: &[(u32, Option<Capabilities>)], arguments: &[&str]| {
+        let answer = AggregatedCapabilities::new(all(), workers.to_vec());
+        let content = Some(ContentType::AggregatedCapabilities(answer).into());
+        let answer = Response::new(ResponseStatus::Ok, "done".into(), content);
+        let (request, output) = sozu_answered(directory.path(), arguments, answer);
+        assert!(matches!(request, RequestType::QueryCapabilities(_)));
+        String::from_utf8(output.stdout).expect("text")
+    };
+    let cells = |table: &str, capability: &str| -> Vec<String> {
+        let line = table.lines().find(|line| line.contains(capability));
+        let line = line.unwrap_or_else(|| panic!("{capability} is not in\n{table}"));
+        let cells = line.split('│').map(str::trim);
+        cells
+            .filter(|cell| !cell.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+
+    let table = printed(&workers, &["capabilities"]);
+    assert_eq!(
+        cells(&table, "header-predicates"),
+        ["header-predicates", "no", "worker 2"]
+    );
+    assert_eq!(
+        cells(&table, "weighted-clusters"),
+        ["weighted-clusters", "no", "worker 1, worker 2"]
+    );
+    assert!(table.contains("No answer from worker 2"), "{table}");
+
+    let table = printed(&workers[..2], &["capabilities"]);
+    assert_eq!(
+        cells(&table, "header-predicates"),
+        ["header-predicates", "yes"]
+    );
+    assert!(!table.contains("No answer"), "{table}");
+
+    let json = printed(&workers, &["--json", "capabilities"]);
+    let json: serde_json::Value = serde_json::from_str(&json).expect("JSON");
+    let answer = &json["AGGREGATED_CAPABILITIES"];
+    assert_eq!(answer["common"], serde_json::Value::Null);
+    assert_eq!(
+        answer["workers"][1]["capabilities"]["known"],
+        serde_json::json!(["HEADER_PREDICATES"])
+    );
+    assert_eq!(answer["workers"][2]["worker_id"], 2);
+    assert_eq!(
+        answer["workers"][2]["capabilities"],
+        serde_json::Value::Null
+    );
 }
 
 /// Two answers to tell from each other.

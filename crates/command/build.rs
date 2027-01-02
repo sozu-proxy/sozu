@@ -1,5 +1,10 @@
 pub fn main() {
+    let out_dir = std::path::PathBuf::from(
+        std::env::var_os("OUT_DIR").expect("cargo gives OUT_DIR to a build script"),
+    );
     prost_build::Config::new()
+        // What `tests/capabilities.rs` reads the schema from.
+        .file_descriptor_set_path(out_dir.join("command.descriptor"))
         .btree_map(["."])
         .type_attribute(".", "#[derive(::serde::Serialize, ::serde::Deserialize)]")
         .message_attribute(".", "#[derive(Ord, PartialOrd)]")
@@ -68,6 +73,13 @@ pub fn main() {
         .message_attribute("SetHealthCheck", "#[derive(Hash, Eq)]")
         .message_attribute("SetProtectedHealthCheck", "#[derive(Hash, Eq)]")
         .message_attribute("ProtectedHealthCheckOrder", "#[derive(Hash, Eq)]")
+        // `workers` and `common` hold messages, as above.
+        .message_attribute("AggregatedCapabilities", "#[derive(Hash, Eq)]")
+        // Names in JSON, where a number would send the reader to this file.
+        .field_attribute(
+            "Capabilities.known",
+            "#[serde(with = \"crate::capabilities::json\")]",
+        )
         // JSON state-file forward compat: `SaveState`/`LoadState` files are
         // JSON-encoded `WorkerRequest` records. Without `#[serde(default)]`,
         // serde rejects records that don't carry every `Vec`/`map` field — so

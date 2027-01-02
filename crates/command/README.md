@@ -107,6 +107,26 @@ capability query is the only protection against sending a credential to one.
 See `doc/health_checks.md#custom-request-headers` for the limits, the cold
 restart and the upgrade behaviour.
 
+## Ask what a running Sōzu knows
+
+The main process and its workers may be older than this library, and not all of
+the same version. A worker ignores a field that it does not know and answers
+`OK`, so ask before you send an order that an older one could misread:
+
+1. Send `QueryCapabilities`. Take a failure, or no answer in time, for "nothing is
+   known": the main process is older than the question.
+2. Send the order only if `AggregatedCapabilities::everyone_reads` is true for it.
+   It looks at the capability that the order needs, and it is false for every
+   order as long as a worker did not answer.
+
+`RequestType::capability` is not enough. It is `None` for an order whose verb is
+old, and such an order can hold a recent field that has no capability, such as
+`Cluster.fail_open` or `HttpListenerConfig.elide_client_forwarding_headers`: only an
+answer of every worker proves that they know it.
+
+The answer is about the workers that are there when it is given: ask again before
+each change that depends on it.
+
 ## Control-plane audit log
 
 Every privileged mutation accepted by the unix command socket is mirrored to a

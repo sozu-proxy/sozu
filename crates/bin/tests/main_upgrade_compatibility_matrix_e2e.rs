@@ -9,12 +9,15 @@
 //! The 2.2.1 and 2.3.6 cases verify that a refused handoff retains the main,
 //! workers, held request, routing state and traffic. A current-to-current
 //! test exercises the full hot upgrade with two workers and the same fixtures.
+//! The 2.3.8 case, whose path is in `SOZU_MATRIX_2_3_8`, reads what the new main
+//! process says of the workers that it took over.
 //!
 //! This is a Linux-only, ignored process test. Run it with:
 //!
 //! ```bash
 //! SOZU_MATRIX_PREVIOUS=/path/to/verified-sozu-2.3.6 \
 //! SOZU_MATRIX_LEGACY=/path/to/legacy SOZU_MATRIX_OPTION3=/path/to/option3 \
+//! SOZU_MATRIX_2_3_8=/path/to/verified-sozu-2.3.8 \
 //! cargo test -p sozu --test main_upgrade_compatibility_matrix_e2e --locked \
 //!   -- --ignored --exact --nocapture --test-threads=1
 //! ```
@@ -50,6 +53,13 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
+use sozu_command_lib::{
+    channel::Channel,
+    proto::command::{
+        AggregatedCapabilities, Capabilities, Request, Response, ResponseStatus, UpgradeMain,
+        WorkerCapabilities, request::RequestType, response_content::ContentType,
+    },
+};
 use sozu_lib::testing::provide_port;
 
 use support::install_executable;
@@ -987,7 +997,6 @@ fn running_worker_pids(
     config: &Path,
     expected: &BTreeSet<u64>,
 ) -> BTreeMap<u64, u32> {
-    use sozu_command_lib::proto::command::response_content::ContentType;
     let output = sozu(binary, config, &["--json", "status"]);
     assert!(output.status.success(), "status failed: {output:?}");
     let ContentType::Workers(workers) =
@@ -1716,4 +1725,160 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "backend" }} 
     if let Some(mut main) = guard.original_main.take() {
         finish_owned_process_group(guard.process_group, &mut main, Duration::from_secs(10));
     }
+}
+
+/// What `sozu --json capabilities` gives: the whole answer, and how long it took.
+fn capabilities(config: &Path) -> (AggregatedCapabilities, Duration) {
+    let asked = Instant::now();
+    let current = Path::new(env!("CARGO_BIN_EXE_sozu"));
+    let output = sozu(current, config, &["--json", "capabilities"]);
+    let elapsed = asked.elapsed();
+    assert!(output.status.success(), "capabilities failed: {output:?}");
+    let ContentType::AggregatedCapabilities(answer) =
+        serde_json::from_slice(&output.stdout).expect("typed JSON")
+    else {
+        panic!("not the capabilities: {output:?}");
+    };
+    (answer, elapsed)
+}
+
+/// Between the upgrade of the main process and the one of its workers, the
+/// workers of 2.3.8 serve on. They do not know `QueryCapabilities`, and say
+/// nothing: the new main process must not take it for a yes, nor wait until its
+/// deadline. A main process of 2.3.8 says nothing either.
+///
+/// TO SEE THIS RED: in `query_capabilities`
+/// (`crates/bin/src/command/capabilities.rs`), drop the `Status` behind the
+/// question and count the answers to the question: the client waits for
+/// `worker_timeout`, 10 seconds.
+#[test]
+#[ignore = "process-level compatibility case; requires the verified published 2.3.8 binary"]
+fn published_2_3_8_workers_are_said_to_know_nothing() {
+    let older = std::env::var_os("SOZU_MATRIX_2_3_8")
+        .map(PathBuf::from)
+        .expect("set SOZU_MATRIX_2_3_8 to the verified published 2.3.8 binary");
+    let version = Command::new(&older).arg("--version").output();
+    let version = version.expect("run the 2.3.8 binary").stdout;
+    assert!(version.starts_with(b"sozu 2.3.8 (94080a3 HEAD)"));
+
+    let temp = tempfile::tempdir().expect("test tempdir");
+    let config = temp.path().join("config.toml");
+    let installed = temp.path().join("sozu-installed");
+    let current = PathBuf::from(env!("CARGO_BIN_EXE_sozu"));
+    install_executable(&older, &installed).expect("install 2.3.8");
+
+    let (received, _held) = mpsc::channel();
+    let barrier = BackendBarrier::new();
+    let backend = spawn_backend(received, barrier.clone());
+    let front = provide_port();
+    fs::write(
+        &config,
+        format!(
+            r#"
+command_socket = "{socket}"
+command_buffer_size = 16384
+max_command_buffer_size = 163840
+worker_count = 2
+worker_timeout = 10
+worker_automatic_restart = false
+handle_process_affinity = false
+log_target = "stderr"
+activate_listeners = true
+
+[[listeners]]
+protocol = "http"
+address = "127.0.0.1:{front}"
+
+[clusters.compatibility]
+protocol = "http"
+frontends = [ {{ address = "127.0.0.1:{front}", hostname = "rejection.test" }} ]
+backends = [ {{ address = "127.0.0.1:{backend}" }} ]
+"#,
+            socket = temp.path().join("sozu.sock").display(),
+        ),
+    )
+    .expect("write the configuration");
+
+    let log = fs::File::create(temp.path().join("sozu.log")).expect("a log file");
+    let main = Command::new(&installed)
+        .args(["start", "-c", config.to_str().expect("UTF-8 path")])
+        .env_remove("NOTIFY_SOCKET")
+        .stdout(Stdio::null())
+        .stderr(log)
+        .process_group(0)
+        .spawn()
+        .expect("start 2.3.8");
+    let _guard = ProcessGuard {
+        config_path: config.clone(),
+        client_binary: current.clone(),
+        barrier,
+        process_group: main.id(),
+        original_main: Some(main),
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !get(front, "/", Duration::from_millis(250)).starts_with(b"HTTP/1.1 200") {
+        assert!(Instant::now() < deadline, "2.3.8 never served");
+        thread::sleep(CONDITION_POLL);
+    }
+
+    let unanswered = Command::new(&current)
+        .args(["-c", config.to_str().expect("UTF-8 path")])
+        .args(["-t", "1000", "capabilities"])
+        .output()
+        .expect("ask the main process of 2.3.8");
+    assert!(!unanswered.status.success(), "{unanswered:?}");
+
+    // `sozu upgrade` goes on with the workers, so only its first order is sent.
+    install_executable(&current, &installed).expect("install this build");
+    let mut channel = Channel::<Request, Response>::from_path(
+        temp.path().join("sozu.sock").to_str().expect("UTF-8 path"),
+        16384,
+        163840,
+    )
+    .expect("connect to the command socket");
+    channel.blocking().expect("a blocking channel");
+    channel
+        .write_message(&RequestType::UpgradeMain(UpgradeMain {}).into())
+        .expect("order the upgrade");
+    loop {
+        let answer = channel
+            .read_message_blocking_timeout(Some(Duration::from_secs(30)))
+            .expect("the end of the upgrade");
+        match answer.status() {
+            ResponseStatus::Processing => continue,
+            ResponseStatus::Ok => break,
+            ResponseStatus::Failure => panic!("the upgrade failed: {answer:?}"),
+        }
+    }
+
+    let (mixed, elapsed) = capabilities(&config);
+    assert_eq!(mixed.main, Capabilities::of_this_build());
+    let silent = |worker_id| WorkerCapabilities {
+        worker_id,
+        capabilities: None,
+    };
+    assert_eq!(mixed.workers, [silent(0), silent(1)]);
+    assert_eq!(mixed.common, None);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the answer waited for the workers that do not know the question: {elapsed:?}"
+    );
+    assert_http_route(front, "/");
+
+    for worker in ["0", "1"] {
+        let replaced = sozu(&current, &config, &["upgrade", "--worker", worker]);
+        assert!(replaced.status.success(), "worker {worker}: {replaced:?}");
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (replaced, _) = loop {
+        let (answer, elapsed) = capabilities(&config);
+        // The workers of 2.3.8 are in the answer until they are gone.
+        if answer.common.is_some() || Instant::now() > deadline {
+            break (answer, elapsed);
+        }
+        thread::sleep(CONDITION_POLL);
+    };
+    assert_eq!(replaced.common, Some(Capabilities::of_this_build()));
+    assert_eq!(replaced.workers.len(), 2, "{replaced:?}");
+    assert_http_route(front, "/");
 }

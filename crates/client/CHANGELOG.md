@@ -10,6 +10,12 @@
   private part of `sozu exporter pulsar`. It logs nothing: the end of a connection
   (`End`) and a gap in the events (`Continuity`) are given to the caller. The crate
   now depends on `prost`, as `sozu-command-lib` already did.
+- `sozu-command-lib` adds the question `RequestType::QueryCapabilities`, whose
+  answer is `ContentType::AggregatedCapabilities`: what the main process and each
+  worker know of the recent orders. Ask before you send an order, send it only if
+  `AggregatedCapabilities::everyone_reads` is true for it, and take a failure or a
+  timeout for a no. A `match` on `RequestType` or `ContentType` must name the new
+  variants.
 - Resolve a relative `command_socket` from the directory of Sōzu's configuration
   file, as Sōzu does. `config::canonicalize_command_socket` returned the path of
   the configuration file itself, and `ConnectionProperties::try_from` kept the

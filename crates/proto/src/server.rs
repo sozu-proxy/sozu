@@ -20,8 +20,8 @@ use sozu_command::{
     listener_key::ListenerKey,
     logging,
     proto::command::{
-        ActivateListener, AddBackend, CertificatesWithFingerprints, ClosedSessions, Cluster,
-        ClusterHashes, ClusterInformations, DeactivateListener, Event, EventKind,
+        ActivateListener, AddBackend, Capabilities, CertificatesWithFingerprints, ClosedSessions,
+        Cluster, ClusterHashes, ClusterInformations, DeactivateListener, Event, EventKind,
         HttpListenerConfig, HttpsListenerConfig, InitialState, ListenerHandoff, ListenerType,
         LoadBalancingAlgorithms, LoadMetric, MetricDetail, MetricsConfiguration,
         ProtectedHealthCheckPhase, RemoveBackend, Request, ResponseContent, ResponseStatus,
@@ -2217,6 +2217,13 @@ impl<R: Runtime> Worker<R> {
                     logger.borrow_mut().set_directives(directives);
                 });
                 push_queue(WorkerResponse::ok(message.id));
+                return;
+            }
+            Some(RequestType::QueryCapabilities(_)) => {
+                push_queue(WorkerResponse::ok_with_content(
+                    message.id,
+                    ContentType::Capabilities(Capabilities::of_this_build()).into(),
+                ));
                 return;
             }
             Some(RequestType::QueryClustersHashes(_)) => {
@@ -11277,7 +11284,7 @@ mod command_channel_read_tests {
     use mio::Events;
     use sozu_command::{
         channel::delimiter_size,
-        proto::command::{HardStop, SoftStop, Status},
+        proto::command::{HardStop, QueryCapabilities, SoftStop, Status},
     };
 
     use super::listener_lifecycle_tests::bare_server_with_command_channel;
@@ -11361,6 +11368,46 @@ mod command_channel_read_tests {
             main.sock.write_all(&bytes).expect("the socket has room");
             assert_eq!(server.turn([(Token(0), ready)]), after, "{case}");
         }
+    }
+
+    /// A worker says what it knows, and says it before it answers the order behind. The
+    /// main process takes the answer to that order for the last word of a worker
+    /// (`crates/bin/src/command/capabilities.rs`).
+    ///
+    /// To SEE THIS RED: in `Worker::notify`, remove the arm of `QueryCapabilities`. The
+    /// worker only answers the second order.
+    #[test]
+    fn a_worker_says_what_it_knows_before_it_answers_the_next_order() {
+        let (mut server, mut main) = bare_server_with_command_channel(1000, 10000);
+        server.start();
+        for orders in [
+            order(
+                "question",
+                RequestType::QueryCapabilities(QueryCapabilities {}),
+            ),
+            order("behind", RequestType::Status(Status {})),
+        ] {
+            main.sock.write_all(&orders).expect("the socket has room");
+        }
+        let ready = Ready::READABLE | Ready::WRITABLE;
+        assert_eq!(server.turn([(Token(0), ready)]), AfterTurn::Wait);
+
+        let limit = Some(Duration::from_secs(5));
+        let mut answer = || {
+            main.read_message_blocking_timeout(limit)
+                .expect("an answer")
+        };
+        let first = answer();
+        assert_eq!(
+            (&*first.id, first.status()),
+            ("question", ResponseStatus::Ok)
+        );
+        let content = first.content.and_then(|content| content.content_type);
+        let Some(ContentType::Capabilities(capabilities)) = content else {
+            panic!("the answer holds no capabilities");
+        };
+        assert_eq!(capabilities, Capabilities::of_this_build());
+        assert_eq!(answer().id, "behind");
     }
 
     /// An event that a turn makes leaves with that turn. A worker without traffic only

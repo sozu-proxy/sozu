@@ -274,7 +274,7 @@ fn left_out(order: &RequestType) -> Option<&'static str> {
         | RemoveCertificate(_)
         | QueryCertificatesFromTheState(_)
         | QueryCertificatesFromWorkers(_) => Some("no listener of this traffic speaks TLS"),
-        QueryHealthChecks(_) => Some("it changes nothing"),
+        QueryHealthChecks(_) | QueryCapabilities(_) => Some("it changes nothing"),
         SetProtectedHealthCheck(_)
         | QueryProtectedHealthCheckSupport(_)
         | ProtectedHealthCheckOrder(_) => Some("no probe of this traffic holds a secret"),

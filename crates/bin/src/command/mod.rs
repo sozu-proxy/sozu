@@ -10,6 +10,7 @@
 
 #[cfg(test)]
 mod audit_trail_tests;
+mod capabilities;
 mod paths;
 mod protected;
 mod refusals;

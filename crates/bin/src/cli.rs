@@ -203,6 +203,11 @@ pub enum SubCmd {
     #[clap(name = "status", about = "gets information on the running workers")]
     Status,
     #[clap(
+        name = "capabilities",
+        about = "tells which recent orders the main process and every worker know"
+    )]
+    Capabilities,
+    #[clap(
         name = "metrics",
         about = "gets statistics on the main process and its workers"
     )]

@@ -57,6 +57,7 @@ use tempfile::NamedTempFile;
 #[cfg(test)]
 use crate::command::rollback::compute_rollback;
 use crate::command::{
+    capabilities::{CapabilitiesTask, CapabilityGatherer, query_capabilities},
     protected::changes_listeners,
     rollback::{Origin, PerEntryGatherer, RollbackTicket, Unwind, should_rollback_fanout},
     saved_state::next_saved_order,
@@ -211,7 +212,7 @@ impl InlineAuditTargetSnapshot {
     }
 }
 
-/// Serializable state of the eight command tasks implemented in this module.
+/// Serializable state of the command tasks of this module and of `capabilities`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum RequestTaskSnapshot {
     QueryClusters {
@@ -279,6 +280,10 @@ pub(crate) enum RequestTaskSnapshot {
         client_token: Option<usize>,
         gatherer: DefaultGatherer,
         hardness: bool,
+    },
+    QueryCapabilities {
+        client_token: usize,
+        gatherer: CapabilityGatherer,
     },
 }
 
@@ -457,6 +462,13 @@ impl RequestTaskSnapshot {
                 gatherer,
                 hardness,
                 exit_check: None,
+            }),
+            Self::QueryCapabilities {
+                client_token,
+                gatherer,
+            } => Box::new(CapabilitiesTask {
+                client_token: Token(client_token),
+                gatherer,
             }),
         })
     }
@@ -861,6 +873,7 @@ impl Server {
                         | RequestType::SubscribeEvents(_)
                         | RequestType::QueryMaxConnectionsPerIp(_)
                         | RequestType::QueryMaxConnectionsPerSubnet(_)
+                        | RequestType::QueryCapabilities(_)
                         | RequestType::SetMetricDetail(_)
                 ),
             "read-only / non-transition verbs must not open the systemd reload window"
@@ -1021,6 +1034,7 @@ impl Server {
                 set_metric_detail_request(self, client, req);
             }
             RequestType::CloseSessions(request) => close_sessions(self, client, request),
+            RequestType::QueryCapabilities(_) => query_capabilities(self, client),
         }
 
         if mutating && !ready_deferred {
@@ -4453,7 +4467,8 @@ fn audit_entry_for(
         | RequestType::QueryHealthChecks(_)
         | RequestType::QueryMaxConnectionsPerIp(_)
         | RequestType::QueryMaxConnectionsPerSubnet(_)
-        | RequestType::QueryProtectedHealthCheckSupport(_) => None,
+        | RequestType::QueryProtectedHealthCheckSupport(_)
+        | RequestType::QueryCapabilities(_) => None,
         // The main process does nothing for a client that sends these.
         RequestType::LaunchWorker(_)
         | RequestType::ReturnListenSockets(_)

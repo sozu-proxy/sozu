@@ -85,7 +85,9 @@ impl command::ResponseContent {
             | ContentType::MaxConnectionsPerSubnetLimit(_)
             | ContentType::ClosedSessions(_)
             | ContentType::ProtectedHealthCheckReply(_)
-            | ContentType::BackendEvent(_) => {}
+            | ContentType::BackendEvent(_)
+            | ContentType::Capabilities(_)
+            | ContentType::AggregatedCapabilities(_) => {}
         }
     }
 }
@@ -1014,6 +1016,8 @@ fn response_content_kind(content: Option<&command::ResponseContent>) -> Option<&
             ContentType::ClosedSessions(_) => "closed_sessions",
             ContentType::ProtectedHealthCheckReply(_) => "protected_health_check_reply",
             ContentType::BackendEvent(_) => "backend_event",
+            ContentType::Capabilities(_) => "capabilities",
+            ContentType::AggregatedCapabilities(_) => "aggregated_capabilities",
         })
 }
 

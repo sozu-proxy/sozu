@@ -580,6 +580,8 @@ fn content_type_name(ct: Option<&ContentType>) -> &'static str {
         Some(ContentType::WorkerMetricDetailStatus(_)) => "WorkerMetricDetailStatus",
         Some(ContentType::ClosedSessions(_)) => "ClosedSessions",
         Some(ContentType::ProtectedHealthCheckReply(_)) => "ProtectedHealthCheckReply",
+        Some(ContentType::Capabilities(_)) => "Capabilities",
+        Some(ContentType::AggregatedCapabilities(_)) => "AggregatedCapabilities",
     }
 }
 

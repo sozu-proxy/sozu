@@ -555,6 +555,7 @@ impl CommandManager {
                 Some(worker_id) => self.upgrade_worker(worker_id),
             },
             SubCmd::Status => self.status(),
+            SubCmd::Capabilities => self.capabilities(),
             SubCmd::Metrics { cmd } => match cmd {
                 MetricsCmd::Get {
                     list,

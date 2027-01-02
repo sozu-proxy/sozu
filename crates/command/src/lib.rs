@@ -50,6 +50,7 @@ pub mod logging;
 pub mod basic_auth;
 /// Custom buffer used for parsing within the Sōzu codebase.
 pub mod buffer;
+pub mod capabilities;
 /// TLS certificates
 pub mod certificate;
 /// channels used for communication between main process and workers

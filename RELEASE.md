@@ -39,9 +39,10 @@ published-release gate, require a successful full hot upgrade from any
 published version that supports the worker pidfd handoff. Keep the 2.2.1
 refusal and 2.3.1 saved-state metadata coverage.
 
-No CI test upgrades from 2.3.8, the first published release whose hot upgrade
-is supported: CI only holds the refusals of 2.3.6, 2.3.1 and 2.2.1 and the upgrade
-between two builds of the same commit. Run it by hand for each release. Verify
+No CI test holds traffic across an upgrade from 2.3.8, the first published release
+whose hot upgrade is supported: CI only holds the refusals of 2.3.6, 2.3.1 and 2.2.1,
+the upgrade between two builds of the same commit, and one from 2.3.8 that reads what
+`sozu capabilities` says of its workers. Run it by hand for each release. Verify
 the 2.3.8 archive against its `SHA256SUMS`, start its binary from a path of its
 own with two workers and one listener of each protocol, and keep requests going
 through each. Then install the release candidate at that path and upgrade:

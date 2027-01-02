@@ -418,9 +418,11 @@ the refusals of 2.2.1 and 2.3.6 and the upgrade between two current binaries. Th
 other cases need a legacy binary in `SOZU_MATRIX_LEGACY` and stay manual:
 `option3_sender_rejects_legacy_candidate_before_adoption`,
 `legacy_2_2_1_preserves_authority_when_candidate_exits_nonzero` and
-`legacy_2_2_1_upgrade_refuses_notify_supervision_before_ack`. No case upgrades from
-2.3.8, the first published release that supports it: `RELEASE.md` has the steps to do it
-by hand.
+`legacy_2_2_1_upgrade_refuses_notify_supervision_before_ack`.
+`published_2_3_8_workers_are_said_to_know_nothing` upgrades from 2.3.8, the first
+published release that supports it, to read what `sozu capabilities` says while the
+workers are still those of 2.3.8. It holds no traffic across the upgrade: `RELEASE.md`
+has the steps to do that by hand.
 
 `upgrade_main_preserves_in_flight_worker_command_and_original_client_response`
 starts a real proxy, holds an HTTP request behind a backend barrier, and starts
@@ -541,16 +543,22 @@ cargo test -p sozu --test main_upgrade_compatibility_matrix_e2e --locked \
   published_2_3_6_main_upgrade_is_refused_with_traffic_intact \
   -- --ignored --exact --nocapture --test-threads=1
 
+SOZU_MATRIX_2_3_8=/path/to/verified-sozu-2.3.8 \
+cargo test -p sozu --test main_upgrade_compatibility_matrix_e2e --locked \
+  published_2_3_8_workers_are_said_to_know_nothing \
+  -- --ignored --exact --nocapture --test-threads=1
+
 cargo test -p sozu --test main_upgrade_compatibility_matrix_e2e --locked \
   current_main_upgrade_drains_all_workers \
   -- --ignored --exact --nocapture --test-threads=1
 ```
 
 The crypto-ring `proc-observer-e2e` CI cell verifies the official 2.3.6 and
-2.2.1 archives and executables before running their refusal cases. It also
-runs the supported two-worker handoff. Every process-observer cell selects
-exactly one `inherited_worker_exit_restores_capacity_after_main_handoff`
-test. The test covers two main handoffs, a pre-commit abort and recovery of
+2.2.1 archives and executables before running their refusal cases, and those of
+2.3.8 before `published_2_3_8_workers_are_said_to_know_nothing`
+(`SOZU_MATRIX_2_3_8`). It also runs the supported two-worker handoff. Every
+process-observer cell selects exactly one
+`inherited_worker_exit_restores_capacity_after_main_handoff` test. The test covers two main handoffs, a pre-commit abort and recovery of
 worker capacity after the inherited worker exits.
 
 The v3 process suite also runs a receiver under an isolated sender with
