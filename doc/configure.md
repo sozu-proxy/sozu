@@ -2392,7 +2392,9 @@ worker: a request to its hostnames gets the listener's 404 (unless another
 cluster's wildcard or catch-all route also covers the hostname, which then
 serves it), a new connection on its TCP listeners is closed, and a session
 already established drains on the backend connection it holds. A frontend with no cluster (a deny or answer
-route) is not removed. See "Remove a cluster" in `doc/configure_cli.md`.
+route) is not removed. While the cluster [shares the requests of a
+frontend](#sharing-the-requests-of-a-frontend-between-clusters) with others, the
+removal is refused. See "Remove a cluster" in `doc/configure_cli.md`.
 
 A backend belongs to its cluster, while a frontend does not: an `AddBackend`
 order (`sozu backend add`) naming a cluster that was never added, or was
@@ -5550,7 +5552,8 @@ for two frontends of [one route](#entries-that-sōzu-leaves-out) and for the [or
 rules](#rule-order-within-pre-and-post).
 
 By a command, a cluster that does not exist is accepted, as for any frontend, and its share is
-answered 503 until it is added.
+answered 503 until it is added, or 401 with `required_auth`, since it has no
+`authorized_hashes`.
 
 **Changing the weights.** Replace the frontend, with all its options (see [Replacing a
 frontend](#replacing-a-frontend)), or change the file and run `sozu reload`. No connection
@@ -5572,7 +5575,7 @@ other clusters. Replace these frontends first.
 
 **When an order fails.** If no worker takes the replacement or the removal of such a frontend, it
 comes back with all its clusters, even if one of them was removed in the meantime. The share
-of that one is then answered 503.
+of that one is then answered as that of any cluster that does not exist.
 
 **Metrics.** `frontend_matching_time` is not recorded for these frontends: it belongs to the
 cluster of a route, and theirs is drawn after the match. Each step of a rollout leaves its

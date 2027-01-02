@@ -213,7 +213,8 @@ later belong to the same lifetime and contribute to the same rows. The identity
 map holds at most one entry per distinct id referenced during the worker's
 life. To end such a lifetime explicitly, in both cases, send `AddCluster` and
 then `RemoveCluster` for the id; the removal also removes any frontend or
-backend still naming it. `sozu metrics clear` empties the id's rows but keeps
+backend still naming it, and is refused while the cluster shares a frontend with
+others. `sozu metrics clear` empties the id's rows but keeps
 its identity.
 
 The public `SessionMetrics` shape and
@@ -889,9 +890,11 @@ surfaces:
      `SetMetricDetail`: which lease it sets or clears, and the note that came
      with it (max 256 chars, sanitized).
    - `weighted_clusters` — the clusters that share the requests of an HTTP or
-     HTTPS frontend, on the lines of its add, its replacement and its removal:
-     `blue:95;green:5`, each with its weight. The `cluster_id` of the line and of the
-     event is then absent. Sanitized.
+     HTTPS frontend, when the order names them: on the lines of its add, of its
+     replacement, and of a removal that carries the list. `blue:95;green:5`, each with
+     its weight. The `cluster_id` of the line and of the event is then absent. Sanitized.
+     `sozu frontend http remove` names one cluster, with `id`: its line has this
+     `cluster_id` and no list, though the frontend goes for all of them.
 
    ### Dedicated sink: `audit_logs_target`
 

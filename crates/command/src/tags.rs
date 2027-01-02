@@ -94,7 +94,8 @@ impl ClusterTagFold {
 /// Fold a `ListFrontends` reply — the CLI's source.
 ///
 /// An HTTP/HTTPS frontend with no cluster id is a `Deny` rule: it routes to no
-/// cluster at all, so it can never belong to the queried one.
+/// cluster at all, so it can never belong to the queried one. One that several
+/// clusters share belongs to each of them.
 pub fn fold_listed_frontends(frontends: &ListedFrontends, cluster_id: String) -> ClusterTags {
     let mut fold = ClusterTagFold::default();
 
@@ -102,7 +103,7 @@ pub fn fold_listed_frontends(frontends: &ListedFrontends, cluster_id: String) ->
         .http_frontends
         .iter()
         .chain(frontends.https_frontends.iter())
-        .filter(|frontend| frontend.cluster_id.as_deref() == Some(cluster_id.as_str()))
+        .filter(|frontend| frontend.routes_to(&cluster_id))
     {
         fold.record(Some(&frontend.tags));
     }
@@ -280,6 +281,41 @@ mod tests {
 
         assert_eq!(from_state.tags, from_reply.tags);
         assert_eq!(from_state.frontend_count, from_reply.frontend_count);
+    }
+
+    /// The tags of a frontend that several clusters share are those of each of
+    /// them, a weight of 0 included, and of no other one.
+    ///
+    /// To SEE THIS RED: have [`fold_listed_frontends`] compare `cluster_id` alone.
+    #[test]
+    fn a_shared_frontend_gives_its_tags_to_each_of_its_clusters() {
+        use crate::{proto::command::WeightedCluster, state::ConfigState};
+
+        let mut state = ConfigState::new();
+        let shared = RequestHttpFrontend {
+            hostname: "shared.example.com".to_owned(),
+            tags: tags(&[("owner", "team-a")]),
+            weighted_clusters: vec![
+                WeightedCluster::new("blue", 1),
+                WeightedCluster::new("green", 0),
+            ],
+            ..Default::default()
+        };
+        state
+            .dispatch(&RequestType::add_http_frontend(shared).into())
+            .expect("the shared frontend to be accepted");
+
+        for (cluster_id, frontend_count) in [("blue", 1), ("green", 1), ("red", 0)] {
+            let listed = state.list_frontends(FrontendFilters {
+                http: true,
+                cluster_id: Some(cluster_id.to_owned()),
+                ..Default::default()
+            });
+            let from_reply = fold_listed_frontends(&listed, cluster_id.to_owned());
+            assert_eq!(from_reply, state.fold_cluster_tags(cluster_id));
+            assert_eq!(from_reply.frontend_count, frontend_count, "{cluster_id}");
+            assert_eq!(from_reply.tags.len(), frontend_count, "{cluster_id}");
+        }
     }
 
     /// A cluster that no `AddCluster` ever created still has frontends, and so

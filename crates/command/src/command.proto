@@ -59,7 +59,9 @@ message Request {
     Cluster add_cluster = 13;
     // remove a cluster giving its id, with every HTTP, HTTPS, TCP and UDP
     // frontend and every backend that names it (a frontend without a
-    // cluster_id stays)
+    // cluster_id stays). Refused while the cluster shares the requests of a
+    // frontend with others (`RequestHttpFrontend.weighted_clusters`): replace
+    // or remove this frontend first
     string remove_cluster = 14;
     // add an HTTP frontend
     RequestHttpFrontend add_http_frontend = 15;
@@ -377,8 +379,10 @@ message Request {
     // header predicates, `priority` and every redirect policy too, so the verb
     // carries them. `RequestType::add_http_frontend` /
     // `RequestType::into_canonical` pick it, and the main process applies them
-    // to every request it fans out. There is no removal verb: a removal names
-    // the frontend by its route key, which an older worker reads the same way.
+    // to every request it fans out. There is no removal verb: a worker that
+    // cannot decode this one never has such a frontend to remove. It reads a
+    // removal that carries `weighted_clusters` as one without a cluster, and
+    // refuses it when it routes to one.
     RequestHttpFrontend add_http_frontend_with_weighted_clusters = 85;
     // add an HTTPS frontend that shares its requests between several clusters.
     // See `add_http_frontend_with_weighted_clusters`.

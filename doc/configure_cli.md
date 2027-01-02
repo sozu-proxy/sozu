@@ -320,6 +320,10 @@ listeners is closed. The backend connections at rest close at once, and one that
 request, or a TCP or WebSocket session, closes when this ends. A frontend that names no cluster (a deny or answer route) stays, even on the
 removed cluster's hostname.
 
+The removal is refused, and changes nothing, while the cluster
+[shares the requests of a frontend](configure.md#sharing-the-requests-of-a-frontend-between-clusters)
+with others: replace or remove this frontend first.
+
 There is no separate `frontend … remove` or `backend remove` to send afterwards. Sent anyway,
 it answers ok and changes nothing, since its object went with the cluster; it never removes an
 object another cluster owns, even one that took over the same address, hostname and path. To

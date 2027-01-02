@@ -770,7 +770,7 @@ pub enum ClusterCmd {
     },
     #[clap(
         name = "remove",
-        about = "Remove a cluster, with every frontend and backend that names it"
+        about = "Remove a cluster, with every frontend and backend that names it. Refused while it shares a frontend with other clusters"
     )]
     Remove {
         #[clap(short = 'i', long = "id", help = "cluster id")]
