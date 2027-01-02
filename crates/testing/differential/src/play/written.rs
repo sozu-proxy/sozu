@@ -569,6 +569,21 @@ impl<P: LocalProviders> Listens<'_, P> {
                 }
                 Ok("some bytes, then a close".to_owned())
             }
+            Does::HearsAHeadAtMost(expected) => {
+                while self.more().await.is_ok() {}
+                let held = String::from_utf8_lossy(&self.held).into_owned();
+                self.held.clear();
+                if !held.is_empty() {
+                    expected.check(&held)?;
+                    if held.find("\r\n\r\n") != Some(held.len() - 4) {
+                        return Err(format!("hears {:?}, not one head", start(&held)));
+                    }
+                }
+                match self.ending.expect("it ended") {
+                    Ending::End => Ok("a head at most, then the end".to_owned()),
+                    ending => Err(format!("hears {ending}")),
+                }
+            }
             Does::HearsTheEnd | Does::HearsAReset | Does::HearsAClose | Does::HearsTheAlert(_) => {
                 while self.more().await.is_ok() {}
                 let (goodbyes, left) = self.left();

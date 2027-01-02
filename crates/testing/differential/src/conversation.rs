@@ -376,6 +376,8 @@ pub enum Does {
     HearsAPage,
     /// The same, but how much there is depends on who is faster.
     HearsAnything,
+    /// One head or nothing, then the end of the stream.
+    HearsAHeadAtMost(Expected),
     HearsTheEnd,
     HearsAReset,
     /// Any end of the connection.
@@ -755,6 +757,18 @@ impl Who {
     /// Read whatever comes, until the worker closes the connection.
     pub fn hears_anything(self) -> Step {
         Step::Peer(self, Does::HearsAnything)
+    }
+
+    /// Hear the end of the stream, and before it one head that starts with `start`, or nothing.
+    /// For a request that may cross the end of this side: whether the worker has seen that end
+    /// when it writes depends on the network. What it counts of that is not compared.
+    pub fn hears_a_head_at_most(self, start: &'static str) -> Step {
+        let expected = Expected {
+            start,
+            with: Vec::new(),
+            without: Vec::new(),
+        };
+        Step::Peer(self, Does::HearsAHeadAtMost(expected))
     }
 
     /// Hear the end of the stream, and nothing before.

@@ -264,6 +264,9 @@ fn sent_again() -> Vec<Conversation> {
         )
         .is_logged(&["GET served / 200", "GET served / 200"])
         .ends_with_counts(&[("served backend.retry.stale_upstream", 1)]),
+        // Whether the worker sees the end or the request first, the next backend answers it. The
+        // conversations `idle_backend_that_ends` and `kept_connection_that_ends_under_a_request`
+        // each have one of the two orders.
         http(
             "kept_connection_that_ends_as_the_request_leaves",
             [
@@ -273,6 +276,7 @@ fn sent_again() -> Vec<Conversation> {
                     backend(1).hears_head("GET / HTTP/1.1\r\n"),
                 ]),
                 answers(backend(1), client(0)),
+                vec![backend(0).hears_a_head_at_most("GET / HTTP/1.1\r\n")],
             ]
             .concat(),
         ),
