@@ -1112,6 +1112,8 @@ struct Link {
     /// How much of what the backend sent the worker read while the connection was at rest:
     /// no session ran for it.
     heard_at_rest: usize,
+    /// How much of it the worker had read when it heard that it stops.
+    read_before_stop: usize,
     /// How much it receives at once until everybody cooperates, at most.
     gulp: usize,
     /// Whether the worker took a turn since the backend accepted it.
@@ -2326,10 +2328,15 @@ impl World {
                 self.clients[client].closing |= closing;
                 let exchange = &self.exchanges[id];
                 let http1 = self.clients[client].version == Version::Http1;
-                // What a backend babbles answers a request in the turn that reads it.
+                // What a backend babbles answers a request in the turn that reads it. The
+                // request may have left in that turn too.
                 let is_babble = exchange.read_before_stop
-                    && exchange.attempts.is_empty()
-                    && exchange.excuses.contains(&Excuse::Babble);
+                    && exchange.excuses.contains(&Excuse::Babble)
+                    && exchange.attempts.last().is_none_or(|attempt| {
+                        let link = &self.links[&attempt.link];
+                        let babble = link.spoiled.map(|(at, _)| at);
+                        babble.is_some_and(|at| at <= link.read_before_stop)
+                    });
                 assert!(
                     closing || !http1 || !exchange.is_last || is_babble,
                     "client {client} does not know that {id} is its last request: {exchange:?}"
@@ -2789,6 +2796,7 @@ impl World {
             sent: 0,
             received: 0,
             heard_at_rest: 0,
+            read_before_stop: 0,
             gulp: self.gulp(),
             known: false,
             then: None,
@@ -4047,6 +4055,9 @@ impl World {
             return;
         }
         self.heard_of_the_stop = true;
+        for (id, link) in &mut self.links {
+            link.read_before_stop = self.network.connection(*id).read;
+        }
         for id in 0..self.exchanges.len() {
             let exchange = &self.exchanges[id];
             let client = self.network.connection(self.clients[exchange.client].id);
