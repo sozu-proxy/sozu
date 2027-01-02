@@ -7,7 +7,7 @@ use sozu_connector_contract::{
     actions::Service,
     biscuit::{
         CLOCK_SKEW, Policy, PrivateKey, RefusedList, RevocationList, RevocationListPolicy, Token,
-        Trust, open_revocation_list,
+        Trust, open_revocation_list, reopen_revocation_list,
     },
     types::{Freshness, SignedList},
 };
@@ -99,6 +99,13 @@ fn refused_deliveries(key: &PrivateKey) -> Vec<(Delivery, &'static [&'static str
         (
             Delivery {
                 now: NOW + DAY,
+                ..delivery().knowing(18)
+            },
+            &["check:expired", "check:rollback"],
+        ),
+        (
+            Delivery {
+                now: NOW + DAY,
                 ..delivery()
             },
             &["check:expired"],
@@ -159,7 +166,7 @@ fn a_list_is_opened_once_and_never_goes_back() {
         let refusal = delivery.open().expect_err("refused");
         assert_eq!(refusal, refused_list(codes));
         // The only refusal to which the contract gives a status.
-        assert_eq!(refusal.is_rollback(), codes == ["check:rollback"]);
+        assert_eq!(refusal.is_rollback(), codes.contains(&"check:rollback"));
     }
     // No list goes past a serial that none can have.
     let delivery = Delivery::new(&key, sign_list([], 17, NOW, &key)).knowing(u64::MAX);
@@ -176,6 +183,35 @@ fn a_list_is_opened_once_and_never_goes_back() {
         Delivery::new(&key, longer.as_bytes().to_vec()).open(),
         Err(refused_list(&["token-limit:TooManyBlocks"]))
     );
+}
+
+/// TO SEE THIS RED: in `reopen_revocation_list`, keep every statement, or none.
+#[test]
+fn a_list_that_has_ended_is_opened_again_and_allows_nothing() {
+    let key = PrivateKey::new();
+    let reopen = |delivery: &Delivery| {
+        let policy = RevocationListPolicy::new();
+        let Delivery {
+            list,
+            trust,
+            lb_cluster,
+            now,
+        } = delivery;
+        reopen_revocation_list(list, trust, &policy, lb_cluster, *now)
+    };
+    for (delivery, codes) in refused_deliveries(&key) {
+        let others: Vec<_> = (codes.iter().copied())
+            .filter(|code| *code != "check:expired")
+            .collect();
+        match others.as_slice() {
+            [] => {
+                let list = reopen(&delivery).expect("the same list");
+                assert_eq!(list.freshness(delivery.now), None);
+                assert!(list.revoked.contains(&vec![1; 64]));
+            }
+            others => assert_eq!(reopen(&delivery), Err(refused_list(others))),
+        }
+    }
 }
 
 /// The gate of the policies of the services, for this one.

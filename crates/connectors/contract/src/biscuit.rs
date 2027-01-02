@@ -637,12 +637,13 @@ fn attenuation_limits() -> BlockLimits {
 
 /// The limits of the evaluation itself. The steps decide. The time only guards against an engine
 /// that would escape them, hence far above the default of 1 ms, which a thread that loses the
-/// processor can miss: `tests/official_samples.rs` shows it.
+/// processor can miss: `tests/official_samples.rs` shows it. A busy machine takes it away for more
+/// than 50 ms at times, and a right token must not be refused for that.
 pub fn run_limits() -> AuthorizerLimits {
     AuthorizerLimits {
         max_facts: 512,
         max_iterations: 4,
-        max_time: Duration::from_millis(50),
+        max_time: Duration::from_millis(500),
         max_steps: 2_000,
     }
 }
@@ -980,9 +981,9 @@ struct Names {
     policies: Vec<String>,
 }
 
-fn with_statements(
+fn with_statements<'a>(
     facts: impl Iterator<Item = Fact>,
-    statements: &[Statement],
+    statements: impl IntoIterator<Item = &'a Statement>,
     token: &Biscuit,
 ) -> Result<(biscuit_auth::Authorizer, Names), Refusal> {
     let mut names = Names {
@@ -1140,10 +1141,16 @@ impl RevocationList {
 pub struct RefusedList(pub Vec<String>);
 
 impl RefusedList {
-    /// The list is right, and older than the one that the service has. The contract gives it a
-    /// status of its own, 409.
+    /// The list is right, and older than the one that the service has. It can have ended since. The
+    /// contract gives it a status of its own, 409.
     pub fn is_rollback(&self) -> bool {
-        matches!(self.0.as_slice(), [code] if code == "check:rollback")
+        (self.0.iter()).all(|code| ["check:rollback", "check:expired"].contains(&code.as_str()))
+            && self.0.iter().any(|code| code == "check:rollback")
+    }
+
+    /// Nothing was decided: the machine was too busy. The same list can be right the next time.
+    pub fn is_temporary(&self) -> bool {
+        self.0.iter().any(|code| code == "evaluation-timeout")
     }
 }
 
@@ -1169,6 +1176,30 @@ pub fn open_revocation_list(
     lb_cluster: &str,
     now: u64,
 ) -> Result<RevocationList, RefusedList> {
+    open_list(list, trust, policy.statements.iter(), lb_cluster, now)
+}
+
+/// Opens again the list that the service put aside before it stopped. It may have ended since, and
+/// what it revokes has to stay revoked: only [`RevocationList::freshness`] says so, and with such a
+/// list every request is refused until the next one comes.
+pub fn reopen_revocation_list(
+    list: &SignedList,
+    trust: &Trust,
+    policy: &RevocationListPolicy,
+    lb_cluster: &str,
+    now: u64,
+) -> Result<RevocationList, RefusedList> {
+    let statements = (policy.statements.iter()).filter(|statement| statement.id != "expired");
+    open_list(list, trust, statements, lb_cluster, now)
+}
+
+fn open_list<'a>(
+    list: &SignedList,
+    trust: &Trust,
+    statements: impl Iterator<Item = &'a Statement>,
+    lb_cluster: &str,
+    now: u64,
+) -> Result<RevocationList, RefusedList> {
     let list = open(list.as_bytes(), trust, &list_limits())?;
     let known_serial = trust.revocation_list.as_ref().map_or(0, |list| list.serial);
     let facts = [
@@ -1183,7 +1214,7 @@ pub fn open_revocation_list(
             )],
         ),
     ];
-    let (mut authorizer, names) = with_statements(facts.into_iter(), &policy.statements, &list)?;
+    let (mut authorizer, names) = with_statements(facts.into_iter(), statements, &list)?;
     (authorizer.authorize()).map_err(|e| names.refused(e, "list"))?;
 
     let query =

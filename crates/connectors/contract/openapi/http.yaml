@@ -32,7 +32,7 @@ info:
     Values are runtime expressions of OpenAPI (`$request.path.x`, `$request.query.x`, `$request.body#/x`), or `*`, `$connector.member` (configuration), `$computed.listener_id` and `$computed.frontend_id` (computed from the body by the rule above). In `backend-clusters`, a query parameter that is absent declares nothing and a repeated one declares each value; a body field that is absent or `null`, and an empty value, declare the empty string, which stands for "no backend cluster" and which a token kept to some backend clusters refuses.
     `on-refusal: gap` turns a 403 of this entry into a gap of the document; without it, or with `deny`, the request is refused.
     `x-biscuit-refusals` gives the HTTP status of every `authorization_code`. A `*` stands for the rest of the code. With several reasons, 401 wins, then 403.
-    `x-sozu-commands` gives the verbs of the command socket that the connector may send. A write can also send the reads of what it changes.
+    `x-sozu-commands` gives the verbs of the command socket that the connector may send. Any request can also send `ListWorkers` and `CountRequests`, which say whether it is still the same Sōzu and whether its state changed. A write can also send the reads of what it changes.
 servers: [{url: 'https://lb-03.example.com:8443', description: Fictitious instance}]
 security:
 - {biscuit: []}
@@ -197,7 +197,7 @@ paths:
       - {biscuit: ['instance:read']}
       x-biscuit:
       - {action: 'instance:read', resource: {type: instance, id: $connector.member}, affects: [instance], backend-clusters: []}
-      x-sozu-commands: [QueryProtectedHealthCheckSupport]
+      x-sozu-commands: [QueryCapabilities]
       parameters: [{$ref: '#/components/parameters/RequestId'}]
       responses:
         '200':
@@ -218,13 +218,16 @@ paths:
                     - name: protected-health-check
                       status: supported
                       evidence: asked
-                      detail: protected health checks are supported by 2 worker(s)
-                    - {name: unix-backend, status: supported, evidence: inferred}
                     - name: frontend-priority
+                      status: unsupported
+                      evidence: asked
+                      workers: [1]
+                      detail: A worker does not know it. It came in Sōzu 2.4.0.
+                    - name: weighted-clusters
                       status: unknown
                       evidence: none
-                      workers: [0, 1]
-                      detail: No verb of Sōzu tells whether a worker knows it. An old worker does not answer the order.
+                      workers: [0]
+                      detail: It came in Sōzu 2.4.0, and not every worker says what it knows.
         '400': {$ref: '#/components/responses/InvalidRequest'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
@@ -534,7 +537,7 @@ paths:
                       runtime_only: true
                     - {limit_name: max-connection-attempts, readable: false, value: null, workers: [], runtime_only: true}
                     gaps:
-                    - {code: backend-clusters-unreadable, detail: 'failed to query clusters: timed out waiting for every worker', resources: []}
+                    - {code: workers-not-answering, detail: '`backend_clusters`: 1 of 2 workers did not answer in time', resources: []}
                 without_certificates:
                   summary: The token has no `certificate:read`
                   value:
@@ -1040,7 +1043,7 @@ paths:
       - {biscuit: ['certificate:read']}
       x-biscuit:
       - {action: 'certificate:read', resource: {type: certificate, id: '*'}, affects: [certificate], backend-clusters: []}
-      x-sozu-commands: [QueryCertificatesFromTheState, QueryCertificatesFromWorkers]
+      x-sozu-commands: [ListListeners, QueryCertificatesFromTheState, QueryCertificatesFromWorkers]
       parameters:
       - {$ref: '#/components/parameters/RequestId'}
       - {$ref: '#/components/parameters/PageSize'}
@@ -1155,7 +1158,7 @@ paths:
         resource: {type: certificate, id: '{$request.path.listener_id}/{$request.path.fingerprint}'}
         affects: [certificate]
         backend-clusters: []
-      x-sozu-commands: [QueryCertificatesFromTheState, QueryCertificatesFromWorkers]
+      x-sozu-commands: [ListListeners, QueryCertificatesFromTheState, QueryCertificatesFromWorkers]
       parameters: [{$ref: '#/components/parameters/RequestId'}]
       responses:
         '200':
@@ -1292,7 +1295,7 @@ paths:
       - {biscuit: ['certificate:read']}
       x-biscuit:
       - {action: 'certificate:read', resource: {type: certificate, id: '*'}, affects: [certificate], backend-clusters: []}
-      x-sozu-commands: [QueryCertificatesFromTheState, QueryCertificatesFromWorkers]
+      x-sozu-commands: [ListListeners, QueryCertificatesFromTheState, QueryCertificatesFromWorkers]
       parameters:
       - {$ref: '#/components/parameters/RequestId'}
       - {$ref: '#/components/parameters/PageSize'}
@@ -2373,7 +2376,7 @@ paths:
       operationId: getMetrics
       tags: [metrics]
       summary: Metrics, worker by worker
-      description: 'A worker that does not answer keeps its line, with `result: no_answer`. For Prometheus, keep `sozu exporter prometheus`.'
+      description: 'A worker that does not answer keeps its line, with `result: no_answer`. The pages are those of the backend clusters that the request names: each page repeats the metrics of the processes. One of them that has no metric has none here, whether it exists or not. Histograms and series are left out: for them and for Prometheus, keep `sozu exporter prometheus`.'
       security:
       - {biscuit: ['metrics:read']}
       x-biscuit:
@@ -2429,7 +2432,7 @@ paths:
       operationId: streamEvents
       tags: [events]
       summary: Backend state changes, as Server-Sent Events
-      description: 'Reads the dedicated events socket of Sōzu, which is read only. At most once: a loss gives an `event: gap` message, never silence. The stream ends at `max_stream_seconds`,
+      description: 'Reads the dedicated events socket of Sōzu, which is read only. At most once: a loss gives an `event: gap` message. Sōzu says that it dropped events with its next one only, which can take hours: read the state again from time to time. The stream ends at `max_stream_seconds`,
         at the expiry of the token, or at shutdown; reconnect with `Last-Event-ID`. A comment line is sent every 15 seconds.'
       security:
       - {biscuit: ['event:read']}
@@ -3049,18 +3052,19 @@ components:
           - extended-redirect
           - frontend-priority
           - frontend-replace
+          - weighted-clusters
         status: {type: string, enum: [supported, unsupported, unknown]}
         evidence:
           type: string
-          enum: [asked, inferred, refusal, declared, none]
-          description: '`asked`: every worker answered the capability question of Sōzu. `inferred`: a verb released no later than an asked one. `refusal`: an order on this
+          enum: [asked, refusal, declared, none]
+          description: '`asked`: the main process and the workers of Sōzu say what they know, since its version 2.4.0. `refusal`: an order on this
             verb was refused as unknown. `declared`: from the configured version.'
         detail: {type: string, maxLength: 512}
         workers:
           type: array
           items: {type: integer, minimum: 0}
           maxItems: 1024
-          description: The `worker_id` of each worker that does not prove the capability. Absent when every worker proves it.
+          description: The `worker_id` of each worker that does not prove the capability. Absent when `status` is `supported`.
       required: [name, status, evidence]
     Capabilities:
       type: object
@@ -3140,7 +3144,7 @@ components:
           type: array
           items: {type: string, enum: [TLS_1_2, TLS_1_3]}
           maxItems: 2
-        cipher_suites: {type: array, items: {type: string, maxLength: 64}, maxItems: 64}
+        cipher_suites: {type: array, items: {type: string, maxLength: 64}, maxItems: 64, description: 'The suites that Sōzu applies: its key `cipher_list`, and not `cipher_suites`, which it ignores.'}
         groups: {type: array, items: {type: string, maxLength: 64}, maxItems: 32}
         tickets_per_connection: {type: integer, minimum: 0, maximum: 1000}
         alpn_protocols:
@@ -3273,6 +3277,9 @@ components:
         name: {type: string, minLength: 1, maxLength: 128}
         kind: {type: string, enum: [exact, regex, present]}
         value: {type: [string, 'null'], maxLength: 4096}
+        value_masked:
+          type: boolean
+          description: 'In an answer only. `true`: `value` is `null` because the name is sensitive, as the one of a `HeaderEdit`. A write says the value, and one that holds `value_masked` is refused. The `frontend_id` is made from the value nonetheless, without a key: who reads the frontend can check a guess, so only a value that nobody can guess stays secret.'
       required: [name, kind]
       additionalProperties: false
     Tags:
@@ -3810,10 +3817,10 @@ components:
           - worker-listeners
           - clusterless-frontends-in-workers
           - certificates-not-authorized
-          - backend-clusters-unreadable
+          - workers-not-answering
           - response-too-large
           - objects-not-representable
-          description: '`objects-not-representable`: an object of Sōzu has an identifier that this API cannot hold, such as a name of 300 characters. Its whole section is `null`, because a list without it would say that it does not exist.'
+          description: '`workers-not-answering`: a section waits for every worker, and one did not answer in time. `detail` names the section. `objects-not-representable`: an object of Sōzu has an identifier that this API cannot hold, such as a name of 300 characters. Its whole section is `null`, because a list without it would say that it does not exist.'
         detail: {type: string, maxLength: 512}
         resources: {type: array, items: {type: string, maxLength: 300}, maxItems: 1000}
       required: [code, detail]
@@ -4806,7 +4813,7 @@ components:
                 retry: {allowed: false, how: new_request}
                 expected_id: be_l4l7gjlcmuzuigajzhwu7lt37r
     TooManyRequests:
-      description: Too many requests of this token, or too many event streams.
+      description: Too many requests of this token, of this certificate or of this address, or too many event streams.
       headers: {Request-Id: {$ref: '#/components/headers/RequestId'}, Retry-After: {$ref: '#/components/headers/RetryAfter'}}
       content:
         application/problem+json:

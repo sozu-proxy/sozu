@@ -690,15 +690,14 @@ names! { CapabilityName, "capability" {
     HttpsClientAuth = "https-client-auth", SessionClose = "session-close",
     FixedAnswer = "fixed-answer", ExtendedRedirect = "extended-redirect",
     FrontendPriority = "frontend-priority", FrontendReplace = "frontend-replace",
+    WeightedClusters = "weighted-clusters",
 } }
 names! { CapabilityStatus, "status of a capability" {
     Supported = "supported", Unsupported = "unsupported", Unknown = "unknown",
 } }
 names! { Evidence, "evidence" {
-    /// Every worker answered the capability question of Sōzu.
+    /// The processes of Sōzu say what they know.
     Asked = "asked",
-    /// A verb released no later than an asked one.
-    Inferred = "inferred",
     /// An order on this verb was refused as unknown.
     Refusal = "refusal",
     /// From the configured version.
@@ -887,6 +886,9 @@ objects! {
         name: HeaderName,
         kind: PredicateKind,
         either value: Masked,
+        /// In an answer only. `value` is then `None` because the name is
+        /// [sensitive](HeaderName::is_sensitive): a write says the value.
+        optional value_masked: bool,
     }
 
     /// The identity of an HTTP or HTTPS frontend in Sōzu. Neither the backend cluster, nor the
@@ -1457,7 +1459,8 @@ names! { GapCode, "gap" {
     WorkerListeners = "worker-listeners",
     ClusterlessFrontendsInWorkers = "clusterless-frontends-in-workers",
     CertificatesNotAuthorized = "certificates-not-authorized",
-    BackendClustersUnreadable = "backend-clusters-unreadable",
+    /// A section waits for every worker, and one did not answer in time.
+    WorkersNotAnswering = "workers-not-answering",
     ResponseTooLarge = "response-too-large",
     /// An object of Sōzu has an identifier that this API cannot hold, so its whole section is
     /// `None`: a list without it would say that it does not exist.
