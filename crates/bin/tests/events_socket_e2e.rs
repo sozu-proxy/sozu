@@ -15,6 +15,8 @@
 //! - every frame carries the tags folded from the frontend, and
 //!   `frontend_count`;
 //! - `sequence` increases strictly, so a reader can tell a gap from a restart;
+//! - what happens while nobody reads has its numbers, so the next reader finds
+//!   out how many events it missed, and `counted_since` tells another Sōzu;
 //! - a concurrent `SubscribeEvents` client still receives the plain, tagless
 //!   `Event`, which #2001 requires to stay unchanged;
 //! - the socket file carries the configured mode.
@@ -284,20 +286,24 @@ backend_id = "b1"
     );
     std::fs::write(&config_path, &config).expect("write config");
 
-    let master = Command::new(env!("CARGO_BIN_EXE_sozu"))
-        .env_remove("RUST_LOG")
-        .args(["start", "-c", config_path.to_str().unwrap()])
-        .spawn()
-        .expect("spawn sozu start");
+    let start = || {
+        let master = Command::new(env!("CARGO_BIN_EXE_sozu"))
+            .env_remove("RUST_LOG")
+            .args(["start", "-c", config_path.to_str().unwrap()])
+            .spawn()
+            .expect("spawn sozu start");
 
-    let ready_by = Instant::now() + Duration::from_secs(20);
-    while !master_answers(&config_path) {
-        if Instant::now() > ready_by {
-            stop(master);
-            panic!("the master never answered on {}", command_socket.display());
+        let ready_by = Instant::now() + Duration::from_secs(20);
+        while !master_answers(&config_path) {
+            if Instant::now() > ready_by {
+                stop(master);
+                panic!("the master never answered on {}", command_socket.display());
+            }
+            thread::sleep(Duration::from_millis(100));
         }
-        thread::sleep(Duration::from_millis(100));
-    }
+        master
+    };
+    let master = start();
 
     // The mode is applied right after `bind(2)`, before anything accepts.
     let mode = std::fs::metadata(&events_socket)
@@ -347,7 +353,30 @@ backend_id = "b1"
     drop(backend);
 
     let all: Vec<BackendEvent> = down.into_iter().chain(up).collect();
-    let plain = subscriber.drain_plain_events();
+    let mut plain = subscriber.drain_plain_events();
+
+    // --- down again, and nobody reads --------------------------------------
+    drop(reader);
+    let unhealthy = EventKind::HealthCheckUnhealthy as i32;
+    let heard_by = Instant::now() + TRANSITION_TIMEOUT;
+    while plain.iter().filter(|event| event.kind == unhealthy).count() < 2 {
+        assert!(Instant::now() < heard_by, "the backend never went down");
+        plain.extend(subscriber.drain_plain_events());
+    }
+
+    // --- up, and somebody reads again --------------------------------------
+    let mut reader = EventReader::connect(&events_socket);
+    let backend = TcpListener::bind(("127.0.0.1", backend_port)).expect("re-bind the backend");
+    let mut again = reader.collect_until(&[EventKind::HealthCheckHealthy]);
+    stop(master);
+    again.extend(reader.drain());
+    plain.extend(subscriber.drain_plain_events());
+
+    // --- Sōzu starts again --------------------------------------------------
+    let master = start();
+    let mut reader = EventReader::connect(&events_socket);
+    drop(backend);
+    let anew = reader.collect_until(&[EventKind::HealthCheckUnhealthy]);
     stop(master);
 
     // The unchanged bus: same transitions, as `Event`, which has no tags at
@@ -406,4 +435,38 @@ backend_id = "b1"
         sequences.windows(2).all(|pair| pair[0] < pair[1]),
         "sequence must increase strictly, got {sequences:?}"
     );
+
+    // The subscriber heard of every transition since the start, so their number
+    // is the one of the last. TO SEE THIS RED: in
+    // `CommandHub::publish_backend_event`, count only what a reader is told.
+    let transitions = plain
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind(),
+                EventKind::BackendDown
+                    | EventKind::BackendUp
+                    | EventKind::HealthCheckHealthy
+                    | EventKind::HealthCheckUnhealthy
+                    | EventKind::NoAvailableBackends
+                    | EventKind::ClusterRecovered
+            )
+        })
+        .count();
+    let (last, next) = (all.last().expect("an event"), &again[0]);
+    assert!(
+        next.sequence > last.sequence + 1,
+        "the events that nobody read are missing between {} and {}",
+        last.sequence,
+        next.sequence
+    );
+    assert_eq!(
+        again.last().map(|event| event.sequence),
+        Some(transitions as u64)
+    );
+    assert!(next.counted_since.is_some());
+    assert_eq!(next.counted_since, last.counted_since, "Sōzu ran on");
+    // TO SEE THIS RED: in `Server::with_system`, give `events_counted_since` a constant.
+    assert!(anew[0].counted_since.is_some());
+    assert_ne!(anew[0].counted_since, next.counted_since, "another Sōzu");
 }

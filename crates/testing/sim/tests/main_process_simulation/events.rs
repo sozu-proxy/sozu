@@ -89,7 +89,13 @@ pub fn backend_down() -> Event {
 
 /// The numbers of the events that somebody read on their socket. Each comes with the process
 /// of the worker that told it, and says which one of its events it is.
-pub type Numbers = BTreeMap<u64, (u32, usize)>;
+#[derive(Debug, Default)]
+pub struct Numbers {
+    pub told: BTreeMap<u64, (u32, usize)>,
+    /// When the count began, as the first event said. Until the main process stops, they all
+    /// say the same.
+    counted_since: Option<u64>,
+}
 
 /// Whether the socket of the events tells of this `event`.
 fn is_of_server(event: &Event) -> bool {
@@ -194,8 +200,11 @@ impl Reader {
             assert!(is_next, "{event:?} comes after the number {:?}", self.last);
             self.last = Some(event.sequence);
             let its = (process, number);
-            let same = numbers.insert(event.sequence, its).unwrap_or(its);
+            let same = numbers.told.insert(event.sequence, its).unwrap_or(its);
             assert_eq!(same, its, "two events have the number {}", event.sequence);
+            let since = event.counted_since.expect("when the count began");
+            let first = *numbers.counted_since.get_or_insert(since);
+            assert_eq!(since, first, "{event:?} is of another count");
         }
         // The next main process knows nothing of the readers of this one.
         let is_over = self.door == Door::TurnedAway || (self.door == Door::In && has_ended);
@@ -231,10 +240,15 @@ impl Reader {
         number
     }
 
-    /// The main process sleeps: it told this reader all that it read of the `workers`.
+    /// The main process sleeps: it told this reader all that it read of the `workers`. The
+    /// last number is how many events of servers they told since it started, whether somebody
+    /// read them or not.
     pub fn check<'a>(&self, workers: impl Iterator<Item = (&'a u32, &'a Worker)>) {
         assert_eq!(self.door, Door::In, "nobody opens to it");
+        let mut of_servers = 0;
         for (process, worker) in workers {
+            let read = &worker.events[..worker.events_read];
+            of_servers += read.iter().filter(|event| is_of_server(event)).count();
             let next = self.next.get(process).copied().unwrap_or_default();
             let missed = self.may_miss.get(process).copied().unwrap_or_default();
             let from = next.max(missed).min(worker.events_read);
@@ -244,6 +258,9 @@ impl Reader {
                 "a reader is not told of worker {}: {due:?}",
                 worker.id
             );
+        }
+        if let Some(last) = self.last {
+            assert_eq!(last, of_servers as u64, "the number of the last event");
         }
     }
 }

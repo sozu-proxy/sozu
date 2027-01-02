@@ -5,7 +5,7 @@ use std::{io, mem, os::unix::net::UnixStream as StdUnixStream, thread, time::Dur
 
 use prost::Message as _;
 use sozu_client::events::{
-    self, Continuity, End, LENGTH_PREFIX, MAX_FRAME_BYTES, connect, decode, next_frame,
+    self, Continuity, End, LENGTH_PREFIX, MAX_FRAME_BYTES, Position, connect, decode, next_frame,
     note_sequence, read_frames,
 };
 use sozu_command_lib::{
@@ -322,18 +322,54 @@ async fn a_missing_socket_is_said_once_and_waited_for_longer_and_longer() {
     drop(listener);
 }
 
+/// Sōzu counts from 1 again after a restart. When more events came since than the
+/// reader had read before, their number alone looks like a gap, or like nothing.
+///
+/// TO SEE THIS RED: in `Position::note`, look at the `sequence` alone.
+#[test]
+fn a_restart_is_seen_even_when_the_new_count_is_ahead() {
+    let mut position = Position::default();
+
+    for (counted_since, sequence, continuity) in [
+        (Some(1_000), 41, Continuity::Next),
+        (Some(1_000), 42, Continuity::Next),
+        (Some(1_000), 45, Continuity::Missed(2)),
+        (Some(2_000), 46, Continuity::Restarted { previous: 45 }),
+        (Some(2_000), 47, Continuity::Next),
+        (Some(3_000), 60, Continuity::Restarted { previous: 47 }),
+        (Some(4_000), 1, Continuity::Restarted { previous: 60 }),
+        // The clock of the host went back.
+        (Some(2_000), 2, Continuity::Restarted { previous: 1 }),
+        // A Sōzu that does not say when it began is another one than the last.
+        (None, 3, Continuity::Restarted { previous: 2 }),
+        (None, 5, Continuity::Missed(1)),
+        (None, 1, Continuity::Restarted { previous: 5 }),
+        (Some(5_000), 2, Continuity::Restarted { previous: 1 }),
+    ] {
+        let event = BackendEvent {
+            counted_since,
+            ..event(sequence)
+        };
+        assert_eq!(position.note(&event), continuity, "{event:?}");
+        let expected = Position {
+            sequence: Some(sequence),
+            counted_since,
+        };
+        assert_eq!(position, expected, "the event becomes the last one read");
+    }
+}
+
 /// An upgrade of Sōzu: the connection ends, and the socket stays. The events that
-/// another reader got in the meantime are missed ones. Without one, Sōzu would not
-/// have numbered them.
+/// came in the meantime are missed ones, whether another reader got them or not.
 ///
 /// TO SEE THIS RED: in `note_sequence`, find nothing missing.
 #[tokio::test]
-async fn what_another_reader_got_between_two_connections_is_missed() {
+async fn what_came_between_two_connections_is_missed() {
     let directory = tempfile::tempdir().expect("a temporary directory");
     let socket = directory.path().join("events.sock");
     let listener = UnixListener::bind(&socket).expect("to open the socket");
     let never = |error| panic!("the socket is there, got {error}");
-    let mut last = None;
+    let mut position = Position::default();
     let mut read = Vec::new();
 
     for published in [[1, 2], [5, 6]] {
@@ -350,7 +386,7 @@ async fn what_another_reader_got_between_two_connections_is_missed() {
             let mut frames = events::read_frames(&mut reader, &mut buffer).await;
             for payload in mem::take(&mut frames.payloads) {
                 let event = decode(&payload).expect("a backend event");
-                read.push(note_sequence(event.sequence, &mut last));
+                read.push(position.note(&event));
             }
             if let Some(end) = frames.end {
                 break end;

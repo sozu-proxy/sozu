@@ -305,7 +305,7 @@ impl World {
             heard: Vec::new(),
             readers: Vec::new(),
             unseen: None,
-            numbers: Numbers::new(),
+            numbers: Numbers::default(),
             goes_on: false,
             upkeep: BTreeSet::new(),
             upgraded: BTreeMap::new(),
@@ -380,7 +380,7 @@ impl World {
         }
         self.readers.clear();
         self.unseen = None;
-        self.numbers.clear();
+        self.numbers = Numbers::default();
         self.goes_on = false;
         let mut rng = self.machine.rng.borrow_mut().fork();
         if rng.chance(1, 2) {
@@ -1733,11 +1733,14 @@ impl World {
             let number = self.machine.number(worker);
             (number, &*workers[&number].events)
         };
-        let known = self.numbers.len();
+        let known = self.numbers.told.len();
         let numbers = &mut self.numbers;
         (self.readers).retain_mut(|reader| reader.hears(workers.iter(), told, numbers, has_ended));
-        sometimes!(self.goes_on && self.numbers.len() > known, NUMBERS_GO_ON);
-        self.goes_on |= is_replaced && !self.numbers.is_empty();
+        sometimes!(
+            self.goes_on && self.numbers.told.len() > known,
+            NUMBERS_GO_ON
+        );
+        self.goes_on |= is_replaced && !self.numbers.told.is_empty();
         // The next one has yet to see those who wait, and knows nothing of the others.
         self.unseen
             .take_if(|unseen| has_ended && *unseen != Unseen::Comes);

@@ -2412,6 +2412,10 @@ pub(crate) struct UpgradeSnapshot {
     /// which is the honest signal. `0` from a main that predates the field.
     #[serde(default)]
     pub events_sequence: u64,
+    /// When that count began (`Server::events_counted_since`). `None` from a main
+    /// that predates the field: the new one then says that it began with it.
+    #[serde(default)]
+    pub events_counted_since: Option<u64>,
     /// The orders that may still have to be undone (`Server::rollbacks`). Empty from
     /// a main that predates the field, whose tasks hold no claim on them either.
     #[serde(default)]
@@ -2823,6 +2827,7 @@ pub(crate) mod tests {
             boot_generation: 16,
             events_socket_fd: Some(17),
             events_sequence: 18,
+            events_counted_since: Some(1_798_883_899_000),
             rollbacks: RollbackLedgerSnapshot::default(),
             loaded_state_file: None,
         })
@@ -3499,6 +3504,7 @@ pub(crate) mod tests {
             .expect("a valid snapshot");
         assert_eq!(parsed.events_socket_fd, Some(17));
         assert_eq!(parsed.events_sequence, 18);
+        assert_eq!(parsed.events_counted_since, Some(1_798_883_899_000));
     }
 
     /// A main process predating the feature writes neither field. Its snapshot
@@ -3514,6 +3520,7 @@ pub(crate) mod tests {
             .expect("the v2 envelope");
         assert!(snapshot.remove("events_socket_fd").is_some());
         assert!(snapshot.remove("events_sequence").is_some());
+        assert!(snapshot.remove("events_counted_since").is_some());
 
         let parsed = serde_json::from_value::<UpgradeData>(encoded)
             .expect("an older snapshot must still parse")
@@ -3521,6 +3528,7 @@ pub(crate) mod tests {
             .expect("a valid snapshot");
         assert_eq!(parsed.events_socket_fd, None);
         assert_eq!(parsed.events_sequence, 0);
+        assert_eq!(parsed.events_counted_since, None);
     }
     #[test]
     fn v2_upgrade_wire_has_an_incompatible_top_level_envelope() {

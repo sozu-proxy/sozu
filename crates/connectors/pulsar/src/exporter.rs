@@ -26,7 +26,7 @@ use magnetar::{
     send_with_interceptors,
 };
 use prost::Message as _;
-use sozu_client::events::{self, Continuity, End, decode};
+use sozu_client::events::{self, Continuity, End, Position, decode};
 use sozu_command_lib::proto::command::BackendEvent;
 use tokio::{
     net::UnixStream,
@@ -145,7 +145,7 @@ async fn export(config: ExporterConfiguration) -> Result<(), Error> {
         "Exporting Sōzu backend events to Pulsar"
     );
 
-    let mut last_sequence: Option<u64> = None;
+    let mut position = Position::default();
 
     // A Pulsar failure is returned to the caller: losing the broker is not
     // something this process can paper over, and a supervisor restart is the
@@ -153,7 +153,7 @@ async fn export(config: ExporterConfiguration) -> Result<(), Error> {
     loop {
         let stream = connect(&config.events_socket, min_backoff, max_backoff).await;
         // Returns on EOF, which a main upgrade causes routinely.
-        pump(stream, &producer, &mut last_sequence).await?;
+        pump(stream, &producer, &mut position).await?;
         info!("The connection to the events socket is over, reconnecting");
         sleep(min_backoff).await;
     }
@@ -185,7 +185,7 @@ async fn connect(socket: &Path, min_backoff: Duration, max_backoff: Duration) ->
 async fn pump(
     mut stream: UnixStream,
     producer: &Producer,
-    last_sequence: &mut Option<u64>,
+    position: &mut Position,
 ) -> Result<(), Error> {
     let mut buffer = Vec::new();
 
@@ -194,7 +194,7 @@ async fn pump(
         for payload in read.frames {
             match decode(&payload) {
                 Some(event) => {
-                    note_sequence(&event, last_sequence);
+                    note(&event, position);
                     publish(producer, &event).await?;
                 }
                 None => {
@@ -249,18 +249,36 @@ async fn read_frames(stream: &mut UnixStream, buffer: &mut Vec<u8>) -> Result<Re
 }
 
 /// Report a gap or a restart, so loss is visible rather than silent.
-fn note_sequence(event: &BackendEvent, last_sequence: &mut Option<u64>) {
-    match events::note_sequence(event.sequence, last_sequence) {
+fn note(event: &BackendEvent, position: &mut Position) {
+    match position.note(event) {
         Continuity::Next => {}
-        Continuity::Restarted { previous } => info!(
-            previous,
-            current = event.sequence,
-            "the events publisher restarted"
-        ),
+        Continuity::Restarted { previous } => {
+            info!(
+                previous,
+                current = event.sequence,
+                "the events publisher restarted"
+            );
+            // The new count began at 1, and nobody exported what came before this event.
+            let missed = event.sequence.saturating_sub(1);
+            if missed > 0 {
+                warn!(missed, "events were lost since the publisher restarted");
+            }
+        }
         Continuity::Missed(missed) => {
             warn!(missed, "the events socket dropped events for this reader")
         }
     }
+}
+
+/// [`note`] as the tests below call it: with the number of the last event alone.
+#[cfg(test)]
+fn note_sequence(event: &BackendEvent, last_sequence: &mut Option<u64>) {
+    let mut position = Position {
+        sequence: *last_sequence,
+        ..Position::default()
+    };
+    note(event, &mut position);
+    *last_sequence = position.sequence;
 }
 
 async fn publish(producer: &Producer, event: &BackendEvent) -> Result<(), Error> {
@@ -481,10 +499,40 @@ mod tests {
         assert_eq!(last, Some(1));
     }
 
+    /// Sōzu started again and is already further than before: this is a restart, and what
+    /// came since is lost all the same.
+    ///
+    /// TO SEE THIS RED: in `note`, compare the numbers alone (`events::note_sequence`), or
+    /// leave out the second line.
+    #[test]
+    fn a_restart_is_logged_even_when_the_new_count_is_ahead() {
+        capture::start();
+        let mut position = Position::default();
+        for (counted_since, sequence) in [(1_000, 4), (2_000, 9), (2_000, 10)] {
+            let event = BackendEvent {
+                sequence,
+                counted_since: Some(counted_since),
+                ..Default::default()
+            };
+            note(&event, &mut position);
+        }
+        let log = capture::logged();
+        let lines: Vec<_> = log.lines().collect();
+        let [restarted, lost] = lines[..] else {
+            panic!("two lines, got {lines:?}");
+        };
+        let text = "INFO sozu_pulsar_connector::exporter: \
+                    the events publisher restarted previous=4 current=9";
+        assert!(restarted.contains(text), "{restarted}");
+        let text = "WARN sozu_pulsar_connector::exporter: \
+                    events were lost since the publisher restarted missed=8";
+        assert!(lost.contains(text), "{lost}");
+    }
+
     /// The reader of the socket logs nothing itself: these lines are all that
     /// tells an operator why events are missing from the topic.
     ///
-    /// TO SEE THIS RED: in `read_frames` or `note_sequence`, leave out a line, or
+    /// TO SEE THIS RED: in `read_frames` or `note`, leave out a line, or
     /// change its level.
     #[tokio::test]
     async fn each_end_and_each_loss_is_logged_for_what_it_is() {

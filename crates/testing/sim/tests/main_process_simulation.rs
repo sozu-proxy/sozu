@@ -45,8 +45,9 @@
 //!     the trail that has one, of each worker that dies or starts without an order, and
 //!     of what each worker says of its backends. A new main process goes on. Who reads the
 //!     socket of the events (`events_socket`) is told of the backends only, and each time
-//!     with the next number. It has to come again when the main process is replaced, and
-//!     the new one goes on with the numbers. One reader too many is turned away.
+//!     with the next number, which counts also what nobody read. It has to come again when
+//!     the main process is replaced, and the new one goes on with the numbers. One reader too
+//!     many is turned away.
 //! 13. A visitor who comes while a worker is replaced finds a door: a listening socket is
 //!     always open, and a worker accepts on it. Whoever has a session gets an answer to what
 //!     it asked, also when the worker is told to leave meanwhile: the page of a server that
