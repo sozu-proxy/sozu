@@ -345,6 +345,13 @@ impl Model {
         let over: Vec<_> = over.map(|(client, _)| *client).collect();
         self.clients.retain(|client, _| !over.contains(client));
         acts.extend(over.into_iter().map(Act::Loses));
+        // Who is between two requests counts for no limit until the next one.
+        let is_between =
+            |its: &&mut Client| its.has_asked && matches!(its.at, At::Rests | At::AsksHalf(_));
+        for its in self.clients.values_mut().filter(is_between) {
+            its.counted_in.clear();
+            its.network_counted_in.clear();
+        }
         if finale == Finale::SoftThenHard {
             acts.extend(some_go_on.then_some(Act::Stops {
                 at_once: true,

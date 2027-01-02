@@ -1845,13 +1845,17 @@ impl World {
         }
     }
 
-    /// The clients whose requests reached the cluster, and that the worker still serves.
+    /// The clients that count for the limit of their address at the cluster: their requests
+    /// reached it, and the worker still serves them. One that a worker that stops leaves
+    /// between two requests gives its place back, and its next request takes one again.
     fn clients_of(&self, cluster: usize) -> BTreeSet<usize> {
-        let reached = self
-            .exchanges
-            .iter()
-            .filter(|exchange| exchange.cluster == Some(cluster) && !exchange.attempts.is_empty());
-        self.served(reached.map(|exchange| exchange.client).collect())
+        let exchanges = self.exchanges.iter().enumerate();
+        let reached = exchanges.filter(|(id, exchange)| {
+            let is_over = exchange.got.whole || self.is_written(*id);
+            let gave_back = is_over && self.stopping.is_some() && self.drains(exchange.client);
+            exchange.cluster == Some(cluster) && !exchange.attempts.is_empty() && !gave_back
+        });
+        self.served(reached.map(|(_, exchange)| exchange.client).collect())
     }
 
     /// Whether the worker took a client in, and did not close its connection since. Before
@@ -4988,6 +4992,10 @@ impl Harness {
             }
         }
         world.silent_holders = holders;
+        // Whoever is between two requests by now leaves its place to others.
+        if world.stopping.is_some() {
+            (0..CLUSTERS.len()).for_each(|cluster| world.crowds(cluster));
+        }
         for client in &world.clients {
             let known = before.get(&client.id).map_or(0, |view| view.read);
             let read = world.network.connection(client.id).read;
@@ -5529,19 +5537,19 @@ fn a_seed_always_does_the_same() {
 /// take then a seed of the campaign that fails without that excuse.
 #[test]
 fn a_request_behind_an_answer_that_outlives_the_stop_is_lost() {
-    run_to(0x2e, LOSES_THE_NEXT);
+    run_to(0x426, LOSES_THE_NEXT);
 }
 
 /// A worker that stops lacks a buffer for a request, and closes the clients that it left open
 /// between two of theirs ([`World::ends_the_grace`]). The sweep seldom comes to it. This seed
-/// does, and the request gets a 503 if the worker keeps them.
+/// does, and the request is lost if the worker keeps them.
 ///
 /// A change of the model draws another schedule: take then a seed of the campaign that fails
 /// when `Admission::may_lack_buffers` (`crates/proto/src/admission/mod.rs`) answers `false`
 /// during a stop.
 #[test]
 fn idle_clients_leave_their_buffers_to_a_request_when_the_worker_stops() {
-    run_to(0x8f9, ENDS_THE_GRACE);
+    run_to(0x10f3, ENDS_THE_GRACE);
 }
 
 /// Run this seed, which must come to what the log tells with a line that ends so.
