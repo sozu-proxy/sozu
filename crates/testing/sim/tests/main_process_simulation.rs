@@ -55,11 +55,12 @@
 //!     accepted, but for a TCP one. One that is told to remove a listener gives none to who
 //!     has just come there.
 //! 14. A worker that is told to leave does so once its visitors are served, and no later, and
-//!     tells each of them that it is the last answer. Who had an answer over HTTP/1.1, and
-//!     asks for nothing, may stay for as long as the listener says, five seconds if it says
-//!     nothing, and what it asks by then has its answer. It keeps nothing for a visitor who left
-//!     without waiting. It tells that a server is out of use once nobody uses it, and not
-//!     before.
+//!     tells each of them that it is the last answer, unless the server had sent this one
+//!     already. Who had an answer over HTTP/1.1, and asks for nothing, may stay for as long as
+//!     the listener says, five seconds if it says nothing, and what it asks by then has its
+//!     answer. If it says zero, the connection ends right behind the last answer, even if this
+//!     one does not say so. The worker keeps nothing for a visitor who left without waiting. It
+//!     tells that a server is out of use once nobody uses it, and not before.
 //! 15. A worker counts what its visitors went through since it started: who came and who is
 //!     there, what it was asked, what it has yet to answer, what it answered for each
 //!     cluster since this one was last removed, and its connections to the servers. It goes on
