@@ -1001,17 +1001,24 @@ impl CommandHub {
     }
 
     /// Publish one worker transition on the events socket, if it is one of the
-    /// six backend-health kinds and anybody is listening.
+    /// six backend-health kinds.
+    ///
+    /// It gets its number even when nobody is there to read it, or the next
+    /// reader would take the events that it missed for none at all.
     fn publish_backend_event(&mut self, worker_id: WorkerId, event: &Event) {
-        // Zero cost when the feature is off or nobody is connected, which is
-        // the default: no fold, no allocation, no clock read.
-        if self.event_readers.is_empty() {
+        // The feature is off, which is the default.
+        if self.events_listener.is_none() {
             return;
         }
         let Ok(kind) = EventKind::try_from(event.kind) else {
             return;
         };
         if !EVENTS_SOCKET_KINDS.contains(&kind) {
+            return;
+        }
+        self.server.events_sequence = self.server.events_sequence.saturating_add(1);
+        // No fold, no allocation and no clock read for nobody.
+        if self.event_readers.is_empty() {
             return;
         }
 
@@ -1031,7 +1038,6 @@ impl CommandHub {
             None => ClusterTags::empty(String::new()),
         };
 
-        self.server.events_sequence = self.server.events_sequence.saturating_add(1);
         let backend_event = BackendEvent {
             kind: event.kind,
             worker_id,
@@ -1052,10 +1058,8 @@ impl CommandHub {
                 .collect(),
             frontend_count: folded.frontend_count as u64, // usize -> u64
             sequence: self.server.events_sequence,
-            timestamp: SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|since| since.as_millis() as u64)
-                .unwrap_or_default(),
+            timestamp: unix_millis(),
+            counted_since: Some(self.server.events_counted_since),
         };
 
         let response = Response {
@@ -1533,6 +1537,7 @@ impl CommandHub {
             boot_generation,
             events_socket_fd,
             events_sequence,
+            events_counted_since,
             rollbacks,
             loaded_state_file,
         } = upgrade_data.into_snapshot()?;
@@ -1676,6 +1681,9 @@ impl CommandHub {
         // Carried, so a reader sees an upgrade as a gap in `sequence` rather
         // than as a publisher restart.
         server.events_sequence = events_sequence;
+        if let Some(since) = events_counted_since {
+            server.events_counted_since = since;
+        }
         server.state_save.loaded = loaded_state_file;
         server.rollbacks = RollbackLedger::restore(rollbacks).ok_or_else(|| {
             HubError::InvalidUpgradeSnapshot("two orders hold one rollback ticket".to_owned())
@@ -2432,10 +2440,13 @@ pub struct Server {
     pub config: Config,
     /// Sōzu clients that subscribed to events
     pub event_subscribers: BTreeSet<Token>,
-    /// Publication counter stamped into every `BackendEvent` on the events
-    /// socket, so a reader can tell a gap (events it missed) from a restart
-    /// (the counter going backwards). Strictly increasing across all readers.
+    /// How many backend transitions the events socket told, or had nobody to
+    /// tell to. Stamped into every `BackendEvent`, so that a reader finds out how
+    /// many it missed.
     pub(super) events_sequence: u64,
+    /// When that count began, in milliseconds since the unix epoch, so that a
+    /// reader tells a restart from a gap once the new count is past the old one.
+    events_counted_since: u64,
     /// path to the executable binary of Sōzu (for upgrading)
     pub executable_path: String,
     /// gives the time, waits for the sockets, starts and ends the other
@@ -2670,6 +2681,7 @@ impl Server {
             config,
             event_subscribers: BTreeSet::new(),
             events_sequence: 0,
+            events_counted_since: unix_millis(),
             executable_path,
             system,
             task_table: TaskTable::default(),
@@ -2804,6 +2816,14 @@ fn keep_certificates_of(state: &mut ConfigState) {
     for (place, ignored) in state.keep_certificates() {
         warn!("{} of the previous main process: {}", place, ignored);
     }
+}
+
+/// What the clock of the host says, in milliseconds since the unix epoch.
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or_default()
 }
 
 /// Open the dedicated audit log file with `O_APPEND | O_CREAT` semantics
@@ -3462,6 +3482,7 @@ impl CommandHub {
                 .as_ref()
                 .map(|listener| listener.as_raw_fd()),
             events_sequence: self.server.events_sequence,
+            events_counted_since: Some(self.server.events_counted_since),
             rollbacks: self.server.rollbacks.snapshot(),
             loaded_state_file: self.server.state_save.loaded.clone(),
         }))
@@ -4353,6 +4374,12 @@ pub(super) mod tests {
         assert_eq!(chain, [link.trim()]);
     }
 
+    fn open_events_socket(hub: &mut CommandHub) {
+        let directory = tempfile::tempdir().expect("a directory");
+        let listener = UnixListener::bind(directory.path().join("events.sock"));
+        hub.events_listener = Some(listener.expect("the events socket"));
+    }
+
     /// The descriptors that the new main process took over stay with it: a worker that it
     /// starts, or the next main process that fails to take over, must not hold a listener
     /// that still answers once its owner has closed it.
@@ -4361,11 +4388,7 @@ pub(super) mod tests {
     /// `PausedCommandHub::enable_cloexec_after_upgrade`.
     #[test]
     fn what_a_new_main_process_takes_over_closes_on_exec_again() {
-        let mut wire = handed_over(|hub| {
-            let directory = tempfile::tempdir().expect("a directory");
-            let listener = UnixListener::bind(directory.path().join("events.sock"));
-            hub.events_listener = Some(listener.expect("the events socket"));
-        });
+        let mut wire = handed_over(open_events_socket);
         let hub = new_main_process(wire.clone()).expect("a new main process");
         hub.enable_cloexec_after_upgrade().expect("the flags");
         for field in DESCRIPTORS {
@@ -4385,6 +4408,7 @@ pub(super) mod tests {
     #[test]
     fn a_new_main_process_goes_on_with_the_sequence_of_the_events() {
         let wire = handed_over(|hub| {
+            open_events_socket(hub);
             hub.server.config.events_socket_max_readers = 1;
             hub.server.events_sequence = 41;
         });
@@ -4408,6 +4432,73 @@ pub(super) mod tests {
             panic!("the reader is told something else");
         };
         assert_eq!(event.sequence, 42);
+    }
+
+    /// The next event that `reader` is told on the events socket.
+    fn next_backend_event(reader: &mut Channel<Request, Response>) -> BackendEvent {
+        reader.handle_events(Ready::READABLE);
+        reader.readable().expect("what the reader is told");
+        let told = reader.read_message().expect("an event").content;
+        match told.and_then(|told| told.content_type) {
+            Some(ContentType::BackendEvent(event)) => event,
+            _ => panic!("the reader is told something else"),
+        }
+    }
+
+    /// The events that come while nobody reads have their numbers, before and after an
+    /// upgrade of the main process, and so the next reader finds out how many it missed. The
+    /// other kinds of events have none, since nobody is told of them here.
+    ///
+    /// TO SEE THIS RED: in `CommandHub::publish_backend_event`, return before the count when
+    /// there is no reader. Or leave `events_counted_since` out of
+    /// `CommandHub::prepare_with_system`.
+    #[test]
+    fn an_event_that_nobody_reads_is_counted() {
+        let down = |hub: &mut CommandHub| {
+            let event = Event {
+                kind: EventKind::BackendDown.into(),
+                ..Event::default()
+            };
+            hub.publish_backend_event(7, &event);
+        };
+        let added = Event {
+            kind: EventKind::ClusterAdded.into(),
+            ..Event::default()
+        };
+        let read_one = |hub: &mut CommandHub| {
+            let (reader, token) = connect_event_reader(hub);
+            down(hub);
+            hub.drive_event_reader(token.expect("a reader"), Ready::WRITABLE);
+            next_backend_event(&mut Channel::new(reader, 4096, 65536))
+        };
+
+        let mut first = None;
+        let wire = handed_over(|hub| {
+            hub.server.config.events_socket_max_readers = 2;
+            down(hub);
+            assert_eq!(hub.server.events_sequence, 0, "there is no events socket");
+
+            open_events_socket(hub);
+            // A time that the next main process could not find by itself.
+            hub.server.events_counted_since = 1_000;
+            down(hub);
+            hub.publish_backend_event(7, &added);
+            down(hub);
+            first = Some(read_one(hub));
+            // It reads nothing more, and is not told of what follows either.
+            hub.event_readers.clear();
+            down(hub);
+        });
+        let first = first.expect("an event");
+        assert_eq!((first.sequence, first.counted_since), (3, Some(1_000)));
+
+        let mut hub = new_main_process(wire)
+            .expect("a new main process")
+            .activate()
+            .expect("its event loop");
+        down(&mut hub);
+        let next = read_one(&mut hub);
+        assert_eq!((next.sequence, next.counted_since), (6, Some(1_000)));
     }
 
     /// A snapshot that contradicts itself would give one descriptor to two owners, one token

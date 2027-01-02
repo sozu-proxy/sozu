@@ -258,7 +258,8 @@ pub mod event_loop {
 ///
 /// `DROPPED` is the signal operators alert on: delivery is at-most-once per
 /// reader, so a consumer that stops draining loses events rather than stalling
-/// the control plane, and this counter is how that loss becomes visible.
+/// the control plane, and this counter is how that loss becomes visible. An event
+/// that nobody was there to read is in none of these: only its number tells it.
 pub mod events_socket {
     pub const PUBLISHED: &str = "events_socket.published";
     pub const DROPPED: &str = "events_socket.dropped";

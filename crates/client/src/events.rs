@@ -7,16 +7,20 @@
 //! What a reader of this socket has to deal with:
 //!
 //! - **An event comes at most once.** Sōzu drops events rather than wait for a
-//!   reader that does not keep up, and [`note_sequence`] says how many.
+//!   reader that does not keep up, and [`Position::note`] says how many.
 //! - **A connection ends, and that is not an error.** An upgrade of the main
 //!   process closes them all, sometimes in the middle of a frame. The new process
 //!   listens on the same socket, so [`connect`] succeeds at once; it only waits
 //!   for a Sōzu that is not up, or that has no `events_socket`.
-//! - **The end of a connection is a loss in itself**, of unknown size. Sōzu
-//!   numbers no event while it has no reader at all, so the sequence can go on as
-//!   if nothing had happened. It still tells what Sōzu had queued for this reader,
-//!   or sent to another one in the meantime: the last one read outlives the
-//!   connection.
+//! - **What came between two connections is lost**, and the first event of the
+//!   next one says how much it was: Sōzu numbers its events even when nobody reads
+//!   them. So the [`Position`] outlives the connection. After a restart of Sōzu,
+//!   what was lost before it is unknown.
+//! - **Nothing says that events were lost before the next one comes**, which can
+//!   take hours: Sōzu writes nothing to a reader that connects, and the last events
+//!   dropped for a slow reader show in the same way. A program that keeps a copy of
+//!   the state of the backends reads the whole state again on the command socket
+//!   each time that it is connected, without waiting for an event.
 //!
 //! Nothing is logged here. A failure, an end or a loss is given to the caller,
 //! which knows what it is worth:
@@ -24,12 +28,12 @@
 //! ```no_run
 //! use std::{path::Path, time::Duration};
 //!
-//! use sozu_client::events::{self, Continuity};
+//! use sozu_client::events::{self, Continuity, Position};
 //!
 //! # async fn follow(socket: &Path) {
 //! let min_backoff = Duration::from_millis(100);
 //! let max_backoff = Duration::from_secs(5);
-//! let mut last_sequence = None;
+//! let mut position = Position::default();
 //!
 //! loop {
 //!     let mut stream = events::connect(socket, min_backoff, max_backoff, |error| {
@@ -41,7 +45,7 @@
 //!     let end = loop {
 //!         let read = events::read_frames(&mut stream, &mut buffer).await;
 //!         for event in read.payloads.iter().filter_map(|payload| events::decode(payload)) {
-//!             match events::note_sequence(event.sequence, &mut last_sequence) {
+//!             match position.note(&event) {
 //!                 Continuity::Next => {}
 //!                 loss => eprintln!("events were lost: {loss:?}"),
 //!             }
@@ -60,7 +64,7 @@
 //! # }
 //! ```
 
-use std::{io, ops::RangeInclusive, path::Path, time::Duration};
+use std::{io, mem, ops::RangeInclusive, path::Path, time::Duration};
 
 use prost::Message as _;
 use sozu_command_lib::proto::command::{
@@ -243,24 +247,51 @@ pub fn decode(payload: &[u8]) -> Option<BackendEvent> {
 // -----------------------------------------------------------------------------
 // Sequence
 
-/// What the `sequence` of an event says of the events before it.
-///
-/// It is exact as long as the connection is the same. From one connection to the
-/// next, events may be missing that Sōzu did not number.
+/// What the number of an event says of the events before it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Continuity {
     /// It follows the last one, or there was none.
     Next,
     /// This many events were numbered and never read.
     Missed(u64),
-    /// It is lower than the last one, `previous`: Sōzu started again, and counts
-    /// from the start. How many events were lost is unknown. A Sōzu that has
-    /// already counted further gives one of the two others.
+    /// Sōzu started again, and counts from 1 again. It is not known how many
+    /// events came after the last one read, whose number was `previous`, and before
+    /// the restart. Those that came since are the numbers below this one, and they
+    /// were missed too.
     Restarted { previous: u64 },
+}
+
+/// How far a program has read the events of Sōzu. It outlives the connection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Position {
+    /// The `sequence` of the last event.
+    pub sequence: Option<u64>,
+    /// Its `counted_since`: which count this number belongs to.
+    pub counted_since: Option<u64>,
+}
+
+impl Position {
+    /// Compare an event with the last one read, which it becomes.
+    pub fn note(&mut self, event: &BackendEvent) -> Continuity {
+        let counted_since = mem::replace(&mut self.counted_since, event.counted_since);
+        let is_another_count = counted_since != event.counted_since;
+
+        match self.sequence {
+            Some(previous) if is_another_count => {
+                self.sequence = Some(event.sequence);
+                Continuity::Restarted { previous }
+            }
+            _ => note_sequence(event.sequence, &mut self.sequence),
+        }
+    }
 }
 
 /// Compare the `sequence` of an event with the `last` one read, which it
 /// becomes.
+///
+/// A number lower than the last one tells a restart of Sōzu, but a Sōzu that has
+/// already counted further gives the same as a gap: [`Position::note`] tells these
+/// apart.
 pub fn note_sequence(sequence: u64, last: &mut Option<u64>) -> Continuity {
     let Some(previous) = last.replace(sequence) else {
         return Continuity::Next;

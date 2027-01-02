@@ -1083,17 +1083,28 @@ socket, as a richer `BackendEvent` (`crates/command/src/command.proto`) carrying
 - the **reporting worker id**. There is no cross-worker deduplication: each
   worker runs its own detection, so a cluster-scoped transition arrives once
   per worker that saw it;
-- a strictly increasing `sequence` and a `timestamp`.
+- a `sequence`, which goes up by one for each event, `counted_since`, the time at which
+  that count began, and a `timestamp`.
 
 `SubscribeEvents` is unaffected and still delivers the plain `Event`.
 
-**The consumer contract**, which `sozu top` (#2005) and the Pulsar exporter
-(#2004) both follow. For a program in Rust, the module `events` of
+**The consumer contract**, which the Pulsar exporter (#2004) follows. `sozu top`
+(#2005) only shows the events as they come, and does not look at `sequence`. For a
+program in Rust, the module `events` of
 [`sozu-client`](../crates/client/README.md#events) reads the socket this way:
 
 - *At-most-once.* A reader that stops draining loses events rather than
   stalling the main process; the loss is counted in `events_socket.dropped`.
   A gap shows as a jump in `sequence`.
+- *What happens while nobody reads is lost, and counted.* The main process keeps no
+  event for later, but gives each its number. So the first event of a reader that
+  connects again tells how many it missed: `sequence` minus the last one it read, minus
+  one.
+- *Nothing tells of a loss before the next event*, which can take hours. Sōzu writes
+  nothing to a reader that connects, and a reader that was too slow does not know that
+  the last events of a burst were dropped for it. A program that keeps a copy of the state
+  of the backends reads the whole state again on the command socket each time that it is
+  connected, without waiting for an event.
 - *Reconnect on EOF.* A main upgrade drops every reader at COMMIT — their
   queues are not carried over — so a reader sees EOF and must reconnect. The
   listener itself **is** inherited by the replacement main, so the socket path
@@ -1101,8 +1112,11 @@ socket, as a richer `BackendEvent` (`crates/command/src/command.proto`) carrying
   needs to retry if it is racing a cold start. A partial trailing frame
   followed by EOF is a clean reconnect signal, not a protocol error: a short
   write at COMMIT can truncate mid-frame.
-- *A `sequence` that goes backwards means the publisher restarted*, as opposed
-  to a gap.
+- *Another `counted_since` means the publisher restarted*, as opposed to a gap. The
+  count then begins again at 1, and the events that the former one had after the last
+  read are unknown. A `sequence` that goes backwards means the same, but a restart does
+  not always show there: the new count may already be further than the old one. A main
+  upgrade keeps both.
 
 Metrics: `events_socket.published`, `events_socket.dropped`,
 `events_socket.readers`, `events_socket.refused`.

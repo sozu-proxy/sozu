@@ -97,7 +97,7 @@ is over and how many events Sōzu dropped because the reader was too slow. It ne
 no `Client`, and logs nothing.
 
 ```Rust
-let mut last_sequence = None;
+let mut position = Position::default();
 let mut stream = events::connect(&socket, min_backoff, max_backoff, |error| {
     eprintln!("waiting for the events socket, {error}");
 })
@@ -106,15 +106,18 @@ let mut buffer = Vec::new();
 
 let frames = events::read_frames(&mut stream, &mut buffer).await;
 for event in frames.payloads.iter().filter_map(|payload| events::decode(payload)) {
-    if let Continuity::Missed(count) = events::note_sequence(event.sequence, &mut last_sequence) {
-        eprintln!("{count} events were lost");
+    match position.note(&event) {
+        Continuity::Next => {}
+        loss => eprintln!("events were lost: {loss:?}"),
     }
 }
 ```
 
 An upgrade of Sōzu closes the connection, and `frames.end` is then `Some`: connect
-again, after a pause, and keep `last_sequence`. Sōzu numbers no event while nobody
-reads the socket, so an end is a loss in itself, which the sequence may not show.
+again, after a pause, and keep `position`. Sōzu numbers its events even while nobody
+reads the socket, so the next event says how many were missed in between, or that
+Sōzu started again. That event can take hours to come: a program that keeps the
+state of the backends reads it again each time that it is connected, without waiting.
 The documentation of the module has the whole loop.
 
 # Contributing

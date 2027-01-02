@@ -562,7 +562,8 @@ MAIN PROCESS                             ▼
                         │                                 │ into `BackendEvent` with
                         │                                 │ the cluster's folded
                         │                                 │ frontend tags, the
-                        │                                 │ worker id, a sequence
+                        │                                 │ worker id, a sequence,
+                        │                                 │ the start of its count
                         │                                 │ and a timestamp
                         ▼                                 ▼
                  command socket                     events_socket
@@ -604,7 +605,7 @@ backpressure to the worker that produced the event:
   disconnected — the main process's event loop must not be held up by a
   consumer.
 - A reader therefore sees at-most-once delivery, and detects loss as a gap in
-  `sequence`. See "The consumer contract" in
+  `sequence`, which counts the events that nobody read as well. See "The consumer contract" in
   [health_checks.md](health_checks.md#the-dedicated-events-socket).
 
 Subscriptions themselves survive a main upgrade: `event_subscribers` is carried

@@ -6,10 +6,12 @@
   takes its version number: 2.3.8 comes after 0.7.2, and the next version is the
   one of the next Sōzu.
 - Add the module `events`, which reads the events socket of Sōzu (`events_socket`):
-  `connect`, `read_frames`, `next_frame`, `decode` and `note_sequence`. It was a
-  private part of `sozu exporter pulsar`. It logs nothing: the end of a connection
-  (`End`) and a gap in the events (`Continuity`) are given to the caller. The crate
-  now depends on `prost`, as `sozu-command-lib` already did.
+  `connect`, `read_frames`, `next_frame`, `decode`, `Position` and `note_sequence`.
+  It was a private part of `sozu exporter pulsar`. It logs nothing: the end of a
+  connection (`End`) and a gap in the events (`Continuity`) are given to the caller.
+  `Position::note` also tells a restart of Sōzu from a gap when the new count is
+  already further than the old one. The crate now depends on `prost`, as
+  `sozu-command-lib` already did.
 - `sozu-command-lib` adds the question `RequestType::QueryCapabilities`, whose
   answer is `ContentType::AggregatedCapabilities`: what the main process and each
   worker know of the recent orders. Ask before you send an order, send it only if
