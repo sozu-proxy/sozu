@@ -543,8 +543,12 @@ that `Admission::may_lack_buffers` holds back, or an HTTP/2 stream in the middle
 read (`Context::stream_lacks_buffers`, `crates/proto/src/protocol/mux/mod.rs`). Each of
 them is asked `ProxySession::shutting_down` first, as at its deadline: what its client has
 sent is read, so that the close does not reset the connection, and one whose request had
-been announced in the same turn stays and is served (`SessionManager::kept_idle`). A TCP
-connection of the queue gets no session then, and closes nobody.
+been announced in the same turn stays and is served (`SessionManager::kept_idle`). The
+client that lacks room may be one of them, and stays too. A session that is between two
+requests once it ran, since its client sent half a request only or since its answer ended,
+closes for the next client that lacks room in the same turn
+(`Admission::left_idle_by_a_run`). A TCP connection of the queue gets no session then, and
+closes nobody.
 
 ### 3.4 Zombie detection
 

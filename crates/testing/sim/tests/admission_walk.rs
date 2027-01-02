@@ -42,8 +42,10 @@
 //!    A worker that stops closes nobody for another client, with one exception. It
 //!    may have left the connections open that are between two requests: the first
 //!    client that lacks room, the accept queue included, has them all closed, and it
-//!    leaves none open any more. A TCP connection of the queue, which gets no session
-//!    then, has none closed.
+//!    leaves none open any more. One that is between two requests once it ran, that client
+//!    or one whose answer ended, closes for the next client that lacks room, or at the end
+//!    of the turn. A TCP connection of the queue, which gets no session then, has none
+//!    closed.
 //! 6. An event is for one socket. It is delivered to the session of that socket,
 //!    or dropped if the socket closed since the poll that returned it. A backend
 //!    connection that went from one session to rest, or from there to another
@@ -1052,6 +1054,7 @@ impl Worker {
             sometimes!(waits_already, HELD_TWICE);
         } else {
             self.run(client, cx);
+            self.settle(client);
         }
     }
 
@@ -1102,6 +1105,15 @@ impl Worker {
         }
         evictions.report("to make room for a request");
         self.run(client, cx);
+        self.settle(client);
+    }
+
+    /// `Worker::settle`: a stopping worker may close the session that just ran for another
+    /// client, if it serves nothing now.
+    fn settle(&mut self, client: Id) {
+        if self.stopping && self.session(client).is_some_and(|s| s.is_left_idle()) {
+            self.admission.left_idle_by_a_run();
+        }
     }
 
     /// `ProxySession::ready`: the session handles what it was told.

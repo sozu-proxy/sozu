@@ -181,6 +181,10 @@ pub struct Admission<S> {
     /// one to blame a walk of its slab at each event.
     pub(crate) no_silent_holder: bool,
     idle_grace: IdleGrace,
+    /// Whether a connection is between two requests that the last pass of the stop did not
+    /// count, or that the worker spared when it closed them all
+    /// ([`Self::left_idle_by_a_run`]).
+    idle_since: bool,
     in_hand: Option<InHand<S>>,
     /// Whether this pass has met a connection it could not serve: the others
     /// wait for the next one.
@@ -199,6 +203,7 @@ impl<S> Admission<S> {
             gate_look_at: None,
             no_silent_holder: false,
             idle_grace: IdleGrace::None,
+            idle_since: false,
             in_hand: None,
             pass_is_over: false,
         }
@@ -746,7 +751,7 @@ impl<S> Admission<S> {
         worker.free_buffers < buffers
             && session.silent_since().is_none()
             && match worker.shutting_down {
-                true => matches!(self.idle_grace, IdleGrace::Holds(_)),
+                true => self.may_close_idle_ones(),
                 false => !self.no_silent_holder || self.evicts_active_sessions_for(session),
             }
     }
@@ -758,6 +763,7 @@ impl<S> Admission<S> {
     /// A pass of a stop left connections open between two requests, and they hold
     /// `buffers` of the pool. It leaves none once [`IdleGrace::Over`].
     pub fn left_idle(&mut self, buffers: usize) {
+        self.idle_since = false;
         if self.idle_grace != IdleGrace::Over {
             self.idle_grace = match buffers {
                 0 => IdleGrace::None,
@@ -766,17 +772,32 @@ impl<S> Admission<S> {
         }
     }
 
+    /// A session that ran during a stop is between two requests now
+    /// ([`ProxySession::is_kept_idle`]): its answer ended, or its client sent half a request
+    /// only. Whoever lacks room has it closed, as those that a pass of the stop left open.
+    pub fn left_idle_by_a_run(&mut self) {
+        self.idle_since = true;
+    }
+
+    /// Whether a stopping worker may have connections to close for one that lacks room.
+    fn may_close_idle_ones(&self) -> bool {
+        self.idle_since || matches!(self.idle_grace, IdleGrace::Holds(_))
+    }
+
     /// Close what the stop left open between two requests, if it does, and leave none
-    /// open from now on. The client `asking` has sent a request, and stays.
+    /// open from now on. The client `asking` has sent a request, or a part of one, and
+    /// stays: [`Self::left_idle_by_a_run`] says so if it is still between two requests
+    /// once it ran.
     fn end_the_idle_grace(
         &mut self,
         asking: Option<Token>,
         sessions: &SessionManager,
     ) -> EvictionRound {
-        if !matches!(self.idle_grace, IdleGrace::Holds(_)) {
+        if !self.may_close_idle_ones() {
             return EvictionRound::Nothing;
         }
         self.idle_grace = IdleGrace::Over;
+        self.idle_since = false;
         sessions.kept_idle(asking)
     }
 
