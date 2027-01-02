@@ -1155,7 +1155,17 @@ driving selection from a simulator:
 4. **Shadow the reservation rule.** Count `+1` per selection, `-1` per failed
    dial and per close, and compare with every backend's `active_connections`
    after every step.
-5. **Trace decisions, never instants.** Record the cluster, backend, slot and
+5. **Time the requests as the mux does.** `RequestLatency::hold` on each request
+   that waits for a dial, which lasts over several steps, then `release` or
+   `withdraw`. `requests_sent` on each one that finds a connection, `asked` when the
+   last of it is there, at once or later for an upload, then
+   `answered`, `failed` or `given_up`, once, at a later offset. That is what
+   `LoadMetric::RequestLatency` compares. It shares the requests, so no choice is
+   wrong alone: compute the share of each candidate just before it, from the
+   requests that the harness itself gave to the backend, and add up what each one
+   is owed. `LEAST_LOADED` chooses the one that is owed the most. `POWER_OF_TWO`
+   draws, so judge its choices over all the seeds of a sweep.
+6. **Trace decisions, never instants.** Record the cluster, backend, slot and
    sticky answer of each selection and every reservation, release and close.
    The determinism guard runs eight seeds twice each and requires byte-identical
    traces, then checks absolute values: selections, failures and closes all
