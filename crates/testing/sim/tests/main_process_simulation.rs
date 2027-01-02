@@ -477,3 +477,16 @@ fn main_process_simulation_is_deterministic() {
         walk().check_determinism(seed).expect("a seed replays");
     }
 }
+
+/// A client over HTTP/2 gives up on a page, then asks for nothing more. The worker says goodbye
+/// `front_timeout` after the last question or answer: the reset gives the client no more time.
+///
+/// The seed comes to it when every action is there, and the known seeds
+/// (`seeds/known-failing.toml`) run with some of them left out.
+#[test]
+fn a_client_that_gives_up_on_a_page_has_no_more_time_to_ask() {
+    let walk = walk().env_prefix(None).chaos_steps(400).swarm(false);
+    if let Err(failure) = walk.replay(4_006_055) {
+        panic!("{failure}");
+    }
+}

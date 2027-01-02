@@ -335,6 +335,9 @@ pub struct Visitor {
     farewell: Option<u32>,
     /// When it had its last answer, or its worker learnt that it does not want one any more.
     answered: Option<Instant>,
+    /// When its worker last read a question of it, or it last heard a piece of an answer. Its
+    /// silence counts from then on: that it does not want an answer any more changes nothing.
+    moved: Option<Instant>,
     /// The servers that it had a page of.
     known: BTreeSet<SocketAddr>,
     /// It keeps its connection, to ask something else.
@@ -381,6 +384,7 @@ impl Visitor {
             has_to_know: false,
             farewell: None,
             answered: None,
+            moved: None,
             known: BTreeSet::new(),
             stays: false,
             has_given_up: false,
@@ -610,6 +614,7 @@ impl Visitor {
                 question.cluster = cluster.map(str::to_owned);
                 question.due = Some(due);
                 self.last_read = question.stream;
+                self.moved = Some(served.now);
                 self.has_asked = true;
                 counted.reads();
                 sometimes!(self.is_awaited, AWAITED);
@@ -741,6 +746,7 @@ impl Visitor {
                 self.questions.push(question);
                 self.questions.len() - 1
             });
+            self.moved = Some(now);
             let question = &mut self.questions[place];
             match part {
                 Part::Head(head) => {
@@ -772,7 +778,7 @@ impl Visitor {
 
     /// Whether it has asked nothing for as long as a listener lets it.
     fn is_quiet(&self, now: Instant) -> bool {
-        let quiet = self.answered.map(|since| now - since);
+        let quiet = self.moved.map(|since| now - since);
         self.questions.is_empty() && quiet >= Some(QUIET)
     }
 
@@ -810,7 +816,7 @@ impl Visitor {
 
     /// Its `connection` is over at the time `now`. Returns what it misses.
     pub fn is_cut(&mut self, connection: &ConnectionView, now: Instant) -> Vec<Loss> {
-        let was_quiet = self.answered.is_some_and(|since| now - since >= QUIET);
+        let was_quiet = self.moved.is_some_and(|since| now - since >= QUIET);
         let loss = |question: Option<&Question>| Loss {
             question: question.map(|question| question.number),
             address: self.address,
