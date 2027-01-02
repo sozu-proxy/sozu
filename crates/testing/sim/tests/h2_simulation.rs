@@ -289,6 +289,7 @@ const F_END_HEADERS: u8 = 0x4;
 /// RFC 9113 §7 error codes used by the oracles below.
 const E_NO_ERROR: u32 = 0x0;
 const E_REFUSED_STREAM: u32 = 0x7;
+const E_CANCEL: u32 = 0x8;
 const E_COMPRESSION_ERROR: u32 = 0x9;
 
 /// RFC 9113 §6.5.2 identifiers.
@@ -1865,6 +1866,46 @@ fn pick_one(ctx: &SimContext, ids: &[u32]) -> Option<u32> {
 }
 
 /// Cross-step invariants, all checked against the harness's own inputs.
+/// The streams the harness opened that may have given their slot back: those
+/// it reset or half-closed itself (`Model::finished`), and those the core ended
+/// on the wire, with a RST_STREAM other than REFUSED_STREAM (the stream-idle
+/// deadline resets with CANCEL) or with END_STREAM on its answer.
+///
+/// A lower bound on the refusals owed is sound only if every stream that left
+/// the core's table is in this set, so it errs wide: a half-closed stream still
+/// holds its slot, and a refused stream that the harness had half-closed is
+/// counted here as well as among the refusals. It must not miss one: with only
+/// `Model::finished`, the seed 0xeb616d5d, whose first six streams the core
+/// reset after 30 s of silence before it let five new ones in, owed a refusal
+/// more than it could give.
+fn released_streams(harness: &H2Harness, model: &Model) -> BTreeSet<u32> {
+    let ended_by_core = harness
+        .emitted
+        .iter()
+        .filter(|f| match f.ty {
+            T_RST_STREAM => f.rst_error() != Some(E_REFUSED_STREAM),
+            T_HEADERS | T_DATA => f.flags & F_END_STREAM != 0,
+            _ => false,
+        })
+        .map(|f| f.stream_id)
+        .filter(|id| model.opened.contains(id));
+    let released: BTreeSet<u32> = model
+        .finished
+        .iter()
+        .copied()
+        .chain(ended_by_core)
+        .collect();
+    debug_assert!(
+        released.len() <= model.opened.len(),
+        "only a stream the harness opened can be released"
+    );
+    debug_assert!(
+        model.finished.iter().all(|id| released.contains(id)),
+        "a stream the harness finished is released"
+    );
+    released
+}
+
 fn check_invariants(
     harness: &H2Harness,
     model: &Model,
@@ -1890,21 +1931,24 @@ fn check_invariants(
 
     // Property 3a, second half — every stream the harness opened past the
     // ceiling must have been REFUSED, not silently dropped. The oracle is the
-    // harness's own open count, never anything the core reported.
+    // harness's own open count and the frames on the wire, never anything the
+    // core reported: a stream that gave its slot back (`released_streams`) lets
+    // one more in without a refusal.
     let refused = harness
         .emitted_of(T_RST_STREAM)
         .filter(|f| f.rst_error() == Some(E_REFUSED_STREAM))
         .count();
+    let released = released_streams(harness, model);
     let over_ceiling = model
         .opened
         .len()
-        .saturating_sub(config.max_concurrent_streams as usize + model.finished.len());
+        .saturating_sub(config.max_concurrent_streams as usize + released.len());
     assert!(
         refused >= over_ceiling || harness.goaway_seen(),
-        "seed={seed:#x} step={step}: opened={} finished={} ceiling={} implies at least \
+        "seed={seed:#x} step={step}: opened={} released={} ceiling={} implies at least \
          {over_ceiling} REFUSED_STREAM, saw {refused}",
         model.opened.len(),
-        model.finished.len(),
+        released.len(),
         config.max_concurrent_streams,
     );
 
@@ -2332,6 +2376,90 @@ fn h2_concurrent_stream_ceiling_holds_under_adversarial_interleaving() {
             opens - CEILING,
         );
     }
+}
+
+/// **Property 3a — a stream the core ends gives its slot back.**
+///
+/// The oracle of the ceiling owes a refusal for every stream opened past it,
+/// less the streams that left. The core ends some itself: a stream silent for
+/// the stream-idle deadline is reset with CANCEL, and the next one opened takes
+/// its slot without a refusal. The seed 0xeb616d5d of the sweep did this with
+/// six streams, and the oracle, which knew only of the streams the harness
+/// ended, claimed one refusal too many.
+///
+/// To see this red: in `released_streams`, leave out the streams the core ended.
+#[test]
+fn h2_a_stream_reset_for_silence_gives_its_slot_back() {
+    const CEILING: u32 = 1;
+    let config = H2ConnectionConfig::new(65_535, CEILING, 2);
+    let timeouts = HarnessTimeouts {
+        connection: Duration::from_secs(600),
+        stream_idle: Duration::from_secs(30),
+    };
+    let base = Instant::now();
+    let mut harness = H2Harness::new(config, timeouts, base, PINNED_REQUEST_ID_SEED);
+    let mut model = Model {
+        next_stream_id: 1,
+        ..Model::default()
+    };
+    harness.bootstrap(base, 65_535);
+    harness.feed(&settings_ack());
+
+    // Stream 1 takes the only slot, stream 3 is refused.
+    for at in [10, 20] {
+        let id = model.allocate_stream();
+        harness.feed(&headers(id, "sim.invalid", false));
+        harness.pump(base + Duration::from_millis(at), usize::MAX, usize::MAX);
+    }
+    assert_eq!(
+        harness.connection.stream_count(),
+        1,
+        "stream 1 holds the slot"
+    );
+    assert_eq!(
+        harness
+            .emitted_of(T_RST_STREAM)
+            .filter(|f| f.stream_id == 3 && f.rst_error() == Some(E_REFUSED_STREAM))
+            .count(),
+        1,
+        "stream 3 is refused"
+    );
+
+    // Past the stream-idle deadline, the core resets stream 1 itself.
+    harness.timeout_pass(base + Duration::from_secs(31));
+    assert_eq!(
+        harness
+            .emitted_of(T_RST_STREAM)
+            .filter(|f| f.stream_id == 1)
+            .map(|f| f.rst_error())
+            .collect::<Vec<_>>(),
+        vec![Some(E_CANCEL)],
+        "the stream-idle deadline resets stream 1 with CANCEL"
+    );
+    assert_eq!(
+        harness.connection.stream_count(),
+        0,
+        "stream 1 left the table"
+    );
+
+    // Stream 5 takes the slot that stream 1 gave back, and is not refused.
+    let id = model.allocate_stream();
+    harness.feed(&headers(id, "sim.invalid", false));
+    harness.pump(base + Duration::from_secs(32), usize::MAX, usize::MAX);
+    assert_eq!(
+        harness.connection.stream_count(),
+        1,
+        "stream 5 holds the slot"
+    );
+    assert!(!harness.goaway_seen(), "the connection stays up");
+    assert_eq!(
+        released_streams(&harness, &model),
+        BTreeSet::from([1]),
+        "stream 1 gave its slot back, stream 3 never had one"
+    );
+
+    // Three opened, one refused, one slot, one released: nothing is owed.
+    check_invariants(&harness, &model, config, PINNED_REQUEST_ID_SEED, 3);
 }
 
 /// **Property 3c — buffer-pool exhaustion mid-request refuses the stream and
