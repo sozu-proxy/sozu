@@ -142,7 +142,7 @@ pub fn all() -> Vec<Conversation> {
                     first.hears_the_end(),
                     // Until the worker knows that it left, what its client sends still goes
                     // there, and a request that went there is not sent again.
-                    backend(0).hears_a_close(),
+                    backend(0).hears_the_end(),
                     first.sends("more"),
                     client(0).is_read(),
                 ],
