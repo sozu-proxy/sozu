@@ -41,7 +41,7 @@ impl Clearing {
         let metric = LoadMetric::Connections;
         let mut policy: Box<dyn LoadBalancingAlgorithm> = match algorithm {
             1 => Box::new(Random::with_seed(seed)),
-            2 => Box::new(LeastLoaded { metric }),
+            2 => Box::new(LeastLoaded::new(metric)),
             3 => Box::new(PowerOfTwo::with_seed(seed, metric)),
             4 => Box::new(Rendezvous::new()),
             5 => Box::new(Maglev::new()),

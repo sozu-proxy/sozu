@@ -42,6 +42,8 @@ use super::{
 };
 use crate::{port_registry::bind_std_listener, sozu::worker::Worker};
 
+mod balancing;
+
 /// How long something that has to happen may take.
 const BUDGET: Duration = Duration::from_secs(5);
 /// Long enough to see that Sōzu does not do something.

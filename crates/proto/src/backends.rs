@@ -3851,9 +3851,10 @@ impl BackendList {
                 self.load_balancing = Box::new(Random::with_seed(seed))
             }
             LoadBalancingAlgorithms::LeastLoaded => {
-                self.load_balancing = Box::new(LeastLoaded {
-                    metric: metric.unwrap_or(LoadMetric::Connections),
-                })
+                let mut least_loaded = LeastLoaded::new(metric.unwrap_or(LoadMetric::Connections));
+                // As above, for the running weights that share a tie.
+                least_loaded.rebuild(&self.backends);
+                self.load_balancing = Box::new(least_loaded)
             }
             LoadBalancingAlgorithms::PowerOfTwo => {
                 self.load_balancing = Box::new(PowerOfTwo::with_seed(

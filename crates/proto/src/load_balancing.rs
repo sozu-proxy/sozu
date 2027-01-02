@@ -590,7 +590,8 @@ pub trait LoadBalancingAlgorithm: Debug {
     /// changes, so table-based policies (Maglev) can recompute their lookup
     /// table off the datapath. The default is a no-op; [`Maglev`] rebuilds
     /// its table, and [`RoundRobin`] (with the round-robin fallback of
-    /// [`Rendezvous`] and [`Maglev`]) resets its running weights.
+    /// [`Rendezvous`] and [`Maglev`]) and [`LeastLoaded`] reset their running
+    /// weights.
     fn rebuild(&mut self, _backends: &[Rc<RefCell<Backend>>]) {}
 }
 
@@ -634,10 +635,7 @@ pub trait LoadBalancingAlgorithm: Debug {
 #[derive(Debug)]
 pub struct RoundRobin {
     pub next_backend: u32,
-    /// Smooth weighted round robin's running weight of each backend, by list
-    /// position. Sized to the list by [`Self::rebuild`]; a selection over a
-    /// list of another length resizes it first.
-    current_weights: Vec<i64>,
+    running: RunningWeights,
 }
 
 impl LoadBalancingAlgorithm for RoundRobin {
@@ -658,7 +656,8 @@ impl LoadBalancingAlgorithm for RoundRobin {
         );
 
         if !uniform_weights(backends) {
-            return Some(self.smooth_weighted(backends));
+            let index = self.running.pick(backends, |_| true);
+            return Some(backends[index].clone());
         }
 
         let index = self.next_backend as usize % backends.len();
@@ -682,8 +681,7 @@ impl LoadBalancingAlgorithm for RoundRobin {
     }
 
     fn rebuild(&mut self, backends: &[Rc<RefCell<Backend>>]) {
-        self.current_weights.clear();
-        self.current_weights.resize(backends.len(), 0);
+        self.running.reset(backends.len());
     }
 }
 
@@ -706,49 +704,67 @@ impl RoundRobin {
     pub fn new() -> Self {
         Self {
             next_backend: 0,
-            current_weights: Vec::new(),
+            running: RunningWeights::default(),
         }
     }
+}
 
-    /// One step of smooth weighted round robin over a non-empty `backends`.
-    fn smooth_weighted(&mut self, backends: Candidates<'_>) -> Rc<RefCell<Backend>> {
+/// Smooth weighted round robin's running weight of each backend, by list
+/// position: what [`RoundRobin`] turns on when the weights differ, and what
+/// [`LeastLoaded`] shares a tie with.
+///
+/// Sized to the list by [`Self::reset`]; a selection over a list of another
+/// length resizes it first.
+#[derive(Debug, Default)]
+struct RunningWeights(Vec<i64>);
+
+impl RunningWeights {
+    /// Start every running weight afresh, for a list of `len` backends.
+    fn reset(&mut self, len: usize) {
+        self.0.clear();
+        self.0.resize(len, 0);
+    }
+
+    /// One step of smooth weighted round robin over the candidates whose index
+    /// `takes_part` accepts, at least one. Returns the index of the one picked.
+    fn pick(&mut self, backends: Candidates<'_>, takes_part: impl Fn(usize) -> bool) -> usize {
         debug_assert!(
             !backends.is_empty(),
             "smooth weighted round robin runs only on a non-empty set"
         );
-        if self.current_weights.len() != backends.list_len() {
-            // A list `rebuild` never saw: start every running weight afresh.
-            self.current_weights.clear();
-            self.current_weights.resize(backends.list_len(), 0);
+        if self.0.len() != backends.list_len() {
+            // A list that `rebuild` never saw.
+            self.reset(backends.list_len());
         }
 
         let mut total: i64 = 0;
+        let mut sharing: i64 = 0;
         let mut best: Option<usize> = None;
-        for index in 0..backends.len() {
+        for index in (0..backends.len()).filter(|&index| takes_part(index)) {
             let position = backends.position(index);
             let weight = i64::from(backend_weight(&backends[index].borrow()));
-            self.current_weights[position] += weight;
+            self.0[position] += weight;
             total += weight;
-            let current = self.current_weights[position];
+            sharing += 1;
+            let current = self.0[position];
             // Strictly greater: the first candidate in view order wins a tie.
-            if best.is_none_or(|best| current > self.current_weights[backends.position(best)]) {
+            if best.is_none_or(|best| current > self.0[backends.position(best)]) {
                 best = Some(index);
             }
         }
         let best = best.expect("a non-empty set yields a winner");
-        let position = backends.position(best);
-        self.current_weights[position] -= total;
+        self.0[backends.position(best)] -= total;
         // The candidates' running weights were raised by `total` in all and
         // the winner's lowered by it: a step moves no weight in or out, so
         // the running weights of the whole list still sum to zero, as they
         // did when reset.
-        debug_assert!(total >= backends.len() as i64, "every weight is at least 1");
+        debug_assert!(total >= sharing, "every weight is at least 1");
         debug_assert_eq!(
-            self.current_weights.iter().sum::<i64>(),
+            self.0.iter().sum::<i64>(),
             0,
             "smooth weighted round robin's running weights must sum to zero"
         );
-        backends[best].clone()
+        best
     }
 }
 
@@ -959,13 +975,76 @@ fn cmp_cost_per_weight(cost_a: f64, weight_a: u32, cost_b: f64, weight_b: u32) -
 /// every weighted policy but [`Random`], so a `0` or negative weight counts as
 /// `1`, the smallest share, and never excludes a backend.
 ///
-/// The first minimum in view order wins a tie. With equal weights (the
-/// default: an unset weight reads as `DEFAULT_WEIGHT`) the comparison is the
-/// one on raw loads, so the selection is the one made before the weight was
-/// read.
+/// With equal weights (the default: an unset weight reads as `DEFAULT_WEIGHT`)
+/// the comparison is the one on raw loads, and the first minimum in view order
+/// wins a tie, so the selection is the one made before the weight was read.
+///
+/// # A tie between unequal weights
+///
+/// Backends with nothing in flight all tie at zero, whatever they weigh. A
+/// client that sends its requests one after the other finds them so each
+/// time, and the first in the list would serve every one of them. Under a
+/// count metric, candidates that tie at the minimum with different weights
+/// share the tie by weight, through the smooth weighted round robin of
+/// [`RoundRobin`], as the `least_conn` of nginx does: weights `70` and `30`
+/// serve exactly 70 and 30 of every 100 such requests.
 #[derive(Debug)]
 pub struct LeastLoaded {
     pub metric: LoadMetric,
+    /// Who is next among candidates that tie.
+    ties: RunningWeights,
+}
+
+impl LeastLoaded {
+    pub fn new(metric: LoadMetric) -> Self {
+        Self {
+            metric,
+            ties: RunningWeights::default(),
+        }
+    }
+
+    /// The candidate with the lowest `load` per unit of weight, in the order
+    /// of `compare`, which takes a load and its weight, twice. `None` for an
+    /// empty set.
+    fn lightest<L: Copy>(
+        &mut self,
+        backends: Candidates<'_>,
+        load: impl Fn(usize) -> L,
+        compare: impl Fn(L, u32, L, u32) -> Ordering,
+    ) -> Option<usize> {
+        let weight = |index: usize| backend_weight(&backends[index].borrow());
+        let mut best: Option<(L, u32, usize)> = None;
+        // Whether a candidate of another weight ties with `best`.
+        let mut is_shared = false;
+        for index in 0..backends.len() {
+            let (load, weight) = (load(index), weight(index));
+            let order = best.map_or(Ordering::Less, |(least, least_weight, _)| {
+                compare(load, weight, least, least_weight)
+            });
+            match order {
+                Ordering::Less => {
+                    best = Some((load, weight, index));
+                    is_shared = false;
+                }
+                Ordering::Equal => is_shared |= best.is_some_and(|(_, least, _)| weight != least),
+                Ordering::Greater => {}
+            }
+        }
+        let (least, least_weight, first) = best?;
+        if !is_shared {
+            return Some(first);
+        }
+        let ties = |index: usize| {
+            compare(load(index), weight(index), least, least_weight) == Ordering::Equal
+        };
+        debug_assert!(ties(first), "the lightest candidate ties with itself");
+        let chosen = self.ties.pick(backends, ties);
+        debug_assert!(
+            chosen >= first && ties(chosen),
+            "a tie is shared among the lightest candidates only"
+        );
+        Some(chosen)
+    }
 }
 
 impl LoadBalancingAlgorithm for LeastLoaded {
@@ -975,21 +1054,21 @@ impl LoadBalancingAlgorithm for LeastLoaded {
         backends: Candidates<'_>,
     ) -> Option<Rc<RefCell<Backend>>> {
         let was_empty = backends.is_empty();
-        let weight = |index: usize| backend_weight(&backends[index].borrow());
-        // One address is one share: a count metric reads the address's load,
-        // the sum over its ids (`address_count`), and the address weighs what
-        // its representative weighs. `min_by` keeps the first minimum.
-        let count = |metric: fn(&Backend) -> usize| {
-            (0..backends.len())
-                .map(|index| (address_count(backends, index, metric), weight(index), index))
-                .min_by(|&(load_a, weight_a, _), &(load_b, weight_b, _)| {
-                    cmp_count_per_weight(load_a, weight_a, load_b, weight_b)
-                })
-                .and_then(|(_, _, index)| backends.get(index))
-        };
         // A TCP selection reads `Requests` as `Connections` (#1983), and a UDP
         // one reads every metric that way.
-        let opt_b = match backends.metric(self.metric) {
+        let metric = backends.metric(self.metric);
+        // One address is one share: a count metric reads the address's load,
+        // the sum over its ids (`address_count`), and the address weighs what
+        // its representative weighs.
+        let mut count = |metric: fn(&Backend) -> usize| {
+            self.lightest(
+                backends,
+                |index| address_count(backends, index, metric),
+                cmp_count_per_weight,
+            )
+            .and_then(|index| backends.get(index))
+        };
+        let opt_b = match metric {
             LoadMetric::Connections => count(backends.connections()),
             LoadMetric::Requests => count(|b| b.active_requests),
             LoadMetric::ConnectionTime => {
@@ -1021,7 +1100,7 @@ impl LoadBalancingAlgorithm for LeastLoaded {
             }
         };
         // Least-loaded over a non-empty set always finds a minimum; an empty
-        // set yields nothing. (`min_by` / the manual fold both have this
+        // set yields nothing. (`lightest` / the manual fold both have this
         // shape.)
         debug_assert_eq!(
             opt_b.is_some(),
@@ -1029,6 +1108,10 @@ impl LoadBalancingAlgorithm for LeastLoaded {
             "LeastLoaded selects iff the candidate set is non-empty"
         );
         opt_b.cloned()
+    }
+
+    fn rebuild(&mut self, backends: &[Rc<RefCell<Backend>>]) {
+        self.ties.reset(backends.len());
     }
 }
 
@@ -1095,6 +1178,14 @@ impl LoadBalancingAlgorithm for LeastLoaded {
 /// candidate set over the process lifetime while still satisfying the
 /// no-ambient-entropy-on-the-hot-path rule.
 ///
+/// The coin is weighted when the two weights differ. Backends with nothing in
+/// flight tie whatever they weigh, and a client that sends its requests one
+/// after the other finds them so each time: a fair coin gave it half of each
+/// pair, whatever the weights. Over two backends each then gets its exact
+/// share on average. Over more, the two samples are still drawn without
+/// regard to weight, so what idle backends get is close to their weights and
+/// not equal to them: with weights `80, 10, 10`, about 59, 20 and 20 of 100.
+///
 /// # Seed source: the backend map's OS-seeded generator, NOT `DEFAULT_HASH_SEED`
 ///
 /// `Rendezvous`/`Maglev` feed their seed into a *pure, stateless* hash
@@ -1126,6 +1217,25 @@ impl PowerOfTwo {
             metric,
             rng: StdRng::seed_from_u64(seed),
         }
+    }
+
+    /// Flip the coin of a tie: whether the candidate at `first` gets it rather
+    /// than the one at `second`. It is fair between equal weights, and it falls
+    /// in proportion to unequal ones.
+    fn first_wins_the_tie(
+        &mut self,
+        backends: Candidates<'_>,
+        first: usize,
+        second: usize,
+    ) -> bool {
+        let weight = |index: usize| backend_weight(&backends[index].borrow());
+        let (first, second) = (weight(first), weight(second));
+        if first == second {
+            return self.rng.random_bool(0.5);
+        }
+        // A weight is an `i32`, so the sum of two fits.
+        debug_assert!(first.checked_add(second).is_some());
+        self.rng.random_ratio(first, first + second)
     }
 
     /// Read the load of the candidates at `first` and `second` under the
@@ -1218,7 +1328,7 @@ impl LoadBalancingAlgorithm for PowerOfTwo {
         let chosen = match order {
             Some(Ordering::Less) => first,
             Some(Ordering::Greater) => second,
-            _ if self.rng.random_bool(0.5) => first,
+            _ if self.first_wins_the_tie(backends, first, second) => first,
             _ => second,
         };
         // Asserted on the already-computed measures on purpose: re-reading a
@@ -1794,9 +1904,7 @@ mod test {
             backend_with_least_connection.clone(),
         ];
 
-        let mut least_connection_algorithm = LeastLoaded {
-            metric: LoadMetric::Connections,
-        };
+        let mut least_connection_algorithm = LeastLoaded::new(LoadMetric::Connections);
 
         let backend_res = pick(&mut least_connection_algorithm, None, &backends).unwrap();
         let backend = backend_res.borrow();
@@ -1808,9 +1916,7 @@ mod test {
     fn it_shouldnt_find_backend_with_least_connections_when_list_is_empty() {
         let backends = vec![];
 
-        let mut least_connection_algorithm = LeastLoaded {
-            metric: LoadMetric::Connections,
-        };
+        let mut least_connection_algorithm = LeastLoaded::new(LoadMetric::Connections);
 
         let backend = pick(&mut least_connection_algorithm, None, &backends);
         assert!(backend.is_none());
@@ -2635,7 +2741,7 @@ mod test {
                 backend.set_connection_time(Duration::from_millis(10), now);
             }
             let policies: [&mut dyn LoadBalancingAlgorithm; 2] = [
-                &mut LeastLoaded { metric },
+                &mut LeastLoaded::new(metric),
                 &mut PowerOfTwo::with_seed(DEFAULT_HASH_SEED, metric),
             ];
             for policy in policies {
@@ -3150,7 +3256,7 @@ mod test {
                 backend.active_connections = load;
                 backend.active_requests = load;
             }
-            let mut policy = LeastLoaded { metric };
+            let mut policy = LeastLoaded::new(metric);
             assert_eq!(sequence(&mut policy, &backends, 1), [0], "{metric:?}");
 
             // Equal per-weight loads (10/100 against 1/10): the first wins.
@@ -3168,9 +3274,7 @@ mod test {
         for (backend, load) in backends.iter().zip([5, 3, 3]) {
             backend.borrow_mut().active_connections = load;
         }
-        let mut policy = LeastLoaded {
-            metric: LoadMetric::Connections,
-        };
+        let mut policy = LeastLoaded::new(LoadMetric::Connections);
         assert_eq!(sequence(&mut policy, &backends, 1), [1]);
     }
 
@@ -3266,9 +3370,7 @@ mod test {
             second.active_requests = 3;
         }
         let mut policies: [Box<dyn LoadBalancingAlgorithm>; 2] = [
-            Box::new(LeastLoaded {
-                metric: LoadMetric::Requests,
-            }),
+            Box::new(LeastLoaded::new(LoadMetric::Requests)),
             Box::new(PowerOfTwo::with_seed(
                 DEFAULT_HASH_SEED,
                 LoadMetric::Requests,
@@ -3290,9 +3392,7 @@ mod test {
         }
 
         // `Connections` reads the same in both units.
-        let mut policy = LeastLoaded {
-            metric: LoadMetric::Connections,
-        };
+        let mut policy = LeastLoaded::new(LoadMetric::Connections);
         for unit in [RequestUnit::Request, RequestUnit::Session] {
             assert_eq!(pick_in(&mut policy, &backends, unit), 1, "{unit:?}");
         }
@@ -3308,9 +3408,7 @@ mod test {
     fn least_loaded_requests_spreads_tcp_sessions_over_every_backend() {
         let held_sessions = |unit: RequestUnit| -> Vec<usize> {
             let backends = weighted_backends(&[None, None, None]);
-            let mut policy = LeastLoaded {
-                metric: LoadMetric::Requests,
-            };
+            let mut policy = LeastLoaded::new(LoadMetric::Requests);
             (0..9)
                 .map(|_| {
                     let picked = pick_in(&mut policy, &backends, unit);
@@ -3390,7 +3488,7 @@ mod test {
             LoadMetric::ConnectionTime,
         ] {
             let mut policies: [Box<dyn LoadBalancingAlgorithm>; 2] = [
-                Box::new(LeastLoaded { metric }),
+                Box::new(LeastLoaded::new(metric)),
                 Box::new(PowerOfTwo::with_seed(DEFAULT_HASH_SEED, metric)),
             ];
             for policy in &mut policies {
@@ -3421,9 +3519,7 @@ mod test {
         }
         // An HTTP selection does not see them either.
         backends[1].borrow_mut().active_flows = 6;
-        let mut policy = LeastLoaded {
-            metric: LoadMetric::Connections,
-        };
+        let mut policy = LeastLoaded::new(LoadMetric::Connections);
         assert_eq!(pick_in(&mut policy, &backends, RequestUnit::Request), 1);
     }
 
@@ -3433,15 +3529,70 @@ mod test {
     #[test]
     fn least_loaded_shares_flows_by_weight() {
         let backends = weighted_backends(&[Some(200), Some(100)]);
-        let mut policy = LeastLoaded {
-            metric: LoadMetric::Connections,
-        };
+        let mut policy = LeastLoaded::new(LoadMetric::Connections);
         for _ in 0..30 {
             let picked = pick_in(&mut policy, &backends, RequestUnit::Flow);
             backends[picked].borrow_mut().active_flows += 1;
         }
         assert_eq!(backends[0].borrow().active_flows, 20);
         assert_eq!(backends[1].borrow().active_flows, 10);
+    }
+
+    /// Backends with nothing in flight tie, and so do backends whose loads are in the
+    /// ratio of their weights: `LEAST_LOADED` shares such a tie by weight, exactly, and
+    /// leaves out a backend that is busier.
+    ///
+    /// TO SEE THIS RED: in `LeastLoaded::lightest`, return the first of the lightest
+    /// candidates whatever the weights; it then gets all 100 selections.
+    #[test]
+    fn least_loaded_shares_a_tie_by_weight() {
+        for loads in [[0, 0, 1], [7, 3, 5]] {
+            let backends = weighted_backends(&[Some(70), Some(30), Some(10)]);
+            for (backend, load) in backends.iter().zip(loads) {
+                backend.borrow_mut().active_connections = load;
+            }
+            let mut policy = LeastLoaded::new(LoadMetric::Connections);
+            let picks = sequence(&mut policy, &backends, 100);
+            let of = |wanted: usize| picks.iter().filter(|&&pick| pick == wanted).count();
+            assert_eq!([of(0), of(1), of(2)], [70, 30, 0], "{loads:?}");
+            // Interleaved, not one backend after the other.
+            assert_eq!(picks[..10], [0, 1, 0, 0, 0, 1, 0, 0, 1, 0], "{loads:?}");
+        }
+    }
+
+    /// `POWER_OF_TWO` flips a coin that falls by weight when its two samples tie with
+    /// different weights. Over two backends, the samples are always these two: each gets
+    /// its share. Over three, the draw of the samples keeps the light ones above theirs.
+    ///
+    /// TO SEE THIS RED: in `PowerOfTwo::first_wins_the_tie`, flip a fair coin whatever the
+    /// weights; two backends then get half each.
+    #[test]
+    fn power_of_two_shares_a_tie_by_weight() {
+        let shares = |weights: &[Option<i32>]| {
+            let backends = weighted_backends(weights);
+            let mut policy = PowerOfTwo::with_seed(DEFAULT_HASH_SEED, LoadMetric::Connections);
+            let picks = sequence(&mut policy, &backends, 100_000);
+            let of = |wanted: usize| picks.iter().filter(|&&pick| pick == wanted).count();
+            (0..weights.len())
+                .map(|index| (of(index) as f64 / 1000.0).round() as u32)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shares(&[Some(70), Some(30)]), [70, 30]);
+        assert_eq!(shares(&[Some(80), Some(10), Some(10)]), [59, 20, 20]);
+    }
+
+    /// A backend added, removed or given another weight starts the share of a tie afresh.
+    ///
+    /// TO SEE THIS RED: drop `LeastLoaded::rebuild`. The second cycle then goes on from the
+    /// running weights of the first, and its first pick is the second backend.
+    #[test]
+    fn least_loaded_rebuild_starts_the_share_of_a_tie_afresh() {
+        let backends = weighted_backends(&[Some(70), Some(30)]);
+        let mut policy = LeastLoaded::new(LoadMetric::Connections);
+        let first = sequence(&mut policy, &backends, 1);
+        policy.rebuild(&backends);
+        let second = sequence(&mut policy, &backends, 1);
+        assert_eq!((first, second), (vec![0], vec![0]));
     }
 
     /// `POWER_OF_TWO` orders count loads as integers: two loads that differ by

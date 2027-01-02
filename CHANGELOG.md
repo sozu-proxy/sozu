@@ -25,6 +25,12 @@
 
 - The gauge `backend.pool.idle`: the backend connections that wait for a request. The counters `backend.pool.evicted` and `backend.pool.evicted.<reason>` tell why they close: `expired`, `pressure`, `over_cap`, `hung_up`, `unusable`, `removed`, `ordered` or `stopping`.
 
+<!-- changelog-slot:request-latency-metric -->
+
+### Changed
+
+- With `load_metric = "CONNECTIONS"`, the default, or `"REQUESTS"`, `LEAST_LOADED` and `POWER_OF_TWO` also follow the weights when the backends have nothing in flight ([#676](https://github.com/sozu-proxy/sozu/issues/676)). Loads of zero tie whatever the weights, so a client that sends its requests one after the other got the first backend each time under `LEAST_LOADED`, and half of each under `POWER_OF_TWO`. With weights 70 and 30, 400 such requests are now shared 280 and 120 under `LEAST_LOADED`, as under `ROUND_ROBIN`, and about so under `POWER_OF_TWO`. Backends of equal weight are chosen as before, and so is every backend with `"CONNECTION_TIME"`.
+
 <!-- changelog-slot:client-events -->
 
 ### Added

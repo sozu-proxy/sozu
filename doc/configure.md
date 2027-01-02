@@ -2428,6 +2428,22 @@ backend set they read on every request:
   one of weight 100 carrying 5. With equal weights the comparison is the one
   on raw loads, and ties break as before (the first in declaration order for
   `LEAST_LOADED`, a seeded coin flip for `POWER_OF_TWO`).
+  What a weight gives to backends with nothing in flight, which is how a client
+  that sends its requests one after the other finds them each time, depends on
+  the `load_metric`:
+  - Under `CONNECTIONS` and `REQUESTS` they tie whatever they weigh, and a tie
+    between **different** weights is shared by weight. `LEAST_LOADED` runs the
+    smooth weighted round robin of `ROUND_ROBIN` over the tied backends, as
+    `least_conn` does in nginx: 400 such requests reach two backends of weight 70
+    and 30 as 280 and 120. `POWER_OF_TWO` flips a coin that falls in the same
+    proportion. Over two backends each gets its share on average. Over more, the
+    two that it draws do not depend on the weights, so idle backends get close to
+    their share and not exactly it: weights `80`, `10` and `10` give 59, 20 and 20
+    of 100 requests.
+  - Under `CONNECTION_TIME` they do not tie, and the weights only hold while many
+    connections are in use. Of two backends of weight 70 and 30 that connect as
+    fast, the first gets nearly all the connections of a client that opens them
+    one after the other, and half of them at one every ten seconds.
 - `RANDOM` feeds it straight into its weighted draw.
 - `HRW` multiplies each backend's rendezvous score by it, and `MAGLEV` gives
   each backend a share of lookup-table slots proportional to it. Asked for a
@@ -2965,8 +2981,8 @@ load_metric = "REQUESTS"
   `responses` or `requests` (see "UDP clusters"), so a short timeout makes the
   count follow the clients that are really there. With `requests = 1` a flow ends
   with the datagram that opens it, and no flow is ever open to count:
-  `LEAST_LOADED` then gives every datagram to the first healthy backend and
-  `POWER_OF_TWO` draws at random. Use `ROUND_ROBIN` there. A configuration file
+  `LEAST_LOADED` then gives every datagram to the first healthy backend when the
+  weights are equal, and `POWER_OF_TWO` draws at random. Use `ROUND_ROBIN` there. A configuration file
   declares a UDP cluster with `protocol = "tcp"`, so it refuses
   `load_metric = "REQUESTS"` on it as on a TCP cluster: leave the key out.
 
