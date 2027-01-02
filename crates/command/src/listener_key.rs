@@ -6,7 +6,7 @@
 //! address alone no longer names a listener. Every table that stores or
 //! hands over listeners — `ConfigState`'s listener maps, `ListenersList`, the
 //! `ListenersCount` manifest and `Listeners` of the SCM hand-off — is keyed by
-//! a [`ListenerKey`](crate::listener_key::ListenerKey) instead.
+//! a [`ListenerKey`] instead.
 //!
 //! The key has a text form, used as a map key in JSON (`ConfigState` crosses
 //! a main-process upgrade serialized as JSON) and in the protobuf string maps
