@@ -387,6 +387,51 @@ note = "a client closed its connection behind a 304 whose HTTP/2 stream went on:
 
 [[seed]]
 harness = "http_session_sim"
+seed = "0x41bf9ac"
+steps = 400
+moonpool = "0.9.0"
+commit = "1d08b8a58"
+issue = "https://github.com/sozu-proxy/sozu/pull/2334"
+note = "a worker that stopped short of buffers closed a client in the turn that gave it its session: it read nothing of its request"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x3a2cb1f"
+steps = 400
+moonpool = "0.9.0"
+commit = "1d08b8a58"
+issue = "https://github.com/sozu-proxy/sozu/pull/2334"
+note = "a malformed request was refused while silent clients kept buffers: the model took it for a request that found none"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x41c0467"
+steps = 400
+moonpool = "0.9.0"
+commit = "1d08b8a58"
+issue = "https://github.com/sozu-proxy/sozu/pull/2334"
+note = "the same, for a request whose head was longer than a buffer"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x41bfa2f"
+steps = 400
+moonpool = "0.9.0"
+commit = "1d08b8a58"
+issue = "https://github.com/sozu-proxy/sozu/pull/2334"
+note = "a backend that kept silent got a 504: the model gave it more time each time that the client sent a request in advance"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x41c6b9e"
+steps = 400
+moonpool = "0.9.0"
+commit = "1d08b8a58"
+issue = "https://github.com/sozu-proxy/sozu/pull/2334"
+note = "a worker that stopped closed a client that it had told everything, to make room: its socket was nearly full, and the model took the answer for an unfinished one"
+
+[[seed]]
+harness = "http_session_sim"
 seed = "0xcc1652d"
 steps = 400
 moonpool = "0.9.0"
