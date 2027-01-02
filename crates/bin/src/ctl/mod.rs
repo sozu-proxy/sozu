@@ -444,7 +444,9 @@ fn entry_name(order: &RequestType, next: Option<&RequestType>) -> String {
         }
         RequestType::AddTcpListener(listener) => format!("TCP listener {}", listener.address),
         RequestType::AddUdpListener(listener) => format!("UDP listener {}", listener.address),
-        RequestType::AddCluster(cluster) => format!("cluster {}", cluster.cluster_id),
+        RequestType::AddCluster(cluster) | RequestType::AddClusterWithRequestLatency(cluster) => {
+            format!("cluster {}", cluster.cluster_id)
+        }
         RequestType::AddTcpFrontend(front) => {
             format!("TCP frontend {} on {}", front.cluster_id, front.address)
         }

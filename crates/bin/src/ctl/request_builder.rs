@@ -723,7 +723,7 @@ impl CommandManager {
             ..cluster
         };
 
-        self.send_request(RequestType::AddCluster(updated).into())
+        self.send_request(RequestType::add_cluster(updated).into())
     }
 
     /// Drives `sozu cluster connection-attempts {set|unset}`: the cluster's
@@ -757,7 +757,7 @@ impl CommandManager {
             ..cluster
         };
 
-        self.send_request(RequestType::AddCluster(updated).into())
+        self.send_request(RequestType::add_cluster(updated).into())
     }
 
     /// Drives `sozu connection-attempts set`: changes the global backend
@@ -2695,6 +2695,69 @@ mod tests {
         ResponseContent {
             content_type: Some(content_type),
         }
+    }
+
+    /// `sozu cluster h2` and `sozu cluster connection-attempts` change one field of the
+    /// cluster that the main process gave them. One that compares latencies goes back on the
+    /// verb that an older main process cannot decode: on the other one, it would compare
+    /// connections from then on.
+    ///
+    /// TO SEE THIS RED: send `RequestType::AddCluster` from either command.
+    #[test]
+    fn a_cluster_read_back_goes_out_on_the_verb_of_its_metric() {
+        use std::time::Duration;
+
+        use sozu_command_lib::{
+            channel::Channel,
+            config::Config,
+            proto::command::{LoadMetric, Request, Response, ResponseStatus},
+        };
+
+        let timed = Cluster {
+            load_metric: Some(LoadMetric::RequestLatency as i32),
+            ..cluster("app", false)
+        };
+        let id = || "app".to_owned();
+        let sent_by = |command: &dyn Fn(&mut CommandManager) -> Result<(), CtlError>| {
+            let (channel, mut main) = Channel::<Request, Response>::generate(4096, 65536).unwrap();
+            main.blocking().unwrap();
+            let found = clusters_response(vec![timed.to_owned()]);
+            for content in [Some(response_content(found)), None] {
+                main.write_message(&Response {
+                    status: ResponseStatus::Ok as i32,
+                    message: String::new(),
+                    content,
+                })
+                .unwrap();
+            }
+            let mut manager = CommandManager {
+                channel,
+                timeout: Some(Duration::from_secs(5)),
+                config: Config::default(),
+                json: true,
+            };
+            command(&mut manager).expect("the main process answered");
+            main.read_message().expect("the question");
+            main.read_message().expect("the order").request_type
+        };
+        assert_eq!(
+            sent_by(&|manager| manager.cluster_h2_command(ClusterH2Cmd::Enable { id: id() })),
+            Some(RequestType::AddClusterWithRequestLatency(Cluster {
+                http2: Some(true),
+                ..timed.to_owned()
+            }))
+        );
+        assert_eq!(
+            sent_by(&|manager| {
+                let attempts = 2;
+                let set = ClusterConnectionAttemptsCmd::Set { id: id(), attempts };
+                manager.cluster_connection_attempts_command(set)
+            }),
+            Some(RequestType::AddClusterWithRequestLatency(Cluster {
+                max_connection_attempts: Some(2),
+                ..timed.to_owned()
+            }))
+        );
     }
 
     /// `--method` reaches the order as given; unset it stays unset, which is

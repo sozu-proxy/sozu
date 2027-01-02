@@ -1471,7 +1471,8 @@ impl<N: UdpNetwork> UdpProxy<N> {
                 Ok(()) => WorkerResponse::ok(message.id),
                 Err(err) => WorkerResponse::error(message.id, err),
             },
-            RequestType::AddCluster(cluster) => {
+            RequestType::AddCluster(cluster)
+            | RequestType::AddClusterWithRequestLatency(cluster) => {
                 self.apply_cluster(&cluster);
                 WorkerResponse::ok(message.id)
             }

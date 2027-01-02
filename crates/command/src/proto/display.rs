@@ -89,6 +89,7 @@ pub fn format_request_type(request_type: &RequestType) -> &str {
         RequestType::QueryProtectedHealthCheckSupport(_) => "QueryProtectedHealthCheckSupport",
         RequestType::ProtectedHealthCheckOrder(_) => "ProtectedHealthCheckOrder",
         RequestType::AddCluster(_) => "AddCluster",
+        RequestType::AddClusterWithRequestLatency(_) => "AddClusterWithRequestLatency",
         RequestType::RemoveCluster(_) => "RemoveCluster",
         RequestType::AddHttpFrontend(_) => "AddHttpFrontend",
         RequestType::RemoveHttpFrontend(_) => "RemoveHttpFrontend",

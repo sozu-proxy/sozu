@@ -35,7 +35,7 @@ behaviour says why.
 | [Connectors](#connectors) | 8 | 45 |  |  | 1 |  |  | 8 |  |
 | [Buffer pool](#buffer-pool) | 13 | 52 |  |  | 6 |  |  | 13 |  |
 | [Request routing](#request-routing) | 20 | 214 | 51 |  | 7 |  |  | 20 |  |
-| [Backend selection](#backend-selection) | 14 | 216 | 42 | 2 | 1 | 6 |  | 7 | 1 |
+| [Backend selection](#backend-selection) | 16 | 216 | 42 | 2 | 3 | 6 |  | 9 | 1 |
 | [Health of the backends](#health-of-the-backends) | 13 | 72 | 24 |  | 8 | 12 |  | 1 |  |
 | [TLS](#tls) | 12 | 161 | 56 |  | 2 | 9 |  | 3 |  |
 | [TCP](#tcp) | 8 | 179 | 37 | 6 |  | 5 |  | 1 | 2 |
@@ -83,7 +83,7 @@ behaviour says why.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 57 | 45 | 75 |  | 19 | 30 |  | 25 | 2 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |  |  |  | 3 |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |  |  | 4 |  |
-| **Distinct tests** | 1397 | 3458 | 955 | 45 | | 449 | 40 | 892 | 16 |
+| **Distinct tests** | 1399 | 3458 | 955 | 45 | | 449 | 40 | 894 | 16 |
 
 ## Configuration file
 
@@ -369,6 +369,8 @@ From a cluster to one backend: policy, weight, stickiness, shards, caps, and wha
 |---|--:|--:|--:|--:|--:|
 | Each policy picks its pinned sequence, by weight, and falls back when it has no key<br><sub>`sozu_lib::load_balancing::test::*`</sub><br><sub>`sozu_lib::backends::backends_test::a_tcp_dial_reads_requests_*`</sub><br><sub>`backend_selection::*`</sub><br><sub>`sozu_e2e::tests::lb_weight_tests::*`</sub><br><sub>`sozu_e2e::tests::tcp_load_metric_tests::*`</sub><br><sub>`sozu_e2e::tests::tests::test_blue_green`</sub> | 52 | 4 |  |  | core |
 | Backends with nothing in flight share the requests by weight under a policy that counts connections or requests<br><sub>**Gap:** In the initial state `LEAST_LOADED` gave them all to the first backend, and `POWER_OF_TWO` half to each. `least_loaded_shares_requests_by_weight` and `power_of_two_shares_requests_by_weight` came with the fix.</sub> |  |  |  |  | core |
+| A cluster can send more requests to the backends that answer fast, by weight, and a failure never looks fast<br><sub>**Gap:** The initial state timed the connection to a backend only. The tests of `request_latency`, `request_latency_prefers_the_backend_that_answers_faster`, `backends_that_answer_as_fast_share_the_requests_by_weight`, `a_light_backend_that_is_a_little_faster_does_not_get_every_request`, `a_request_to_an_http1_backend_is_timed_once_however_it_ends` and its HTTP/2 twin, `a_request_counts_on_its_backend_while_the_connection_opens`, `a_backend_that_fails_gets_few_requests` came with the load metric `REQUEST_LATENCY`.</sub> |  |  |  |  | core |
+| A cluster that compares response times never reaches a worker that would read it as one that counts connections<br><sub>**Gap:** The initial state had no such cluster. The tests of `request_latency_verb` came with the load metric `REQUEST_LATENCY`.</sub> |  |  |  |  | core |
 | Two workers seeded by the system never pick in step, and one seed gives one sequence<br><sub>`sozu_lib::backends::backends_test::*seed*`</sub><br><sub>`sozu_lib::retry::tests::one_seed_*`</sub> | 6 |  |  |  | core |
 | The backend set follows orders: add, update, remove, and announce a removal once unused<br><sub>`sozu_lib::backends::backends_test::it_should_*`</sub><br><sub>`sozu_lib::backends::backends_test::removing_a*`</sub><br><sub>`sozu_lib::backends::backends_test::removing_one_*`</sub><br><sub>`sozu_lib::backends::backends_test::upserting_*`</sub><br><sub>`sozu_lib::backends::backends_test::a_config_update_*`</sub><br><sub>`sozu_lib::backends::backends_test::the_connection_time_average_*`</sub><br><sub>`sozu_lib::server::remove_cluster_cascade_tests::*`</sub><br><sub>`sozu_lib::server::add_cluster_validation_tests::*`</sub><br><sub>`doc:sozu_lib::crates/lib/src/backends.rs*`</sub><br><sub>On both runtimes: backend_that_is_removed_and_comes_back</sub> | 32 |  |  |  | played |
 | Several ids at one address share the weight, the load and the shard slot of one backend<br><sub>`sozu_lib::backends::same_address_tests::*`</sub> | 9 |  |  |  | core |

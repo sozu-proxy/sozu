@@ -234,7 +234,10 @@ impl ProtectedRuntime {
             return false;
         }
         match request {
-            RequestType::AddCluster(cluster) => self.is_busy(&cluster.cluster_id),
+            RequestType::AddCluster(cluster)
+            | RequestType::AddClusterWithRequestLatency(cluster) => {
+                self.is_busy(&cluster.cluster_id)
+            }
             // A unix backend may not share a cluster with a health check that has a port
             // or verifies the IP address of its backends:
             // the workers validated that at prepare time, so it cannot change
@@ -383,7 +386,7 @@ pub(crate) fn ordinary_health_check_change(
     request: &RequestType,
 ) -> Option<(&str, Option<&HealthCheckConfig>)> {
     match request {
-        RequestType::AddCluster(cluster) => {
+        RequestType::AddCluster(cluster) | RequestType::AddClusterWithRequestLatency(cluster) => {
             Some((&cluster.cluster_id, cluster.health_check.as_ref()))
         }
         RequestType::SetHealthCheck(set) => Some((&set.cluster_id, Some(&set.config))),
@@ -1993,7 +1996,9 @@ mod tests {
                 let Some(request_type) = request.content.request_type.as_mut() else {
                     continue;
                 };
-                if let RequestType::AddCluster(cluster) = &*request_type {
+                if let RequestType::AddCluster(cluster)
+                | RequestType::AddClusterWithRequestLatency(cluster) = &*request_type
+                {
                     self.add_cluster_health
                         .push(cluster.health_check.to_owned());
                     if self.applies_add_cluster {
@@ -2011,6 +2016,7 @@ mod tests {
                 self.sequence.push(match request_type {
                     RequestType::Status(_) => "Status",
                     RequestType::AddCluster(_) => "AddCluster",
+                    RequestType::AddClusterWithRequestLatency(_) => "AddClusterWithRequestLatency",
                     RequestType::QueryProtectedHealthCheckSupport(_) => "Query",
                     RequestType::ProtectedHealthCheckOrder(order) => {
                         match ProtectedHealthCheckPhase::try_from(order.phase) {
@@ -2762,6 +2768,10 @@ mod tests {
 
         let blocked = [
             RequestType::AddCluster(Cluster {
+                cluster_id: CLUSTER.to_owned(),
+                ..Default::default()
+            }),
+            RequestType::AddClusterWithRequestLatency(Cluster {
                 cluster_id: CLUSTER.to_owned(),
                 ..Default::default()
             }),
@@ -4914,6 +4924,51 @@ mod tests {
         let observable = format!("{}{:?}", rig.observable(), rig.hub.server.config);
         for secret in [A_VALUE, B_ONE, B_TWO, "b1.val", "b2.val", "b3.val"] {
             assert!(!observable.contains(secret), "leaked {secret}");
+        }
+    }
+
+    /// The same when the reload also makes the cluster compare latencies: the order that
+    /// carries it has another verb, and its health check is still that of A.
+    ///
+    /// TO SEE THIS RED: leave the guarded verb out where `load_static_config`
+    /// (`crates/bin/src/command/requests.rs`) puts the current health check back, or out of
+    /// [`ordinary_health_check_change`].
+    #[test]
+    fn a_reload_to_request_latency_keeps_the_health_check_until_its_headers_are_confirmed() {
+        let mut rig = running_rig(1);
+        install_a(&mut rig);
+        let a_health = rig.main_health().expect("a confirmed health check");
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = reload_b_config(dir.path());
+        let file = std::fs::read_to_string(&path).expect("the configuration");
+        let http = "protocol = \"http\"\n";
+        let timed = format!("{http}load_metric = \"REQUEST_LATENCY\"\n");
+        std::fs::write(&path, file.replace(http, &timed)).expect("edit it");
+
+        rig.workers[0].holds = Some(ProtectedHealthCheckPhase::ProtectedHealthCheckCapability);
+        rig.reload(&path);
+        rig.pump();
+        let worker = &rig.workers[0];
+        assert!(worker.sequence.contains(&"AddClusterWithRequestLatency"));
+        assert_eq!(
+            worker.add_cluster_health.last(),
+            Some(&Some(a_health.to_owned())),
+            "the order carries the whole of A"
+        );
+        assert_eq!(rig.main_health(), Some(a_health));
+
+        rig.workers[0].release_held();
+        rig.pump();
+        assert_eq!(names(&rig.main_headers()), vec!["x-b1", "x-b2"]);
+
+        // What the values kept for the probes follow reads the cluster on both verbs.
+        let cluster = rig.hub.server.state.clusters[CLUSTER].to_owned();
+        let change = (CLUSTER, cluster.health_check.as_ref());
+        for order in [
+            RequestType::AddCluster(cluster.to_owned()),
+            RequestType::AddClusterWithRequestLatency(cluster.to_owned()),
+        ] {
+            assert_eq!(ordinary_health_check_change(&order), Some(change));
         }
     }
 

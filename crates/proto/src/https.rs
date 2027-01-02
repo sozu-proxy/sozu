@@ -3230,7 +3230,8 @@ impl<N: Network<Stream: HttpsStream> + 'static> ProxyConfiguration for HttpsProx
         };
 
         let content_result = match request_type {
-            RequestType::AddCluster(cluster) => {
+            RequestType::AddCluster(cluster)
+            | RequestType::AddClusterWithRequestLatency(cluster) => {
                 debug!(
                     "{} {} add cluster {:?}",
                     log_module_context!(),

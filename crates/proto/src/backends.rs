@@ -489,7 +489,7 @@ pub struct Backend {
     /// What this backend showed of the time that it takes to answer a request, in this
     /// worker. The mux keeps it up to date whatever the metric of the cluster, so that a
     /// change of metric finds it ready.
-    pub(crate) request_latency: RequestLatency,
+    pub request_latency: RequestLatency,
     pub health: HealthState,
     /// UNIX domain socket dialed instead of `address`, already checked by
     /// `sozu_command::config::parse_backend_unix_path`. `address` still
@@ -7036,6 +7036,39 @@ mod same_address_tests {
         }
     }
 
+    /// Under `REQUEST_LATENCY` too, the requests in flight are those of the address: `a` has
+    /// none, its sibling `b` has sixty, and `c`, which answers as fast, has three. So `c` gets
+    /// more of the next ones, about three out of four.
+    ///
+    /// TO SEE THIS RED: read `active_requests` of the representative alone in
+    /// `LatencyShares::of` (`crates/proto/src/load_balancing.rs`).
+    #[test]
+    fn request_latency_reads_the_requests_of_the_whole_address() {
+        let now = Instant::now();
+        for policy in [
+            LoadBalancingAlgorithms::LeastLoaded,
+            LoadBalancingAlgorithms::PowerOfTwo,
+        ] {
+            let mut list = equal_list(policy);
+            list.set_load_balancing_policy(policy, Some(LoadMetric::RequestLatency), 1);
+            for (backend, in_flight) in list.backends.iter().zip([0, 60, 3]) {
+                let mut backend = backend.borrow_mut();
+                backend.active_requests = in_flight;
+                backend.request_latency.requests_sent(in_flight + 1);
+                backend.request_latency.asked(now);
+                backend
+                    .request_latency
+                    .answered(Duration::from_millis(20), now);
+            }
+            let picked = (0..64).filter(|&key| {
+                let picked = list.next_available_backend_with_key(Some(key), now);
+                picked.is_some_and(|picked| picked.borrow().backend_id == "c")
+            });
+            let picked = picked.count();
+            assert!((42..=58).contains(&picked), "{policy:?}: {picked} of 64");
+        }
+    }
+
     /// The cost guard: one shared pair among 1000 backends costs a selection
     /// a few units of shared-address work (`SIBLING_STEPS`: one per
     /// representative comparison or sibling-ring step), not one per
@@ -7149,6 +7182,34 @@ mod same_address_tests {
                 allocated, 0,
                 "{policy:?}: 256 selections made {allocated} allocations"
             );
+        }
+    }
+
+    /// Nor does comparing latencies, or timing a request.
+    #[test]
+    fn a_selection_by_request_latency_allocates_nothing() {
+        use std::hint::black_box;
+
+        use crate::test_allocations::allocations;
+
+        let now = Instant::now();
+        for policy in [
+            LoadBalancingAlgorithms::LeastLoaded,
+            LoadBalancingAlgorithms::PowerOfTwo,
+        ] {
+            let mut list = equal_list(policy);
+            list.set_load_balancing_policy(policy, Some(LoadMetric::RequestLatency), 1);
+            let before = allocations();
+            for key in 0..256u64 {
+                let (picked, _) = black_box(&mut list).select_with_key(black_box(Some(key)), now);
+                let picked = picked.expect("three healthy backends");
+                let mut backend = picked.borrow_mut();
+                backend.request_latency.requests_sent(1);
+                backend.request_latency.asked(now);
+                let took = Duration::from_micros(key + 1);
+                backend.request_latency.answered(took, now);
+            }
+            assert_eq!(allocations() - before, 0, "{policy:?}");
         }
     }
 }

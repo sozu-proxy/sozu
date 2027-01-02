@@ -400,6 +400,17 @@ message Request {
     // between several clusters. See
     // `replace_http_frontend_with_weighted_clusters`.
     ReplaceHttpFrontend replace_https_frontend_with_weighted_clusters = 88;
+    // add a cluster whose `load_metric` is `REQUEST_LATENCY`
+    // (sozu-proxy/sozu#676), or replace one. Same payload as `add_cluster`,
+    // distinct verb for the reason given on
+    // `add_http_frontend_with_header_predicates`: a worker that predates this
+    // value decodes `add_cluster` all the same, finds no metric of that number
+    // and compares connections, without a word. It cannot decode this verb, so
+    // it keeps the cluster it had, and the request fails.
+    // `RequestType::add_cluster` / `RequestType::into_canonical` pick it, and
+    // the main process applies them to every request it fans out. There is no
+    // removal verb: `remove_cluster` names the cluster.
+    Cluster add_cluster_with_request_latency = 89;
   }
 }
 
@@ -2315,9 +2326,9 @@ enum ProxyProtocolConfig {
     RELAY_HEADER = 2;
 }
 
-// how sozu measures which backend is less loaded. For a UDP flow the three
-// values read the same number: the UDP flows open on the backend, added to its
-// open connections
+// how sozu measures which backend is less loaded. For a UDP flow every value
+// reads the same number: the UDP flows open on the backend, added to its open
+// connections
 enum LoadMetric {
     // number of open connections to the backend, on HTTP, HTTPS and TCP
     CONNECTIONS = 0;
@@ -2329,6 +2340,15 @@ enum LoadMetric {
     REQUESTS = 1;
     // time to connect to the backend, weighted by the number of active connections (peak EWMA)
     CONNECTION_TIME = 2;
+    // time that the backend takes to answer a request, from the request going
+    // to it to the head of its final response, compared with the fastest
+    // backend. The requests are shared by weight, and a slow backend gets less
+    // than its weight gives it. A failure never lowers the time. Refused
+    // on a cluster serving a TCP frontend, and read there as CONNECTIONS, like
+    // REQUESTS. A cluster that has it is carried by
+    // `Request.add_cluster_with_request_latency`
+    // (sozu-proxy/sozu#676)
+    REQUEST_LATENCY = 3;
 }
 
 // add a backend to the cluster `cluster_id` names, which must exist: the

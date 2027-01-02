@@ -1883,7 +1883,10 @@ impl<N: Network<Stream: HttpStream> + 'static> ProxyConfiguration for HttpProxy<
         let request_id = request.id.clone();
 
         let result = match request.content.request_type {
-            Some(RequestType::AddCluster(cluster)) => {
+            Some(
+                RequestType::AddCluster(cluster)
+                | RequestType::AddClusterWithRequestLatency(cluster),
+            ) => {
                 debug!(
                     "{} {} add cluster {:?}",
                     log_module_context!(),

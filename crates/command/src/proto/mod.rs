@@ -116,6 +116,10 @@ impl std::fmt::Debug for command::request::RequestType {
 
         match self {
             RequestType::AddCluster(value) => f.debug_tuple("AddCluster").field(value).finish(),
+            RequestType::AddClusterWithRequestLatency(value) => f
+                .debug_tuple("AddClusterWithRequestLatency")
+                .field(value)
+                .finish(),
             RequestType::AddHttpFrontend(value) => {
                 f.debug_tuple("AddHttpFrontend").field(value).finish()
             }
