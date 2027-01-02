@@ -13,10 +13,11 @@ use rusty_ulid::Ulid;
 use crate::{
     proto::{
         command::{
-            AddBackend, ClientAuthMode, ClientAuthPolicy, HeaderPredicate, HttpsListenerConfig,
-            InitialState, IpAddress, LoadBalancingAlgorithms, PathRuleKind, RedirectPolicy,
-            ReplaceHttpFrontend, Request, RequestHttpFrontend, RulePosition, SocketAddress,
-            Uint128, UpdateHttpsListenerConfig, WorkerRequest, ip_address, request::RequestType,
+            AddBackend, ClientAuthMode, ClientAuthPolicy, Cluster, HeaderPredicate,
+            HttpsListenerConfig, InitialState, IpAddress, LoadBalancingAlgorithms, LoadMetric,
+            PathRuleKind, RedirectPolicy, ReplaceHttpFrontend, Request, RequestHttpFrontend,
+            RulePosition, SocketAddress, Uint128, UpdateHttpsListenerConfig, WorkerRequest,
+            ip_address, request::RequestType,
         },
         display::format_request_type,
     },
@@ -88,6 +89,7 @@ impl Request {
             }
 
             RequestType::AddCluster(_)
+            | RequestType::AddClusterWithRequestLatency(_)
             | RequestType::AddBackend(_)
             | RequestType::AddUnixBackend(_)
             | RequestType::RemoveCluster(_)
@@ -172,6 +174,7 @@ impl Request {
                     self.request_type,
                     Some(
                         RequestType::AddCluster(_)
+                            | RequestType::AddClusterWithRequestLatency(_)
                             | RequestType::AddBackend(_)
                             | RequestType::AddUnixBackend(_)
                             | RequestType::RemoveCluster(_)
@@ -302,6 +305,7 @@ impl RequestType {
 
             // Configuration, which `ConfigState::dispatch` records.
             RequestType::AddCluster(_)
+            | RequestType::AddClusterWithRequestLatency(_)
             | RequestType::RemoveCluster(_)
             | RequestType::AddHttpListener(_)
             | RequestType::AddHttpsListener(_)
@@ -416,9 +420,25 @@ impl RequestType {
         }
     }
 
-    /// The same request, with a backend addition, an HTTPS listener addition
-    /// or patch, or an HTTP(S) frontend addition, replacement or removal moved
-    /// to the verb [`RequestType::add_backend`],
+    /// The request that adds this cluster, or replaces it, on the verb that its load metric
+    /// calls for.
+    ///
+    /// One that reads `REQUEST_LATENCY` goes out as `AddClusterWithRequestLatency`, which a
+    /// worker or main process that predates the value cannot decode: it keeps the cluster it
+    /// had and sends no response, rather than compare connections without a word
+    /// (sozu-proxy/sozu#676). Any other cluster keeps `AddCluster`, which every version
+    /// understands.
+    pub fn add_cluster(cluster: Cluster) -> Self {
+        if cluster.load_metric == Some(LoadMetric::RequestLatency as i32) {
+            RequestType::AddClusterWithRequestLatency(cluster)
+        } else {
+            RequestType::AddCluster(cluster)
+        }
+    }
+
+    /// The same request, with a cluster or backend addition, an HTTPS listener
+    /// addition or patch, or an HTTP(S) frontend addition, replacement or removal
+    /// moved to the verb [`RequestType::add_cluster`], [`RequestType::add_backend`],
     /// [`RequestType::add_https_listener`],
     /// [`RequestType::update_https_listener`],
     /// [`RequestType::add_http_frontend`],
@@ -435,6 +455,10 @@ impl RequestType {
     /// predates it.
     pub fn into_canonical(self) -> Self {
         match self {
+            RequestType::AddCluster(cluster)
+            | RequestType::AddClusterWithRequestLatency(cluster) => {
+                RequestType::add_cluster(cluster)
+            }
             RequestType::AddBackend(backend) | RequestType::AddUnixBackend(backend) => {
                 RequestType::add_backend(backend)
             }

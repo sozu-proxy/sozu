@@ -2285,7 +2285,8 @@ protocol = "http"
 # load_balancing = "ROUND_ROBIN"
 
 # what LEAST_LOADED and POWER_OF_TWO measure: "CONNECTIONS" (the default),
-# "REQUESTS" (HTTP clusters only) or "CONNECTION_TIME" (see "Load metric" below)
+# "REQUESTS" (HTTP clusters only), "CONNECTION_TIME" or "REQUEST_LATENCY" (HTTP
+# clusters only), see "Load metric" below
 # load_metric = "CONNECTIONS"
 
 # with HRW or MAGLEV, key each client on a request header or cookie instead of
@@ -2428,6 +2429,25 @@ backend set they read on every request:
   one of weight 100 carrying 5. With equal weights the comparison is the one
   on raw loads, and ties break as before (the first in declaration order for
   `LEAST_LOADED`, a seeded coin flip for `POWER_OF_TWO`).
+  What a weight gives to backends with nothing in flight, which is how a client
+  that sends its requests one after the other finds them each time, depends on
+  the `load_metric`:
+  - Under `CONNECTIONS` and `REQUESTS` they tie whatever they weigh, and a tie
+    between **different** weights is shared by weight. `LEAST_LOADED` runs the
+    smooth weighted round robin of `ROUND_ROBIN` over the tied backends, as
+    `least_conn` does in nginx: 400 such requests reach two backends of weight 70
+    and 30 as 280 and 120. `POWER_OF_TWO` flips a coin that falls in the same
+    proportion. Over two backends each gets its share on average. Over more, the
+    two that it draws do not depend on the weights, so idle backends get close to
+    their share and not exactly it: weights `80`, `10` and `10` give 59, 20 and 20
+    of 100 requests.
+  - Under `REQUEST_LATENCY` every request is shared that way, busy backends or
+    not, and the share of a backend also depends on how fast it answers. See
+    "Request latency as the load" below.
+  - Under `CONNECTION_TIME` they do not tie, and the weights only hold while many
+    connections are in use. Of two backends of weight 70 and 30 that connect as
+    fast, the first gets nearly all the connections of a client that opens them
+    one after the other, and half of them at one every ten seconds.
 - `RANDOM` feeds it straight into its weighted draw.
 - `HRW` multiplies each backend's rendezvous score by it, and `MAGLEV` gives
   each backend a share of lookup-table slots proportional to it. Asked for a
@@ -2453,8 +2473,9 @@ first in declaration order when their weights are equal, the usual case — and
 the address weighs what that id weighs. That id is the one selected.
 `LEAST_LOADED` and `POWER_OF_TWO` compare an address's load as the sum of the
 connection (or request) counts of all its ids, eligible or not, since they all
-reach the same server; under `CONNECTION_TIME` they read the representative's
-own average, a latency rather than a count. An id that is down, backing off or excluded by a retry never
+reach the same server; under `CONNECTION_TIME` and `REQUEST_LATENCY` they read
+the representative's own average, a latency rather than a count, and under
+`REQUEST_LATENCY` the requests of the whole address as well. An id that is down, backing off or excluded by a retry never
 represents its address while a sibling there can take a connection: the
 sibling serves instead. `MAGLEV` builds its table over the full configured set,
 health aside, so an address claims the slots of one backend weighted by the
@@ -2907,8 +2928,8 @@ buffer (`BackendList::next_available_backend_with_key`, `crates/proto/src/backen
 without allocating, before the policy runs. All six policies are thus `O(n)` per
 request, and none of them removes that walk. What `POWER_OF_TWO` removes is
 the load reads layered on top of it — two instead of `n`. That saving is
-largest with `load_metric = "CONNECTION_TIME"`, where every load read decays
-and re-stamps a backend's peak-EWMA average; with `CONNECTIONS` or `REQUESTS`
+largest with `load_metric = "CONNECTION_TIME"` or `"REQUEST_LATENCY"`, where every
+load read computes how far an average has faded; with `CONNECTIONS` or `REQUESTS`
 a load read is a field read and the saving is small.
 
 So do not switch a cluster to `POWER_OF_TWO` expecting a latency win from a
@@ -2942,6 +2963,7 @@ load_metric = "REQUESTS"
 | `CONNECTIONS` (default) | the connections to it that serve a client | HTTP, HTTPS and TCP clusters |
 | `REQUESTS` | the HTTP requests in flight on it, plus its open WebSocket connections | HTTP and HTTPS frontends only |
 | `CONNECTION_TIME` | its peak-EWMA connect time, times one more than the connections that serve a client | HTTP, HTTPS and TCP clusters |
+| `REQUEST_LATENCY` | the time it should take to answer, compared with the fastest backend, and more when it has more than its share of the requests in flight | HTTP and HTTPS frontends only |
 
 - `CONNECTIONS` counts the connections to the backend that a client uses: a TCP
   session's, an HTTP/1.1 connection from its request to the end of the
@@ -2957,6 +2979,9 @@ load_metric = "REQUESTS"
   a peak-weighted moving average that rises at once on a slow connect and
   decays back over time, multiplied by one more than the connections to it that
   serve a client, so a slow or busy backend reads as loaded. HTTP, HTTPS and TCP all record it.
+- `REQUEST_LATENCY` reads the time the backend takes to answer a request, and
+  gives a larger share of them to the backends that answer fast. See "Request
+  latency as the load" below.
 - On a UDP cluster the load of a backend is the flows open on it, whatever the
   metric: a UDP flow opens no connection, carries no request Sōzu can count and
   has no connect time. The connections to the backend that serve a client of a
@@ -2965,16 +2990,18 @@ load_metric = "REQUESTS"
   `responses` or `requests` (see "UDP clusters"), so a short timeout makes the
   count follow the clients that are really there. With `requests = 1` a flow ends
   with the datagram that opens it, and no flow is ever open to count:
-  `LEAST_LOADED` then gives every datagram to the first healthy backend and
-  `POWER_OF_TWO` draws at random. Use `ROUND_ROBIN` there. A configuration file
+  `LEAST_LOADED` then gives every datagram to the first healthy backend when the
+  weights are equal, and `POWER_OF_TWO` draws at random. Use `ROUND_ROBIN` there. A configuration file
   declares a UDP cluster with `protocol = "tcp"`, so it refuses
   `load_metric = "REQUESTS"` on it as on a TCP cluster: leave the key out.
 
 Each worker counts on its own: a load is what that worker holds to the
-backend, never a sum across workers. Every count is divided by the backend's
-`weight` before it is compared (see above).
+backend, never a sum across workers. Under `CONNECTIONS`, `REQUESTS` and
+`CONNECTION_TIME` it is divided by the backend's `weight` before it is compared
+(see above).
 
-**On a TCP cluster, use `CONNECTIONS` or `CONNECTION_TIME`.** A TCP session is
+**On a TCP cluster, use `CONNECTIONS` or `CONNECTION_TIME`.** What follows says
+`REQUESTS`, and holds for `REQUEST_LATENCY` as well. A TCP session is
 one connection and carries no request Sōzu can count, so the request count of
 every backend stays at `0`. Read as it is, `REQUESTS` ties every backend:
 `LEAST_LOADED` sends every connection to the first healthy backend (the first
@@ -3004,6 +3031,191 @@ of the client's shard when the cluster shards), whatever the weights, and
   The cluster's HTTP and HTTPS frontends, if any, still count requests. Set
   `load_metric = "CONNECTIONS"` on the cluster and send it again, for instance
   with `sozu reload`, to clear the warning.
+
+##### Request latency as the load
+
+With `load_metric = "REQUEST_LATENCY"`, the requests are shared by how long the
+backends take to answer. No backend takes them all: each one gets a share, in
+proportion to
+
+```
+weight / load²        load = expected latency / fastest average × crowding
+```
+
+- **Backends that answer as fast share the requests by weight**, at any rate, and
+  with one client as with a thousand. Weights `70` and `30` give 70 and 30 of 100
+  requests, and a weight of `1` beside `100` gives 1 of 101.
+- **A slow backend gets less than its weight gives it.** Of two backends of equal
+  weight, the slow one gets, from a client that sends one request after the other:
+
+  | The fast one answers in | the other takes 10 % more | twice as long | three times | ten times |
+  |---|---|---|---|---|
+  | 10 ms or less | 45 % | 20 % | 10 to 11 % | 1 to 2 % |
+  | 100 ms | 46 % | 23 to 24 % | 14 to 16 % | 5 to 6 % |
+  | 1 second | 47 % | 33 to 34 % | 28 to 29 % | 20 to 21 % |
+  | 5 seconds | 48 % | 38 % | 36 % | 33 % |
+
+  The first line is the rule. With slower answers, what is known of the slow backend
+  fades before the next request comes, since an average fades within seconds (see
+  below). So the metric tells less apart when every answer takes a second or more.
+  Many requests in flight make up for it: with a hundred clients, the first line
+  holds up to 500 ms, give or take two points.
+
+`LEAST_LOADED` gives these shares out with the smooth weighted round robin of
+`ROUND_ROBIN`, so each backend gets its exact share. `POWER_OF_TWO` draws two
+backends, then one of the two with a coin that falls in proportion to their shares.
+Over more than two backends the two that it draws do not depend on the weights, as
+said above: use `LEAST_LOADED` where the exact share of a light backend matters.
+
+**The latency of one request** is the time from the moment the worker gives it to a
+connection to the backend that is open, to the moment it has read the head of
+the final response. The time to connect is not in it, nor is the body of the
+response. It is the time that the metric `backend_header_time` reports, except for
+a request with a body: that one is timed from when the last of it was written to the
+backend, because the time before that may be the client's. An upload that lasts for
+a minute says nothing of the backend meanwhile. An answer that comes before the whole
+request went is timed from the start. Each stream of an HTTP/2 connection is timed on
+its own. An answer that comes in less than one millisecond counts for one: the worker
+times it in turns of its event loop, and the difference between two that are faster
+than that is mostly chance.
+
+**The expected latency** of a backend is the largest of these:
+
+- the average of its answers, where one counts for 63 % less after each second;
+- what its failures make of it (see below);
+- how long it has been silent: the time since it was first asked for a connection or an
+  answer, when it gave no sign of any kind since. So a backend that hangs reads as slower
+  every second, before any timeout. One request that waits alone is no silence, since it
+  can be a long poll: it takes a second one. From then on one more goes there, as to any
+  other backend, each time the silence is four times as long as when the last one went. As
+  soon as the backend answers one of them, all that it had before prove nothing any more,
+  however long they wait.
+
+What is known of a backend fades at that same pace toward the **fastest average**,
+which is the lowest one of the backends that are compared: all those that can take
+the request under `LEAST_LOADED`, the two that are drawn under `POWER_OF_TWO`. A
+backend that is failing does not count for it. While no backend has answered, it is
+50 ms.
+
+**The crowding** is how many times more requests the backend was given than its
+weight gives it of all those that were given to them, and one more. It is 1 when it
+has fewer. The requests given to a backend are those in flight, and those that wait
+for a connection to it to open, each request for itself when several wait for one
+HTTP/2 connection. So a backend whose requests pile up gets fewer of the next ones
+before its average says so.
+
+What follows from it:
+
+- **A new backend**, or one that was idle for long, is supposed to be as fast as
+  the fastest one. It gets its share at once, and no burst that would bring it
+  level with the others.
+- **A slow backend is tried again**, more and more often while what is known of it
+  fades.
+- **A failure never makes a backend look fast.** These count as failures: a
+  response with a status of `500` or more, a connection that closes or a stream
+  that is reset before the head of the response, a response that does not
+  parse, and a request that times out once the client has sent all of it. A failure lowers no average, a time-out
+  raises it toward the time that was waited, and each failure in a row doubles the
+  expected latency, up to one minute.
+- **A backend that only fails is tried less and less often**, also when requests
+  are rare. What its failures add does not fade for as long as it had been failing
+  when it failed last: one second at least, five minutes at most. One good answer
+  brings it back, and so does a `health_check` that finds it up after it was down.
+  This is not a failure detection, and takes no backend out: see `error_limit` and
+  `health_check`.
+- **A backend that fails some of its requests gets fewer of them.** A good answer
+  takes one failure off the count, and the next failure counts on from there. They
+  are forgotten when as many good answers came, or when as long went by since the
+  last one as the backend had been failing.
+- **A kept connection that the backend closes is no failure.** A backend may close
+  an HTTP/1.1 connection that was idle just as a request leaves on it, and Sōzu
+  sends the request again when it may. So a close without an answer is a failure
+  on a new connection only. Nor is a `GOAWAY` without an error one.
+- **A refused connection says nothing here.** The back-off of the backend takes
+  it out, as under any metric. A connection that does not open at all counts for
+  the time that was waited for it.
+- **A client that leaves**, before the response, can only raise the average: the
+  answer takes at least the time that it waited.
+- **An interim response** (`1xx`) is not the answer. For a WebSocket, the `101`
+  is, and the open WebSocket counts as one request in flight.
+
+Of two backends of equal weight, one of which answers in 10 ms, the other one gets:
+
+| The other backend | of 600 requests, one per second | of 30,000, a thousand per second |
+|---|---|---|
+| refuses each connection | 22 | 7 |
+| lets each connection time out, after 3 seconds | 36 | 41 |
+| lets each request time out, after 30 seconds | 13 | 17 |
+| answers `500` in 1 ms | 8 | 8 |
+| answers `503` to half of them, by chance | 105 | 322 |
+
+When it fits, and when it does not:
+
+- The requests of the cluster should be alike. A slow one, such as a report or a long
+  poll, takes nothing from its backend while it waits. But its answer counts in the
+  average when it comes, and the backend then looks slow to all the others, though it
+  is not: after a poll of 30 seconds beside answers of 5 ms, for up to eight seconds or
+  so. With one such poll in a hundred requests, at a thousand requests per second, one
+  of three equal backends can get three quarters of its share, and nine tenths of it
+  under `REQUESTS`. Use `REQUESTS` there.
+- A backend that stops reading the body of a request, or that never sends the
+  `100 Continue` that the client waits for, looks like a client that is slow to send,
+  and is not silent for this metric. When that request times out, it is a failure only
+  if the client had sent all of it.
+- `LEAST_LOADED` reads the average of every backend at each request. With 1,000
+  backends, the choice takes the worker about 41 µs, and 13 µs under `CONNECTIONS`. A
+  small request over HTTP/1.1 takes 54 µs beside that, so 95 µs in all and not 67.
+  `POWER_OF_TWO` reads two averages, whatever the number of backends, and costs about
+  the same under each metric.
+- A latency is that of one worker's requests. With few of them per second and
+  per worker, the average is often that of one request, and when the times vary the
+  shares wander with it. Of two backends whose times are spread as widely as their
+  mean, weights `70` and `30` give the second one 27 to 35 % of the requests, and
+  `100` and `1` give it 0.5 to 2 %.
+- The averages fade within seconds, whatever the traffic. So the metric tells
+  backends apart when each worker has several requests per second. With less, the
+  slow ones are tried often. From one request every ten seconds or so, the
+  requests are shared by weight alone, as if all the backends were as fast. Of two
+  backends of equal weight, one that answers in 1 ms, and another one:
+
+  | One request, per worker, every | the other takes 100 ms | the other fails each time |
+  |---|---|---|
+  | 100 ms | 2.5 % go to it | 1.5 % |
+  | second | 15 % | 2.5 % |
+  | 3 seconds | 31 % | 3 % |
+  | 10 seconds | 50 % | 5 % |
+  | minute | 50 % | 15 % |
+
+  These are the shares of the first 200 requests. Below one request in five
+  minutes or so, a backend that fails gets the share of its weight too.
+
+**On a cluster with a TCP frontend**, `REQUEST_LATENCY` is refused as `REQUESTS`
+is, for the same reason (see above). On a UDP cluster leave `load_metric` out.
+
+**During an upgrade.** A worker that predates this value would read it as
+`CONNECTIONS`, and say nothing. So such a cluster travels on a request of its own,
+`AddClusterWithRequestLatency` (`Request` field 89), which an older process cannot
+decode. `RequestType::add_cluster` picks it, and the main process rewrites every
+request that it sends to the workers to it. An older worker sends no response to it,
+so the order fails on that worker once `worker_timeout` is over, and the client is
+told. What that worker does with the cluster until it is replaced:
+
+- **A cluster that it has** stays as it was, with the metric that it had.
+- **A new cluster**, on a worker of version 2.3.2 or later, has its frontends and not
+  its backends, because such a worker refuses a backend whose cluster it does not
+  have. It answers `503` to the requests of this cluster.
+- **A new cluster**, on a worker of version 2.3.1 or before, has its frontends and its
+  backends, and none of its settings. The worker serves it: it draws a backend by
+  weight, as `RANDOM` does, over HTTP/1.1, without `https_redirect`, without
+  `sticky_session` and without the limits of the cluster.
+
+So set this metric, and above all add a cluster that has it, **once `sozu upgrade`
+has replaced every worker**. **Rolling back** to a version that
+predates it: set another metric and save the state first, because such a version
+stops reading a saved state file at the first `AddClusterWithRequestLatency`
+record. Read-modify-write commands of an older `sozu` command line, such as
+`sozu cluster h2 enable`, send the cluster on the historical request: the main
+process moves it to the new one.
 
 #### Shared backend connections
 
@@ -5527,6 +5739,10 @@ rewrites, the headers, the tags, HSTS. With `required_auth`, give the same
 - **A retry stays in the cluster drawn.** So does its share: when no backend of the
   cluster is available, its requests are answered 503, and the other clusters do not get
   them. To take a cluster out, change its weight.
+- **Each cluster compares its own backends only.** The draw reads the weights of the
+  frontend and no `load_metric`. So a cluster whose backends are slow, or fail, keeps its share,
+  also with `REQUEST_LATENCY`, which then sends this share to those of its backends that
+  answer best.
 - **Sticky sessions are kept inside a cluster only.** The cookie chooses a backend of the
   cluster drawn, never the cluster. When a client goes from one cluster to another, a cookie
   that names no backend there is replaced, as for any unknown cookie: with `sticky_session`

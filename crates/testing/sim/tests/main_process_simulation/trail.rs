@@ -54,7 +54,9 @@ fn verb_of(request: &RequestType) -> Option<&'static str> {
         RequestType::Status(_)
         | RequestType::QueryClustersHashes(_)
         | RequestType::QueryMetrics(_) => return None,
-        RequestType::AddCluster(_) => "cluster_added",
+        RequestType::AddCluster(_) | RequestType::AddClusterWithRequestLatency(_) => {
+            "cluster_added"
+        }
         RequestType::RemoveCluster(_) => "cluster_removed",
         RequestType::AddBackend(_) => "backend_added",
         RequestType::RemoveBackend(_) => "backend_removed",

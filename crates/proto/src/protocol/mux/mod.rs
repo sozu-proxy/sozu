@@ -191,6 +191,7 @@ use crate::protocol::mux::buffer_source::OneBuffer;
 use crate::protocol::mux::connection::{EndpointClient, EndpointServer};
 use crate::protocol::mux::idle_backends::IdleBackends;
 pub(crate) use crate::protocol::mux::shared::drain_tls_close_notify;
+use crate::protocol::mux::stream::Awaited;
 pub use crate::protocol::mux::{
     answers::terminate_default_answer,
     buffer_source::{BufferSource, PoolBufferSource},
@@ -503,6 +504,59 @@ impl BackendId {
         }
     }
 
+    /// Queue onto `deltas` how long the answer whose head was just read took, with the status
+    /// `code`, and take what its request `awaited` ([`Stream::awaited`]). An interim head
+    /// leaves everything as it is: the answer is still due. `101` is not one, since the
+    /// connection leaves HTTP behind it.
+    fn time_answer_into(
+        &self,
+        deltas: &mut Vec<BackendDelta>,
+        awaited: &mut Awaited,
+        code: u16,
+        now: Instant,
+    ) {
+        if (100..200).contains(&code) && code != 101 {
+            return;
+        }
+        // An answer can come with the error of a connection that never opened
+        // (`answered_and_closed_while_connecting`). The dial failed: it says nothing.
+        if let Awaited::Answer(since) | Awaited::AnswerBehindBody(since) = *awaited {
+            *awaited = Awaited::Nothing;
+            let took = now.saturating_duration_since(since);
+            deltas.push(BackendDelta {
+                slot: self.slot,
+                change: BackendChange::Answer(AnswerChange::Came(took, code), now),
+            });
+        }
+        debug_assert!(
+            matches!(*awaited, Awaited::Nothing | Awaited::Connection),
+            "an answer comes once"
+        );
+    }
+
+    /// The last of a request was written to the backend: its answer is awaited from now on.
+    /// Nothing to say of one that went at once (`Context::record_stream_started`), nor of one
+    /// that is answered already.
+    fn end_request_into(
+        &self,
+        deltas: &mut Vec<BackendDelta>,
+        awaited: &mut Awaited,
+        now: Instant,
+    ) {
+        if let Awaited::AnswerBehindBody(since) = *awaited {
+            debug_assert!(since <= now, "a request ends after it began");
+            *awaited = Awaited::Answer(now);
+            deltas.push(BackendDelta {
+                slot: self.slot,
+                change: BackendChange::Answer(AnswerChange::Asked, now),
+            });
+        }
+        debug_assert!(
+            !matches!(*awaited, Awaited::AnswerBehindBody(_)),
+            "nothing of the request is left to send"
+        );
+    }
+
     /// Whether the core records `observation` for this connection: a status
     /// under `observe = layer7`, a complete response under `layer4`, a broken
     /// exchange under either.
@@ -655,6 +709,43 @@ pub enum BackendChange {
     /// observations of one pass reach the backend in the order they
     /// happened, before the next selection reads its retry policy.
     Observed(Observation, Instant),
+    /// What a request said, at this instant, of the time that this backend takes to answer
+    /// (`Backend::request_latency`, `crates/proto/src/backends.rs`), which the policies that
+    /// read a load compare under `LoadMetric::RequestLatency` (sozu-proxy/sozu#676). Recorded
+    /// whatever the metric.
+    Answer(AnswerChange, Instant),
+}
+
+/// How the answer that a backend owes stands.
+///
+/// Each request charged to a backend ([`BackendChange::StreamsStarted`]) is [`Self::Due`] or
+/// [`Self::Released`], then reported once more: when the head of its final answer came, or
+/// when it ended without one. A request that waits for a connection is [`Self::Held`] first,
+/// then [`Self::Released`] or [`Self::Withdrawn`]. `Stream::awaited` is what holds each to
+/// once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnswerChange {
+    /// A request waits for a connection to the backend to open. It is charged nothing yet.
+    Held,
+    /// The connection that so many requests waited for is open, and they went to the backend.
+    Released(usize),
+    /// A request no longer waits for a connection that did not open. How long the backend was
+    /// silent stays known.
+    Withdrawn,
+    /// A request went to the backend, on a connection that was open.
+    Due,
+    /// The backend was sent the last of a request, or of several at once. It can answer, and is
+    /// silent until it does. It comes with [`Self::Due`] or [`Self::Released`] for a request
+    /// that is whole by then, and later for one whose body the client still sends.
+    Asked,
+    /// The head of the answer came after this time, with this status. It is never an interim
+    /// one, except a `101`, which nothing follows.
+    Came(Duration, u16),
+    /// The backend is why there is no answer: it closed the connection or the stream, what
+    /// it sent is no answer, or it stayed silent until the request timed out.
+    Failed(Duration),
+    /// The request ended for another reason: its client left, or Sōzu gave it up.
+    GivenUp(Duration),
 }
 
 /// What the mux observed on an established backend connection, for the
@@ -989,6 +1080,10 @@ impl BackendRegistry {
                     backend.active_requests <= before,
                     "active_requests must not grow on a StreamsEnded delta"
                 );
+                debug_assert!(
+                    backend.request_latency.due() <= backend.active_requests,
+                    "a request that ends says before how its answer stands"
+                );
             }
             BackendChange::ConnectionClosed => {
                 // `dec_connections` floors at 0 (a double close from a
@@ -1009,6 +1104,25 @@ impl BackendRegistry {
                 // assertions for both halves.
                 let outcome = backend.release_failed_dial(at, backends.borrow_mut().rng());
                 Self::report_passive_outcome(entry, &backend, outcome);
+            }
+            BackendChange::Answer(answer, at) => {
+                let in_flight = backend.active_requests;
+                let latency = &mut backend.request_latency;
+                match answer {
+                    AnswerChange::Held => latency.hold(at),
+                    AnswerChange::Released(count) => latency.release(count),
+                    AnswerChange::Withdrawn => latency.withdraw(at),
+                    AnswerChange::Due => latency.requests_sent(1),
+                    AnswerChange::Asked => latency.asked(at),
+                    AnswerChange::Came(took, 500..) => latency.failed(took, at),
+                    AnswerChange::Came(took, _) => latency.answered(took, at),
+                    AnswerChange::Failed(waited) => latency.failed(waited, at),
+                    AnswerChange::GivenUp(waited) => latency.given_up(waited, at),
+                }
+                debug_assert_eq!(
+                    backend.active_requests, in_flight,
+                    "the time of an answer moves no counter of invariant 14"
+                );
             }
             BackendChange::Observed(observation, at) => {
                 let count_before = backend.retry_policy.current_tries();
@@ -1744,6 +1858,106 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
             slot: backend.slot(),
             change,
         });
+    }
+
+    /// The request of `stream_id` goes to `backend` now: charge it, and time its answer.
+    pub(super) fn record_stream_started(&mut self, backend: &BackendId, stream_id: GlobalStreamId) {
+        let awaited = self.streams[stream_id].awaits_answer_from(self.now);
+        self.await_from(stream_id, awaited);
+        let due = BackendChange::Answer(AnswerChange::Due, self.now);
+        self.record_backend_delta(backend, due);
+        if matches!(awaited, Awaited::Answer(_)) {
+            let asked = BackendChange::Answer(AnswerChange::Asked, self.now);
+            self.record_backend_delta(backend, asked);
+        }
+        // Pairs with the `StreamsEnded(1)` in the end path.
+        self.record_backend_delta(backend, BackendChange::StreamsStarted(1));
+    }
+
+    /// The request of `stream_id` waits for a connection to `backend` that is being opened.
+    /// It is charged when that one opens, in `Mux::ready_inner`.
+    pub(super) fn record_stream_held(&mut self, backend: &BackendId, stream_id: GlobalStreamId) {
+        self.await_from(stream_id, Awaited::Connection);
+        let held = BackendChange::Answer(AnswerChange::Held, self.now);
+        self.record_backend_delta(backend, held);
+    }
+
+    fn await_from(&mut self, stream_id: GlobalStreamId, awaited: Awaited) {
+        let before = std::mem::replace(&mut self.streams[stream_id].awaited, awaited);
+        debug_assert_eq!(
+            before,
+            Awaited::Nothing,
+            "a request leaves a backend before it goes to another one"
+        );
+    }
+
+    /// The request of `stream_id` ends on `backend`. When the head of its answer has not come,
+    /// say how long it was waited for, and whether the backend `failed` it. When it never went
+    /// there, say that it waits for the connection no longer. Nothing to say otherwise, so that
+    /// the first one that knows why a request ends is heard.
+    ///
+    /// Called before anybody hears of the end: the client may send the same request to another
+    /// backend, or the slot may go to another one.
+    ///
+    /// Of a request whose body still had to go, the time says nothing: the backend may have
+    /// waited for the rest of it.
+    pub(super) fn record_unanswered(
+        &mut self,
+        backend: &BackendId,
+        stream_id: GlobalStreamId,
+        failed: bool,
+    ) {
+        // The stream of an upgrade is gone when its tunnel gets no room
+        // (`UpgradeError::NoRoom`, `crates/proto/src/protocol/pipe.rs`): its answer came.
+        let Some(stream) = self.streams.get_mut(stream_id) else {
+            return;
+        };
+        let waited = match std::mem::take(&mut stream.awaited) {
+            Awaited::Nothing => return,
+            Awaited::Connection => None,
+            Awaited::AnswerBehindBody(_) => Some(Duration::ZERO),
+            Awaited::Answer(since) => Some(self.now.saturating_duration_since(since)),
+        };
+        let answer = match waited {
+            None => AnswerChange::Withdrawn,
+            Some(waited) if failed => AnswerChange::Failed(waited),
+            Some(waited) => AnswerChange::GivenUp(waited),
+        };
+        self.record_backend_delta(backend, BackendChange::Answer(answer, self.now));
+        debug_assert_eq!(
+            self.streams[stream_id].awaited,
+            Awaited::Nothing,
+            "a request says once how it ended"
+        );
+    }
+
+    /// [`Self::record_unanswered`] for each stream of the connection `token`. Returns how many
+    /// it carries.
+    fn record_streams_unanswered(
+        &mut self,
+        token: Token,
+        backend: &BackendId,
+        failed: bool,
+    ) -> usize {
+        let carried = |context: &Self| {
+            context
+                .backend_streams
+                .get(&token)
+                .map_or(0, |ids| ids.len())
+        };
+        let count = carried(self);
+        for index in 0..count {
+            let stream_id = self.backend_streams.get(&token).map(|ids| ids[index]);
+            if let Some(stream_id) = stream_id {
+                self.record_unanswered(backend, stream_id, failed);
+            }
+        }
+        debug_assert_eq!(
+            count,
+            carried(self),
+            "no stream leaves while they are counted"
+        );
+        count
     }
 
     /// Mint the request ULID for a stream this session is about to open, or
@@ -3774,12 +3988,10 @@ impl<
                     // the same backend. The dead-backend sweep skips the
                     // release for a `Connecting` connection for the same
                     // reason.
+                    let count = self
+                        .context
+                        .record_streams_unanswered(*token, backend, false);
                     if !matches!(status, BackendStatus::Connecting(_)) {
-                        let count = self
-                            .context
-                            .backend_streams
-                            .get(token)
-                            .map_or(0, |ids| ids.len());
                         self.context.backend_deltas.push(BackendDelta {
                             slot,
                             change: BackendChange::StreamsEnded(count),
@@ -4732,15 +4944,40 @@ impl<
                                 // every first stream of a fresh dial is
                                 // charged — which is why the ledger cannot be
                                 // core-only and still balance.
-                                let mut started = 0;
+                                let (mut started, mut asked) = (0, false);
                                 if let Some(ids) = self.context.backend_streams.get(token) {
                                     started = ids.len();
                                     for &stream_id in ids.iter() {
-                                        self.context.streams[stream_id].metrics.backend_connected();
+                                        let stream = &mut self.context.streams[stream_id];
+                                        stream.metrics.backend_connected();
+                                        debug_assert_eq!(
+                                            stream.awaited,
+                                            Awaited::Connection,
+                                            "a stream of a connection that opens waited for it"
+                                        );
+                                        stream.awaited =
+                                            stream.awaits_answer_from(self.context.now);
+                                        asked |= matches!(stream.awaited, Awaited::Answer(_));
                                     }
                                 }
                                 if started > 0 {
                                     let slot = backend.slot();
+                                    self.context.backend_deltas.push(BackendDelta {
+                                        slot,
+                                        change: BackendChange::Answer(
+                                            AnswerChange::Released(started),
+                                            self.context.now,
+                                        ),
+                                    });
+                                    if asked {
+                                        self.context.backend_deltas.push(BackendDelta {
+                                            slot,
+                                            change: BackendChange::Answer(
+                                                AnswerChange::Asked,
+                                                self.context.now,
+                                            ),
+                                        });
+                                    }
                                     self.context.backend_deltas.push(BackendDelta {
                                         slot,
                                         change: BackendChange::StreamsStarted(started),
@@ -4837,11 +5074,15 @@ impl<
                             .debug
                             .push(DebugEvent::CH(*token, client.readiness().clone()));
                         trace!("{} Closing {:#?}", log_context_lite!(self), client);
+                        let closed_at_rest = client.may_have_closed_at_rest(&self.context);
                         match client.position() {
                             Position::Client(cluster_id, backend, BackendStatus::Connecting(_)) => {
                                 // A dial that never completed charged nothing
                                 // to `active_requests`, so this arm touches
-                                // only the health counters — not the ledger.
+                                // the health counters, and the ledger only to
+                                // say that nobody waits for it any more.
+                                self.context
+                                    .record_streams_unanswered(*token, backend, true);
                                 let Some(handle) = self.backend_registry.get(backend.slot()) else {
                                     error!(
                                         "{} failed backend names a slot this session never minted: {:?}",
@@ -4925,12 +5166,13 @@ impl<
                                 // A backend that dies past `Connecting` still
                                 // owes the charge every stream it carries
                                 // took — the same `StreamsEnded(count)` the
-                                // teardown path emits.
+                                // teardown path emits. It failed those whose
+                                // answer has not begun, unless it closed a
+                                // connection that was at rest, as it may.
+                                let failed = !closed_at_rest;
                                 let count = self
                                     .context
-                                    .backend_streams
-                                    .get(token)
-                                    .map_or(0, |ids| ids.len());
+                                    .record_streams_unanswered(*token, backend, failed);
                                 self.context.backend_deltas.push(BackendDelta {
                                     slot: backend.slot(),
                                     change: BackendChange::StreamsEnded(count),
@@ -6077,6 +6319,12 @@ impl<
                 // behind it and read its late answer.
                 #[cfg(debug_assertions)]
                 debug_assert_h1_owns_stream(backend, stream_id);
+                if let Position::Client(_, backend, _) = backend.position() {
+                    // The backend had all the time that `back_timeout` gives, unless the
+                    // client has not sent the whole request.
+                    let failed = self.context.streams[stream_id].front.is_terminated();
+                    (self.context).record_unanswered(backend, stream_id, failed);
+                }
                 backend.end_stream(stream_id, &mut self.context);
                 debug_assert!(
                     settled
@@ -8934,10 +9182,10 @@ mod tests {
 
     /// Same, for a backend connection that has not been inserted yet.
     fn park_backend_deadline(connection: &mut Connection<SessionTcpStream>, deadline: Instant) {
-        let Connection::H1(h1) = connection else {
-            unreachable!("the helper builds an H1 backend")
-        };
-        h1.timeout_deadline = Some(deadline);
+        match connection {
+            Connection::H1(h1) => h1.timeout_deadline = Some(deadline),
+            Connection::H2(h2) => h2.core.timeout_deadline = Some(deadline),
+        }
     }
 
     /// Fire the frontend timeout of `mux` now, on an H1 frontend whose
@@ -10321,6 +10569,30 @@ mod tests {
         );
     }
 
+    /// The HTTP/2 counterpart of [`test_backend_connection`]. It is being opened.
+    fn test_h2_backend_connection(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        duration: Duration,
+    ) -> (Connection<SessionTcpStream>, std::net::TcpStream) {
+        let (socket, peer) = connected_socket();
+        let address = "127.0.0.1:2".parse().expect("backend address must parse");
+        let backend = Backend::new("test-backend", address, None, None, None);
+        let backend = mux.backend_registry.id_for(&Rc::new(RefCell::new(backend)));
+        let connection = Connection::new_h2_client(
+            Ulid::generate(),
+            SessionTcpStream::new(socket, mux.session_ulid, Some(address)),
+            "test-cluster".into(),
+            backend,
+            &mut *mux.context.buffers,
+            duration,
+            H2FloodConfig::default(),
+            H2ConnectionConfig::default(),
+            duration,
+            None,
+        );
+        (connection.expect("the pool has room"), peer)
+    }
+
     /// An H1 backend connection on a live loopback socket, plus the peer the
     /// caller must keep alive.
     pub(super) fn test_backend_connection<Front, L>(
@@ -11623,6 +11895,10 @@ mod tests {
             // What `Mux::ready` does with a connection that its backend closed.
             let closed = mux.router.backends.remove(&MEMORY_BACKEND);
             let mut closed = closed.expect("premise: the request is on that connection");
+            if let Position::Client(_, backend, _) = closed.position() {
+                mux.context
+                    .record_streams_unanswered(MEMORY_BACKEND, backend, false);
+            }
             closed.close(&mut mux.context, EndpointServer(&mut mux.frontend));
             assert_eq!(mux.context.pending_links, [slot], "http2: {http2}");
             assert_eq!(sent_again() - before, 1, "http2: {http2}");
@@ -11674,6 +11950,10 @@ mod tests {
             // What `Mux::ready` does with a connection that its backend closed.
             let closed = mux.router.backends.remove(&MEMORY_BACKEND);
             let mut closed = closed.expect("premise: the request is on that connection");
+            if let Position::Client(_, backend, _) = closed.position() {
+                mux.context
+                    .record_streams_unanswered(MEMORY_BACKEND, backend, false);
+            }
             closed.close(&mut mux.context, EndpointServer(&mut mux.frontend));
             assert_eq!(mux.context.pending_links, [slot], "another one takes it");
 
@@ -17784,6 +18064,345 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// What `backend` showed of the time that it takes to answer, in milliseconds: the average
+    /// of its answers, what the next one should take beside a backend that answers at once, and
+    /// how many requests wait.
+    fn latency_of(backend: &Rc<RefCell<Backend>>) -> (Option<f64>, f64, usize) {
+        let backend = backend.borrow();
+        let milliseconds = |nanoseconds: f64| (nanoseconds / 1_000.0).round() / 1_000.0;
+        (
+            backend.average_latency().map(milliseconds),
+            milliseconds(backend.expected_latency(crate::request_latency::SHORTEST, clock::now())),
+            backend.request_latency.due(),
+        )
+    }
+
+    /// A request waits 40 ms on an HTTP/1.1 backend, then ends in each way that there is. The
+    /// backend is timed once, until the head of its final answer. An end without an answer says
+    /// how long the request waited, and whether the backend failed it
+    /// (`crates/proto/src/request_latency.rs`, sozu-proxy/sozu#676).
+    ///
+    /// TO SEE THIS RED: drop the call of `BackendId::time_answer_into` in
+    /// `ConnectionH1::handle_read` (`crates/proto/src/protocol/mux/h1.rs`), or its condition on
+    /// the status; or a condition of `Connection::may_have_closed_at_rest`
+    /// (`crates/proto/src/protocol/mux/connection.rs`); or one of the calls of `Context::record_unanswered` and
+    /// `Context::record_streams_unanswered`, for the case named after it.
+    #[test]
+    fn a_request_to_an_http1_backend_is_timed_once_however_it_ends() {
+        enum End {
+            Answers(&'static [&'static [u8]]),
+            Closes,
+            /// It closes within an answer.
+            Breaks(&'static [u8]),
+            TimesOut,
+            SessionCloses,
+        }
+        const BACKEND: Token = Token(1);
+        const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        const HINTS: &[u8] = b"HTTP/1.1 103 Early Hints\r\n\r\n";
+        const BUSY: &[u8] = b"HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy";
+        const ABSENT: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        const SWITCH: &[u8] =
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\n";
+        const BROKEN: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n";
+
+        // A backend that never answered is supposed to take 50 ms, and a failure doubles it.
+        const FAILED: (Option<f64>, f64, usize) = (None, 100.0, 0);
+        for (case, whole, end, expected) in [
+            ("200", true, End::Answers(&[OK]), (Some(40.0), 40.0, 0)),
+            ("404", true, End::Answers(&[ABSENT]), (Some(40.0), 40.0, 0)),
+            ("103", true, End::Answers(&[HINTS]), (None, 1.0, 1)),
+            (
+                "103, 200",
+                true,
+                End::Answers(&[HINTS, OK]),
+                (Some(80.0), 80.0, 0),
+            ),
+            ("101", true, End::Answers(&[SWITCH]), (Some(40.0), 40.0, 0)),
+            ("101 to a GET", true, End::Answers(&[SWITCH]), FAILED),
+            // The client still sends its request, and the backend answers all the same.
+            (
+                "early 200",
+                false,
+                End::Answers(&[OK]),
+                (Some(40.0), 40.0, 0),
+            ),
+            ("503", true, End::Answers(&[BUSY]), FAILED),
+            ("no answer", true, End::Answers(&[BROKEN]), FAILED),
+            ("closed", true, End::Closes, FAILED),
+            ("closed early", false, End::Closes, FAILED),
+            // A connection that served requests before may have been closing as this one left.
+            // It is no failure, and it waited for so long.
+            ("kept, closed", true, End::Closes, (None, 40.0, 0)),
+            ("kept, 503", true, End::Answers(&[BUSY]), FAILED),
+            ("kept, cut", true, End::Breaks(b"HTTP/1.1 200 O"), FAILED),
+            ("kept, 103, closed", true, End::Breaks(HINTS), FAILED),
+            ("timeout", true, End::TimesOut, FAILED),
+            // The backend may wait for the rest of the request.
+            ("timeout of a part", false, End::TimesOut, (None, 1.0, 0)),
+            ("client gone", true, End::SessionCloses, (None, 40.0, 0)),
+            (
+                "client gone early",
+                false,
+                End::SessionCloses,
+                (None, 1.0, 0),
+            ),
+        ] {
+            let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, _client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+            let (connection, mut peer) = test_backend_connection(&mut mux, Duration::from_secs(30));
+            mux.context.streams[0].front.parsing_phase = match whole {
+                true => kawa::ParsingPhase::Terminated,
+                false => kawa::ParsingPhase::Body,
+            };
+            let backend = register_charged_backend_stream(&mut mux, BACKEND, connection);
+            assert_eq!(latency_of(&backend), (None, 1.0, 1), "{case}: it waits");
+            if case.starts_with("kept") {
+                let Some(Connection::H1(h1)) = mux.router.backends.get_mut(&BACKEND) else {
+                    unreachable!("the backend is registered as an H1 client")
+                };
+                h1.reused_from_pool = true;
+            }
+            // It has left: no other backend is tried.
+            mux.context.streams[0].front.consumed = true;
+            if case == "101" {
+                let request = &mut mux.context.streams[0].context;
+                request.upgrade_requested = true;
+                request.upgrade_offer = b"echo,".to_vec();
+            }
+            mux.frontend.readiness_mut().event = Ready::EMPTY;
+
+            let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
+            let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+                Rc::new(RefCell::new(RemoveOnlyProxy));
+            let mut metrics = SessionMetrics::new(None);
+            const WAITED: Duration = Duration::from_millis(40);
+            match end {
+                End::Answers(answers) => {
+                    for answer in answers {
+                        clock.advance(WAITED);
+                        deliver_to_backend(&mut mux, BACKEND, &mut peer, answer);
+                        mux.ready(session.clone(), proxy.clone(), &mut metrics);
+                    }
+                }
+                End::Closes | End::Breaks(_) => {
+                    clock.advance(WAITED);
+                    if let End::Breaks(part) = end {
+                        deliver_to_backend(&mut mux, BACKEND, &mut peer, part);
+                        mux.ready(session.clone(), proxy.clone(), &mut metrics);
+                    }
+                    drop(peer);
+                    let connection = mux.router.backends.get_mut(&BACKEND);
+                    let connection = connection.expect("the backend of the request");
+                    connection.readiness_mut().event = Ready::READABLE | Ready::HUP;
+                    for _ in 0..3 {
+                        mux.ready(session.clone(), proxy.clone(), &mut metrics);
+                    }
+                }
+                End::TimesOut => {
+                    clock.advance(WAITED);
+                    let Some(Connection::H1(h1)) = mux.router.backends.get_mut(&BACKEND) else {
+                        unreachable!("the backend is registered as an H1 client")
+                    };
+                    h1.timeout_deadline = Some(clock::now());
+                    mux.reschedule();
+                    let _ = mux.timeout(BACKEND, &mut metrics);
+                }
+                End::SessionCloses => {
+                    clock.advance(WAITED);
+                    // The pass that saw the client leave set it.
+                    mux.context.now = clock::now();
+                    mux.close(proxy.clone(), &mut metrics);
+                }
+            }
+            mux.apply_backend_deltas();
+            assert_eq!(latency_of(&backend), expected, "{case}");
+
+            // What comes behind says nothing more of it.
+            mux.close(proxy, &mut metrics);
+            let (average, time, _) = expected;
+            let (kept, _, due) = latency_of(&backend);
+            assert_eq!((kept, due), (average, 0), "{case}: after the session");
+            assert!(latency_of(&backend).1 >= time, "{case}: after the session");
+            assert_eq!(backend.borrow().active_requests, 0, "{case}");
+        }
+    }
+
+    /// A connection to a backend that is being opened under `token`, and which `count` requests
+    /// wait for: the streams `0..count`. Returns the backend, and its end of the socket.
+    fn dialled_for(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        token: Token,
+        h2: bool,
+        count: usize,
+    ) -> (Rc<RefCell<Backend>>, std::net::TcpStream) {
+        let (mut connection, peer) = match h2 {
+            false => test_backend_connection(mux, Duration::from_secs(30)),
+            true => test_h2_backend_connection(mux, Duration::from_secs(30)),
+        };
+        let Position::Client(_, backend_id, _) = connection.position() else {
+            unreachable!("it leads to a backend")
+        };
+        let backend = mux.backend_registry.handle(backend_id).cloned();
+        let backend = backend.expect("the fixture mints its id");
+        assert_eq!(backend.borrow_mut().inc_connections(), Some(1));
+        while mux.context.streams.len() < count {
+            let stream = mux.context.create_stream(Ulid::generate(), 1 << 16);
+            stream.expect("the pool has room");
+        }
+        for stream_id in 0..count {
+            assert!(connection.start_stream(stream_id, &mut mux.context));
+            mux.context.link_stream(stream_id, token);
+            let stream = &mut mux.context.streams[stream_id];
+            stream.front.parsing_phase = kawa::ParsingPhase::Terminated;
+            stream.metrics.mark_request_start();
+        }
+        mux.router.backends.insert(token, connection);
+        mux.frontend.readiness_mut().event = Ready::EMPTY;
+        mux.apply_backend_deltas();
+        (backend, peer)
+    }
+
+    /// A request counts on a backend from when its connection is being opened, each of those
+    /// that wait for one HTTP/2 connection for itself: a backend that opens none is not free.
+    /// It counts there no longer once the dial ends, in any way, and a dial that fails leaves
+    /// nothing behind (sozu-proxy/sozu#676).
+    ///
+    /// TO SEE THIS RED: drop the call of `Context::record_stream_held` in
+    /// `Connection::post_start_stream_client_bookkeeping`. Or the call of
+    /// `Context::record_unanswered` for a connection that is being opened, in
+    /// `Connection::pre_end_stream_client_bookkeeping`, or that of
+    /// `Context::record_streams_unanswered` in `Mux::close_backend_connections` or in the arm
+    /// of `Mux::ready_inner` for a dial that failed.
+    #[test]
+    fn a_request_counts_on_its_backend_while_the_connection_opens() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Opens,
+            IsRefused,
+            TimesOut,
+            ClientLeaves,
+            SessionCloses,
+        }
+        const BACKEND: Token = Token(1);
+        // The other backend answers in 10 ms.
+        const FASTEST: f64 = 10_000_000.0;
+
+        for (h2, count) in [(false, 1), (true, 3)] {
+            for end in [
+                End::Opens,
+                End::IsRefused,
+                End::TimesOut,
+                End::ClientLeaves,
+                End::SessionCloses,
+            ] {
+                let case = format!("{end:?}, HTTP/2: {h2}");
+                let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(8, 16, 16384)));
+                let (mut mux, _client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+                let (backend, _peer) = dialled_for(&mut mux, BACKEND, h2, count);
+                let load = || {
+                    let backend = backend.borrow();
+                    let expected = backend.expected_latency(FASTEST, clock::now());
+                    let latency = &backend.request_latency;
+                    let counts = [latency.held(), latency.due(), backend.active_requests];
+                    assert_eq!(backend.requests_given(), counts[0] + counts[2], "{case}");
+                    (counts, (expected / 1_000_000.0).round())
+                };
+                assert_eq!(load(), ([count, 0, 0], 10.0), "{case}");
+                clock.advance(Duration::from_secs(1));
+                assert_eq!(load(), ([count, 0, 0], 10.0), "{case}: one dial alone");
+
+                let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+                    Rc::new(RefCell::new(RemoveOnlyProxy));
+                let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
+                let mut metrics = SessionMetrics::new(None);
+                let connection = mux.router.backends.get_mut(&BACKEND);
+                let connection = connection.expect("it is being opened");
+                // No other backend is tried: this proxy routes nothing.
+                for stream in &mut mux.context.streams {
+                    stream.front.consumed = end != End::Opens;
+                }
+                // The pass that saw the client leave set it.
+                mux.context.now = clock::now();
+                match end {
+                    End::Opens => connection.readiness_mut().event = Ready::WRITABLE,
+                    End::IsRefused => connection.readiness_mut().event = Ready::ERROR | Ready::HUP,
+                    End::TimesOut => {
+                        park_backend_deadline(connection, clock::now());
+                        mux.reschedule();
+                        let _ = mux.timeout(BACKEND, &mut metrics);
+                    }
+                    End::ClientLeaves => {
+                        for stream_id in 0..count {
+                            connection.end_stream(stream_id, &mut mux.context);
+                        }
+                        mux.apply_backend_deltas();
+                    }
+                    End::SessionCloses => mux.close(proxy.clone(), &mut metrics),
+                }
+                if matches!(end, End::Opens | End::IsRefused | End::TimesOut) {
+                    mux.ready(session, proxy.clone(), &mut metrics);
+                }
+                if end == End::Opens {
+                    assert_eq!(load(), ([0, count, count], 10.0), "{case}");
+                    continue;
+                }
+                // It was silent for one second, and that fades once nothing waits for it.
+                assert_eq!(load(), ([0, 0, 0], 1000.0), "{case}");
+                assert_eq!(backend.borrow().average_latency(), None, "{case}");
+                // What comes behind releases nothing twice.
+                mux.close(proxy, &mut metrics);
+                clock.advance(Duration::from_secs(60));
+                assert_eq!(load(), ([0, 0, 0], 10.0), "{case}: after the session");
+            }
+        }
+    }
+
+    /// The time that a connection takes to open is `LoadMetric::ConnectionTime`, not the time
+    /// of the answer: a request that waited for its connection is timed from when it opens.
+    ///
+    /// TO SEE THIS RED: in `Mux::ready_inner`, where a connection opens, leave
+    /// `Stream::awaited` as it is. The answer says nothing then, and the request waits for
+    /// ever.
+    #[test]
+    fn a_request_is_timed_from_when_its_connection_opens() {
+        const BACKEND: Token = Token(1);
+        let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, _client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+        let (backend, mut peer) = dialled_for(&mut mux, BACKEND, false, 1);
+        assert_eq!(backend.borrow().request_latency.due(), 0, "it has not left");
+        assert_eq!(backend.borrow().requests_given(), 1, "but it counts");
+
+        clock.advance(Duration::from_secs(1));
+        let connection = mux.router.backends.get_mut(&BACKEND);
+        let connection = connection.expect("the backend of the request");
+        connection.readiness_mut().event = Ready::WRITABLE;
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
+        let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
+        mux.ready(
+            session.clone(),
+            proxy.clone(),
+            &mut SessionMetrics::new(None),
+        );
+        assert_eq!(
+            backend.borrow().active_requests,
+            1,
+            "premise: it is charged"
+        );
+        assert_eq!(backend.borrow().requests_given(), 1, "and counts once");
+        assert_eq!(latency_of(&backend), (None, 1.0, 1));
+
+        clock.advance(Duration::from_millis(40));
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        deliver_to_backend(&mut mux, BACKEND, &mut peer, answer);
+        mux.ready(session, proxy, &mut SessionMetrics::new(None));
+        assert_eq!(latency_of(&backend), (Some(40.0), 40.0, 0));
     }
 
     /// A request whose head does not fit in the buffer is answered as soon as

@@ -1814,7 +1814,7 @@ paths:
       tags: [backend-clusters]
       summary: Create or replace a backend cluster
       description: 'Two orders when the health check has headers: `AddCluster`, then `SetProtectedHealthCheck`. If the second one fails, the backend cluster has no health check:
-        read `commands`.'
+        read `commands`. With the load metric `request_latency`, the first one is `AddClusterWithRequestLatency`.'
       security:
       - {biscuit: ['config:apply']}
       x-biscuit:
@@ -1822,7 +1822,7 @@ paths:
         resource: {type: backend-cluster, id: $request.path.backend_cluster_id}
         affects: [backend-cluster]
         backend-clusters: [$request.path.backend_cluster_id]
-      x-sozu-commands: [AddCluster, SetProtectedHealthCheck]
+      x-sozu-commands: [AddCluster, AddClusterWithRequestLatency, SetProtectedHealthCheck]
       parameters:
       - {$ref: '#/components/parameters/RequestId'}
       - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -3504,7 +3504,7 @@ components:
       type: object
       properties:
         algorithm: {type: string, enum: [round_robin, random, least_loaded, power_of_two, hrw, maglev]}
-        metric: {type: string, enum: [connections, requests, connection_time]}
+        metric: {type: string, enum: [connections, requests, connection_time, request_latency]}
         affinity_header: {type: string, maxLength: 128}
         affinity_cookie: {type: string, maxLength: 128}
         shard:
@@ -3956,6 +3956,7 @@ components:
           type: string
           enum:
           - AddCluster
+          - AddClusterWithRequestLatency
           - RemoveCluster
           - SetHealthCheck
           - SetProtectedHealthCheck

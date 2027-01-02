@@ -2591,7 +2591,10 @@ impl<R: Runtime> Worker<R> {
         let req_id = request.id.clone();
 
         match request.content.request_type {
-            Some(RequestType::AddCluster(ref cluster)) => {
+            Some(
+                RequestType::AddCluster(ref cluster)
+                | RequestType::AddClusterWithRequestLatency(ref cluster),
+            ) => {
                 // Mirror the master-side ConfigState::add_cluster check so
                 // off-channel paths (TOML reload, SaveState/LoadState, direct
                 // API) that smuggle a malformed `cluster.health_check` cannot
@@ -10809,6 +10812,10 @@ mod draining_listener_tests {
                 .unwrap();
         let mut orders = vec![
             RequestType::AddCluster(cluster()),
+            RequestType::AddClusterWithRequestLatency(Cluster {
+                load_metric: Some(LoadMetric::RequestLatency as i32),
+                ..cluster()
+            }),
             RequestType::SetHealthCheck(SetHealthCheck {
                 cluster_id: "first".to_owned(),
                 config: HealthCheckConfig {
@@ -10922,6 +10929,41 @@ mod draining_listener_tests {
             // `CloseSessions`, the last order, ended the session that held the drain open.
             assert!(draining.shut_down_sessions(), "the drain must end");
         }
+    }
+
+    /// A cluster that compares latencies comes on its own verb
+    /// (`RequestType::add_cluster`, `crates/command/src/request.rs`), and every proxy takes it
+    /// as it takes another one, after the same checks.
+    ///
+    /// To SEE THIS RED: leave the guarded verb out of `Worker::notify_proxys` or out of the
+    /// `notify` of any of the four proxies.
+    #[test]
+    fn every_proxy_takes_a_cluster_that_compares_latencies() {
+        let timed = Cluster {
+            cluster_id: "timed".to_owned(),
+            load_balancing: LoadBalancingAlgorithms::LeastLoaded as i32,
+            load_metric: Some(LoadMetric::RequestLatency as i32),
+            ..Default::default()
+        };
+        let mut server = bare_server();
+        let refused = RequestType::AddClusterWithRequestLatency(Cluster {
+            shard_percent: Some(101),
+            ..timed.to_owned()
+        });
+        let answer = ask(&mut server, refused);
+        assert_eq!(answer.status, ResponseStatus::Failure as i32, "{answer:?}");
+
+        // One proxy that does not know the order answers a failure for all of them.
+        accepted(
+            &mut server,
+            RequestType::AddClusterWithRequestLatency(timed.to_owned()),
+        );
+        assert_eq!(server.config_state.clusters.get("timed"), Some(&timed));
+        let policy = format!(
+            "{:?}",
+            server.backends.borrow().backends["timed"].load_balancing
+        );
+        assert!(policy.contains("RequestLatency"), "{policy}");
     }
 
     /// A worker with a listener for `proxy`, whose `drain_timeout_seconds` is set, and a

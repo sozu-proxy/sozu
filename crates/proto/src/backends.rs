@@ -27,6 +27,7 @@ use crate::{
         outranks_at_address,
     },
     metrics::names,
+    request_latency::RequestLatency,
     retry::{self, RetryPolicy},
     server::{self, push_event},
     transport::Network,
@@ -485,6 +486,10 @@ pub struct Backend {
     pub load_balancing_parameters: Option<LoadBalancingParams>,
     pub backup: bool,
     pub connection_time: PeakEWMA,
+    /// What this backend showed of the time that it takes to answer a request, in this
+    /// worker. The mux keeps it up to date whatever the metric of the cluster, so that a
+    /// change of metric finds it ready.
+    pub request_latency: RequestLatency,
     pub health: HealthState,
     /// UNIX domain socket dialed instead of `address`, already checked by
     /// `sozu_command::config::parse_backend_unix_path`. `address` still
@@ -557,6 +562,7 @@ impl Backend {
             load_balancing_parameters,
             backup: backup.unwrap_or(false),
             connection_time: PeakEWMA::new(now),
+            request_latency: RequestLatency::default(),
             health: HealthState::default(),
             unix_path: None,
             max_connections: None,
@@ -1186,6 +1192,32 @@ impl Backend {
     /// connections in use.
     pub fn peak_ewma_connection(&mut self, now: Instant) -> f64 {
         self.connection_time.get(self.connections_in_use(), now)
+    }
+
+    /// The requests that this backend was given and that have not ended: those in flight, and
+    /// those that wait for a connection to it to open, which [`Self::active_requests`] leaves
+    /// out. `LoadMetric::RequestLatency` compares them with the share that the weight of the
+    /// backend gives it. A backend that is being dialled for the first time has nothing in
+    /// flight, and would read as idle until it opens.
+    ///
+    /// [`Self::connections_in_use`] is no substitute: one dial of an HTTP/2 connection can carry
+    /// all the requests of a client, and a connection that is tied to its client is in use
+    /// while it carries none.
+    pub fn requests_given(&self) -> usize {
+        self.active_requests
+            .saturating_add(self.request_latency.held())
+    }
+
+    /// How long this backend should take to answer at `now`, in nanoseconds, when the fastest
+    /// of those that it is compared with takes `fastest` ([`RequestLatency::expected`]).
+    pub fn expected_latency(&self, fastest: f64, now: Instant) -> f64 {
+        self.request_latency.expected(fastest, now)
+    }
+
+    /// The average time that this backend takes to answer, in nanoseconds
+    /// ([`RequestLatency::average`]).
+    pub fn average_latency(&self) -> Option<f64> {
+        self.request_latency.average()
     }
 
     /// Open a connection to this backend on `network`. A failure at `now` arms
@@ -3851,9 +3883,10 @@ impl BackendList {
                 self.load_balancing = Box::new(Random::with_seed(seed))
             }
             LoadBalancingAlgorithms::LeastLoaded => {
-                self.load_balancing = Box::new(LeastLoaded {
-                    metric: metric.unwrap_or(LoadMetric::Connections),
-                })
+                let mut least_loaded = LeastLoaded::new(metric.unwrap_or(LoadMetric::Connections));
+                // As above, for the running weights that share a tie.
+                least_loaded.rebuild(&self.backends);
+                self.load_balancing = Box::new(least_loaded)
             }
             LoadBalancingAlgorithms::PowerOfTwo => {
                 self.load_balancing = Box::new(PowerOfTwo::with_seed(
@@ -7003,6 +7036,39 @@ mod same_address_tests {
         }
     }
 
+    /// Under `REQUEST_LATENCY` too, the requests in flight are those of the address: `a` has
+    /// none, its sibling `b` has sixty, and `c`, which answers as fast, has three. So `c` gets
+    /// more of the next ones, about three out of four.
+    ///
+    /// TO SEE THIS RED: read `active_requests` of the representative alone in
+    /// `LatencyShares::of` (`crates/proto/src/load_balancing.rs`).
+    #[test]
+    fn request_latency_reads_the_requests_of_the_whole_address() {
+        let now = Instant::now();
+        for policy in [
+            LoadBalancingAlgorithms::LeastLoaded,
+            LoadBalancingAlgorithms::PowerOfTwo,
+        ] {
+            let mut list = equal_list(policy);
+            list.set_load_balancing_policy(policy, Some(LoadMetric::RequestLatency), 1);
+            for (backend, in_flight) in list.backends.iter().zip([0, 60, 3]) {
+                let mut backend = backend.borrow_mut();
+                backend.active_requests = in_flight;
+                backend.request_latency.requests_sent(in_flight + 1);
+                backend.request_latency.asked(now);
+                backend
+                    .request_latency
+                    .answered(Duration::from_millis(20), now);
+            }
+            let picked = (0..64).filter(|&key| {
+                let picked = list.next_available_backend_with_key(Some(key), now);
+                picked.is_some_and(|picked| picked.borrow().backend_id == "c")
+            });
+            let picked = picked.count();
+            assert!((42..=58).contains(&picked), "{policy:?}: {picked} of 64");
+        }
+    }
+
     /// The cost guard: one shared pair among 1000 backends costs a selection
     /// a few units of shared-address work (`SIBLING_STEPS`: one per
     /// representative comparison or sibling-ring step), not one per
@@ -7116,6 +7182,34 @@ mod same_address_tests {
                 allocated, 0,
                 "{policy:?}: 256 selections made {allocated} allocations"
             );
+        }
+    }
+
+    /// Nor does comparing latencies, or timing a request.
+    #[test]
+    fn a_selection_by_request_latency_allocates_nothing() {
+        use std::hint::black_box;
+
+        use crate::test_allocations::allocations;
+
+        let now = Instant::now();
+        for policy in [
+            LoadBalancingAlgorithms::LeastLoaded,
+            LoadBalancingAlgorithms::PowerOfTwo,
+        ] {
+            let mut list = equal_list(policy);
+            list.set_load_balancing_policy(policy, Some(LoadMetric::RequestLatency), 1);
+            let before = allocations();
+            for key in 0..256u64 {
+                let (picked, _) = black_box(&mut list).select_with_key(black_box(Some(key)), now);
+                let picked = picked.expect("three healthy backends");
+                let mut backend = picked.borrow_mut();
+                backend.request_latency.requests_sent(1);
+                backend.request_latency.asked(now);
+                let took = Duration::from_micros(key + 1);
+                backend.request_latency.answered(took, now);
+            }
+            assert_eq!(allocations() - before, 0, "{policy:?}");
         }
     }
 }

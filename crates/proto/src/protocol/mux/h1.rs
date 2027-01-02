@@ -961,6 +961,7 @@ impl ConnectionH1 {
                     // way `ConnectionH2` does where it retires a stream without
                     // that wrapper (LIFECYCLE invariant 14).
                     if let Position::Client(_, backend, BackendStatus::Connected) = &self.position {
+                        context.record_unanswered(backend, stream_id, true);
                         context.record_backend_delta(backend, BackendChange::StreamsEnded(1));
                     }
                     let target = self.end_stream(stream_id, context);
@@ -1111,11 +1112,18 @@ impl ConnectionH1 {
                 // request; the final response re-enters this edge.
                 if let (Position::Client(_, backend, _), kawa::StatusLine::Response { code, .. }) =
                     (&self.position, &kawa.detached.status_line)
-                    && !(100..200).contains(code)
                 {
-                    backend.observe_into(
+                    if !(100..200).contains(code) {
+                        backend.observe_into(
+                            &mut context.backend_deltas,
+                            Observation::ResponseStatus(*code),
+                            context.now,
+                        );
+                    }
+                    backend.time_answer_into(
                         &mut context.backend_deltas,
-                        Observation::ResponseStatus(*code),
+                        parts.awaited,
+                        *code,
                         context.now,
                     );
                 }
@@ -1570,7 +1578,14 @@ impl ConnectionH1 {
         }
         if kawa.is_terminated() && kawa.is_completed() {
             match self.position {
-                Position::Client(..) => self.readiness.interest.insert(Ready::READABLE),
+                Position::Client(_, ref backend, _) => {
+                    backend.end_request_into(
+                        &mut context.backend_deltas,
+                        &mut stream.awaited,
+                        context.now,
+                    );
+                    self.readiness.interest.insert(Ready::READABLE);
+                }
                 Position::Server => {
                     // The arms below that close mark the stream closing. A
                     // TLS close then waits for `close_notify` to be flushed,

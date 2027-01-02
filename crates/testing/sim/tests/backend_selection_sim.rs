@@ -15,7 +15,11 @@
 //! at rest when there is one, and dial otherwise. Reservation and resolution are separate
 //! steps, so the harness can remove, re-add and upsert backends while a dial or
 //! connection still holds the old `Rc`. Every load-balancing policy runs its
-//! real code, including `LoadMetric::ConnectionTime` over `PeakEWMA`.
+//! real code, including `LoadMetric::ConnectionTime` over `PeakEWMA` and
+//! `LoadMetric::RequestLatency` over `RequestLatency`, which the harness feeds as
+//! the mux does: a request waits for the dial it needs, which lasts, as the others
+//! that share it over HTTP/2. Once on a backend it is answered, failed or given up
+//! later, on the harness's clock.
 //!
 //! # What makes it deterministic
 //!
@@ -58,7 +62,15 @@
 //! from `Closing` to `Closed` only after its count drains to zero; a replacement
 //! with the same `(backend_id, address)` is a distinct allocation and receives
 //! every later selection. An upsert of a still-live identity preserves its
-//! allocation and count. Closing every connection at the end must bring every
+//! allocation and count. Each choice of a cluster that reads
+//! `LoadMetric::RequestLatency` is judged as well, against the share of the request that the
+//! harness works out for each backend from its weight, its expected latency and the requests
+//! that the harness gave it: `LEAST_LOADED` chooses the backend that is owed the most, and over
+//! the seeds of a sweep `POWER_OF_TWO` draws them by these shares. An end without an answer
+//! never makes a backend look faster. A backend is silent only when it was asked for something
+//! twice since it last gave a sign, and a request whose body its client still sends asks for
+//! nothing. Each request that a backend was given counts there from
+//! when it waits for its connection. Closing every connection at the end must bring every
 //! backend incarnation back to zero.
 //!
 //! Every run proves those two pending/active scenarios first, with exactly two
@@ -90,7 +102,7 @@ use std::{
 use async_trait::async_trait;
 use moonpool_sim::{RandomProvider, SimContext, SimulationResult, Workload, current_sim_seed};
 use rusty_ulid::Ulid;
-use sozu_command_lib::proto::command::{LoadBalancingAlgorithms, LoadMetric};
+use sozu_command_lib::proto::command::{LoadBalancingAlgorithms, LoadBalancingParams, LoadMetric};
 use sozu_proto::{
     Protocol,
     backends::{Backend, BackendError, BackendMap, BackendStatus},
@@ -101,6 +113,7 @@ use sozu_proto::{
             router::{Affinity, BackendSelector, Router, SelectedBackend},
         },
     },
+    request_latency::{SHORTEST, SUPPOSED},
     retry::{RetryAction, RetryPolicy},
 };
 use sozu_runtime_moonpool::net::SimStream;
@@ -119,7 +132,7 @@ const CLUSTERS: [&str; 2] = ["cluster-a", "cluster-b"];
 const BACKENDS_PER_CLUSTER: u16 = 4;
 
 /// The policies a cluster draws from, with the metric each reads.
-const POLICIES: [(LoadBalancingAlgorithms, LoadMetric); 7] = [
+const POLICIES: [(LoadBalancingAlgorithms, LoadMetric); 9] = [
     (LoadBalancingAlgorithms::RoundRobin, LoadMetric::Connections),
     (LoadBalancingAlgorithms::Random, LoadMetric::Connections),
     (
@@ -130,10 +143,18 @@ const POLICIES: [(LoadBalancingAlgorithms, LoadMetric); 7] = [
         LoadBalancingAlgorithms::LeastLoaded,
         LoadMetric::ConnectionTime,
     ),
+    (
+        LoadBalancingAlgorithms::LeastLoaded,
+        LoadMetric::RequestLatency,
+    ),
     (LoadBalancingAlgorithms::PowerOfTwo, LoadMetric::Connections),
     (
         LoadBalancingAlgorithms::PowerOfTwo,
         LoadMetric::ConnectionTime,
+    ),
+    (
+        LoadBalancingAlgorithms::PowerOfTwo,
+        LoadMetric::RequestLatency,
     ),
     (LoadBalancingAlgorithms::Hrw, LoadMetric::Connections),
 ];
@@ -262,6 +283,63 @@ struct RunRecord {
     /// `PowerOfTwo`), so the guard can require that the map's seed was
     /// exercised and not only the workload's.
     seeded_policies: usize,
+    /// Requests that were answered, failed and given up.
+    answers: usize,
+    failures: usize,
+    withdrawals: usize,
+    /// Uploads whose last byte went, and times that a backend was silent for longer than what
+    /// is known of it.
+    uploads: usize,
+    silences: usize,
+    /// Requests that went to a backend when its connection opened, and those that waited for
+    /// one that did not.
+    releases: usize,
+    unsent: usize,
+    /// Choices by latency that were judged, with an average to compare.
+    latency_choices: usize,
+}
+
+/// The requests that each backend of a list should have got by its shares, less those that it
+/// got, since the list last changed.
+#[derive(Default)]
+struct Ledger {
+    owed: HashMap<*const RefCell<Backend>, f64>,
+    /// The requests that a backend got while none could open, each of them by a share that this
+    /// harness did not judge.
+    unseen: u32,
+}
+
+/// A backend may be owed a request for each of the others that are out for a while, and that
+/// got theirs before.
+const OWED_AT_MOST: f64 = 2.0;
+
+/// What the policy rounds of a share adds up to less than this: it counts in parts of a request,
+/// 2^32 of them.
+const ROUNDED: f64 = 1e-6;
+
+/// The choices by latency under `POWER_OF_TWO`, which draws: the chance that each chosen backend
+/// had, less the average one of the backends when they are drawn by these chances, and the
+/// variance of that sum.
+///
+/// One run has too few choices to tell a wrong share from a little luck. All the runs of a sweep
+/// together do.
+#[derive(Clone, Copy, Debug, Default)]
+struct Draws {
+    surplus: f64,
+    variance: f64,
+}
+
+impl Draws {
+    fn add(&mut self, chances: &[f64], chosen: usize) {
+        let power = |n: i32| chances.iter().map(|chance| chance.powi(n)).sum::<f64>();
+        self.surplus += chances[chosen] - power(2);
+        self.variance += (power(3) - power(2).powi(2)).max(0.0);
+    }
+
+    /// Less than six standard deviations, or two draws when nearly all were certain.
+    fn are_likely(&self) -> bool {
+        self.surplus.powi(2) <= 36.0 * self.variance + 4.0
+    }
 }
 
 type RecordSink = Arc<Mutex<Vec<RunRecord>>>;
@@ -270,6 +348,8 @@ struct BackendSelectionWorkload {
     steps: usize,
     verbose: bool,
     sink: Option<RecordSink>,
+    /// Where each run adds its own.
+    draws: Arc<Mutex<Draws>>,
 }
 
 #[derive(Clone, Debug)]
@@ -278,6 +358,18 @@ struct BackendIdentity {
     backend_id: String,
     address: SocketAddr,
     sticky_id: Option<String>,
+}
+
+/// A request that a backend works on.
+#[derive(Clone, Copy, Debug)]
+struct Exchange {
+    slot: usize,
+    /// When it went there, and then when the last of it did.
+    sent_at: Duration,
+    /// Whether the last of it went there. It is an upload otherwise, which its client sends.
+    is_whole: bool,
+    /// Whether the head of its answer is still to come.
+    is_due: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -301,6 +393,18 @@ struct Harness {
     idle: Vec<usize>,
     /// Slots reserved by selection whose dial has not resolved yet.
     pending: Vec<usize>,
+    /// How many requests wait for each dial of `pending`.
+    carried: Vec<usize>,
+    /// What the backends work on, in the order of departure.
+    exchanges: Vec<Exchange>,
+    /// How many times each slot was asked for something, a connection or an answer, since it
+    /// last gave a sign.
+    asked: HashMap<usize, usize>,
+    /// What each cluster that reads latencies under `LEAST_LOADED` owes to its backends.
+    owed: [Ledger; CLUSTERS.len()],
+    draws: Draws,
+    /// The policy of each cluster, with its metric.
+    policies: [(LoadBalancingAlgorithms, LoadMetric); CLUSTERS.len()],
     /// The connection cap of each backend, per cluster.
     caps: [Option<usize>; CLUSTERS.len()],
     /// Allocations removed from the live map while a pending dial or open
@@ -320,8 +424,10 @@ impl Harness {
         let base = Instant::now();
         let mut map = BackendMap::with_seed(ctx.random().random_range(0..u64::MAX));
         let mut record = RunRecord::default();
+        let mut policies = [POLICIES[0]; CLUSTERS.len()];
         for (cluster_index, cluster) in CLUSTERS.iter().enumerate() {
             let (policy, metric) = POLICIES[ctx.random().random_range(0..POLICIES.len())];
+            policies[cluster_index] = (policy, metric);
             map.set_load_balancing_policy_for_cluster(cluster, policy, Some(metric));
             if matches!(
                 policy,
@@ -344,7 +450,9 @@ impl Harness {
                         &format!("{cluster}-{index}"),
                         SocketAddr::from(([10, 0, cluster_index as u8, index as u8], port)),
                         sticky_id,
-                        None,
+                        Some(LoadBalancingParams {
+                            weight: 30 * i32::from(index + 1),
+                        }),
                         None,
                         base,
                     ),
@@ -359,6 +467,12 @@ impl Harness {
             open: Vec::new(),
             idle: Vec::new(),
             pending: Vec::new(),
+            carried: Vec::new(),
+            exchanges: Vec::new(),
+            asked: HashMap::new(),
+            owed: Default::default(),
+            draws: Draws::default(),
+            policies,
             caps: [None; CLUSTERS.len()],
             retired: Vec::new(),
             removed_identities: Vec::new(),
@@ -522,6 +636,8 @@ impl Harness {
                 with_room.push(Rc::clone(backend));
             }
         }
+        // What each one should get, before the choice changes anything.
+        let chances = self.latency_chances(cluster_index, &with_room);
         let mut selected_slot = None;
         let selected = {
             let mut selector = SimSelector {
@@ -570,6 +686,10 @@ impl Harness {
                 backend.backend_id
             );
             self.record.followed_backend_ids += usize::from(named.borrow().sticky_id.is_none());
+        } else if let Some(chances) = chances {
+            self.judge_latency_choice(cluster_index, slot, &with_room, &chances);
+        } else {
+            self.owed[cluster_index].unseen += 1;
         }
         let how = self.connect(cluster_index, slot, needs);
         self.record.selections += 1;
@@ -596,6 +716,275 @@ impl Harness {
         Some(slot)
     }
 
+    /// The share of the next request that the backend at `rank` should get among those at
+    /// `among`, in a cluster that compares latencies: its weight, divided by the square of how
+    /// many times slower than the fastest one it is, and of how many times more requests than
+    /// its weight gives it, and one more, it was given by this harness.
+    fn latency_share(
+        &self,
+        with_room: &[Rc<RefCell<Backend>>],
+        among: &[usize],
+        rank: usize,
+    ) -> f64 {
+        // A backend without a weight counts as one of weight 100.
+        let weight = |rank: usize| {
+            let backend = with_room[rank].borrow();
+            let parameters = backend.load_balancing_parameters.as_ref();
+            parameters.map_or(100.0, |its| f64::from(its.weight))
+        };
+        let given = |rank: usize| self.given(&with_room[rank]) as f64;
+        let averages = among
+            .iter()
+            .filter_map(|&rank| with_room[rank].borrow().average_latency());
+        let fastest = averages.min_by(f64::total_cmp).unwrap_or(SUPPOSED);
+        let expected = with_room[rank]
+            .borrow()
+            .expected_latency(fastest, self.now());
+        assert!(
+            expected >= fastest,
+            "seed={:#x}: an answer should take {expected} ns, and the fastest takes {fastest}",
+            current_sim_seed()
+        );
+        let (weights, all_given) = among.iter().fold((0.0, 0.0), |(weights, all), &rank| {
+            (weights + weight(rank), all + given(rank))
+        });
+        let crowding = given(rank) / (all_given * weight(rank) / weights + 1.0);
+        weight(rank) / (expected / fastest * crowding.max(1.0)).powi(2)
+    }
+
+    /// How likely each backend of `with_room` is to be chosen, in a cluster that compares
+    /// latencies. Under `LEAST_LOADED` that is what the request adds to what it is owed.
+    fn latency_chances(
+        &self,
+        cluster: usize,
+        with_room: &[Rc<RefCell<Backend>>],
+    ) -> Option<Vec<f64>> {
+        if self.policies[cluster].1 != LoadMetric::RequestLatency || with_room.is_empty() {
+            return None;
+        }
+        let all: Vec<usize> = (0..with_room.len()).collect();
+        let chances = match self.policies[cluster].0 {
+            LoadBalancingAlgorithms::LeastLoaded => {
+                let shares = all
+                    .iter()
+                    .map(|&rank| self.latency_share(with_room, &all, rank));
+                let shares: Vec<f64> = shares.collect();
+                let whole: f64 = shares.iter().sum();
+                shares.iter().map(|share| share / whole).collect()
+            }
+            LoadBalancingAlgorithms::PowerOfTwo if all.len() == 1 => vec![1.0],
+            LoadBalancingAlgorithms::PowerOfTwo => {
+                // Each pair is drawn as often, and the two share the request.
+                let pairs = (all.len() * (all.len() - 1) / 2) as f64;
+                let chance = |rank: usize| {
+                    let others = all.iter().filter(|&&other| other != rank);
+                    let wins = others.map(|&other| {
+                        let share = |rank| self.latency_share(with_room, &[rank, other], rank);
+                        let its = share(rank);
+                        let others = self.latency_share(with_room, &[rank, other], other);
+                        its / (its + others)
+                    });
+                    wins.sum::<f64>() / pairs
+                };
+                all.iter().map(|&rank| chance(rank)).collect()
+            }
+            policy => unreachable!("{policy:?} reads no load"),
+        };
+        Some(chances)
+    }
+
+    /// Judge the choice of the backend of `slot`, when those of `with_room` had `chances`
+    /// ([`Self::latency_chances`]).
+    ///
+    /// Under `LEAST_LOADED`, the backend that is owed the most gets the request, so that none is
+    /// ever owed two of them. `POWER_OF_TWO` draws, and its choices are judged together
+    /// ([`Draws`]).
+    fn judge_latency_choice(
+        &mut self,
+        cluster: usize,
+        slot: usize,
+        with_room: &[Rc<RefCell<Backend>>],
+        chances: &[f64],
+    ) {
+        let chosen = with_room
+            .iter()
+            .position(|backend| Rc::ptr_eq(backend, &self.slots[slot]))
+            .expect("a backend with room is chosen while there is one");
+        let sum: f64 = chances.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-9, "premise: {chances:?}");
+        self.record.latency_choices += usize::from(with_room.len() > 1);
+        if self.policies[cluster].0 == LoadBalancingAlgorithms::PowerOfTwo {
+            self.draws.add(chances, chosen);
+            return;
+        }
+        let ledger = &mut self.owed[cluster];
+        let mut owed = Vec::new();
+        for (rank, backend) in with_room.iter().enumerate() {
+            let its = ledger.owed.entry(Rc::as_ptr(backend)).or_default();
+            *its += chances[rank];
+            owed.push(*its);
+            *its -= f64::from(u8::from(rank == chosen));
+        }
+        let most = owed.iter().copied().fold(f64::MIN, f64::max);
+        assert!(
+            ledger.unseen > 0 || owed[chosen] > most - ROUNDED,
+            "seed={:#x}: {} was chosen by latency, and is the backend {chosen} of those that are \
+             owed {owed:?} requests, this one included, which is shared by {chances:?}",
+            current_sim_seed(),
+            self.slots[slot].borrow().backend_id,
+        );
+        for backend in with_room {
+            let owed = ledger.owed[&Rc::as_ptr(backend)];
+            // A request that was chosen a backend while none could open is not in this ledger.
+            let most = OWED_AT_MOST + f64::from(ledger.unseen);
+            assert!(
+                owed.abs() <= most,
+                "seed={:#x}: {} was chosen by latency, and {} is owed {owed} requests, when the \
+                 next one is shared by {chances:?}",
+                current_sim_seed(),
+                self.slots[slot].borrow().backend_id,
+                backend.borrow().backend_id
+            );
+        }
+    }
+
+    /// The requests that `backend` was given and that have not ended, by what this harness did.
+    fn given(&self, backend: &Rc<RefCell<Backend>>) -> usize {
+        let is_there = |slot: usize| Rc::ptr_eq(&self.slots[slot], backend);
+        let dials = self.pending.iter().zip(&self.carried);
+        let held = dials.filter(|(slot, _)| is_there(**slot));
+        let sent = self.exchanges.iter().filter(|its| is_there(its.slot));
+        held.map(|(_, count)| count).sum::<usize>() + sent.count()
+    }
+
+    /// One more request waits for one of the dials, or one waits no longer: its client left.
+    fn join_or_leave_dial(&mut self, ctx: &SimContext, joins: bool) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let index = ctx.random().random_range(0..self.pending.len());
+        let slot = self.pending[index];
+        let now = self.now();
+        let latency = &mut self.slots[slot].borrow_mut().request_latency;
+        if joins {
+            latency.hold(now);
+            *self.asked.entry(slot).or_default() += 1;
+            self.carried[index] += 1;
+        } else if self.carried[index] > 0 {
+            latency.withdraw(now);
+            self.carried[index] -= 1;
+            self.record.unsent += 1;
+        }
+    }
+
+    /// A request goes on one of the open connections, whole or not.
+    fn send_request(&mut self, ctx: &SimContext) {
+        if self.open.is_empty() {
+            return;
+        }
+        let slot = self.open[ctx.random().random_range(0..self.open.len())];
+        let is_whole = ctx.random().random_range(0..4u8) > 0;
+        let mut backend = self.slots[slot].borrow_mut();
+        backend.request_latency.requests_sent(1);
+        backend.active_requests += 1;
+        drop(backend);
+        self.exchanges.push(Exchange {
+            slot,
+            sent_at: self.offset,
+            is_whole,
+            is_due: true,
+        });
+        if is_whole {
+            self.ask(slot);
+        }
+        self.trace(format_args!("request slot={slot}, whole={is_whole}"));
+    }
+
+    /// The backend of `slot` has the last of a request.
+    fn ask(&mut self, slot: usize) {
+        let now = self.now();
+        self.slots[slot].borrow_mut().request_latency.asked(now);
+        *self.asked.entry(slot).or_default() += 1;
+    }
+
+    /// One of the requests goes on: the last of it goes to its backend, or it is answered, and
+    /// ends then or later, or it ends without an answer.
+    fn move_exchange(&mut self, ctx: &SimContext) {
+        if self.exchanges.is_empty() {
+            return;
+        }
+        let index = ctx.random().random_range(0..self.exchanges.len());
+        let outcome = ctx.random().random_range(0..10u8);
+        let exchange = &mut self.exchanges[index];
+        if exchange.is_due && !exchange.is_whole && outcome % 2 == 0 {
+            (exchange.is_whole, exchange.sent_at) = (true, self.offset);
+            let slot = exchange.slot;
+            self.ask(slot);
+            self.record.uploads += 1;
+            return;
+        }
+        self.end_or_answer(index, outcome);
+    }
+
+    fn end_or_answer(&mut self, index: usize, outcome: u8) {
+        let Exchange {
+            slot,
+            sent_at,
+            is_whole,
+            is_due,
+        } = self.exchanges[index];
+        let now = self.now();
+        let took = self.offset - sent_at;
+        // A backend that has not the whole of a request may wait for its client.
+        let waited = if is_whole { took } else { Duration::ZERO };
+        let mut backend = self.slots[slot].borrow_mut();
+        let mut has_ended = true;
+        let what = match (is_due, outcome) {
+            (false, _) => "ended",
+            (true, 0..6) => {
+                backend.request_latency.answered(took, now);
+                self.asked.remove(&slot);
+                self.record.answers += 1;
+                // Its body may be long.
+                has_ended = outcome < 4;
+                "answered"
+            }
+            (true, _) => {
+                let settled = |backend: &Backend| backend.request_latency.settled(SHORTEST, now);
+                let before = settled(&backend);
+                let what = if outcome < 8 {
+                    backend.request_latency.failed(waited, now);
+                    self.asked.remove(&slot);
+                    self.record.failures += 1;
+                    "failed"
+                } else {
+                    backend.request_latency.given_up(waited, now);
+                    self.record.withdrawals += 1;
+                    "given up"
+                };
+                assert!(
+                    settled(&backend) >= before,
+                    "seed={:#x}: a request made slot {slot} look faster as it was {what}",
+                    current_sim_seed()
+                );
+                what
+            }
+        };
+        assert!(backend.expected_latency(SHORTEST, now).is_finite());
+        if has_ended {
+            backend.active_requests -= 1;
+        }
+        drop(backend);
+        if has_ended {
+            self.exchanges.remove(index);
+        } else {
+            self.exchanges[index].is_due = false;
+        }
+        self.trace(format_args!(
+            "request slot={slot} -> {what}, ends={has_ended}"
+        ));
+    }
+
     /// Put on a connection the request that was given the backend of `slot`: on
     /// that of its session, on the last one that came to rest, or on a new one.
     fn connect(&mut self, cluster: usize, slot: usize, needs: Needs) -> &'static str {
@@ -617,7 +1006,11 @@ impl Harness {
                 .reserve_chosen(CLUSTERS[cluster], &self.slots[slot])
                 .expect("a chosen backend is in the configuration");
         }
+        let now = self.now();
+        self.slots[slot].borrow_mut().request_latency.hold(now);
+        *self.asked.entry(slot).or_default() += 1;
         self.pending.push(slot);
+        self.carried.push(1);
         *self.shadow.entry(slot).or_default() += 1;
         "to dial"
     }
@@ -631,12 +1024,17 @@ impl Harness {
             .position(|pending| *pending == slot)
             .expect("the dial being resolved is pending");
         self.pending.swap_remove(pending_index);
+        let carried = self.carried.swap_remove(pending_index);
         let now = self.now();
 
         match outcome {
             DialOutcome::Failed => {
                 let handle = Rc::clone(&self.slots[slot]);
                 handle.borrow_mut().release_failed_dial(now, self.map.rng());
+                for _ in 0..carried {
+                    handle.borrow_mut().request_latency.withdraw(now);
+                }
+                self.record.unsent += carried;
                 *self.shadow.get_mut(&slot).expect("reserved above") -= 1;
                 self.record.failed_dials += 1;
                 self.trace(format_args!("dial slot={slot} -> failed, released"));
@@ -647,7 +1045,23 @@ impl Harness {
                     connected.set_connection_time(latency, now);
                     connected.retry_policy.succeed(now);
                     connected.failures = 0;
+                    if carried > 0 {
+                        connected.request_latency.release(carried);
+                        connected.active_requests += carried;
+                    }
                 }
+                if carried > 0 {
+                    self.asked.remove(&slot);
+                    self.ask(slot);
+                }
+                let sent_at = self.offset;
+                self.exchanges.extend((0..carried).map(|_| Exchange {
+                    slot,
+                    sent_at,
+                    is_whole: true,
+                    is_due: true,
+                }));
+                self.record.releases += carried;
                 self.open.push(slot);
                 self.trace(format_args!(
                     "dial slot={slot} -> connected in {}ms",
@@ -724,6 +1138,12 @@ impl Harness {
             .cloned()
     }
 
+    /// A list that changes starts its round robin afresh.
+    fn forget_what_is_owed(&mut self, cluster_id: &str) {
+        let cluster = CLUSTERS.iter().position(|its| *its == cluster_id);
+        self.owed[cluster.expect("one of the clusters")] = Ledger::default();
+    }
+
     /// Update one live backend in place and prove its allocation and count did
     /// not change. Only the exact `(backend_id, address)` identity is used.
     fn upsert_slot(&mut self, slot: usize, sticky_id: String) -> BackendIdentity {
@@ -733,6 +1153,7 @@ impl Harness {
             let backend = before.borrow();
             (backend.active_connections, backend.status.clone())
         };
+        self.forget_what_is_owed(&identity.cluster_id);
         self.map.add_backend(
             &identity.cluster_id,
             Backend::new_at(
@@ -782,6 +1203,7 @@ impl Harness {
             "seed={:#x}: removal coverage must hold a reservation or connection",
             current_sim_seed()
         );
+        self.forget_what_is_owed(&identity.cluster_id);
         assert!(self.map.remove_backend(
             &identity.cluster_id,
             &identity.backend_id,
@@ -802,6 +1224,7 @@ impl Harness {
     }
 
     fn readd_backend(&mut self, identity: &BackendIdentity) -> Rc<RefCell<Backend>> {
+        self.forget_what_is_owed(&identity.cluster_id);
         self.map.add_backend(
             &identity.cluster_id,
             Backend::new_at(
@@ -996,6 +1419,14 @@ impl Harness {
     }
 
     fn seeded_step(&mut self, ctx: &SimContext, step: usize) {
+        // The requests go on, whatever else this step does.
+        match ctx.random().random_range(0..8u8) {
+            0..2 => self.send_request(ctx),
+            2..5 => self.move_exchange(ctx),
+            5 => self.join_or_leave_dial(ctx, true),
+            6 => self.join_or_leave_dial(ctx, false),
+            _ => {}
+        }
         match ctx.random().random_range(0..19u8) {
             0..6 => {
                 if self.reserve_random_request(ctx).is_some() {
@@ -1052,6 +1483,24 @@ impl Harness {
         self.close_slot(slot);
     }
 
+    /// A backend is silent, and slower for it than by what is known of it, only when it was
+    /// asked for something twice since it last gave a sign: one request that waits, alone, tells
+    /// nothing, and neither do those that another one overtook, nor those that are not whole.
+    fn check_silence(&mut self) {
+        let now = self.now();
+        for (slot, handle) in self.slots.iter().enumerate() {
+            let latency = &handle.borrow().request_latency;
+            let is_silent = latency.expected(SHORTEST, now) > latency.settled(SHORTEST, now);
+            let asked = self.asked.get(&slot).copied().unwrap_or(0);
+            assert!(
+                !is_silent || asked > 1,
+                "seed={:#x}: slot {slot} was asked {asked} times, and its silence counts",
+                current_sim_seed()
+            );
+            self.record.silences += usize::from(is_silent);
+        }
+    }
+
     /// Every backend holds exactly the connections the shadow says it does.
     fn check(&self, step: usize) {
         for (slot, handle) in self.slots.iter().enumerate() {
@@ -1070,6 +1519,21 @@ impl Harness {
                 handle.borrow().connections_in_use(),
                 expected - idle,
                 "seed={:#x} step={step}: slot {slot} has {idle} connections at rest among {expected}",
+                current_sim_seed()
+            );
+            let its = || self.exchanges.iter().filter(|its| its.slot == slot);
+            let backend = handle.borrow();
+            assert_eq!(
+                (backend.active_requests, backend.request_latency.due()),
+                (its().count(), its().filter(|its| its.is_due).count()),
+                "seed={:#x} step={step}: the requests of slot {slot}, and those that wait",
+                current_sim_seed()
+            );
+            assert_eq!(
+                backend.requests_given(),
+                self.given(handle),
+                "seed={:#x} step={step}: the requests of slot {slot}, with those that wait for a \
+                 dial",
                 current_sim_seed()
             );
         }
@@ -1103,6 +1567,7 @@ impl Workload for BackendSelectionWorkload {
         for step in 0..self.steps {
             harness.seeded_step(ctx, step);
             harness.check(step);
+            harness.check_silence();
         }
 
         // Drain every unresolved reservation, then every open connection, so
@@ -1113,12 +1578,25 @@ impl Workload for BackendSelectionWorkload {
         while !harness.idle.is_empty() {
             harness.close_idle(0);
         }
+        while !harness.exchanges.is_empty() {
+            harness.end_or_answer(0, 9);
+        }
         while let Some(slot) = harness.open.pop() {
             harness.slots[slot].borrow_mut().dec_connections();
             *harness.shadow.get_mut(&slot).expect("reserved") -= 1;
             harness.record.closes += 1;
         }
         harness.check(self.steps);
+        assert!(
+            harness.draws.are_likely(),
+            "seed={:#x}: POWER_OF_TWO did not choose by the shares: {:?}",
+            current_sim_seed(),
+            harness.draws
+        );
+        let mut total = self.draws.lock().expect("the draws are not poisoned");
+        total.surplus += harness.draws.surplus;
+        total.variance += harness.draws.variance;
+        drop(total);
 
         // Absolute check on the clock itself (a leaked wall-clock read would
         // make two runs agree vacuously): a backend's first failure opens a
@@ -1182,15 +1660,26 @@ impl Workload for BackendSelectionWorkload {
 const RUN_BUDGET: Duration = Duration::from_secs(3_600);
 
 /// Seed sweep: every invariant checked after every step of every seed.
+///
+/// TO SEE THIS RED: in `LatencyShares::of` (`crates/proto/src/load_balancing.rs`), leave out the
+/// weight, or divide by the load and not by its square.
 #[test]
 fn backend_selection_simulation_seed_sweep() {
+    let draws = Arc::new(Mutex::new(Draws::default()));
     let report = CAMPAIGN.sweep(
         |_| RUN_BUDGET,
         |run| BackendSelectionWorkload {
             steps: run.steps,
             verbose: run.verbose,
             sink: None,
+            draws: Arc::clone(&draws),
         },
+    );
+    let draws = *draws.lock().expect("the draws are not poisoned");
+    println!("the choices of POWER_OF_TWO by latency: {draws:?}");
+    assert!(
+        draws.are_likely(),
+        "over all the seeds, POWER_OF_TWO did not choose by the shares: {draws:?}"
     );
     if let Some(report) = report {
         let seeds = CAMPAIGN.seeds();
@@ -1217,6 +1706,7 @@ fn backend_selection_simulation_is_deterministic() {
                 steps: 600,
                 verbose: false,
                 sink: Some(sink.clone()),
+                draws: Default::default(),
             },
         );
         let records = sink.lock().expect("the record sink is not poisoned");
@@ -1231,6 +1721,7 @@ fn backend_selection_simulation_is_deterministic() {
     let mut seeded_policies = 0;
     let mut followed_backend_ids = 0;
     let (mut reuses, mut reuses_at_cap, mut streams, mut refusals) = (0, 0, 0, 0);
+    let mut latency_choices = 0;
     let mut runs = Vec::new();
     for seed in 0x1684..0x1684 + 8 {
         let first = run(seed);
@@ -1298,6 +1789,19 @@ fn backend_selection_simulation_is_deterministic() {
         reuses_at_cap += first.reuses_at_cap;
         streams += first.streams;
         refusals += first.refusals;
+        latency_choices += first.latency_choices;
+        assert!(
+            first.answers > 0 && first.failures > 0 && first.withdrawals > 0,
+            "seed={seed:#x}: requests must end in each way"
+        );
+        assert!(
+            first.uploads > 0 && first.silences > 0,
+            "seed={seed:#x}: uploads must end, and backends be silent"
+        );
+        assert!(
+            first.releases > 0 && first.unsent > 0,
+            "seed={seed:#x}: dials must open, and fail, with requests that wait for them"
+        );
         runs.push(first.trace);
     }
     assert!(
@@ -1312,6 +1816,10 @@ fn backend_selection_simulation_is_deterministic() {
         reuses > reuses_at_cap && reuses_at_cap > 0 && streams > 0 && refusals > 0,
         "{reuses} requests went on a connection at rest, {reuses_at_cap} of them to a backend at \
          its cap, {streams} on a stream, and {refusals} were refused"
+    );
+    assert!(
+        latency_choices > 0,
+        "no seed chose between backends by latency"
     );
     runs.dedup();
     assert_eq!(

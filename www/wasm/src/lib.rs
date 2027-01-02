@@ -22,6 +22,12 @@ mod weave;
 #[path = "../../../crates/proto/src/load_balancing.rs"]
 mod load_balancing;
 
+/// What the policies read of the time that a backend takes, from the file the proxy is
+/// built from.
+#[allow(dead_code)]
+#[path = "../../../crates/proto/src/request_latency.rs"]
+mod request_latency;
+
 /// The UDP manager, whole: it does no input nor output.
 #[allow(dead_code, unused_imports)]
 #[path = "../../../crates/proto/src/protocol/udp/mod.rs"]
@@ -55,6 +61,23 @@ mod backends {
         /// offer.
         pub fn peak_ewma_connection(&mut self, _now: Instant) -> f64 {
             0.0
+        }
+
+        /// Read by `LoadMetric::RequestLatency` only, which the garden does not
+        /// offer either.
+        pub fn expected_latency(&self, fastest: f64, _now: Instant) -> f64 {
+            fastest
+        }
+
+        /// Read with [`Self::expected_latency`]. No request of the garden waits for a
+        /// connection to open.
+        pub fn requests_given(&self) -> usize {
+            self.active_requests
+        }
+
+        /// Read with [`Self::expected_latency`].
+        pub fn average_latency(&self) -> Option<f64> {
+            None
         }
 
         /// No connection of the garden is ever at rest.
@@ -97,6 +120,7 @@ pub mod proto {
             Connections,
             Requests,
             ConnectionTime,
+            RequestLatency,
         }
 
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

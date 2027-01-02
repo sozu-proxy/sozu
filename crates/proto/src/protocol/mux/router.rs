@@ -7078,6 +7078,7 @@ mod backend_selection_order_tests {
                 .registry
                 .apply_all(&mut context.backend_deltas, &fixture.backends);
             context.streams[stream_id].forget_upstream_replay();
+            context.streams[stream_id].awaited = Default::default();
             context.streams[stream_id].state = StreamState::Link;
             let Some(Connection::H1(h1)) = router.backends.get_mut(&backend_token) else {
                 unreachable!("the staged backend is an H1 connection")
@@ -7279,6 +7280,7 @@ mod backend_selection_order_tests {
                 stream.forget_upstream_replay();
                 stream.state = StreamState::Link;
                 stream.attempts = 0;
+                stream.awaited = Default::default();
                 let Some(Connection::H1(h1)) = router.backends.get_mut(&backend_token) else {
                     unreachable!("the staged backend is an H1 connection")
                 };

@@ -2135,23 +2135,26 @@ impl<N: Network> TcpSession<N> {
         } else {
             None
         };
-        // A TCP session counts no request, so the selection below reads a
-        // `REQUESTS` load metric as `CONNECTIONS` (#1983). Say so once per
+        // A TCP session has no request, so the selection below reads the
+        // `REQUESTS` and `REQUEST_LATENCY` load metrics as `CONNECTIONS`
+        // (#1983, #676). Say so once per
         // cluster configuration: the configuration loader refuses the pair,
         // but an `AddCluster` on the command socket carries no protocol to
         // refuse it by.
-        let warn_request_load = self
+        let unread_metric = self
             .proxy
             .borrow()
             .configs
             .get(&cluster_id)
-            .is_some_and(|c| c.reads_request_load && !c.request_load_warned.replace(true));
-        if warn_request_load {
+            .filter(|c| c.reads_request_load && !c.request_load_warned.replace(true))
+            .map(|c| c.load_metric);
+        if let Some(metric) = unread_metric {
             warn!(
-                "{} cluster reads load_metric = \"REQUESTS\", which a TCP session never counts: \
+                "{} cluster reads load_metric = \"{}\", which a TCP session never counts: \
                  its backends are compared on their active connections instead, one session \
                  being one request; set load_metric = \"CONNECTIONS\" on this cluster",
-                log_context!(self)
+                log_context!(self),
+                metric.as_str_name()
             );
         }
         let (backend, mut stream) = {
@@ -3205,11 +3208,13 @@ pub struct ClusterConfiguration {
     /// `SessionManager::effective_max_connection_attempts` in
     /// `connect_to_backend`. `None` inherits the global value.
     pub max_connection_attempts: Option<u32>,
-    /// Whether the cluster's policy reads `load_metric = "REQUESTS"`
-    /// ([`cluster_reads_request_load`]), which a TCP session never counts:
+    /// Whether the cluster's policy reads `load_metric = "REQUESTS"` or
+    /// `"REQUEST_LATENCY"` ([`cluster_reads_request_load`]), which a TCP session never counts:
     /// `BackendMap::backend_from_cluster_id` (`crates/proto/src/backends.rs`) reads it
     /// as `CONNECTIONS` for this proxy (#1983).
     reads_request_load: bool,
+    /// The metric that the warning names.
+    load_metric: LoadMetric,
     /// Latched by the first `TcpSession::connect_to_backend` that warns
     /// about [`Self::reads_request_load`], so the warning is logged once per
     /// cluster configuration rather than once per session. An `AddCluster`
@@ -3217,16 +3222,18 @@ pub struct ClusterConfiguration {
     request_load_warned: Cell<bool>,
 }
 
-/// Whether selection for `cluster` reads `load_metric = "REQUESTS"`: its
+/// Whether selection for `cluster` reads `load_metric = "REQUESTS"` or `"REQUEST_LATENCY"`: its
 /// policy is `LEAST_LOADED` or `POWER_OF_TWO`, the two that read a load
 /// metric (`BackendList::set_load_balancing_policy`, `crates/proto/src/backends.rs`),
-/// and its metric is `REQUESTS`. Every other policy ignores `load_metric`,
+/// and its metric is one of the two. Every other policy ignores `load_metric`,
 /// so it has nothing to substitute and nothing to warn about.
 fn cluster_reads_request_load(cluster: &Cluster) -> bool {
     matches!(
         cluster.load_balancing(),
         LoadBalancingAlgorithms::LeastLoaded | LoadBalancingAlgorithms::PowerOfTwo
-    ) && cluster.load_metric == Some(LoadMetric::Requests as i32)
+    ) && [LoadMetric::Requests, LoadMetric::RequestLatency]
+        .iter()
+        .any(|&metric| cluster.load_metric == Some(metric as i32))
 }
 
 /// The TCP listeners of a worker, their clusters and what a session shares with the
@@ -3523,6 +3530,7 @@ impl<N: Network> TcpProxy<N> {
             max_connections_per_subnet: cluster.max_connections_per_subnet,
             max_connection_attempts: cluster.max_connection_attempts,
             reads_request_load: cluster_reads_request_load(&cluster),
+            load_metric: cluster.load_metric(),
             request_load_warned: Cell::new(false),
         };
         self.configs.insert(cluster.cluster_id.into(), config);
@@ -3624,7 +3632,8 @@ impl<N: Network + 'static> ProxyConfiguration for TcpProxy<N> {
                 info!("{} {} status", log_module_context!(), message.id);
                 WorkerResponse::ok(message.id)
             }
-            RequestType::AddCluster(cluster) => {
+            RequestType::AddCluster(cluster)
+            | RequestType::AddClusterWithRequestLatency(cluster) => {
                 self.add_cluster(cluster);
                 WorkerResponse::ok(message.id)
             }
@@ -5084,6 +5093,7 @@ mod sni_routing_tests {
             LoadBalancingAlgorithms::PowerOfTwo,
         ] {
             assert!(add(policy, Some(LoadMetric::Requests)), "{policy:?}");
+            assert!(add(policy, Some(LoadMetric::RequestLatency)), "{policy:?}");
             for metric in [
                 None,
                 Some(LoadMetric::Connections),

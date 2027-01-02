@@ -47,6 +47,7 @@ mod probe_schedule;
 mod probe_tokens;
 pub mod protected_health_check;
 pub mod protocol;
+pub mod request_latency;
 pub mod retry;
 pub mod router;
 pub mod runtime;

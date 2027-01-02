@@ -182,15 +182,17 @@ enum Policy {
     Maglev,
 }
 
-const POLICIES: [Policy; 10] = [
+const POLICIES: [Policy; 12] = [
     Policy::RoundRobin,
     Policy::Random,
     Policy::LeastLoaded(LoadMetric::Connections),
     Policy::LeastLoaded(LoadMetric::Requests),
     Policy::LeastLoaded(LoadMetric::ConnectionTime),
+    Policy::LeastLoaded(LoadMetric::RequestLatency),
     Policy::PowerOfTwo(LoadMetric::Connections),
     Policy::PowerOfTwo(LoadMetric::Requests),
     Policy::PowerOfTwo(LoadMetric::ConnectionTime),
+    Policy::PowerOfTwo(LoadMetric::RequestLatency),
     Policy::Hrw,
     Policy::Maglev,
 ];
@@ -285,7 +287,8 @@ fn backend_selection_allocates_nothing_in_steady_state() {
 /// `LoadMetric::ConnectionTime` is left out on purpose: `PeakEWMA::get`
 /// (`crates/proto/src/lib.rs`) decays each backend's estimate by the wall-clock time
 /// since its last read, so its ties resolve on timing, not on the candidate
-/// walk. It stays covered by the allocation test above.
+/// walk. It stays covered by the allocation test above, as `LoadMetric::RequestLatency`
+/// is, which fades the same way.
 const PINNED: &[(Tier, Policy, [usize; 12])] = &[
     (
         Tier::Primary,

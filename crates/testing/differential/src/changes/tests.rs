@@ -282,6 +282,9 @@ fn left_out(order: &RequestType) -> Option<&'static str> {
             Some("`udp_on_both` gives them")
         }
         AddUnixBackend(_) => Some("Moonpool has no Unix socket"),
+        AddClusterWithRequestLatency(_) => {
+            Some("the same order, with a field that the simulation of the policies draws")
+        }
         ReturnListenSockets(_) | ListenerHandoff(_) => {
             Some("a second worker takes the sockets: a hot upgrade")
         }

@@ -1883,7 +1883,10 @@ impl<N: Network<Stream: HttpStream> + 'static> ProxyConfiguration for HttpProxy<
         let request_id = request.id.clone();
 
         let result = match request.content.request_type {
-            Some(RequestType::AddCluster(cluster)) => {
+            Some(
+                RequestType::AddCluster(cluster)
+                | RequestType::AddClusterWithRequestLatency(cluster),
+            ) => {
                 debug!(
                     "{} {} add cluster {:?}",
                     log_module_context!(),
@@ -3503,11 +3506,54 @@ mod tests {
 
         /// The connections and the requests that the accounts of the backend hold.
         fn accounts(&self) -> (usize, usize) {
+            self.look_at_backend(|backend| (backend.active_connections, backend.active_requests))
+        }
+
+        /// What the backend has of the requests: those that wait for a connection to it, those
+        /// whose answer is due, and those that it was sent.
+        fn counts(&self) -> [usize; 3] {
+            self.look_at_backend(|backend| {
+                let latency = &backend.request_latency;
+                [latency.held(), latency.due(), backend.active_requests]
+            })
+        }
+
+        fn look_at_backend<T>(&self, look: impl FnOnce(&crate::backends::Backend) -> T) -> T {
             let proxy = self.session.borrow().proxy.clone();
             let backends = proxy.borrow().backends.clone();
             let backend = backends.borrow().backends["memory"].backends[0].clone();
             let backend = backend.borrow();
-            (backend.active_connections, backend.active_requests)
+            look(&backend)
+        }
+
+        /// Let the time pass until a timer of the session closes it, and answer whether it
+        /// goes on after all of them.
+        fn times_out(&self, clock: &clock::GivenClock) -> bool {
+            let shared: turn::SharedSession = self.session.clone();
+            for _ in 0..600 {
+                clock.advance(Duration::from_secs(1));
+                let due = self.mux(|mux| {
+                    let due =
+                        |deadline: Option<Instant>| deadline.is_some_and(|at| at < clock::now());
+                    let backends = mux.router.backends.iter();
+                    let mut tokens: Vec<Token> = backends
+                        .filter(|(_, backend)| due(backend.poll_timeout()))
+                        .map(|(token, _)| *token)
+                        .collect();
+                    tokens.extend(due(mux.frontend.poll_timeout()).then_some(self.token));
+                    tokens
+                });
+                for token in due {
+                    let mut after = turn::expire(&shared, token);
+                    if after == AfterRun::Run {
+                        after = turn::run(&shared);
+                    }
+                    if after == AfterRun::Close {
+                        return false;
+                    }
+                }
+            }
+            true
         }
     }
 
@@ -3652,6 +3698,88 @@ mod tests {
         let told = memory.told();
         assert!(told.ends_with(b"pong") && announces_close(&told));
         assert!(!goes_on, "the connection closes behind it");
+    }
+
+    /// A request that a client sends in the time that a soft stop leaves it counts on its
+    /// backend as any other one, while its connection opens (`RequestLatency::held`) and while
+    /// its answer is due (`RequestLatency::due`). Neither the passes of the stop nor its
+    /// deadline change that. Once it ends, in any way, its backend has nothing left of it: the
+    /// requests that the worker still serves are shared by these counts (sozu-proxy/sozu#676).
+    ///
+    /// TO SEE THIS RED: drop the call of `Context::record_streams_unanswered` in
+    /// `Mux::close_backend_connections` (`crates/proto/src/protocol/mux/mod.rs`), or that in
+    /// the arm of `Mux::ready_inner` for a dial that failed.
+    #[test]
+    fn a_request_sent_during_a_soft_stop_counts_on_its_backend_until_it_ends() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            /// The backend answers, and the connection closes behind the answer.
+            Answered,
+            /// Nobody says anything more, until a timer of the session ends it.
+            TimesOut,
+            ClientLeaves,
+            /// The worker closes the session, as it does when its own time is over.
+            SessionCloses,
+        }
+
+        for opens in [true, false] {
+            for end in [
+                End::Answered,
+                End::TimesOut,
+                End::ClientLeaves,
+                End::SessionCloses,
+            ] {
+                let case = format!("{end:?}, its connection opens: {opens}");
+                let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+                let (memory, rested) = SessionInMemory::idle();
+                // The backend of the first request left: the next one dials.
+                memory.backend(rested, |backend| backend.ended = true);
+                assert!(memory.run(rested, Ready::READABLE | Ready::HUP), "{case}");
+                assert_eq!(memory.dialed(), [], "{case}: premise");
+
+                let stop = clock::now();
+                let verdict = memory.stopped(stop, Duration::ZERO);
+                assert!(
+                    matches!(verdict, SoftStopDrain::Draining { .. }),
+                    "{case}: {verdict:?}"
+                );
+                assert_eq!(memory.counts(), [0, 0, 0], "{case}: it asks for nothing");
+                clock.advance(Duration::from_secs(1));
+                assert!(memory.client_says(ASK), "{case}");
+                let backend = memory.dialed()[0];
+                let counts = match opens {
+                    true => {
+                        assert!(!memory.asked(backend).is_empty(), "{case}: it has it");
+                        [0, 1, 1]
+                    }
+                    false => [1, 0, 0],
+                };
+                assert_eq!(memory.counts(), counts, "{case}");
+                for after in [Duration::from_secs(1), GRACE] {
+                    let verdict = memory.stopped(stop, after);
+                    assert_eq!(verdict, SoftStopDrain::Busy, "{case}, {after:?}");
+                    assert_eq!(memory.counts(), counts, "{case}, {after:?}");
+                }
+
+                let goes_on = match end {
+                    End::Answered => {
+                        memory.asked(backend);
+                        memory.backend_says(backend, PONG)
+                    }
+                    End::TimesOut => memory.times_out(&clock),
+                    End::ClientLeaves => {
+                        memory.session.borrow_mut().state.front_socket().ended = true;
+                        // One that only ends its side can still wait for the answer.
+                        let events = Ready::READABLE | Ready::HUP | Ready::ERROR;
+                        memory.run(memory.token, events)
+                    }
+                    End::SessionCloses => false,
+                };
+                assert!(!goes_on, "{case}: the connection ends with its request");
+                memory.session.borrow_mut().close();
+                assert_eq!(memory.counts(), [0, 0, 0], "{case}");
+            }
+        }
     }
 
     /// A WebSocket that an idle client asks for while the worker stops does not begin: the
@@ -4016,6 +4144,75 @@ mod tests {
                     1
                 );
             }
+        }
+    }
+
+    /// A client sends the body of a request for ten seconds. Its backend cannot answer before it
+    /// has the last of it, so it is not silent until then, and its answer is timed from there:
+    /// other clients would otherwise avoid a backend because one client is slow
+    /// (sozu-proxy/sozu#676).
+    ///
+    /// TO SEE THIS RED: drop a call of `BackendId::end_request_into`, in
+    /// `ConnectionH1::handle_write` (`crates/proto/src/protocol/mux/h1.rs`) or in
+    /// `ConnectionH2::poll_write_target` (`crates/proto/src/protocol/mux/h2.rs`). Or let
+    /// `Stream::awaits_answer_from` (`crates/proto/src/protocol/mux/stream.rs`) take each request
+    /// for a whole one.
+    #[test]
+    fn an_upload_is_timed_from_when_the_last_of_it_left() {
+        use crate::request_latency::SHORTEST;
+
+        const BEGUN: &[u8] = b"POST / HTTP/1.1\r\nHost: memory.test\r\nContent-Length: 4\r\n\r\nab";
+        // The socket of the backend takes the last of the request at once, or so many bytes of it
+        // first: over HTTP/2, less than a frame, or one frame and the beginning of the next.
+        for (http2, room) in [
+            (false, None),
+            (false, Some(1)),
+            (true, None),
+            (true, Some(1)),
+            (true, Some(15)),
+        ] {
+            let case = format!("HTTP/2: {http2}, room: {room:?}");
+            let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+            let memory = SessionInMemory::of_a_client(http2, BEGUN);
+            let backend = memory.dialed()[0];
+            if http2 {
+                assert!(memory.backend_says(backend, BACKEND_OPENS), "{case}");
+            }
+            assert!(!memory.asked(backend).is_empty(), "{case}: it has the head");
+            assert_eq!(memory.counts(), [0, 1, 1], "{case}");
+
+            clock.advance(Duration::from_secs(10));
+            let silent_for = || {
+                memory.look_at_backend(|backend| {
+                    // Another request goes there, which tells for how long it is silent.
+                    let mut latency = backend.request_latency.clone();
+                    latency.asked(clock::now());
+                    latency.expected(SHORTEST, clock::now())
+                })
+            };
+            assert_eq!(silent_for(), SHORTEST, "{case}: it waits for the client");
+            if let Some(room) = room {
+                memory.backend(backend, |backend| backend.room = room);
+            }
+            assert!(memory.client_says(b"cd"), "{case}");
+            memory.run(backend, Ready::WRITABLE);
+            if room.is_some() {
+                clock.advance(Duration::from_secs(1));
+                assert_eq!(silent_for(), SHORTEST, "{case}: it has not all of it");
+                memory.backend(backend, |backend| backend.room = 4_096);
+            }
+            assert!(!memory.asked(backend).is_empty(), "{case}");
+
+            clock.advance(Duration::from_millis(40));
+            assert_eq!(silent_for(), 40.0 * SHORTEST, "{case}: it has all of it");
+            let answer = match http2 {
+                true => whole(1, OK),
+                false => PONG.to_vec(),
+            };
+            memory.backend_says(backend, &answer);
+            let took = memory.look_at_backend(|backend| backend.average_latency());
+            assert_eq!(took, Some(40.0 * SHORTEST), "{case}");
+            assert_eq!(memory.counts()[1], 0, "{case}");
         }
     }
 

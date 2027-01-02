@@ -25,6 +25,23 @@
 
 - The gauge `backend.pool.idle`: the backend connections that wait for a request. The counters `backend.pool.evicted` and `backend.pool.evicted.<reason>` tell why they close: `expired`, `pressure`, `over_cap`, `hung_up`, `unusable`, `removed`, `ordered` or `stopping`.
 
+<!-- changelog-slot:request-latency-metric -->
+
+### Added
+
+- `load_metric = "REQUEST_LATENCY"`: `LEAST_LOADED` and `POWER_OF_TWO` can send more requests to the backends of an HTTP cluster that answer fast ([#676](https://github.com/sozu-proxy/sozu/issues/676)). The requests are then shared: backends that answer as fast share them by weight, at any rate and with any number of clients, and one that takes twice as long as another one of the same weight gets one request for four of it. This is for answers of a few tens of milliseconds or less, or for many clients at once: when answers take a second and one client waits for each, it gets one for two. Nothing changes for the clusters that do not ask for it.
+  - The time runs from the request going to the backend to the head of its final response: neither the connect time, which `CONNECTION_TIME` reads, nor the body of the response. A request with a body is timed from its last byte, so a client that is slow to send does not make a backend look slow.
+  - A backend that hangs looks slower as time goes, before any timeout. A long poll does not make its backend look like one: it takes a second request that waits with it, and the answer to any later one clears it.
+  - A failure never makes a backend look fast: a `5xx`, a connection closed before the response, or a timeout lowers no average. A backend that only fails is tried less and less often, every five minutes or so in the end, until one good answer or its health check brings it back, and one that fails some of its requests gets fewer of them. An HTTP/1.1 connection that served requests before and that the backend closes is no failure.
+  - It fits a cluster whose requests are alike. See "Request latency as the load" in `doc/configure.md`, with its limits.
+  - It is refused on a cluster with a TCP frontend, as `REQUESTS` is.
+  - **Use it once every worker is upgraded.** Such a cluster travels on a request of its own, `AddClusterWithRequestLatency`, because an older worker would read the new value as `CONNECTIONS` and say nothing. It cannot read that request, and the order fails once `worker_timeout` is over. Until it is replaced, it keeps a cluster that it had as it was. A cluster that is new to it has no backend there, so it answers `503`, or, before 2.3.2, it serves it without any of its settings, `https_redirect` included. An older version also stops at this request when it reads a saved state.
+
+### Changed
+
+- With `load_metric = "CONNECTIONS"`, the default, or `"REQUESTS"`, `LEAST_LOADED` and `POWER_OF_TWO` also follow the weights when the backends have nothing in flight ([#676](https://github.com/sozu-proxy/sozu/issues/676)). Loads of zero tie whatever the weights, so a client that sends its requests one after the other got the first backend each time under `LEAST_LOADED`, and half of each under `POWER_OF_TWO`. With weights 70 and 30, 400 such requests are now shared 280 and 120 under `LEAST_LOADED`, as under `ROUND_ROBIN`, and about so under `POWER_OF_TWO`. Backends of equal weight are chosen as before, and so is every backend with `"CONNECTION_TIME"`.
+- **BREAKING (library API).** In `sozu-command-lib`, `LoadMetric` and `RequestType` have one more value. In `sozu-lib`, `load_balancing::LeastLoaded` is made with `LeastLoaded::new`.
+
 <!-- changelog-slot:client-events -->
 
 ### Added

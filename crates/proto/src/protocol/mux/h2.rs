@@ -4293,6 +4293,14 @@ impl ConnectionH2 {
                         continue;
                     }
                     self.stream_table.set_expect_write(None);
+                    // A stream that the pass resumed above comes by here as well.
+                    if kawa.is_terminated()
+                        && kawa.is_completed()
+                        && let Position::Client(_, backend, _) = &self.position
+                    {
+                        let deltas = &mut context.backend_deltas;
+                        backend.end_request_into(deltas, parts.awaited, context.now);
+                    }
                     if (kawa.is_terminated() || kawa.is_error())
                         && kawa.is_completed()
                         && !Self::handle_1xx_reset(kawa, stream_state, endpoint)
@@ -4467,6 +4475,9 @@ impl ConnectionH2 {
             // Sōzu's own decision: a local reset never trips the flood
             // detector, so there is no verdict to act on.
             let _ = self.enqueue_rst(stream_id, H2Error::InternalError, RstOrigin::Local);
+        }
+        if let Position::Client(_, backend, _) = &self.position {
+            context.record_unanswered(backend, global_stream_id, false);
         }
         if let Some(token) = linked_token {
             endpoint.end_stream(token, global_stream_id, context);
@@ -6195,6 +6206,12 @@ impl ConnectionH2 {
                 // so end_stream can take &mut context.
                 let linked_token = context.streams[global_stream_id].linked_token();
                 let (client_rtt, server_rtt) = self.snapshot_rtts(&*endpoint, linked_token);
+                if let Position::Client(_, backend, _) = &self.position {
+                    // The backend had the whole request, and the time that a stream may
+                    // stay silent.
+                    let failed = context.streams[global_stream_id].front.is_terminated();
+                    context.record_unanswered(backend, global_stream_id, failed);
+                }
                 if let Some(token) = linked_token {
                     endpoint.end_stream(token, global_stream_id, context);
                 }
@@ -8163,11 +8180,18 @@ impl ConnectionH2 {
             // the final response, so it is skipped here.
             if let (Position::Client(_, backend, _), kawa::StatusLine::Response { code, .. }) =
                 (&self.position, &stream.back.detached.status_line)
-                && !(100..200).contains(code)
             {
-                backend.observe_into(
+                if !(100..200).contains(code) {
+                    backend.observe_into(
+                        &mut context.backend_deltas,
+                        Observation::ResponseStatus(*code),
+                        context.now,
+                    );
+                }
+                backend.time_answer_into(
                     &mut context.backend_deltas,
-                    Observation::ResponseStatus(*code),
+                    &mut stream.awaited,
+                    *code,
                     context.now,
                 );
             }
@@ -8465,6 +8489,9 @@ impl ConnectionH2 {
             self.attribute_bytes_to_stream(&mut stream.metrics);
             let linked_token = stream.linked_token();
             let (client_rtt, server_rtt) = self.snapshot_rtts(&endpoint, linked_token);
+            if let Position::Client(_, backend, _) = &self.position {
+                context.record_unanswered(backend, global_stream_id, true);
+            }
             if let Some(token) = linked_token {
                 endpoint.end_stream(token, global_stream_id, context);
             }
@@ -8700,6 +8727,7 @@ impl ConnectionH2 {
         L: ListenerHandler + L7ListenerHandler,
     {
         if let Position::Client(_, backend, BackendStatus::Connected) = &self.position {
+            context.record_unanswered(backend, gid, false);
             context.record_backend_delta(backend, BackendChange::StreamsEnded(1));
         }
         // Retire from streams/prioriser/stream_last_activity_at and
@@ -8873,6 +8901,11 @@ impl ConnectionH2 {
                 matches!(self.position, Position::Client(..)),
                 "only a backend connection retires streams on a received GOAWAY"
             );
+            if let Position::Client(_, backend, _) = &self.position {
+                // A backend that drains its connections fails nobody.
+                let failed = goaway.error_code != H2Error::NoError as u32;
+                context.record_unanswered(backend, *global_stream_id, failed);
+            }
             let stream = &context.streams[*global_stream_id];
             if !stream.front.consumed && !stream.front_bound_to_backend {
                 self.relink_stream(*stream_id, *global_stream_id, context);
@@ -9430,6 +9463,10 @@ impl ConnectionH2 {
             "a reset stream must be out of the backend reverse index"
         );
         let (client_rtt, server_rtt) = self.snapshot_rtts(&endpoint, linked_token);
+        if let Position::Client(_, backend, _) = &self.position {
+            // What the backend sent on this stream is why it is reset.
+            context.record_unanswered(backend, stream_id, true);
+        }
         if let Some(token) = linked_token {
             endpoint.end_stream(token, stream_id, context);
         }
@@ -28480,6 +28517,8 @@ pub(super) mod tests {
                 BackendChange::Observed(..) => {
                     unreachable!("no invariant-14 scenario observes its backend")
                 }
+                // It moves no counter of invariant 14.
+                BackendChange::Answer(..) => {}
             }
         }
         (net, closed)
@@ -28870,6 +28909,292 @@ pub(super) mod tests {
             1,
             "one of the two streams is gone, so exactly one charge remains"
         );
+    }
+
+    /// Two requests share an HTTP/2 backend connection, and after 40 ms the first one ends in
+    /// each way that there is. It is timed once and alone, until the head of its final answer
+    /// (`crates/proto/src/request_latency.rs`, sozu-proxy/sozu#676). Its HTTP/1.1 twin is
+    /// `a_request_to_an_http1_backend_is_timed_once_however_it_ends`
+    /// (`crates/proto/src/protocol/mux/mod.rs`).
+    ///
+    /// TO SEE THIS RED: drop the call of `BackendId::time_answer_into` in
+    /// `ConnectionH2::handle_headers_frame`, or its condition on the status; or the call of
+    /// `Context::record_unanswered` in the function that a case goes through.
+    #[test]
+    fn a_request_to_an_http2_backend_is_timed_once_however_it_ends() {
+        use crate::protocol::mux::{AnswerChange, AnswerChange::*};
+
+        /// Ends the stream `gid`, which is `stream_id` on the connection.
+        type End = fn(
+            &mut ConnectionH2,
+            StreamId,
+            GlobalStreamId,
+            &mut Context<TestListener>,
+            &mut Router,
+        );
+
+        fn answer(
+            core: &mut ConnectionH2,
+            id: u32,
+            status: &[u8],
+            to: (&mut Context<TestListener>, &mut Router),
+        ) {
+            // `:status`, as a literal field with an indexed name (RFC 7541 §6.2.1).
+            let block = [&[0x48, 3], status].concat();
+            core.zero.storage.clear();
+            core.zero.storage.space()[..block.len()].copy_from_slice(&block);
+            core.zero.storage.fill(block.len());
+            let buffer = core.zero.storage.buffer();
+            let headers = parser::Headers {
+                stream_id: id,
+                priority: None,
+                header_block_fragment: kawa::repr::Slice::new(buffer, &buffer[..block.len()]),
+                end_stream: false,
+                end_headers: true,
+            };
+            let _ = core.handle_headers_frame(headers, to.0, EndpointClient(to.1));
+        }
+        const fn ms(count: u64) -> Duration {
+            Duration::from_millis(count)
+        }
+        fn go_away(error: H2Error) -> parser::GoAway {
+            parser::GoAway {
+                last_stream_id: 0,
+                error_code: error as u32,
+                additional_debug_data: kawa::repr::Slice::new(b"", b""),
+            }
+        }
+
+        let cases: [(&str, bool, End, &[AnswerChange]); 16] = [
+            (
+                "200",
+                true,
+                |core, id, _, context, router| {
+                    answer(core, id, b"200", (context, router));
+                },
+                &[Came(ms(40), 200)],
+            ),
+            (
+                "503",
+                true,
+                |core, id, _, context, router| {
+                    answer(core, id, b"503", (context, router));
+                },
+                &[Came(ms(40), 503)],
+            ),
+            (
+                "103",
+                true,
+                |core, id, _, context, router| {
+                    answer(core, id, b"103", (context, router));
+                },
+                &[],
+            ),
+            (
+                "103, 200",
+                true,
+                |core, id, _, context, router| {
+                    answer(core, id, b"103", (context, router));
+                    context.now += ms(40);
+                    answer(core, id, b"200", (context, router));
+                },
+                &[Came(ms(80), 200)],
+            ),
+            (
+                "early 200",
+                false,
+                |core, id, _, context, router| {
+                    answer(core, id, b"200", (context, router));
+                },
+                &[Came(ms(40), 200)],
+            ),
+            (
+                "a reset behind a head",
+                true,
+                |core, id, gid, context, router| {
+                    answer(core, id, b"200", (context, router));
+                    context.now += ms(40);
+                    let reset = parser::RstStream {
+                        stream_id: id,
+                        error_code: H2Error::InternalError as u32,
+                    };
+                    let _ = core.handle_rst_stream_frame(reset, context, EndpointClient(router));
+                    let _ = gid;
+                },
+                &[Came(ms(40), 200)],
+            ),
+            (
+                "RST_STREAM",
+                true,
+                |core, id, _, context, router| {
+                    let reset = parser::RstStream {
+                        stream_id: id,
+                        error_code: H2Error::RefusedStream as u32,
+                    };
+                    let _ = core.handle_rst_stream_frame(reset, context, EndpointClient(router));
+                },
+                &[Failed(ms(40))],
+            ),
+            (
+                "an error on the stream",
+                true,
+                |core, id, _, context, router| {
+                    let update = parser::WindowUpdate {
+                        stream_id: id,
+                        increment: 0,
+                    };
+                    let _ =
+                        core.handle_window_update_frame(update, context, EndpointClient(router));
+                },
+                &[Failed(ms(40))],
+            ),
+            (
+                "GOAWAY in error",
+                true,
+                |core, _, _, context, router| {
+                    let _ = core.handle_goaway_frame(
+                        go_away(H2Error::InternalError),
+                        context,
+                        EndpointClient(router),
+                    );
+                },
+                &[Failed(ms(40)), Failed(ms(40))],
+            ),
+            (
+                "GOAWAY of a drain",
+                true,
+                |core, _, _, context, router| {
+                    let _ = core.handle_goaway_frame(
+                        go_away(H2Error::NoError),
+                        context,
+                        EndpointClient(router),
+                    );
+                },
+                &[GivenUp(ms(40)), GivenUp(ms(40))],
+            ),
+            (
+                "silence",
+                true,
+                |core, _, _, context, router| {
+                    context.now += ms(120_000);
+                    core.cancel_timed_out_streams(context, &mut EndpointClient(router));
+                },
+                &[Failed(ms(120_040)), Failed(ms(120_040))],
+            ),
+            // The backend may wait for the rest of each request.
+            (
+                "silence after a part",
+                false,
+                |core, _, _, context, router| {
+                    context.now += ms(120_000);
+                    core.cancel_timed_out_streams(context, &mut EndpointClient(router));
+                },
+                &[GivenUp(Duration::ZERO), GivenUp(Duration::ZERO)],
+            ),
+            (
+                "one stream at once",
+                true,
+                |core, _, _, context, _| {
+                    // The first one has left.
+                    let setting = parser::Setting {
+                        identifier: parser::SETTINGS_MAX_CONCURRENT_STREAMS,
+                        value: 1,
+                    };
+                    let settings = parser::Settings {
+                        settings: vec![setting],
+                        ack: false,
+                    };
+                    let _ = core.handle_settings_frame(settings, context);
+                },
+                &[GivenUp(ms(40))],
+            ),
+            (
+                "a head too large",
+                true,
+                |core, id, gid, context, router| {
+                    context.streams[gid].front.parsing_phase = kawa::ParsingPhase::Error {
+                        marker: kawa::ParsingPhaseMarker::Headers,
+                        kind: kawa::ParsingErrorKind::Processing {
+                            message: "too large",
+                        },
+                    };
+                    core.fail_request(id, gid, context, &mut EndpointClient(router));
+                },
+                &[GivenUp(ms(40))],
+            ),
+            ("client gone", true, |_, _, _, _, _| {}, &[GivenUp(ms(40))]),
+            (
+                "client gone early",
+                false,
+                |_, _, _, _, _| {},
+                &[GivenUp(Duration::ZERO)],
+            ),
+        ];
+        for (case, whole, end, expected) in cases {
+            let pool = make_pool_for_invariant_16();
+            let mut context = test_context(&pool);
+            let mut fixture = ledger_fixture(&pool);
+            let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+            let [gid, _] = [(); 2].map(|()| {
+                let gid = context.create_stream(Ulid::generate(), 65_535);
+                let gid = gid.expect("the test pool must hand out stream buffers");
+                context.streams[gid].front.parsing_phase = match whole {
+                    true => kawa::ParsingPhase::Terminated,
+                    false => kawa::ParsingPhase::Body,
+                };
+                assert!(fixture.connection.start_stream(gid, &mut context));
+                gid
+            });
+            context.streams[gid].front.consumed = true;
+            let started = std::mem::take(&mut context.backend_deltas);
+            let count = |change| {
+                let change = BackendChange::Answer(change, context.now);
+                started
+                    .iter()
+                    .filter(|delta| delta.change == change)
+                    .count()
+            };
+            assert_eq!((count(Due), count(Asked)), (2, if whole { 2 } else { 0 }));
+            for delta in started {
+                fixture.registry.apply(delta, &RefCell::default());
+            }
+            context.now += ms(40);
+            let Connection::H2(shell) = &mut fixture.connection else {
+                unreachable!("the fixture was built as H2");
+            };
+            let mut streams = shell.core.stream_table.streams().iter();
+            let stream_id = streams.find_map(|(&id, &of)| (of == gid).then_some(id));
+            let stream_id = stream_id.expect("the scenario opened it");
+            end(&mut shell.core, stream_id, gid, &mut context, &mut router);
+            if case.starts_with("client gone") {
+                fixture.connection.end_stream(gid, &mut context);
+            }
+
+            let said: Vec<AnswerChange> = (context.backend_deltas.iter())
+                .filter_map(|delta| match delta.change {
+                    BackendChange::Answer(change, _) => Some(change),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(said, expected, "{case}");
+
+            // The other one ends, and nobody waits for ever.
+            let Connection::H2(shell) = &fixture.connection else {
+                unreachable!("the fixture was built as H2");
+            };
+            let left: Vec<_> = shell
+                .core
+                .stream_table
+                .streams()
+                .values()
+                .copied()
+                .collect();
+            for gid in left {
+                fixture.connection.end_stream(gid, &mut context);
+            }
+            settle(&mut fixture, &mut context);
+            assert_eq!(fixture.backend.borrow().request_latency.due(), 0, "{case}");
+        }
     }
 
     /// On a backend connection (`Position::Client`) a `RST_STREAM` the backend

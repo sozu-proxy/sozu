@@ -1423,7 +1423,8 @@ impl ConfigState {
             // would no longer be recorded at all.
             runtime_only if runtime_only.is_runtime_only() => Ok(()),
 
-            RequestType::AddCluster(cluster) => self.add_cluster(cluster),
+            RequestType::AddCluster(cluster)
+            | RequestType::AddClusterWithRequestLatency(cluster) => self.add_cluster(cluster),
             RequestType::RemoveCluster(cluster_id) => self.remove_cluster(cluster_id),
             RequestType::AddHttpListener(listener) => self.add_http_listener(listener),
             RequestType::AddHttpsListener(listener)
@@ -4080,10 +4081,15 @@ impl ConfigState {
             })
         };
         match request {
-            RequestType::AddCluster(cluster) if cluster.udp.is_none() => cluster
-                .health_check
-                .as_ref()
-                .and_then(|config| refusal(config, &cluster.cluster_id)),
+            RequestType::AddCluster(cluster)
+            | RequestType::AddClusterWithRequestLatency(cluster)
+                if cluster.udp.is_none() =>
+            {
+                cluster
+                    .health_check
+                    .as_ref()
+                    .and_then(|config| refusal(config, &cluster.cluster_id))
+            }
             RequestType::SetHealthCheck(set)
                 if self.clusters.contains_key(set.cluster_id.as_str()) =>
             {
@@ -4172,9 +4178,9 @@ impl ConfigState {
     }
 
     /// Why `request` would have a cluster that serves a TCP frontend read
-    /// `load_metric = "REQUESTS"`, which no TCP session counts
-    /// (`sozu_command::config::TCP_CLUSTER_REQUESTS_METRIC`, #1983), in either
-    /// order of arrival: an `AddCluster` reading it for a cluster that holds
+    /// `load_metric = "REQUESTS"` or `"REQUEST_LATENCY"`, which no TCP session
+    /// counts (`sozu_command::config::tcp_load_metric_refusal`, #1983, #676), in
+    /// either order of arrival: an `AddCluster` reading it for a cluster that holds
     /// a TCP frontend, or an `AddTcpFrontend` joining a cluster that reads
     /// it. `None` for every other request.
     ///
@@ -4186,36 +4192,41 @@ impl ConfigState {
     /// `dispatch` and stops at the first refusal (`InitialStateReplay`,
     /// `crates/proto/src/server.rs`), so a refusal there would stop every worker a
     /// hot upgrade starts. Replayed, the pair is harmless: the TCP proxy
-    /// reads `REQUESTS` as `CONNECTIONS` (`BackendMap::backend_from_cluster_id`,
+    /// reads both as `CONNECTIONS` (`BackendMap::backend_from_cluster_id`,
     /// `crates/proto/src/backends.rs`).
     pub fn tcp_requests_metric_conflict(&self, request: &RequestType) -> Option<&'static str> {
-        let reads_requests =
-            |cluster: &Cluster| cluster.load_metric == Some(LoadMetric::Requests as i32);
+        let refusal = |cluster: &Cluster| {
+            let metric = cluster.load_metric.map(LoadMetric::try_from);
+            metric
+                .and_then(Result::ok)
+                .and_then(crate::config::tcp_load_metric_refusal)
+        };
         let conflict = match request {
-            RequestType::AddCluster(cluster) => {
-                reads_requests(cluster)
-                    && self
-                        .tcp_fronts
-                        .get(cluster.cluster_id.as_str())
-                        .is_some_and(|fronts| !fronts.is_empty())
-            }
+            RequestType::AddCluster(cluster)
+            | RequestType::AddClusterWithRequestLatency(cluster) => refusal(cluster).filter(|_| {
+                self.tcp_fronts
+                    .get(cluster.cluster_id.as_str())
+                    .is_some_and(|fronts| !fronts.is_empty())
+            }),
             RequestType::AddTcpFrontend(front) => self
                 .clusters
                 .get(front.cluster_id.as_str())
-                .is_some_and(reads_requests),
-            _ => false,
+                .and_then(refusal),
+            _ => None,
         };
         // A conflict only ever concerns the two orders that bring the pair
         // together; every other order is left to its own checks.
         debug_assert!(
-            !conflict
+            conflict.is_none()
                 || matches!(
                     request,
-                    RequestType::AddCluster(_) | RequestType::AddTcpFrontend(_)
+                    RequestType::AddCluster(_)
+                        | RequestType::AddClusterWithRequestLatency(_)
+                        | RequestType::AddTcpFrontend(_)
                 ),
             "only AddCluster and AddTcpFrontend can pair a TCP frontend with requests"
         );
-        conflict.then_some(crate::config::TCP_CLUSTER_REQUESTS_METRIC)
+        conflict
     }
 
     /// Whether datagrams, not streams, reach this cluster: it has a UDP
@@ -4413,7 +4424,7 @@ impl ConfigState {
         }
 
         for cluster in self.clusters.values() {
-            v.push(RequestType::AddCluster(cluster.clone()).into());
+            v.push(RequestType::add_cluster(cluster.clone()).into());
         }
 
         // The path rules of one address and hostname in the order they were
@@ -5061,7 +5072,7 @@ impl ConfigState {
             match res {
                 DiffResult::Added | DiffResult::Changed => {
                     let add: Request =
-                        RequestType::AddCluster(other.clusters.get(cluster_id).unwrap().clone())
+                        RequestType::add_cluster(other.clusters.get(cluster_id).unwrap().clone())
                             .into();
                     if add.request_type.as_ref().is_some_and(|request| {
                         self.health_check_port_unix_conflict(request).is_some()
@@ -9331,7 +9342,8 @@ pub(crate) mod tests {
     /// The cluster a routing request names, if any.
     fn cluster_named_by(request: &Request) -> Option<&str> {
         match request.request_type.as_ref()? {
-            RequestType::AddCluster(cluster) => Some(&cluster.cluster_id),
+            RequestType::AddCluster(cluster)
+            | RequestType::AddClusterWithRequestLatency(cluster) => Some(&cluster.cluster_id),
             RequestType::RemoveCluster(cluster_id) => Some(cluster_id),
             RequestType::AddHttpFrontend(front)
             | RequestType::RemoveHttpFrontend(front)
@@ -14268,6 +14280,48 @@ pub(crate) mod tests {
             state.tcp_requests_metric_conflict(&RequestType::RemoveCluster("tcp".to_owned())),
             None
         );
+    }
+
+    /// #676: the same for `load_metric = "REQUEST_LATENCY"`, with its own reason and on
+    /// whichever verb the cluster arrives.
+    ///
+    /// TO SEE THIS RED: drop the guarded verb from
+    /// `ConfigState::tcp_requests_metric_conflict`.
+    #[test]
+    fn a_tcp_frontend_and_the_request_latency_metric_are_reported_in_both_orders() {
+        use crate::proto::command::RequestTcpFrontend;
+
+        let timed = Cluster {
+            cluster_id: "timed".to_owned(),
+            load_metric: Some(LoadMetric::RequestLatency as i32),
+            ..Default::default()
+        };
+        let orders = [
+            RequestType::AddCluster(timed.to_owned()),
+            RequestType::AddClusterWithRequestLatency(timed.to_owned()),
+        ];
+        let front = RequestType::AddTcpFrontend(RequestTcpFrontend {
+            cluster_id: "timed".to_owned(),
+            address: SocketAddress::new_v4(127, 0, 0, 1, 4102),
+            ..Default::default()
+        });
+        let reason = Some(crate::config::TCP_CLUSTER_REQUEST_LATENCY_METRIC);
+
+        for order in orders {
+            // The cluster first, then the frontend: both are replayed.
+            let mut state = ConfigState::new();
+            assert_eq!(state.tcp_requests_metric_conflict(&order), None);
+            state
+                .dispatch(&order.clone().into())
+                .expect("a cluster that compares latencies is valid on its own");
+            assert_eq!(state.tcp_requests_metric_conflict(&front), reason);
+            state
+                .dispatch(&front.clone().into())
+                .expect("dispatch replays the pair");
+
+            // The frontend first, then the change of metric.
+            assert_eq!(state.tcp_requests_metric_conflict(&order), reason);
+        }
     }
 
     /// A cluster budget allowing no attempt, or more than the attempt

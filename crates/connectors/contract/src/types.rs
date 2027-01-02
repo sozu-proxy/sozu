@@ -1293,6 +1293,7 @@ names! { Algorithm, "load balancing algorithm" {
 } }
 names! { LoadMetric, "load metric" {
     Connections = "connections", Requests = "requests", ConnectionTime = "connection_time",
+    RequestLatency = "request_latency",
 } }
 names! { ShardMode, "shard mode" { Fallback = "fallback", Strict = "strict", } }
 names! { OnError, "action on error" { Backoff = "backoff", MarkDown = "mark_down", } }
@@ -1621,6 +1622,7 @@ names! {
     /// The verbs of the command socket that the connector may send to change something.
     Verb, "verb" {
         AddCluster = "AddCluster",
+        AddClusterWithRequestLatency = "AddClusterWithRequestLatency",
         RemoveCluster = "RemoveCluster",
         SetHealthCheck = "SetHealthCheck",
         SetProtectedHealthCheck = "SetProtectedHealthCheck",

@@ -5487,6 +5487,8 @@ impl Harness {
                 let backend = backend.borrow();
                 assert_eq!(backend.active_connections, 0, "{backend:?}");
                 assert_eq!(backend.active_requests, 0, "{backend:?}");
+                assert_eq!(backend.request_latency.held(), 0, "{backend:?}");
+                assert_eq!(backend.request_latency.due(), 0, "{backend:?}");
             }
         }
         for (cluster, _) in CLUSTERS {

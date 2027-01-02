@@ -106,7 +106,9 @@ fn names(request: &RequestType) -> Vec<String> {
         };
     }
     match request {
-        RequestType::AddCluster(cluster) => vec![format!("cluster {}", cluster.cluster_id)],
+        RequestType::AddCluster(cluster) | RequestType::AddClusterWithRequestLatency(cluster) => {
+            vec![format!("cluster {}", cluster.cluster_id)]
+        }
         RequestType::RemoveCluster(cluster) => vec![format!("cluster {cluster}")],
         RequestType::AddBackend(AddBackend {
             cluster_id,
@@ -318,7 +320,8 @@ pub fn clusters(objects: &Objects) -> BTreeMap<&str, Vec<&RequestType>> {
     let mut clusters: BTreeMap<&str, Vec<&RequestType>> = BTreeMap::new();
     for request in objects.values() {
         let cluster = match request {
-            RequestType::AddCluster(cluster) => Some(&cluster.cluster_id),
+            RequestType::AddCluster(cluster)
+            | RequestType::AddClusterWithRequestLatency(cluster) => Some(&cluster.cluster_id),
             RequestType::AddBackend(backend) => Some(&backend.cluster_id),
             RequestType::AddHttpFrontend(front)
             | RequestType::AddHttpFrontendWithPriority(front)

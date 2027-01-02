@@ -676,6 +676,7 @@ pub(crate) fn is_mutating_verb(req: &RequestType) -> bool {
             | RequestType::UpgradeMain(_)
             | RequestType::UpgradeWorker(_)
             | RequestType::AddCluster(_)
+            | RequestType::AddClusterWithRequestLatency(_)
             | RequestType::ActivateListener(_)
             | RequestType::AddBackend(_)
             | RequestType::AddUnixBackend(_)
@@ -889,6 +890,7 @@ impl Server {
             }
             RequestType::Status(_) => status(self, client),
             RequestType::AddCluster(_)
+            | RequestType::AddClusterWithRequestLatency(_)
             | RequestType::ActivateListener(_)
             | RequestType::AddBackend(_)
             | RequestType::AddUnixBackend(_)
@@ -1928,12 +1930,14 @@ struct PortConflictDeferral {
 impl PortConflictDeferral {
     /// The request to apply now, or `None` once it is held back.
     fn admit(&mut self, state: &ConfigState, request: Request) -> Option<Request> {
-        let refused_for_now = matches!(request.request_type, Some(RequestType::AddCluster(_)))
-            && request.request_type.as_ref().is_some_and(|request_type| {
-                state
-                    .health_check_port_unix_conflict(request_type)
-                    .is_some()
-            });
+        let refused_for_now = matches!(
+            request.request_type,
+            Some(RequestType::AddCluster(_) | RequestType::AddClusterWithRequestLatency(_))
+        ) && request.request_type.as_ref().is_some_and(|request_type| {
+            state
+                .health_check_port_unix_conflict(request_type)
+                .is_some()
+        });
         if refused_for_now {
             self.held.push(request);
             return None;
@@ -3353,7 +3357,9 @@ pub fn load_static_config(
         // The probes and the held values of a cluster whose headers come from
         // files stay what they are, whole, until its protected change is
         // confirmed; the new headers never travel in a generic order.
-        if let Some(RequestType::AddCluster(cluster)) = request.request_type.as_mut()
+        if let Some(
+            RequestType::AddCluster(cluster) | RequestType::AddClusterWithRequestLatency(cluster),
+        ) = request.request_type.as_mut()
             && file_backed.contains(cluster.cluster_id.as_str())
         {
             cluster.health_check = server
@@ -3967,7 +3973,7 @@ fn audit_entry_for(
     state: &sozu_command_lib::state::ConfigState,
 ) -> Option<AuditEntry> {
     match request {
-        RequestType::AddCluster(cluster) => {
+        RequestType::AddCluster(cluster) | RequestType::AddClusterWithRequestLatency(cluster) => {
             let (verb, counter) = audit_verb!("cluster_added");
             Some(AuditEntry {
                 kind: Some(EventKind::ClusterAdded),
@@ -5119,16 +5125,17 @@ fn validate_frontend_request(request: &RequestType) -> Result<(), String> {
 }
 
 /// Refuse an authored order that would pair a TCP frontend with
-/// `load_metric = "REQUESTS"` in one cluster (#1983), as the configuration
-/// loader refuses the pair in a file: a TCP session counts no request
-/// (`sozu_command_lib::config::TCP_CLUSTER_REQUESTS_METRIC`).
+/// `load_metric = "REQUESTS"` (#1983) or `"REQUEST_LATENCY"` (#676) in one
+/// cluster, as the configuration loader refuses the pair in a file: a TCP
+/// session has no request
+/// (`sozu_command_lib::config::tcp_load_metric_refusal`).
 ///
 /// Separate from [`validate_request`] because the verdict reads the state —
 /// which cluster serves a TCP frontend, which reads requests — and run for
 /// [`RequestOrigin::Authored`] orders only, by [`worker_request`] and
 /// [`load_static_config`]. Releases before #1983 accepted the pair, so a
 /// saved state or a hot-upgrade handover may carry it; the workers serve it,
-/// reading `REQUESTS` as `CONNECTIONS` on the TCP path, so [`load_state`]
+/// reading both as `CONNECTIONS` on the TCP path, so [`load_state`]
 /// keeps it rather than drop a serving frontend
 /// (`ConfigState::tcp_requests_metric_conflict`, `crates/command/src/state.rs`).
 fn validate_authored_tcp_load_metric(
@@ -5215,7 +5222,10 @@ fn validate_certificate_request(request: &RequestType) -> Result<(), String> {
 /// replaced the cluster in main and worker configuration state when the
 /// runtime discovers the malformed template.
 fn validate_cluster_request(request: &RequestType) -> Result<(), String> {
-    if !matches!(request, RequestType::AddCluster(_)) {
+    if !matches!(
+        request,
+        RequestType::AddCluster(_) | RequestType::AddClusterWithRequestLatency(_)
+    ) {
         return Ok(());
     }
 
@@ -5232,7 +5242,7 @@ fn validate_health_check_request(
     origin: RequestOrigin,
 ) -> Result<(), String> {
     let (cluster_id, health_check, needs_roots) = match request {
-        RequestType::AddCluster(cluster) => {
+        RequestType::AddCluster(cluster) | RequestType::AddClusterWithRequestLatency(cluster) => {
             (&cluster.cluster_id, cluster.health_check.as_ref(), false)
         }
         RequestType::SetHealthCheck(set) => {
@@ -5308,7 +5318,7 @@ pub(crate) fn answer_pages(request: &RequestType) -> BTreeMap<String, String> {
         | RequestType::AddHttpsListenerWithClientAuth(listener) => {
             of_listener(&listener.answers, listener.http_answers.as_ref())
         }
-        RequestType::AddCluster(cluster) => {
+        RequestType::AddCluster(cluster) | RequestType::AddClusterWithRequestLatency(cluster) => {
             let mut pages = cluster.answers.to_owned();
             if let Some(answer_503) = &cluster.answer_503 {
                 pages
@@ -5330,7 +5340,9 @@ pub(crate) fn answer_pages(request: &RequestType) -> BTreeMap<String, String> {
 /// reach every worker and their state hashes agree. Other requests are left
 /// untouched.
 fn salt_cluster_credentials(state: &ConfigState, request: &mut RequestType) -> Result<(), String> {
-    let RequestType::AddCluster(cluster) = request else {
+    let (RequestType::AddCluster(cluster) | RequestType::AddClusterWithRequestLatency(cluster)) =
+        request
+    else {
         return Ok(());
     };
     let current = state
@@ -13143,6 +13155,199 @@ mod upgrade_task_snapshot_tests {
                 restored.kind()
             );
             assert_eq!(restored.client_token(), task.client_token());
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_latency_tests {
+    //! A cluster that compares latencies comes on another verb than the others
+    //! (`RequestType::add_cluster`, `crates/command/src/request.rs`). Most of the main process
+    //! looks for one verb among many, and would let another one through without a word: here
+    //! each of those places is asked about both.
+
+    use sozu_command_lib::{
+        config::TCP_CLUSTER_REQUEST_LATENCY_METRIC,
+        proto::command::{
+            AddBackend, BackendTlsConfig, BackendTlsVerification, Cluster, HealthCheckConfig,
+            HealthCheckMode, LoadMetric, RequestTcpFrontend, SocketAddress,
+        },
+    };
+
+    use super::{
+        load_state_rollback_tests::{create_test_hub, queued_responses, test_client},
+        *,
+    };
+
+    fn timed() -> Cluster {
+        Cluster {
+            cluster_id: "app".to_owned(),
+            load_metric: Some(LoadMetric::RequestLatency as i32),
+            ..Default::default()
+        }
+    }
+
+    /// The order that a current client sends for `cluster`, then the one of an older client.
+    fn on_both_verbs(cluster: Cluster) -> [RequestType; 2] {
+        [
+            RequestType::AddClusterWithRequestLatency(cluster.to_owned()),
+            RequestType::AddCluster(cluster),
+        ]
+    }
+
+    /// TO SEE THIS RED: leave the guarded verb out of any function that this test calls.
+    #[test]
+    fn a_cluster_is_judged_the_same_on_both_verbs() {
+        let state = ConfigState::new();
+        for order in on_both_verbs(timed()) {
+            assert!(is_mutating_verb(&order), "{order:?}");
+            assert_eq!(validate_request(&order, RequestOrigin::Authored), Ok(()));
+            let entry = audit_entry_for(&order, &state).expect("a cluster has an audit line");
+            assert_eq!(entry.target, "cluster:app");
+            assert_eq!(entry.kind, Some(EventKind::ClusterAdded));
+        }
+
+        // A page that no worker can serve.
+        let page = "not a valid HTTP response template";
+        let pages = Cluster {
+            answer_503: Some(page.to_owned()),
+            ..timed()
+        };
+        for order in on_both_verbs(pages) {
+            assert_eq!(answer_pages(&order)["503"], page, "{order:?}");
+            assert!(validate_request(&order, RequestOrigin::Replayed).is_err());
+        }
+
+        // A health check that no worker can probe with.
+        let trusting = Cluster {
+            health_check: Some(HealthCheckConfig {
+                uri: "/health".to_owned(),
+                interval: 10,
+                timeout: 5,
+                healthy_threshold: 3,
+                unhealthy_threshold: 3,
+                mode: HealthCheckMode::Https as i32,
+                tls: Some(BackendTlsConfig {
+                    server_name: Some("app.internal".to_owned()),
+                    verification: Some(BackendTlsVerification::CaCertificates as i32),
+                    ca_certificates: vec!["not a certificate".to_owned()],
+                }),
+                ..Default::default()
+            }),
+            ..timed()
+        };
+        for order in on_both_verbs(trusting) {
+            assert!(validate_health_check_request(&order, RequestOrigin::Replayed).is_err());
+        }
+
+        // A password without salt never goes further than the main process.
+        let legacy = format!("admin:{}", "2b".repeat(32));
+        let with_password = Cluster {
+            authorized_hashes: vec![legacy.to_owned()],
+            ..timed()
+        };
+        for mut order in on_both_verbs(with_password) {
+            salt_cluster_credentials(&state, &mut order).expect("a salt");
+            let (RequestType::AddCluster(salted)
+            | RequestType::AddClusterWithRequestLatency(salted)) = &order
+            else {
+                panic!("the verb must stay: {order:?}");
+            };
+            assert_eq!(salted.authorized_hashes.len(), 1);
+            assert_ne!(salted.authorized_hashes[0], legacy);
+        }
+    }
+
+    /// A health check with a port waits for the backends of the same batch, when one of
+    /// them is still a Unix socket.
+    #[test]
+    fn a_cluster_waits_for_its_backends_on_both_verbs() {
+        let mut state = ConfigState::new();
+        let with_port = Cluster {
+            health_check: Some(HealthCheckConfig {
+                uri: "/health".to_owned(),
+                interval: 10,
+                timeout: 5,
+                healthy_threshold: 3,
+                unhealthy_threshold: 3,
+                port: Some(8081),
+                ..Default::default()
+            }),
+            ..timed()
+        };
+        let unix = AddBackend {
+            cluster_id: "app".to_owned(),
+            backend_id: "app-0".to_owned(),
+            address: SocketAddress::new_v4(127, 0, 0, 1, 1026),
+            unix_path: Some("/run/app.sock".to_owned()),
+            ..Default::default()
+        };
+        for order in [
+            RequestType::add_cluster(timed()),
+            RequestType::add_backend(unix),
+        ] {
+            state
+                .dispatch(&order.into())
+                .expect("a cluster and its backend");
+        }
+        for order in on_both_verbs(with_port) {
+            let mut deferral = PortConflictDeferral::default();
+            assert_eq!(deferral.admit(&state, order.to_owned().into()), None);
+            assert_eq!(deferral.into_held(), [Request::from(order)]);
+        }
+    }
+
+    /// A client sends the cluster: it is recorded, and a TCP frontend may not join it, nor
+    /// may it replace one that serves a TCP frontend.
+    ///
+    /// TO SEE THIS RED: answer `None` for `LoadMetric::RequestLatency` in
+    /// `tcp_load_metric_refusal` (`crates/command/src/config.rs`).
+    #[test]
+    fn a_client_adds_the_cluster_and_no_tcp_frontend_joins_it() {
+        let front = || {
+            RequestType::AddTcpFrontend(RequestTcpFrontend {
+                cluster_id: "app".to_owned(),
+                address: SocketAddress::new_v4(127, 0, 0, 1, 4200),
+                ..Default::default()
+            })
+        };
+        let is_refused = |client: &ClientSession| {
+            queued_responses(client).iter().any(|response| {
+                response.status == ResponseStatus::Failure as i32
+                    && response
+                        .message
+                        .contains(TCP_CLUSTER_REQUEST_LATENCY_METRIC)
+            })
+        };
+        for order in on_both_verbs(timed()) {
+            let (mut hub, _dir) = create_test_hub();
+            let mut send = |order: RequestType| {
+                let (mut client, _peer) = test_client();
+                let server = &mut hub.server;
+                server.handle_client_request(&mut client, order.into());
+                is_refused(&client)
+            };
+            assert!(!send(order.to_owned()), "{order:?}");
+            assert!(send(front()), "a TCP session has no request to time");
+            let state = &hub.server.state;
+            assert_eq!(state.clusters.get("app"), Some(&timed()));
+            assert_eq!(state.tcp_fronts.get("app").map_or(0, |its| its.len()), 0);
+
+            let (mut hub, _dir) = create_test_hub();
+            let mut send = |order: RequestType| {
+                let (mut client, _peer) = test_client();
+                let server = &mut hub.server;
+                server.handle_client_request(&mut client, order.into());
+                is_refused(&client)
+            };
+            let plain = Cluster {
+                load_metric: None,
+                ..timed()
+            };
+            assert!(!send(RequestType::AddCluster(plain.to_owned())));
+            assert!(!send(front()));
+            assert!(send(order.to_owned()), "{order:?}");
+            assert_eq!(hub.server.state.clusters.get("app"), Some(&plain));
         }
     }
 }

@@ -877,8 +877,13 @@ load_balancing = "ROUND_ROBIN"
 #                     use CONNECTIONS or CONNECTION_TIME there.
 #   CONNECTION_TIME - its peak-EWMA connect time, times one more than its open
 #                     connections
+#   REQUEST_LATENCY - the time it takes to answer a request, compared with the
+#                     fastest backend. The requests are shared by weight, and a
+#                     slow backend gets less. HTTP clusters only, like REQUESTS.
+#                     For a cluster whose requests are alike.
 # On a UDP cluster the load is the flows open on the backend, whatever the metric.
-# Leave the key out there: its `protocol` is "tcp" too, so REQUESTS is refused.
+# Leave the key out there: its `protocol` is "tcp" too, so REQUESTS and
+# REQUEST_LATENCY are refused.
 # See "Load metric" in doc/configure.md.
 # load_metric = "CONNECTIONS"
 # With HRW or MAGLEV on an HTTP cluster, key each client on the value of a

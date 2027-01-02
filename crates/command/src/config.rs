@@ -534,6 +534,22 @@ pub const TCP_CLUSTER_REQUESTS_METRIC: &str = "a TCP session counts no request: 
     load_metric = \"REQUESTS\" applies to HTTP clusters only; use \"CONNECTIONS\" \
     (or \"CONNECTION_TIME\") on a TCP cluster";
 
+/// Why a TCP cluster may not read `load_metric = "REQUEST_LATENCY"` (#676): no request goes
+/// through it, so nothing is ever timed. Refused at the same places as
+/// [`TCP_CLUSTER_REQUESTS_METRIC`], and read as `CONNECTIONS` by a worker that gets it.
+pub const TCP_CLUSTER_REQUEST_LATENCY_METRIC: &str = "a TCP session sends no request to time: \
+    load_metric = \"REQUEST_LATENCY\" applies to HTTP clusters only; use \"CONNECTIONS\" \
+    (or \"CONNECTION_TIME\") on a TCP cluster";
+
+/// Why a TCP cluster may not read `metric`, if it may not: a session has no request.
+pub fn tcp_load_metric_refusal(metric: LoadMetric) -> Option<&'static str> {
+    match metric {
+        LoadMetric::Connections | LoadMetric::ConnectionTime => None,
+        LoadMetric::Requests => Some(TCP_CLUSTER_REQUESTS_METRIC),
+        LoadMetric::RequestLatency => Some(TCP_CLUSTER_REQUEST_LATENCY_METRIC),
+    }
+}
+
 /// Parse a backend's `unix_path` into the socket address sozu dials: an
 /// absolute filesystem path, or `@name` for a Linux abstract-namespace
 /// socket. Called at config load, on every `AddBackend` the main process
@@ -722,8 +738,8 @@ pub enum ConfigError {
         cluster_id: String,
         reason: &'static str,
     },
-    /// A TCP cluster reads `load_metric = "REQUESTS"`, which no TCP session
-    /// counts ([`TCP_CLUSTER_REQUESTS_METRIC`]).
+    /// A TCP cluster reads `load_metric = "REQUESTS"` or `"REQUEST_LATENCY"`, which no TCP
+    /// session counts ([`tcp_load_metric_refusal`]).
     #[error("cluster {cluster_id}: {reason}")]
     InvalidLoadMetric {
         cluster_id: String,
@@ -5448,12 +5464,13 @@ impl FileClusterConfig {
                 // A TCP session counts no request, so `requests` would read
                 // `0` on every backend: `LEAST_LOADED` would send every
                 // connection to the first one and `POWER_OF_TWO` would draw
-                // at random (#1983). Refused rather than ignored, so the file
-                // never claims a metric the proxy does not measure.
-                if self.load_metric == Some(LoadMetric::Requests) {
+                // at random (#1983). Nor does it time one (#676). Refused rather
+                // than ignored, so the file never claims a metric the proxy does
+                // not measure.
+                if let Some(reason) = self.load_metric.and_then(tcp_load_metric_refusal) {
                     return Err(ConfigError::InvalidLoadMetric {
                         cluster_id: cluster_id.to_owned(),
-                        reason: TCP_CLUSTER_REQUESTS_METRIC,
+                        reason,
                     });
                 }
                 // The TCP proxy reads no HTTP response: refused rather than
@@ -5950,7 +5967,7 @@ impl HttpClusterConfig {
             });
         }
         let mut v: Vec<Request> = vec![
-            RequestType::AddCluster(Cluster {
+            RequestType::add_cluster(Cluster {
                 cluster_id: self.cluster_id.clone(),
                 sticky_session: self.sticky_session,
                 https_redirect: self.https_redirect,
@@ -6017,7 +6034,7 @@ impl HttpClusterConfig {
         debug_assert!(
             matches!(
                 v.first().and_then(|r| r.request_type.as_ref()),
-                Some(RequestType::AddCluster(_))
+                Some(RequestType::AddCluster(_) | RequestType::AddClusterWithRequestLatency(_))
             ),
             "HTTP cluster orders must lead with an AddCluster"
         );
@@ -6149,7 +6166,7 @@ impl TcpClusterConfig {
             });
         }
         let mut v: Vec<Request> = vec![
-            RequestType::AddCluster(Cluster {
+            RequestType::add_cluster(Cluster {
                 cluster_id: self.cluster_id.clone(),
                 sticky_session: false,
                 https_redirect: false,
@@ -6239,7 +6256,7 @@ impl TcpClusterConfig {
         debug_assert!(
             matches!(
                 v.first().and_then(|r| r.request_type.as_ref()),
-                Some(RequestType::AddCluster(_))
+                Some(RequestType::AddCluster(_) | RequestType::AddClusterWithRequestLatency(_))
             ),
             "TCP cluster orders must lead with an AddCluster"
         );
@@ -11295,6 +11312,50 @@ mod tests {
                 }
                 other => panic!("{policy}: an HTTP cluster keeps requests, got {other:?}"),
             }
+        }
+    }
+
+    /// #676: a TCP cluster sends no request to time, so it refuses
+    /// `load_metric = "REQUEST_LATENCY"` under every policy, and an HTTP cluster that has it
+    /// goes out on the verb that an older worker cannot decode.
+    #[test]
+    fn request_latency_is_for_http_clusters_and_goes_out_on_its_own_verb() {
+        let parse = |protocol: &str, policy: &str, metric: &str| -> FileClusterConfig {
+            toml::from_str(&format!(
+                "protocol = \"{protocol}\"\nload_balancing = \"{policy}\"\n\
+                 load_metric = \"{metric}\"\nfrontends = []\nbackends = []\n"
+            ))
+            .expect("the cluster must parse")
+        };
+        for policy in ["LEAST_LOADED", "POWER_OF_TWO", "ROUND_ROBIN"] {
+            let refused =
+                parse("tcp", policy, "REQUEST_LATENCY").to_cluster_config("its", &HashSet::new());
+            assert!(
+                matches!(
+                    refused,
+                    Err(ConfigError::InvalidLoadMetric {
+                        reason: TCP_CLUSTER_REQUEST_LATENCY_METRIC,
+                        ..
+                    })
+                ),
+                "{policy}: {refused:?}"
+            );
+            let order_of = |metric: &str| {
+                let accepted =
+                    parse("http", policy, metric).to_cluster_config("its", &HashSet::new());
+                let orders = accepted.and_then(|cluster| cluster.generate_requests());
+                let first = orders.expect("an HTTP cluster takes the metric").remove(0);
+                first.request_type.expect("an order has a verb")
+            };
+            let RequestType::AddClusterWithRequestLatency(cluster) = order_of("REQUEST_LATENCY")
+            else {
+                panic!("{policy}: an older worker would read the metric as CONNECTIONS");
+            };
+            assert_eq!(cluster.load_metric(), LoadMetric::RequestLatency);
+            assert!(matches!(
+                order_of("CONNECTION_TIME"),
+                RequestType::AddCluster(_)
+            ));
         }
     }
 
