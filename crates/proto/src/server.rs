@@ -18644,6 +18644,211 @@ mod silent_connection_tests {
         }
     }
 
+    /// Send another request of an idle client for `host`, and give the worker one turn.
+    fn asks_again(server: &mut Server, client: &mut (StdTcpStream, Token), host: &str) {
+        let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        client.0.write_all(request.as_bytes()).expect("room for it");
+        turn_to(server, &[client.1]);
+    }
+
+    /// What `client` reads at once.
+    fn heard_by(client: &mut StdTcpStream) -> String {
+        let mut heard = [0; 1024];
+        let read = client.read(&mut heard).expect("the worker must answer");
+        String::from_utf8_lossy(&heard[..read]).into_owned()
+    }
+
+    const PING: &[u8] = b"\x00\x00\x08\x06\x00\x00\x00\x00\x00 a ping ";
+
+    /// A backend answers, over HTTP/2, the request of this `stream`.
+    fn answer_over_http2(connection: &mut StdTcpStream, stream: u8) {
+        let mut answer = b"\x00\x00\x01\x01\x05\x00\x00\x00\x01\x88".to_vec();
+        answer[8] = stream;
+        connection.write_all(&answer).expect("room for it");
+    }
+
+    /// A client of `localhost` that was served, and the connection to its HTTP/2 backend,
+    /// which is at rest.
+    fn leave_http2_at_rest(
+        server: &mut Server,
+        listen: ListenToken,
+        address: SocketAddr,
+    ) -> ((StdTcpStream, Token), (StdTcpStream, Token)) {
+        const EMPTY_SETTINGS: &[u8] = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+        let backend = add_http2_backend(server, address);
+        let mut client = connect_new_session(server, listen, address);
+        asks_again(server, &mut client, "localhost");
+        let token = backend_of(server, client.1);
+        let (mut connection, _) = backend.accept().expect("the worker must connect");
+        connection.write_all(EMPTY_SETTINGS).expect("room for it");
+        answer_over_http2(&mut connection, 1);
+        server.ready(token, Ready::READABLE | Ready::WRITABLE);
+        assert!(heard_by(&mut client.0).starts_with("HTTP/1.1 200 "));
+        (client, (connection, token))
+    }
+
+    /// The idle clients of a stopping worker are served over the connections at rest, which
+    /// an order to stop leaves open. Over HTTP/1.1 such a connection serves one request
+    /// more: every request of a stop tells its backend to close behind the answer. Over
+    /// HTTP/2, where none says so, it rests again. The worker waits for the clients alone:
+    /// it leaves when the time of the last one is over, and closes what is at rest then.
+    ///
+    /// To SEE THIS RED: in `Worker::shut_down_sessions`, call `IdleBackends::close_all` on
+    /// the first pass: nothing is at rest. Or compare the length of the slab instead of
+    /// `SessionManager::slots_besides_idle`: the worker stays.
+    #[test]
+    fn a_stopping_worker_serves_its_idle_clients_over_the_connections_at_rest() {
+        for over_http2 in [false, true] {
+            let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+            let Stopped {
+                mut server,
+                mut idle,
+                others: (_client, mut http2),
+                _backend: (backend, mut kept),
+            } = stopped_with_idle_clients(3, TWO_SESSIONS, None, leave_http2_at_rest);
+            let at_rest = |server: &Server| server.idle_backends.borrow().len();
+            assert_eq!(at_rest(&server), 2, "the order closes none");
+
+            let asking = if over_http2 { 2 } else { 1 };
+            for (client, stream) in idle[..asking].iter_mut().zip([3, 5]) {
+                let token = if over_http2 {
+                    asks_again(&mut server, client, "localhost");
+                    answer_over_http2(&mut http2.0, stream);
+                    assert_eq!(backend_of(&server, client.1), http2.1);
+                    http2.1
+                } else {
+                    asks_again(&mut server, client, "first.test");
+                    let (connection, token) = respond(&mut server, client.1, &backend);
+                    let peer = |one: &StdTcpStream| one.peer_addr().expect("a connection");
+                    assert_eq!(peer(&connection), peer(&kept[0].0));
+                    token
+                };
+                turn_to(&mut server, &[token]);
+                let answer = heard_by(&mut client.0);
+                assert!(answer.contains("\r\nConnection: close\r\n"), "{answer}");
+                let left = if over_http2 { 2 } else { 1 };
+                assert_eq!(at_rest(&server), left, "over HTTP/2: {over_http2}");
+            }
+            assert_eq!(still_open(&server, &idle), 3 - asking);
+
+            for (after, leaves) in [(4, false), (1, true)] {
+                clock.advance(Duration::from_secs(after));
+                server.heard = turn::Heard::as_of(clock::now());
+                assert_eq!(server.shut_down_sessions(), leaves, "{after}");
+                assert_eq!(at_rest(&server) == 0, leaves, "{after}");
+            }
+            assert!(closed_by_the_worker(&mut kept[0].0));
+        }
+    }
+
+    /// A connection that stays with its client, whom the backend knows there, changes
+    /// nothing for the stop: between two requests the client is idle as any other. It has
+    /// the same time, its next request goes to the same connection, and both close then.
+    ///
+    /// To SEE THIS RED: in `Mux::is_kept_idle` (`crates/proto/src/protocol/mux/mod.rs`), ask
+    /// that the session holds no connection to a backend.
+    #[test]
+    fn an_idle_client_that_keeps_its_backend_connection_has_the_time_of_the_others() {
+        for asks in [true, false] {
+            let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+            let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+            let backend = add_first_backend(&mut server, address);
+            let mut client = connect_new_session(&mut server, listen, address);
+            asks_again(
+                &mut server,
+                &mut client,
+                "first.test\r\nAuthorization: NTLM TlRM",
+            );
+            let (mut kept, kept_token) = respond(&mut server, client.1, &backend);
+            turn_to(&mut server, &[kept_token]);
+            assert!(heard_by(&mut client.0).starts_with("HTTP/1.1 200 "));
+            let known = backend_of(&server, client.1);
+            assert_eq!(known, kept_token, "precondition: it stays with its client");
+
+            server.shutting_down = Some("test-soft-stop".to_owned());
+            assert!(
+                !server.shut_down_sessions(),
+                "{asks}: the client has its time"
+            );
+            let counted = server.admission.idle_grace();
+            assert_eq!(counted, IdleGrace::Holds(BUFFERS_PER_SESSION), "{asks}");
+            if asks {
+                asks_again(&mut server, &mut client, "first.test");
+                let (_, token) = respond(&mut server, client.1, &backend);
+                assert_eq!(token, kept_token);
+                turn_to(&mut server, &[]);
+                server.ready(kept_token, Ready::READABLE);
+                let answer = heard_by(&mut client.0);
+                assert!(answer.contains("\r\nConnection: close\r\n"), "{answer}");
+            } else {
+                clock.advance(Duration::from_secs(5));
+                server.heard = turn::Heard::as_of(clock::now());
+            }
+            assert!(server.shut_down_sessions(), "{asks}: nobody is left");
+            assert!(closed_by_the_worker(&mut client.0), "{asks}");
+            assert!(closed_by_the_worker(&mut kept), "{asks}");
+            assert!(server.idle_backends.borrow().is_empty(), "{asks}");
+        }
+    }
+
+    /// The idle clients lose their time for a client that waits for a buffer, and for
+    /// nothing else. An HTTP/2 backend that speaks while its connection rests, and for which
+    /// there is no buffer, loses that connection. A request that needs no buffer closes
+    /// nobody. One that goes to the HTTP/2 connection at rest, which has to be read, does.
+    ///
+    /// To SEE THIS RED: in `Mux::had_backend` (`crates/proto/src/protocol/mux/mod.rs`),
+    /// forget the connection that was given back. Or, in `Mux::connect_to_backend`, go on
+    /// without a buffer.
+    #[test]
+    fn only_a_client_that_lacks_a_buffer_ends_the_time_of_the_idle_ones() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            TheBackendSpeaks,
+            OneAsksOverHttp1,
+            OneAsksOverHttp2,
+        }
+        for then in [
+            Then::TheBackendSpeaks,
+            Then::OneAsksOverHttp1,
+            Then::OneAsksOverHttp2,
+        ] {
+            let Stopped {
+                mut server,
+                mut idle,
+                others: (_client, (mut http2, http2_token)),
+                _backend,
+            } = stopped_with_idle_clients(3, BUFFERS_PER_SESSION, None, leave_http2_at_rest);
+            let at_rest = |server: &Server| server.idle_backends.borrow().len();
+            let state = (at_rest(&server), server.pool.borrow().available());
+            assert_eq!(state, (2, 0), "{then:?}: precondition");
+
+            match then {
+                Then::TheBackendSpeaks => {
+                    http2.write_all(PING).expect("room for it");
+                    turn_to(&mut server, &[http2_token]);
+                }
+                Then::OneAsksOverHttp1 => asks_again(&mut server, &mut idle[0], "first.test"),
+                Then::OneAsksOverHttp2 => asks_again(&mut server, &mut idle[0], "localhost"),
+            }
+            while server.before_wait() == Some(Duration::ZERO) {
+                turn_to(&mut server, &[]);
+            }
+
+            assert_eq!(at_rest(&server), 1, "{then:?}");
+            let lacks_one = then == Then::OneAsksOverHttp2;
+            let left = if lacks_one { 1 } else { 3 };
+            assert_eq!(still_open(&server, &idle), left, "{then:?}");
+            let is_over = server.admission.idle_grace() == IdleGrace::Over;
+            assert_eq!(is_over, lacks_one, "{then:?}");
+            if lacks_one {
+                let connection = backend_of(&server, idle[0].1);
+                assert_eq!(connection, http2_token, "the one at rest serves");
+                let held = buffers_of(&server, idle[0].1);
+                assert_eq!(held, Some(BUFFERS_PER_SESSION + 1));
+            }
+        }
+    }
+
     /// With `drain_timeout_seconds = 0`, a stopping worker sends the page of an operator as
     /// it is, and so does one that is told to close its sessions. Where the connection had
     /// some time left, the page says that it ends.

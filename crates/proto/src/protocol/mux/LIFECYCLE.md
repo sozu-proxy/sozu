@@ -1233,6 +1233,36 @@ which one closes, and holds no socket.
 - **Deadlines.** `IdlePool::expire` looks at the connections once in
   `idle_pool::PRECISION` at most, a second, so a burst of them costs one look each and
   not one look each time one is due.
+- **A worker that stops.** The order closes nothing at rest. Until the last session
+  ends, the clients that are left take these connections as before. So does an HTTP/1.1
+  client that the stop finds between two requests, for the one request that it may still
+  send (`SoftStopDrain::for_http1`, `crates/proto/src/lib.rs`). As every request on a
+  stream marked closing, that one says `Connection: close` to its backend
+  (`HttpContext::on_request_headers`). Over HTTP/1.1 the connection that it took
+  therefore ends with its answer. Over HTTP/2, which has no such field, it rests again.
+  A session that was asked to close (`Mux::shutting_down`) gives nothing back: the worker
+  asks it while `SessionManager` is borrowed. `Worker::shut_down_sessions` counts the
+  sessions alone (`SessionManager::slots_besides_idle`), so nothing at rest holds the
+  worker, and `IdleBackends::close_all` closes what is left with the last one. Pinned by
+  `a_stopping_worker_serves_its_idle_clients_over_the_connections_at_rest` and
+  `a_worker_leaves_at_the_later_deadline_of_an_idle_client_and_an_opening_one`
+  (`crates/proto/src/server.rs`).
+- **A client stays idle without its backend.** `Mux::announce_last_exchange` and
+  `Mux::is_kept_idle` read the stream of the frontend, which is `StreamState::Idle`
+  between two requests, and ask for no backend. So it changes nothing for the stop
+  whether the connection went to rest or is tied to this client. Pinned by
+  `an_idle_client_that_keeps_its_backend_connection_has_the_time_of_the_others`
+  (`crates/proto/src/server.rs`).
+- **The idle clients of a stop pay for no connection at rest.** They close when a session
+  lacks a buffer (`IdleGrace`, `crates/proto/src/admission/mod.rs`), and the pool is no
+  such session: it looks at its connections before any session runs
+  (`IdleBackends::begin_turn`), and only a stream that a client opens asks
+  `Context::stream_waits_for_buffers`. A connection at rest that has something to read
+  while no buffer is free closes, in a stop as before one. A request for an HTTP/2 backend takes its buffer before it looks for a
+  connection (`Mux::connect_to_backend`). Without one it waits, whether a connection is
+  at rest or not, and the worker closes the idle clients for it: a client does wait
+  there. Pinned by `only_a_client_that_lacks_a_buffer_ends_the_time_of_the_idle_ones`
+  (`crates/proto/src/server.rs`).
 - **Borrows** go one way: session, `BackendMap`, `IdleBackends`, then
   `SessionManager` or `Backend` or `Pool`. Nothing in `IdleBackends` calls a session.
 - **One reason per close.** Every close at rest goes through
