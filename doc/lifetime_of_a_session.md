@@ -1425,7 +1425,9 @@ A session whose connection is still opening is not asked yet.
   the start of its session, and nothing when the pool has no buffers to spare.
   Both times run up to the date by which the worker has heard its peers
   (`turn::Heard`), so that one that was held up reads what its clients sent
-  before it gives them up. Once the request is there, the session drains as the
+  before it gives them up. A session that comes out of the accept queue while the
+  worker stops is heard once as well, even with no time left: its request may
+  have waited in its socket. Once the request is there, the session drains as the
   others do: the client is answered, and told `Connection: close` or `GOAWAY`. A
   connection that has carried a request is never an opening one.
 - **H2.** The first call sends the advisory `GOAWAY(NO_ERROR, 2^31-1)` at once

@@ -1490,7 +1490,9 @@ impl<R: Runtime> Worker<R> {
     ///
     /// Its time is over once the worker has heard all that was sent by then
     /// ([`turn::Heard`]), as for any other deadline: its bytes may have come while the
-    /// worker was held up.
+    /// worker was held up. However little time a silent client has, the worker hears it once:
+    /// its session may have begun in this very turn, behind a wait in the accept queue, with
+    /// its request in its socket.
     fn first_request_by(
         &self,
         session: &dyn ProxySession,
@@ -1500,17 +1502,20 @@ impl<R: Runtime> Worker<R> {
             return None;
         }
         let free_buffers = self.pool.borrow().available();
-        let deadline = match session.silent_since() {
-            // A silent client never costs a request the buffers that it waits for.
-            Some(_) if self.admission.buffers_to_lend(free_buffers) < BUFFERS_PER_REQUEST => {
-                return None;
+        let silent_since = session.silent_since();
+        let deadline = match silent_since {
+            // It does not keep the buffers that a request may wait for.
+            Some(since) if self.admission.buffers_to_lend(free_buffers) < BUFFERS_PER_REQUEST => {
+                since
             }
             Some(since) => since + FIRST_BYTES_GRACE,
             None => session.last_event() + FIRST_REQUEST_GRACE,
         };
         let deadline = deadline.min(soft_stop_at + FIRST_REQUEST_GRACE);
-        let heard_until = self.heard.until();
-        let is_over = heard_until.is_some_and(|heard_until| deadline <= heard_until);
+        let is_over = self.heard.until().is_some_and(|heard_until| {
+            let is_heard = silent_since.is_none_or(|since| since < heard_until);
+            is_heard && deadline <= heard_until
+        });
         (!is_over).then_some(deadline)
     }
 
@@ -5125,6 +5130,47 @@ mod unservable_connection_tests {
         }
     }
 
+    /// The same for a client that gets the last buffers of the worker with its session. It
+    /// waited for them in the accept queue, and its request waits in its socket.
+    ///
+    /// To SEE THIS RED: in `Worker::first_request_by`, answer `None` for a silent client when
+    /// the buffers are short. The session closes in the turn that made it, and the bytes
+    /// that nobody read reset the connection.
+    #[test]
+    fn a_soft_stop_answers_a_queued_request_with_the_last_buffers() {
+        let (mut server, mut main) =
+            super::listener_lifecycle_tests::bare_server_with_command_channel(1000, 10000);
+        let (listener, address) = add_http_listener(&mut server);
+        server.start();
+        assert_eq!(turn(&mut server), AfterTurn::Wait);
+        let pool = Rc::clone(&server.pool);
+        let free = pool.borrow().available();
+        let taken = (BUFFERS_PER_SESSION..free).map(|_| pool.borrow_mut().checkout());
+        let taken: Vec<_> = taken.collect();
+        assert!(taken.iter().all(Option::is_some), "premise: they were free");
+
+        let mut client = connect(address);
+        let request = b"GET / HTTP/1.1\r\nHost: nowhere.example\r\n\r\n";
+        client.write_all(request).expect("a request");
+        server.accept(listener, Protocol::HTTPListen);
+        assert_eq!(server.admission.queued(), 1, "precondition");
+        main.write_message(&WorkerRequest {
+            id: "stop".to_owned(),
+            content: RequestType::SoftStop(SoftStop {}).into(),
+        })
+        .expect("the channel has room");
+        main.run().expect("the socket has room");
+
+        let leaves = (0..100).any(|_| turn(&mut server) == AfterTurn::Stop);
+        assert!(leaves, "nobody holds the worker any more");
+        let patience = Some(Duration::from_secs(5));
+        client.set_read_timeout(patience).expect("a timeout");
+        let mut answer = String::new();
+        let read = client.read_to_string(&mut answer);
+        read.expect("the connection must end without a reset");
+        assert!(answer.starts_with("HTTP/1.1 404 "), "{answer:?}");
+    }
+
     /// A TCP listener with no cluster closes every connection it accepts. The
     /// queue is served newest first, so those connections are in front of the
     /// client of another listener that came just before them, and they must
@@ -7895,9 +7941,10 @@ mod soft_stop_drain_tests {
     /// To SEE THIS RED: in `Worker::first_request_by`, do not ask how many buffers are left.
     #[test]
     fn a_silent_client_of_a_soft_stop_leaves_its_buffers_to_a_request() {
-        let (mut server, _clock) = server_that_stops_now();
+        let (mut server, clock) = server_that_stops_now();
         let silent = insert_client(&server, true, true, clock::now());
         let talking = insert_client(&server, true, false, clock::now());
+        clock.advance(Duration::from_millis(1));
         let pool = Rc::clone(&server.pool);
         let taken: Vec<_> = std::iter::from_fn(|| pool.borrow_mut().checkout()).collect();
         assert!(!taken.is_empty(), "premise: the pool had buffers");
@@ -7905,6 +7952,38 @@ mod soft_stop_drain_tests {
         assert!(!leaves(&mut server));
         assert!(silent.closed.get());
         assert!(!talking.closed.get());
+    }
+
+    /// A client that waited in the accept queue can get its session in the very turn that
+    /// judges it, with its request in its socket. It is heard once, in a turn that comes at
+    /// once: also when the pool has no buffers to spare, and when the two seconds are over.
+    ///
+    /// To SEE THIS RED: in `Worker::first_request_by`, judge a client by its deadline alone.
+    /// Or take it for heard when its session began at the very date of the last wait.
+    #[test]
+    fn a_soft_stop_hears_a_client_once_whatever_time_it_has() {
+        for (is_short, time) in [
+            (true, Duration::ZERO),
+            (false, FIRST_REQUEST_GRACE),
+            (true, FIRST_REQUEST_GRACE),
+        ] {
+            let case = format!("short of buffers: {is_short}, {time:?} after the stop");
+            let (mut server, clock) = server_that_stops_now();
+            let pool = Rc::clone(&server.pool);
+            let taken = std::iter::from_fn(|| pool.borrow_mut().checkout().filter(|_| is_short));
+            let _taken: Vec<_> = taken.collect();
+            let _ = server.before_wait();
+
+            clock.advance(time);
+            let client = insert_client(&server, true, true, clock::now());
+            assert_eq!(server.turn([]), AfterTurn::Wait, "{case}");
+            assert!(!client.closed.get(), "{case}: it may have spoken before");
+            clock.advance(Duration::from_millis(1));
+            assert_eq!(server.before_wait(), Some(Duration::ZERO), "{case}");
+
+            assert_eq!(server.turn([]), AfterTurn::Stop, "{case}: it said nothing");
+            assert!(client.closed.get(), "{case}");
+        }
     }
 
     /// A worker in its soft stop, the `SoftStop` received `ago` before now.
@@ -18117,6 +18196,8 @@ mod silent_connection_tests {
         deliver_together(&mut server, &[token]);
         assert!(!closed_by_the_worker(&mut silent), "precondition");
 
+        // The worker heard the silent one, which had said nothing.
+        server.heard = turn::Heard::as_of(clock::now());
         server.shutting_down = Some("test-soft-stop".to_owned());
         server.shut_down_sessions();
 
