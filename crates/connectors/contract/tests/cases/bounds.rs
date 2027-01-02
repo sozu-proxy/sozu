@@ -100,7 +100,7 @@ fn nothing_else_is_open_in_a_token() {
     let run = run_limits();
     assert_eq!((run.max_facts, run.max_iterations), (512, 4));
     assert_eq!(run.max_steps, 2_000);
-    assert_eq!(run.max_time, Duration::from_millis(50));
+    assert_eq!(run.max_time, Duration::from_millis(500));
 }
 
 /// A life is as long as the contract says, and 30 seconds more for the clocks.

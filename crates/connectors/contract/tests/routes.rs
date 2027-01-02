@@ -405,7 +405,7 @@ const READS: [&str; 13] = [
     "QueryCertificatesFromWorkers",
     "QueryMaxConnectionsPerIp",
     "QueryMaxConnectionsPerSubnet",
-    "QueryProtectedHealthCheckSupport",
+    "QueryCapabilities",
 ];
 
 /// The verbs are those of `command.proto`, and no `GET` sends one that changes something.

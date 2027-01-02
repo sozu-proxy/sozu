@@ -24,7 +24,7 @@ It is Apache-2.0, as the other connectors, and links nothing of Sōzu.
 - **No I/O, no clock, no random number.** The caller gives the time, the keys, the last revocation
   list and what it knows of the request. `tests/sans_io.rs` reads the sources and the list of
   dependencies. One exception is not ours: `biscuit-auth` reads the monotonic clock while it
-  evaluates, for a limit of 50 ms that only stops an evaluation that escapes the count of steps.
+  evaluates, for a limit of 500 ms that only stops an evaluation that escapes the count of steps.
 - **No memory.** The connector keeps the last revocation list, and its serial, across restarts. The
   issuer keeps the digest that it signed for each revision.
 - **No log.** A refusal is a list of codes, and a verified token says what an audit needs. Neither
