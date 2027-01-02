@@ -27591,6 +27591,14 @@ pub(super) mod tests {
         frame
     }
 
+    /// A RST_STREAM(CANCEL) for `stream_id`.
+    fn liveness_rst_stream_frame(stream_id: u32) -> Vec<u8> {
+        let mut frame = vec![0, 0, 4, 3, 0];
+        frame.extend_from_slice(&stream_id.to_be_bytes());
+        frame.extend_from_slice(&(H2Error::Cancel as u32).to_be_bytes());
+        frame
+    }
+
     /// Spin until `n` bytes the peer wrote have reached the connection's
     /// socket.
     ///
@@ -27832,6 +27840,51 @@ pub(super) mod tests {
             "a write pass that moved a stream's bytes IS liveness and must arm \
              the deadline: the fix withdraws arming from acknowledgement-only \
              passes, not from the write path"
+        );
+    }
+
+    /// A client that gives up on a request asks for nothing: its RST_STREAM
+    /// leaves the deadline where the last HEADERS put it.
+    ///
+    /// TO SEE THIS RED: put `self.arm_timeout();` as the first statement of
+    /// `ConnectionH2::handle_rst_stream_frame`. The assertion on the reset then
+    /// fails with
+    /// `left: (false, 610s), right: (false, 600.01s)`.
+    #[test]
+    fn a_reset_does_not_postpone_the_connection_deadline() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut connection, mut context, _gid, t0, mut peer) = liveness_fixture(&pool);
+        let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+        let mut read = |at: Duration, frame: &[u8]| {
+            liveness_read(
+                &mut connection,
+                &mut context,
+                &mut router,
+                &mut peer,
+                t0 + at,
+                frame,
+            );
+            liveness_write(&mut connection, &mut context, &mut router);
+            let is_open = connection.core.stream_table.get(3).is_some();
+            (is_open, liveness_deadline(&connection, t0))
+        };
+
+        let request_at = Duration::from_millis(10);
+        assert_eq!(
+            read(request_at, &liveness_headers_frame(3)),
+            (true, request_at + LIVENESS_TIMEOUT),
+            "HEADERS opens the stream and arms the deadline"
+        );
+        assert_eq!(
+            read(Duration::from_secs(10), &liveness_rst_stream_frame(3)),
+            (false, request_at + LIVENESS_TIMEOUT),
+            "a reset closes its stream and must leave the deadline alone"
+        );
+        let next_at = Duration::from_secs(20);
+        assert_eq!(
+            read(next_at, &liveness_headers_frame(5)),
+            (false, next_at + LIVENESS_TIMEOUT),
+            "the next request still arms the deadline behind a reset"
         );
     }
 

@@ -3850,7 +3850,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
    and #1497 each performed faithfully on this file's HEADERS citation and each
    landed on the wrong statement. Do not convert it back.
 9. **Connection-level timer resets only on application activity.** H2 control
-   frames (PING / WINDOW_UPDATE / SETTINGS) do **not** push
+   frames (PING / WINDOW_UPDATE / SETTINGS / RST_STREAM) do **not** push
    `ConnectionH2.timeout_deadline` out. `arm_timeout()` has exactly three call
    sites: DATA payload (the `H2StreamId::Other` arm of `poll_read_target`), HEADERS
    (inside `handle_headers_frame`), and the `H2StreamId::Other` arm of
@@ -3871,6 +3871,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
    three.
    Pinned by `a_ping_only_peer_does_not_postpone_the_connection_deadline`,
    `a_settings_only_peer_does_not_postpone_the_connection_deadline`,
+   `a_reset_does_not_postpone_the_connection_deadline`,
    `a_write_pass_that_moves_stream_bytes_arms_the_connection_deadline` and
    `a_draining_write_pass_that_moves_stream_bytes_still_arms_the_deadline`.
    Each pairs its negative with a positive leg on the same connection: a build
