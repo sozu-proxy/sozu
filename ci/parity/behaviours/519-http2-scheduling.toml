@@ -10,6 +10,7 @@ tests = [
   "sozu_lib::protocol::mux::pkawa::tests::test_parse_rfc9218_priority_urgency_only",
   "sozu_lib::protocol::mux::pkawa::tests::test_parse_rfc9218_priority_whitespace_tolerance",
 ]
+core = true
 
 [[behaviour]]
 name = "The incremental flag of a priority value is read in its short and in its boolean form"
@@ -17,6 +18,7 @@ tests = [
   "sozu_lib::protocol::mux::pkawa::tests::test_parse_rfc9218_priority_incremental_boolean_form",
   "sozu_lib::protocol::mux::pkawa::tests::test_parse_rfc9218_priority_incremental_only",
 ]
+core = true
 
 [[behaviour]]
 name = "An urgency above 7 is served as urgency 7"
@@ -24,6 +26,7 @@ tests = [
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_prioriser_urgency_clamped_to_7",
   "sozu_lib::protocol::mux::pkawa::tests::test_parse_rfc9218_priority_urgency_clamped",
 ]
+core = true
 
 [[behaviour]]
 name = "A stream that gives no priority is served at urgency 3, not incremental"
@@ -31,10 +34,12 @@ tests = [
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_prioriser_defaults_for_unknown_stream",
   "sozu_lib::protocol::mux::pkawa::tests::test_parse_rfc9218_priority_defaults",
 ]
+core = true
 
 [[behaviour]]
 name = "An unknown or malformed priority parameter is ignored and leaves the default priority"
 tests = ["sozu_lib::protocol::mux::pkawa::tests::test_parse_rfc9218_priority_malformed_ignored"]
+core = true
 
 [[behaviour]]
 name = "The urgency and incremental flag a client gives apply to its stream, and can be changed"
@@ -43,6 +48,7 @@ tests = [
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_prioriser_push_rfc9218_and_get",
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_prioriser_update_priority",
 ]
+core = true
 
 [[behaviour]]
 name = "Streams are served from the most to the least urgent, those of different urgencies never interleaved, incremental or not"
@@ -52,6 +58,7 @@ tests = [
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_apply_incremental_rotation_respects_urgency_buckets",
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_apply_incremental_rotation_single_stream_buckets",
 ]
+core = true
 
 [[behaviour]]
 name = "Non-incremental streams of one urgency are served in ascending stream order"
@@ -60,6 +67,7 @@ tests = [
   "sozu_lib::protocol::mux::h2_scheduler::tests::pass_order_is_ascending_urgency_then_id_with_incrementals_at_the_bucket_tail",
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_apply_incremental_rotation_all_non_incremental_is_noop",
 ]
+core = true
 
 [[behaviour]]
 name = "A non-incremental stream is sent to its end without giving way, whatever its peers"
@@ -67,6 +75,7 @@ tests = [
   "sozu_e2e::tests::h2_correctness_tests::test_h2_rfc9218_non_incremental_sequential",
   "sozu_lib::protocol::mux::converter::tests::test_converter_non_incremental_never_yields_regardless_of_peer_count",
 ]
+core = true
 
 [[behaviour]]
 name = "At equal urgency, non-incremental streams are served before incremental ones"
@@ -75,6 +84,7 @@ tests = [
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_apply_incremental_rotation_mixed_bucket_with_cursor",
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_apply_incremental_rotation_moves_incremental_to_tail",
 ]
+core = true
 
 [[behaviour]]
 name = "Incremental streams of one urgency are interleaved frame by frame, each giving way after one DATA frame"
@@ -85,6 +95,7 @@ tests = [
   "sozu_lib::protocol::mux::converter::tests::test_converter_yields_before_chunk_block",
   "sozu_lib::protocol::mux::converter::tests::test_converter_yields_before_trailing_flags_without_end_stream",
 ]
+core = true
 
 [[behaviour]]
 name = "Incremental streams of one urgency take the lead in turn, so none waits longer than one full round"
@@ -95,6 +106,7 @@ tests = [
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_apply_incremental_rotation_cursor_unknown_id",
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_apply_incremental_rotation_rotates_by_cursor",
 ]
+core = true
 
 [[behaviour]]
 name = "Each urgency rotates its own incremental streams, so none is always served last"
@@ -103,6 +115,7 @@ tests = [
   "sozu_lib::protocol::mux::h2_scheduler::tests::every_urgency_bucket_rotates_its_own_incremental_tail",
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_advance_incremental_cursor_is_per_bucket",
 ]
+core = true
 
 [[behaviour]]
 name = "An incremental stream that could send nothing does not use up its turn"
@@ -111,6 +124,7 @@ tests = [
   "sozu_lib::protocol::mux::h2_scheduler::tests::a_window_blocked_stream_does_not_take_the_lead",
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_advance_incremental_cursor_none_is_noop",
 ]
+core = true
 
 [[behaviour]]
 name = "An incremental stream yields only to streams of its urgency that can still send in the same pass"
@@ -121,6 +135,7 @@ tests = [
   "sozu_lib::protocol::mux::h2_scheduler::tests::note_ineligible_saturates_at_zero",
   "sozu_lib::protocol::mux::h2_scheduler::tests::the_ready_census_is_scoped_to_one_urgency_bucket",
 ]
+core = true
 
 [[behaviour]]
 name = "An incremental stream alone at its urgency is sent whole without a pause, and without waiting for a new client frame"
@@ -131,6 +146,7 @@ tests = [
   "sozu_e2e::tests::h2_correctness_tests::test_h2_solo_incremental_drains_fully",
   "sozu_lib::protocol::mux::converter::tests::test_converter_incremental_solo_does_not_yield",
 ]
+core = true
 
 [[behaviour]]
 name = "The last DATA frame of an incremental stream and its END_STREAM are sent in the same turn, so every interleaved stream is closed"
@@ -138,18 +154,21 @@ tests = [
   "sozu_e2e::tests::h2_correctness_tests::test_h2_incremental_round_robin_closes_every_stream",
   "sozu_lib::protocol::mux::converter::tests::test_converter_suppresses_yield_before_closing_end_stream_flags",
 ]
+core = true
 
 [[behaviour]]
 name = "An incremental stream is served once per write pass, even when its write takes several rounds"
 tests = [
   "sozu_lib::protocol::mux::h2::tests::a_yielded_incremental_stream_is_prepared_once_per_pass",
 ]
+core = true
 
 [[behaviour]]
 name = "A write pass checks whether a stream is ready to send for incremental streams only"
 tests = [
   "sozu_lib::protocol::mux::h2_scheduler::tests::the_readiness_projection_runs_for_incremental_streams_only",
 ]
+core = true
 
 [[behaviour]]
 name = "Concurrent streams of any mix of priorities are all delivered whole"
@@ -159,14 +178,17 @@ tests = [
   "sozu_e2e::tests::h2_correctness_tests::test_h2_mixed_urgency_incremental_solo_drains",
   "sozu_e2e::tests::h2_tests::test_h2_stream_priority_basic",
 ]
+runtimes = ["answers_that_come_in_turn", "streams_at_once"]
 
 [[behaviour]]
 name = "Resetting one of several incremental streams in the middle of their responses leaves the others to complete"
 tests = ["sozu_e2e::tests::h2_priority_rearm_tests::test_h2_mid_pass_rst_does_not_force_yield"]
+core = true
 
 [[behaviour]]
 name = "A stream whose backend is slow does not delay a fast stream of the same connection"
 tests = ["sozu_e2e::tests::h2_tests::test_h2_slow_stream_does_not_block_fast_stream"]
+runtimes = ["streams_at_once", "streams_at_once_for_http1"]
 
 [[behaviour]]
 name = "A PRIORITY_UPDATE frame is read with the stream it names and its priority value, an empty value included"
@@ -174,6 +196,7 @@ tests = [
   "sozu_lib::protocol::mux::parser::tests::test_priority_update_empty_field_parses",
   "sozu_lib::protocol::mux::parser::tests::test_priority_update_with_priority_field_parses",
 ]
+core = true
 
 [[behaviour]]
 name = "A PRIORITY_UPDATE naming an open or a not yet opened stream is accepted and the request is answered"
@@ -181,33 +204,39 @@ tests = [
   "sozu_e2e::tests::h2_correctness_tests::test_h2_priority_update_on_open_stream_is_accepted",
   "sozu_e2e::tests::h2_security_parser::e2e_h2_parser_ignore_priority_update_frame",
 ]
+core = true
 
 [[behaviour]]
 name = "A PRIORITY_UPDATE received during the responses leaves both streams to complete without a stall"
 tests = ["sozu_e2e::tests::h2_priority_rearm_tests::test_h2_priority_update_rearms_writable"]
+core = true
 
 [[behaviour]]
 name = "A PRIORITY_UPDATE changes the order in which responses are sent"
 tests = []
 gap = "No test of the initial state. `mux::h2::tests::a_priority_update_changes_the_order_of_the_responses` proves it since."
+core = true
 
 [[behaviour]]
 name = "A PRIORITY_UPDATE naming stream 0 ends the connection with GOAWAY(PROTOCOL_ERROR)"
 tests = [
   "sozu_e2e::tests::h2_correctness_tests::test_h2_priority_update_on_stream_zero_is_protocol_error",
 ]
+core = true
 
 [[behaviour]]
 name = "A PRIORITY_UPDATE frame sent on another stream than 0 is refused with PROTOCOL_ERROR"
 tests = [
   "sozu_lib::protocol::mux::parser::tests::test_priority_update_on_non_zero_stream_is_protocol_error",
 ]
+core = true
 
 [[behaviour]]
 name = "A PRIORITY_UPDATE frame too short to name a stream is refused with FRAME_SIZE_ERROR"
 tests = [
   "sozu_lib::protocol::mux::parser::tests::test_priority_update_payload_below_min_is_frame_size_error",
 ]
+core = true
 
 [[behaviour]]
 name = "A PRIORITY_UPDATE value may hold 1024 octets, and one more is refused with PROTOCOL_ERROR"
@@ -215,17 +244,20 @@ tests = [
   "sozu_lib::protocol::mux::parser::tests::test_priority_update_at_max_value_accepted",
   "sozu_lib::protocol::mux::parser::tests::test_priority_update_oversized_value_is_protocol_error",
 ]
+core = true
 
 [[behaviour]]
 name = "The reserved bit of the stream id a PRIORITY_UPDATE names is ignored"
 tests = []
 gap = "No test of the initial state. `mux::h2::tests::a_priority_update_changes_the_order_of_the_responses` proves it since."
+core = true
 
 [[behaviour]]
 name = "A priority sent just before its stream opens is kept for it"
 tests = [
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_prioriser_guarded_accepts_idle_lookahead",
 ]
+core = true
 
 [[behaviour]]
 name = "A priority for a stream already closed, or far beyond those opened, is ignored without an error"
@@ -234,6 +266,7 @@ tests = [
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_prioriser_guarded_drops_closed_past_stream",
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_prioriser_guarded_drops_far_future_stream",
 ]
+core = true
 
 [[behaviour]]
 name = "The number of stored priorities is bounded, and those already stored can still be changed at the bound"
@@ -241,10 +274,12 @@ tests = [
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_prioriser_max_entries_cap",
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_prioriser_update_existing_at_cap",
 ]
+core = true
 
 [[behaviour]]
 name = "The priority of a stream is forgotten once the stream is gone"
 tests = ["sozu_lib::protocol::mux::h2_scheduler::tests::test_prioriser_remove"]
+core = true
 
 [[behaviour]]
 name = "The dependency, weight and exclusive bit of a HEADERS or PRIORITY frame are read"
@@ -253,10 +288,12 @@ tests = [
   "sozu_lib::protocol::mux::parser::tests::test_parse_headers_frame_with_priority",
   "sozu_lib::protocol::mux::parser::tests::test_parse_priority_frame",
 ]
+core = true
 
 [[behaviour]]
 name = "A valid RFC 7540 priority is accepted and does not change the order of service"
 tests = ["sozu_lib::protocol::mux::h2_scheduler::tests::test_prioriser_rfc7540_valid_dependency"]
+core = true
 
 [[behaviour]]
 name = "A stream the client makes depend on itself is reset with PROTOCOL_ERROR and the connection stays up"
@@ -266,3 +303,4 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::reset_of_an_unlinked_stream_recycles_its_slot",
   "sozu_lib::protocol::mux::h2_scheduler::tests::test_prioriser_rfc7540_self_dependency",
 ]
+core = true

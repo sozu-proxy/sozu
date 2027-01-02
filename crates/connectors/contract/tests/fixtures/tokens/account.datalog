@@ -1,0 +1,26 @@
+// Account token of Alice, an operator. It says who she is, until when, and which operations she may
+// do. The issuer alone reads it, and gives a short session for it, which holds no other operation.
+// Its holder is the admin, the only one that can open the socket of the issuer.
+schema(1);
+lb_cluster("jardin");
+token_type("account");
+subject("user:alice");
+holder("admin:jardin");
+expires_at({expires_at});
+
+audience("issuer:jardin");
+
+right("account:prove", "account");
+right("config:read", "frontend");
+right("config:read", "backend-cluster");
+right("config:read", "backend");
+right("config:apply", "frontend");
+right("config:apply", "backend-cluster");
+right("config:apply", "backend");
+right("member:read", "member");
+right("desired:read", "desired-revision");
+right("desired:write", "desired-revision");
+right("reconciliation:read", "reconciliation");
+right("reconciliation:start", "reconciliation");
+right("mandate:grant", "mandate");
+right("mandate:revoke", "mandate");

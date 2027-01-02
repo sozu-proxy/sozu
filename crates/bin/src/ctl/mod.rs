@@ -54,6 +54,12 @@ pub enum CtlError {
     #[cfg(feature = "connector-pki")]
     #[error("the pki connector failed: {0}")]
     PkiConnector(sozu_pki_connector::Error),
+    #[cfg(feature = "connector-acme")]
+    #[error("the acme connector failed: {0}")]
+    AcmeConnector(sozu_acme_connector::Error),
+    #[cfg(any(feature = "connector-admin", feature = "connector-http"))]
+    #[error("{0}")]
+    Issuer(sozu_connector_issuer::cli::Error),
     #[cfg(feature = "exporter-prometheus")]
     #[error("the prometheus exporter failed: {0}")]
     PrometheusExporter(sozu_prometheus_connector::Error),
@@ -190,6 +196,16 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
         return Ok(());
     }
 
+    // The issuer needs neither too, nor does the holder of a token: they are on machines that may
+    // have no Sōzu.
+    #[cfg(any(feature = "connector-admin", feature = "connector-http"))]
+    if let SubCmd::Connector {
+        cmd: cmd @ (cli::ConnectorCmd::Issuer(_) | cli::ConnectorCmd::Token { .. }),
+    } = args.cmd
+    {
+        return run_connector(cmd, args.json);
+    }
+
     let config_path = get_config_file_path(&args).map_err(CtlError::GetConfig)?;
 
     // `config check` validates the whole file, backend names included; any
@@ -234,9 +250,15 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
     // one has its own way to Sōzu: the Pulsar exporter waits for the dedicated
     // events socket and reconnects across a main upgrade, the others talk to
     // the command socket through a client of their own.
-    #[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
+    #[cfg(any(
+        feature = "connector-acme",
+        feature = "connector-admin",
+        feature = "connector-http",
+        feature = "connector-pki",
+        feature = "connector-pulsar"
+    ))]
     if let SubCmd::Connector { cmd } = args.cmd {
-        return run_connector(cmd);
+        return run_connector(cmd, args.json);
     }
 
     // Matched here because the Pulsar exporter alone reads `config`.
@@ -466,7 +488,13 @@ fn redirect_page(frontend: &HttpFrontendConfig) -> Option<(&'static str, &str)> 
 /// as the proxy does. They keep the log targets of the configuration.
 fn runs_as_a_service(command: &SubCmd) -> bool {
     match command {
-        #[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
+        #[cfg(any(
+            feature = "connector-acme",
+            feature = "connector-admin",
+            feature = "connector-http",
+            feature = "connector-pki",
+            feature = "connector-pulsar"
+        ))]
         SubCmd::Connector { .. } => true,
         #[cfg(any(feature = "exporter-pulsar", feature = "exporter-prometheus"))]
         SubCmd::Exporter { .. } => true,
@@ -665,13 +693,28 @@ pub fn create_channel(config: &Config) -> Result<Channel<Request, Response>, Ctl
     Ok(channel)
 }
 
-#[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
-/// Run a companion connector in the foreground until it is interrupted.
+#[cfg(any(
+    feature = "connector-acme",
+    feature = "connector-admin",
+    feature = "connector-http",
+    feature = "connector-pki",
+    feature = "connector-pulsar"
+))]
+/// Run a companion connector in the foreground, until it is interrupted or, for
+/// the commands on tokens, until they have answered.
 ///
 /// As for the exporter, `crates/bin/` only parses arguments: the connector crate owns
 /// its tokio runtime behind a blocking entry point, so the
 /// no-`async fn`-in-`crates/bin/` rule holds.
-fn run_connector(cmd: cli::ConnectorCmd) -> Result<(), CtlError> {
+fn run_connector(
+    cmd: cli::ConnectorCmd,
+    // The commands on tokens alone have an answer to print.
+    #[cfg_attr(
+        not(any(feature = "connector-admin", feature = "connector-http")),
+        expect(unused_variables)
+    )]
+    json: bool,
+) -> Result<(), CtlError> {
     match cmd {
         #[cfg(feature = "connector-pulsar")]
         cli::ConnectorCmd::Pulsar { connector_config } => {
@@ -684,6 +727,21 @@ fn run_connector(cmd: cli::ConnectorCmd) -> Result<(), CtlError> {
             use sozu_pki_connector::svc::logging::Output;
 
             sozu_pki_connector::run(connector_config, Output::Host).map_err(CtlError::PkiConnector)
+        }
+        #[cfg(feature = "connector-acme")]
+        cli::ConnectorCmd::Acme { connector_config } => {
+            use sozu_acme_connector::svc::logging::Output;
+
+            sozu_acme_connector::run(connector_config, Output::Host)
+                .map_err(CtlError::AcmeConnector)
+        }
+        #[cfg(any(feature = "connector-admin", feature = "connector-http"))]
+        cli::ConnectorCmd::Issuer(issuer) => {
+            sozu_connector_issuer::cli::run(issuer, json).map_err(CtlError::Issuer)
+        }
+        #[cfg(any(feature = "connector-admin", feature = "connector-http"))]
+        cli::ConnectorCmd::Token { cmd } => {
+            sozu_connector_issuer::cli::token::run(cmd, json).map_err(CtlError::Issuer)
         }
     }
 }
@@ -773,8 +831,9 @@ mod tests {
 
     /// A service has no answer to print, and its log is all that it says.
     #[cfg(any(
-        feature = "connector-pulsar",
+        feature = "connector-acme",
         feature = "connector-pki",
+        feature = "connector-pulsar",
         feature = "exporter-pulsar",
         feature = "exporter-prometheus"
     ))]
@@ -788,6 +847,11 @@ mod tests {
             ),
             (cfg!(feature = "connector-pki"), "sozu connector pki"),
             (cfg!(feature = "connector-pki"), "sozu --json connector pki"),
+            (cfg!(feature = "connector-acme"), "sozu connector acme"),
+            (
+                cfg!(feature = "connector-acme"),
+                "sozu --json connector acme",
+            ),
             (
                 cfg!(feature = "exporter-pulsar"),
                 "sozu exporter pulsar --exporter-config exporter.toml",

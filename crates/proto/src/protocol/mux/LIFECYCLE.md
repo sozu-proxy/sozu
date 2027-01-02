@@ -33,7 +33,9 @@ implementation depending on what the frontend negotiated.
 | `h1.rs`                       | `crates/proto/src/protocol/mux/h1.rs`         | HTTP/1.1 connection state machine                 |
 | `h2.rs`                       | `crates/proto/src/protocol/mux/h2.rs`         | HTTP/2 connection state machine (the big one)     |
 | `stream.rs`                   | `crates/proto/src/protocol/mux/stream.rs`     | `Stream` and `StreamState`                        |
-| `router.rs`                   | `crates/proto/src/protocol/mux/router.rs`     | Backend selection / connection pooling            |
+| `router.rs`                   | `crates/proto/src/protocol/mux/router.rs`     | Backend selection, the connections of a session   |
+| `idle_pool.rs`                | `crates/proto/src/protocol/mux/idle_pool.rs`  | Which backend connection at rest serves or closes: no socket, no clock |
+| `idle_backends.rs`            | `crates/proto/src/protocol/mux/idle_backends.rs` | The connections at rest of a worker: sockets, slab entries, counts (§3.4) |
 | `kawa::h2::{parser, serializer}` | `crates/kawa/src/protocol/h2/`            | RFC 9113 frame codec                              |
 | `parser.rs`                   | `crates/proto/src/protocol/mux/parser.rs`     | The parser above, with the `MUX-PARSER` log lines |
 | `kawa::h2::converter`         | `crates/kawa/src/protocol/h2/converter.rs` | kawa blocks → HEADERS, CONTINUATION and DATA frames |
@@ -125,8 +127,10 @@ SNI. Coalesced acceptances (matched SAN != initial SNI) bump
 chooses none: `Router::route_from_request` draws one, with the generator of the
 worker (`RoutingView`), before it reads the policies of the cluster. From there
 the request is one of the cluster drawn, for its limits, its answers, its
-metrics and its access log. A retry on another backend and the replay of a
-request do not route again: they stay in the cluster drawn.
+metrics, its access log and the connection that it takes (§3.4): open ones to
+a backend of another cluster are not looked at. A retry on another backend, the
+replay of a request and one that waited for a buffer do not route again: they
+stay in the cluster drawn.
 
 ### 1.3 Key type declarations
 
@@ -282,39 +286,47 @@ Declared in `h2.rs` (`pub enum H2State`):
   rather than on where it sits (sozu-proxy/sozu#1447). Do not convert it back.
 - `Continuation*` states handle multi-frame HEADERS per RFC 9113 §4.3 — enter in
   `ConnectionH2::handle_headers_frame` (`h2.rs`).
+- **Discard does not hold the other streams.** A frame that is dropped takes as
+  long to come as its peer wants, so a write pass sends the streams in `Discard`
+  as it does between two frames (`ConnectionH2::dispatch_writable_state`): what
+  is read goes through `zero`, what is written through `output` (invariant 28). They
+  used to wait for the end of that frame. A client that stopped in the middle of a
+  refused HEADERS got none of the answers to its other requests, and its session
+  closed at its timeout as that of a client that does not read; the requests of an
+  H2 backend that sent a frame for a cancelled one waited in the same way. Pinned
+  by `an_answer_does_not_wait_for_the_end_of_a_dropped_frame`,
+  `a_client_silent_inside_a_dropped_frame_is_told_goodbye` and
+  `a_request_does_not_wait_for_a_frame_that_its_backend_sends_for_nobody`
+  (`mod.rs`), and by
+  `test_a_client_that_stops_inside_a_refused_request_has_its_other_answers`.
 - **Discard does not spin on WRITABLE.** The RST_STREAM of a refusal
   (`enqueue_rst`) and the connection WINDOW_UPDATE of
   `skip_orphaned_data_payload` arm WRITABLE, and the payload to discard may
-  not be readable yet: it follows in a later TCP segment or TLS record. The
-  `writable()` pass that serialises that frame has nothing else to do in
-  `Discard`, because stream frames wait for `Header`, so a WRITABLE interest
-  left armed has `Mux::ready_inner` call the same pass on every inner
-  iteration until `MAX_LOOP_ITERATIONS`: `http.infinite_loop.error`, then a
-  closed session with every stream of the connection unless other output is
-  queued. The `H2State::Discard` arm of `ConnectionH2::dispatch_writable_state`
-  therefore withdraws the WRITABLE interest, as the `ServerSettings` arm of a
-  backend does, except while rustls still holds records (`tls_wants_write`):
-  only a write pass flushes them, so the interest stays and
-  `ensure_tls_flushed` keeps the retry alive. What the withdrawn interest
-  swallowed while the payload was read — a response a backend queued on
-  another stream, a parked write — armed an edge that does not come back
-  (invariants 15 and 16), so the `H2State::Discard` arm of
-  `ConnectionH2::handle_read` raises WRITABLE (`Readiness::arm_writable`) when
-  the discard ends with the interest down, on a frontend and on a backend
-  connection alike. The write pass it earns settles through
-  `FinalizeAction::Quiesce` when nothing is queued. A discard that ends in
-  `ConnectionH2::goaway` arms WRITABLE itself. A peer that ends its stream, or
-  resets it, inside the dropped frame ends the discard as well
-  (`ConnectionH2::end_discard`), also when its last octets come in the same
-  read, as they do over TLS: the rest of the frame never comes, and the other
-  streams of a client that only ended its side have their answers to receive.
-  A DATA frame whose stream is removed once that end was read
-  (`ConnectionH2::remove_dead_stream`) is over as soon as it is dropped, because
-  no read is left to find it cut.
-  Pinned by
+  not be readable yet: it follows in a later TCP segment or TLS record. A
+  WRITABLE interest left armed then has `Mux::ready_inner` call the same
+  `writable()` pass on every inner iteration until `MAX_LOOP_ITERATIONS`:
+  `http.infinite_loop.error`, then a closed session with every stream of the
+  connection unless other output is queued. `ConnectionH2::finalize_write`
+  withdraws it once nothing is left to write, as between two frames, except while
+  rustls still holds records, which only a write pass flushes. Pinned by
   `a_discarded_field_block_still_in_flight_does_not_spin_the_loop_to_its_limit`,
-  `a_discard_with_nothing_to_flush_withdraws_the_write_interest`,
-  `a_discard_with_tls_records_pending_keeps_the_write_interest`,
+  `a_discard_with_nothing_to_flush_withdraws_the_write_interest` and
+  `a_discard_with_tls_records_pending_keeps_the_write_interest`.
+- **The final GOAWAY of a drain waits for the end of a discard**, because the
+  connection reads nothing more behind it (`ConnectionH2::finalize_write`, and
+  `Mux::shutting_down_inner`, which holds the session). The discard ends with the
+  last octet of the frame, or with the stream of the peer, behind which the rest
+  never comes (`ConnectionH2::is_discarding`). The pass that sent the last stream
+  withdrew WRITABLE, so either end raises it when the interest is down
+  (`ConnectionH2::write_behind_discard`), on a frontend and on a backend connection
+  alike. The write pass it earns settles through `FinalizeAction::Quiesce` when
+  nothing is queued. A discard that ends in `ConnectionH2::goaway` arms WRITABLE
+  itself. Over TLS the end of the peer comes in the read of its last octets, and no
+  other read tells of it (`ConnectionH2::end_input`). Pinned by
+  `a_drain_waits_for_the_rest_of_a_frame_that_is_dropped`,
+  `the_last_goaway_of_a_drain_comes_behind_a_dropped_frame`,
+  `a_drain_does_not_wait_for_a_dropped_frame_that_its_client_cut`,
+  `a_drain_ends_with_the_last_octets_of_a_tls_client`,
   `the_end_of_a_discard_raises_the_write_interest_its_pass_withdrew`,
   `a_client_that_ends_inside_a_dropped_frame_has_its_other_answers`,
   `a_dropped_frame_ends_with_the_last_octets_of_a_tls_client` and
@@ -397,7 +409,8 @@ Declared in `h2.rs` (`pub enum H2State`):
 | `ConnectionH2::close`                    | `h2.rs`      | `Mux::close` and dead-backend cleanup |
 | `ConnectionH2::graceful_goaway`          | `h2.rs`      | `Mux::shutting_down` (`mod.rs`)       |
 | `ConnectionH2::goaway_before_idle_close` | `h2.rs`      | `Mux::timeout` (`mod.rs`)             |
-| `ConnectionH2::cancel_timed_out_streams` | `h2.rs`      | top of every `readable()` call        |
+| `ConnectionH2::judge_streams`            | `h2.rs`      | top of every `readable()` call        |
+| `ConnectionH2::cancel_timed_out_streams` | `h2.rs`      | `Mux::timeout` (`mod.rs`)             |
 
 ### 2.4 Termination triggers
 
@@ -714,9 +727,16 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   (`crates/testing/e2e/src/tests/tests.rs`).
 - **Backend attach.** Two call sites, on the two paths a stream can reach a
   backend, both reached from `Mux::ready_inner`'s `pending_links` drain:
-  `Router::plan_connect` calls `Context::link_stream` itself on the pool-reuse
-  return, and `Router::commit_dialed` calls it once the embedder has dialled.
+  `Router::attach` calls `Context::link_stream` for a connection that is open,
+  and `Router::commit_dialed` calls it once the embedder has dialled.
   Either way it sets `Linked(token)` and pushes to `context.backend_streams`.
+  Which connection is open for a request is the decision of
+  `Mux::connect_to_backend` (`mod.rs`): the one that is tied to its client, if
+  there is one (`Position::keep_for_client`); otherwise the backend is selected
+  first, then an open connection of the session to it, then one at rest in the
+  pool of the worker (`IdleBackends::check_out`, `idle_backends.rs`), then a new
+  one. A request that was lost on a connection that had served already goes on a
+  new one (`Stream::wants_new_connection`, `stream.rs`).
   That index is an `InlineTokenMap<LinkedStreams>`: the lowest backend token's
   entry is held inline, and an entry holds its first stream inline too,
   spilling into a `Vec` only when a second stream links to the same
@@ -729,9 +749,10 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
 
   The split is Question 6 of
   [#1340](https://github.com/sozu-proxy/sozu/issues/1340): the core decides and
-  the embedder performs. `Router::plan_connect` routes, gates and scans the
-  pool, then answers a `ConnectPlan` — `Attached` when it completed the attach
-  from the pool, `Dial` when it needs a backend opened. It performs no dial, no
+  the embedder performs. `Router::plan_connect` routes, gates and looks for the
+  connection that is tied to this client, then answers a `ConnectPlan` —
+  `Attached` when it completed the attach there, `Dial` when it needs a backend
+  selected. It performs no dial, no
   `setsockopt`, no slab insertion and no epoll registration; `Mux::dial_backend`
   and the `Mux::attach_dialed` it calls do all of those, in the order `Router::connect` used, and hands the result
   to `Router::commit_dialed`. `a_dial_plan_performs_no_effect_of_its_own`
@@ -765,14 +786,50 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   (`h2.rs`) and `test_requests_past_the_stream_limit_of_a_backend_go_elsewhere`
   (`crates/testing/e2e/src/tests/h2_backend_stream_limit_tests.rs`).
 
+  A new H2 connection takes a buffer of the worker's pool, and the plan to dial
+  looks for it first. The sessions of silent clients may hold the last ones, and
+  only the worker can close them, between two passes. The request therefore stays
+  at the head of `pending_links`, in `Link`, the ones behind it wait too, and the
+  pass sets `Context::dial_lacks_buffer`: the session yields (`Mux::yielded`) and
+  asks for one buffer (`Mux::buffers_to_serve`), so `Worker::serve` makes room
+  before it runs the next pass. A request waits once, takes nothing from
+  `max_connection_attempts`, and is answered 503 if there is no buffer even so.
+  This is the one case where `Link` outlives a pass, so a soft stop waits for it
+  over HTTP/1.1 as well (`Mux::shutting_down_inner`). The first request of an
+  HTTP/1.1 client does not wait: the worker makes room for it before the pass that
+  reads it. Pinned by the tests of `silent_connection_tests`
+  (`crates/proto/src/server.rs`), such as
+  `a_request_for_another_backend_gets_a_buffer_of_silent_sessions` and
+  `each_stream_of_a_client_gets_a_buffer_of_silent_sessions_for_its_backend`.
+
+  An HTTP/2 stream that finds no buffer is refused, except in a worker that stops and
+  has left idle HTTP/1.1 connections open: it closes those first. Before it opens a
+  stream without a recycled slot, `ConnectionH2::handle_header_state` asks
+  `Context::stream_waits_for_buffers`. If the stream has to wait, the frame header goes
+  back to the buffer it was read in, the frontend reads no further, and the pass sets
+  `Context::stream_lacks_buffers`. The session yields, and the worker makes room and runs
+  it again in the same turn (`Worker::stops_short_of_buffers`): the stop goes on by the
+  end of that turn, and refuses the streams that come later. A stream of the same
+  session that ends meanwhile may leave it its slot, and the pass then goes on by itself.
+  Nothing waits once the worker has closed them: what still finds no buffer is refused
+  with `REFUSED_STREAM`, in the turn that reads it. No stream waits in a worker that goes
+  on, nor in one that stops with a `drain_timeout_seconds` of 0. Pinned by
+  `a_stopping_worker_serves_a_burst_of_requests_before_its_idle_connections`,
+  `a_stopping_worker_refuses_the_requests_that_its_idle_connections_leave_no_room_for`,
+  `a_stopping_worker_refuses_a_request_when_its_idle_connections_are_busy_again` and
+  `a_request_waits_for_no_buffer_without_a_stop_nor_without_a_drain`
+  (`crates/proto/src/server.rs`), and on both runtimes by the conversation
+  `burst_of_requests_behind_idle_connections_when_the_worker_stops`.
+
   The pool scan matches a connection by the cluster id in its
   `Position::Client`, and skips one whose backend has left the configuration.
   A cluster id outlives `RemoveCluster` followed by `AddCluster` of the same
   id, and a cluster outlives `RemoveBackend`, so the id alone does not say the
   backend is still configured. `BackendList::remove_backend` and
   `BackendMap::remove_cluster` (`crates/proto/src/backends.rs`) mark every backend they
-  drop `Closing`. The session's `BackendRegistry` still holds that `Rc`, and
-  `BackendRegistry::is_retired` (`mod.rs`) reads its status for the
+  drop `Closing`. The session's `BackendRegistry` holds that `Rc` as long as the
+  session has a connection to it, and `BackendRegistry::is_retired` (`mod.rs`)
+  reads its status for the
   `RoutingView` the embedder builds (`RoutingView::with_backend_retired`,
   `router.rs`). A retired connection takes no new stream and drains the ones it
   carries. A backend added again, even at the same address, is a new `Rc` in a
@@ -790,17 +847,23 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   worker aggregate after label removal, while separately emitted unlabelled
   proxy counters also record the physical close.
 
-  Once a retired connection carries no stream — an H1 `KeepAlive`, or an H2
-  `Connected` connection with an empty stream table — `Mux::ready_inner` drops
-  it (`Connection::idle_pooled_backend`, then `Connection::force_disconnect`).
+  The connections at rest of a retired backend close at the order
+  (`IdleBackends::settle`), and one that comes back later closes instead of
+  resting (`IdleBackends::check_in`). One that stays with its client (§3.4) is
+  closed by `Mux::ready_inner` once it carries no stream — an H1 `KeepAlive`, or
+  an H2 `Connected` connection with an empty stream table —
+  (`Connection::idle_pooled_backend`, then `Connection::force_disconnect`).
   The HUP that raises sends it through the dead-backend sweep on the next
   iteration, which releases its connection on the backend, so a `Closing`
   backend reaches `Closed` instead of holding a parked socket until the session
-  ends. The check runs on every pass of the session, so a connection idle
+  ends. This check runs on every pass of the session, so a connection idle
   before the removal is closed on the session's next event. The
-  `RemovedBackendHasNoConnections` event is still tied to the session: it is
-  emitted when the last `Rc` of a retired backend drops, and the session's
-  `BackendRegistry` holds one until the session closes. Only a retired backend
+  `RemovedBackendHasNoConnections` event is emitted when the last `Rc` of a
+  retired backend drops. A session holds one only while it has a connection to
+  this backend: each pass ends with `BackendRegistry::release_unused`. A client
+  that stays has been to every backend, so without this it would hold back the
+  event of each of them. The slot of a backend that is gone names the next one,
+  so the table of such a client does not grow at each reload. Only a retired backend
   (`BackendStatus::Closing` or `Closed`, which `BackendList::remove_backend` and
   `BackendMap::remove_cluster` set before they release it) announces itself: the
   temporary `Backend` an `AddBackend` upsert is given and drops, once its fields
@@ -812,16 +875,15 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   client receives data on a connection that doesn't have outstanding requests,
   the client MUST NOT consider that data to be a valid response; the client
   SHOULD close the connection, since message delimitation is now ambiguous".
-  A pooled connection reads nothing (`ConnectionH1::end_stream` drops every
+  A connection at rest reads nothing (`ConnectionH1::end_stream` drops every
   interest), so bytes its backend writes while it is idle wait in the kernel;
   attached to the next request, the connection hands them over as that
   request's answer, and every later response on it answers the request before
-  its own. The victim is the next request or stream of the same client
-  connection, which is another user wherever a shared hop multiplexes several
-  onto one connection to Sōzu. Three sites apply the rule, and none reads a
+  its own. The victim is the next request to that backend, which any client may
+  send (§3.4). Four sites apply the rule, and none reads a
   byte:
 
-  - `ConnectionH1::end_stream` (`h1.rs`) pools a connection only when its
+  - `ConnectionH1::end_stream` (`h1.rs`) keeps a connection only when its
     backend sent nothing past the response: no unparsed byte left in the
     response buffer (the keep-alive reset of `ConnectionH1::handle_write` clears
     that storage, so this is the last moment a surplus read with the end of
@@ -829,12 +891,15 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   - the dead-backend sweep of `Mux::ready_inner` (`mod.rs`) asks every backend
     connection `Connection::unsolicited_input` and closes one that answers
     anything but `Nothing`, in the pass that recorded the edge.
-  - the H1 `KeepAlive` arm of `Router::plan_connect` (`router.rs`) passes over
+  - the H1 `KeepAlive` arm of `Router::open_connection` (`router.rs`) passes over
     a connection with an input edge nobody examined yet
     (`Connection::has_unexamined_input`), so a pass that links a request
     before its sweep runs dials instead. With the sweep removed, this alone
     keeps the stray bytes away from the next request; the connection is then
     never closed.
+  - `IdleBackends::look_at` (`idle_backends.rs`) asks the same of a connection at
+    rest when an event comes for it, before any session runs in that turn, and
+    `IdleBackends::check_out` of one whose event may not have come yet (§3.4).
 
   The socket is asked with one `recv(MSG_PEEK)` of twelve bytes
   (`H1Shell::probe_unsolicited_input`), and only when READABLE is
@@ -842,9 +907,9 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   backend writes again; a read that filled its buffer with the last bytes of
   a response leaves it recorded too (`plain_socket_read`, `crates/proto/src/socket.rs`,
   answers `Continue` for it), which the probe tells apart: an empty socket
-  clears the edge and the connection is pooled. A response that ended on a
-  short read, which is nearly all of them, records nothing and is pooled
-  without a system call. A pooled connection whose readiness already carries
+  clears the edge and the connection is kept. A response that ended on a
+  short read, which is nearly all of them, records nothing and its connection is
+  kept without a system call. A kept connection whose readiness already carries
   HUP or ERROR is closed as before, without a probe and without a warning: a
   backend that closes an idle connection is not a protocol error. Sōzu does
   not use the exception §9.2 allows for surplus made only of CRLF: any byte
@@ -871,9 +936,14 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   the poller reported them before the close. What remains is the window
   no HTTP/1.1 client can close: bytes that reach the socket after the poller
   last reported and before the request is written are indistinguishable from
-  an early response. A `recv(MSG_PEEK)` on every reuse would narrow that
-  window to the time between the probe and the write, for one more system
-  call per request on a pooled connection; it is not paid. nginx takes the
+  an early response. So are the same bytes one round trip later, when the
+  request is on its way, which is much longer, and nothing closes that one. A
+  `recv(MSG_PEEK)` on every reuse would only remove the first part, the time
+  between `epoll_wait` and the checkout, for one more system call per request on
+  a kept connection; it is not paid. Two cases are not in this window, and the
+  connection is asked: it changes session in the turn in which it came to rest, or
+  it is taken behind a wait that may have left its event for the next one (§3.4).
+  nginx takes the
   same approach on an idle upstream connection's read event
   (`ngx_http_upstream_keepalive_close_handler`: one `recv(MSG_PEEK)`, close
   unless `EAGAIN`), and Envoy closes on data received with no active request
@@ -906,9 +976,9 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
 
   A reload that changes a backend's weight, `sticky_id` or `backup` reaches the
   workers as `RemoveBackend` then `AddBackend` (`ConfigState::diff`,
-  `crates/command/src/state.rs`). The removal retires the backend, so every session
-  drops its pooled connection to it and dials the re-added backend, where an
-  in-place update used to keep the connection.
+  `crates/command/src/state.rs`). The removal retires the backend, so its
+  connections at rest close and the next request dials the re-added backend, where
+  an in-place update used to keep the connection.
 
   That is what took `Rc<RefCell<dyn ProxySession>>` out of the router entirely —
   its single use was `L7Proxy::add_session`, which is the embedder's.
@@ -998,10 +1068,18 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   a replay does not route again, so it reuses the key the first attempt derived
   rather than recomputing it from blocks that were edited or are gone. The key
   is `None` under every other policy, and a sticky cookie naming a live backend
-  still wins over it. Connection reuse runs before any dial and does not read
-  the key: an H1 keep-alive or H2 connection the session already holds serves
-  the next request whatever key it carries, as it serves it whatever sticky
-  cookie it carries.
+  still wins over it. The backend is selected before a connection is looked for,
+  so each request goes where its own key or cookie says, whatever connection is
+  open. Only a connection that is tied to its client (`Position::keep_for_client`)
+  serves the next request of this client whatever it carries.
+- **Backend rest.** `Mux::rest_backends` (`mod.rs`), at the end of a pass and of
+  the session, gives each backend connection that carries no stream any more
+  (`Connection::is_at_rest`) to the pool of the worker
+  (`IdleBackends::check_in`), where the next request to this backend finds it,
+  whoever sends it. A connection that is tied to its client, and those of a
+  session that was ordered to end (`BackendRegistry::keeps_connections`), stay
+  and close with the session. A client at rest therefore holds no connection to
+  a backend.
 - **Backend detach.** `Context::unlink_stream` (`mod.rs`) — called from the four
   timeout arms of `Mux::timeout_inner` (`mod.rs`), from H1 EOF
   (`ConnectionH1::end_stream`, `h1.rs`),
@@ -1103,6 +1181,106 @@ nothing back to the pool. A `Recycle` slot is **physically popped**, and its
 buffers returned, in two places only — `Context::shrink_trailing_recycle`,
 when a new stream reuses a slot, and `Context::release_idle_slots`, when a
 `Mux::ready` or `Mux::timeout` pass ends. See §6.
+
+### 3.4 The backend connections at rest
+
+A backend connection belongs to one session while it carries a request of this
+session. Between two requests it belongs to the worker: `IdleBackends`
+(`idle_backends.rs`) has it, and gives it to the next request to its backend,
+whichever session sends it. `IdlePool` (`idle_pool.rs`) decides which one serves and
+which one closes, and holds no socket.
+
+| | In a session | At rest |
+| --- | --- | --- |
+| slab entry | the session | `IdleBackends`, under the same token (`SessionSlab::set_owner`) |
+| epoll | registered | still registered: nothing is asked of the kernel |
+| deadline | `MuxTimeouts::backends` | `IdleBackends::tend`, called once a turn |
+| buffer (HTTP/2) | one | none, but for the time of a read |
+| `Backend::active_connections` | counted | counted |
+| `Backend::idle_connections` | not counted | counted |
+| accept gate (`SessionManager::session_slots`) | counted | not counted |
+
+- **What may rest.** `Connection::is_at_rest` (`connection.rs`): no stream, a
+  complete exchange over HTTP/1.1, no frame half read, no input that nobody looked
+  at, nothing left to write, and no tie to a client. `IdleConnection::is_reusable`
+  asks again at each event and at the checkout.
+- **What keeps a connection with its session** is `BackendId::tie` (`Tie`, `mod.rs`),
+  for two reasons that are kept apart:
+  - `Tie::Client`: a request is written or answered that authenticates the connection
+    or that has a body its method gives no meaning to (`Position::keep_for_client`,
+    which asks `HttpContext::makes_connection_private`). The next requests of this
+    client to this cluster go there before any selection
+    (`Router::decide_after_gate`), and nothing clears it.
+  - `Tie::Unheard`: an HTTP/2 request ended without an answer
+    (`Position::keep_unanswered`), so the backend may be gone without a word. It gives
+    no preference: the next request selects its backend, and takes this connection
+    only when it selects this one. The next byte of the backend clears it
+    (`Position::hear_backend`, from `ConnectionH2::handle_read`).
+
+  An HTTP/1.1 connection that its backend may close never comes to rest
+  (`HttpContext::backend_may_close`).
+- **Events.** The worker shows the events of a turn to `IdleBackends::begin_turn` before
+  any session runs, so a request never takes a connection whose end is among them. Over
+  HTTP/2, `hear_out` answers PING and SETTINGS there, unless the backend hung up
+  (invariant 28). An event may not be among them yet in two cases, those of the next two
+  points. Then `IdleBackends::check_out` looks at the socket of the connection
+  (`IdleBackends::hear`), and closes it when anything came or when it ended. In every
+  other case a checkout costs no system call. What arrives after `epoll_wait` is the
+  window that no HTTP/1.1 client can close (§3.2, "Backend attach").
+- **Given and taken in one turn.** The event of a connection that comes to rest in a
+  turn may still be in the list of this turn, behind the session that takes it. So
+  such a connection is looked at when the session that takes it is not the one that
+  gave it. `SessionSlab::turn` tells the turn (`crates/proto/src/session_slab.rs`).
+- **Taken behind a full wait.** A wait gives `EVENTS_PER_TURN` events at most
+  (`crates/proto/src/turn.rs`), and leaves the others for the next one. So in a turn
+  that got that many, a connection that rested over a turn is looked at too, whoever
+  takes it. A wait that is not full gives every event there is, those that the full one
+  left included.
+- **No buffer for the look.** Over HTTP/2 the look at a checkout reads into a buffer of
+  the worker's pool. When none is free, nobody knows what the backend said, so the
+  connection closes and the request dials another one. This is a handshake lost in a
+  worker that is short of buffers, and it is accepted.
+- **Deadlines.** `IdlePool::expire` looks at the connections once in
+  `idle_pool::PRECISION` at most, a second, so a burst of them costs one look each and
+  not one look each time one is due.
+- **A worker that stops.** The order closes nothing at rest. Until the last session
+  ends, the clients that are left take these connections as before. So does an HTTP/1.1
+  client that the stop finds between two requests, for the one request that it may still
+  send (`SoftStopDrain::for_http1`, `crates/proto/src/lib.rs`). As every request on a
+  stream marked closing, that one says `Connection: close` to its backend
+  (`HttpContext::on_request_headers`). Over HTTP/1.1 the connection that it took
+  therefore ends with its answer. Over HTTP/2, which has no such field, it rests again.
+  A session that was asked to close (`Mux::shutting_down`) gives nothing back: the worker
+  asks it while `SessionManager` is borrowed. `Worker::shut_down_sessions` counts the
+  sessions alone (`SessionManager::slots_besides_idle`), so nothing at rest holds the
+  worker, and `IdleBackends::close_all` closes what is left with the last one. Pinned by
+  `a_stopping_worker_serves_its_idle_clients_over_the_connections_at_rest` and
+  `a_worker_leaves_at_the_later_deadline_of_an_idle_client_and_an_opening_one`
+  (`crates/proto/src/server.rs`).
+- **A client stays idle without its backend.** `Mux::announce_last_exchange` and
+  `Mux::is_kept_idle` read the stream of the frontend, which is `StreamState::Idle`
+  between two requests, and ask for no backend. So it changes nothing for the stop
+  whether the connection went to rest or is tied to this client. Pinned by
+  `an_idle_client_that_keeps_its_backend_connection_has_the_time_of_the_others`
+  (`crates/proto/src/server.rs`).
+- **The idle clients of a stop pay for no connection at rest.** They close when a session
+  lacks a buffer (`IdleGrace`, `crates/proto/src/admission/mod.rs`), and the pool is no
+  such session: it looks at its connections before any session runs
+  (`IdleBackends::begin_turn`), and only a stream that a client opens asks
+  `Context::stream_waits_for_buffers`. A connection at rest that has something to read
+  while no buffer is free closes, in a stop as before one. A request for an HTTP/2 backend takes its buffer before it looks for a
+  connection (`Mux::connect_to_backend`). Without one it waits, whether a connection is
+  at rest or not, and the worker closes the idle clients for it: a client does wait
+  there. Pinned by `only_a_client_that_lacks_a_buffer_ends_the_time_of_the_idle_ones`
+  (`crates/proto/src/server.rs`).
+- **Borrows** go one way: session, `BackendMap`, `IdleBackends`, then
+  `SessionManager` or `Backend` or `Pool`. Nothing in `IdleBackends` calls a session.
+- **One reason per close.** Every close at rest goes through
+  `IdleBackends::close_idle`, which counts its `Eviction`.
+
+`http_session_sim` (`crates/testing/sim/tests/http_session_sim.rs`) holds these rules
+against a model, and `crates/testing/e2e/src/tests/backend_pool_tests.rs` shows them
+to a client.
 
 ---
 
@@ -1672,7 +1850,10 @@ re-validates every delivery and puts an early one back — §7.6.
     `SocketHandler::bytes_sent` (`crates/runtime-mio/src/socket.rs`); `Mux::reschedule`
     notes it in `MuxTimeouts::frontend_mark` with each new deadline. The bytes a
     write accepts would not tell: rustls accepts up to 64 KiB that the kernel
-    has refused.
+    has refused. That deadline is the one of an idle client
+    (`Connection::idle_deadline`, `connection.rs`), and no other: the one of a
+    SETTINGS acknowledgement comes first and goes with it, and noted in its
+    place it made Sōzu forget what the client had taken until then.
   - The attempt comes before the question, because a client may read too slowly
     to raise a WRITABLE edge within `front_timeout`: Linux raises one when a
     third of the send buffer is free, and takes bytes well before that.
@@ -1724,7 +1905,7 @@ re-validates every delivery and puts an early one back — §7.6.
 
 Two independent per-stream deadlines, both from
 `ConnectionH2.stream_idle_timeout` and reaped by
-`ConnectionH2::cancel_timed_out_streams` (`h2.rs`), which unions them
+`ConnectionH2::judge_streams` (`h2.rs`), which unions them
 (deduped) in `H2StreamTable::collect_timed_out`
 (`h2_stream_table.rs`). Both deadlines are compared against `ConnectionH2.now` (§7.5):
 
@@ -1798,6 +1979,25 @@ Two independent per-stream deadlines, both from
   reap is finalized through the linked frontend's `end_stream`), notify the linked
   endpoint. The access-log reason discriminates them — `"H2::IdleTimeout"` vs
   `"H2::WindowStall"` — and is emitted once, frontend-side.
+- **Read before judging.** A worker that was held up may have the DATA or the
+  WINDOW_UPDATE of a late stream unread, or the answer of its backend. The first pass
+  that finds one late begins a read (`ConnectionH2::late_read`). `Mux::ready_inner`
+  goes on until no socket has work: DATA has put the deadline off by then, and so has
+  the write that a window allows. `Mux::judge_late_streams` then asks every connection
+  that carries a stream for one more read, since its event may be later in the batch,
+  and cancels what is still late once there is nothing left again. All of it is in the
+  pass that found the stream late. Such a read has no event behind it, so it restarts
+  the timer of its connection only if it brings bytes (`reads_without_event`): the
+  `back_timeout` of a silent backend goes on. It is a read and not a `peek`, which would
+  take the error of a reset and make a cut response look whole.
+  `ConnectionH2::stream_read_grace` bounds that read for a connection whose peer never
+  stops sending or whose reads are paused, from that first
+  pass on; at 0 the stream is judged at once. A frontend
+  publishes the end of that time through `ConnectionH2::poll_timeout`, since a client
+  whose reads are paused gives no pass; `Mux::timeout_inner` judges then, without
+  touching the idle timer. A backend connection publishes none, as for its
+  SETTINGS. Pinned by `a_client_is_read_before_its_streams_are_reset` and the five
+  tests that follow it (`mod.rs`).
 - Run from the top of every `readable()` call **and** from the connection-level
   `MuxState::timeout`, so a fully-silent peer — which never triggers a read
   event — still has its window-stalled stream reaped; the timeout path consults
@@ -1842,6 +2042,10 @@ Two independent per-stream deadlines, both from
   same branch takes a dial whose WRITABLE edge carries an `SO_ERROR`; a
   WRITABLE on a socket `getpeername(2)` still reports `ENOTCONN` for is one
   sozu raised itself, and is dropped until the kernel's completion edge.
+  A first event that carries bytes and the close of the backend, with no error,
+  is a dial that succeeded (`answered_and_closed_while_connecting`): the backend
+  took the connection and answered at once, as one that refuses work does. The
+  same first event without a byte is a failed dial.
   `Router::plan_connect` bounds the re-links with the cluster's
   `max_connection_attempts` and answers 503 once they are spent. The
   pending-links loop of `Mux::ready_inner` sets the frontend's nominal timeout
@@ -1865,6 +2069,12 @@ Two independent per-stream deadlines, both from
   on with its other streams, which its own timer bounds. Pinned by
   `a_backend_timeout_behind_a_whole_response_leaves_the_other_streams_alone`
   (`mod.rs`).
+- An HTTP/2 backend is told with RST_STREAM(CANCEL), which `ConnectionH2::end_stream`
+  (`h2.rs`) queues. Its socket has room and no event will say so again:
+  `Mux::has_backend_to_write` has `Mux::needs_ready_pass` ask for the pass that
+  writes it, whichever timer ended the request (§7.1, §7.2). That pass moves no
+  deadline. Pinned by `a_timer_that_ends_a_request_tells_its_http2_backend_at_once`
+  and `a_request_that_a_timer_ends_leaves_the_others_alone` (`mod.rs`).
 - Access-log discriminator: the "response not started" arm sets
   `stream.context.access_log_message = Some("backend_timeout")`; the "response
   in progress" `forcefully_terminate_answer(InternalError)` arm sets it to
@@ -1875,8 +2085,9 @@ Two independent per-stream deadlines, both from
 
 ### 7.4 Interaction order on a loaded connection
 
-1. `readable()` entry runs `cancel_timed_out_streams` first, inside
-   `ConnectionH2::poll_read_target` (§7.2). It comes before the timer of a
+1. `readable()` entry runs `judge_streams` first, inside
+   `ConnectionH2::poll_read_target` (§7.2). A late stream is reset at the end of that
+   pass, once the sockets are empty. It comes before the timer of a
    backend that is due at the same time, and `Mux::timeout_inner` runs it before
    the 504 of the frontend timer too: a stream past its deadline is reset, not
    answered.
@@ -2011,7 +2222,7 @@ asymmetry that produces it is architectural:
   `ConnectionH2::poll_write_target` (`h2.rs`) — and stamps the
   snapshot taken at the START of that pass. The
   stored instant is therefore OLDER than the event it records.
-- An **eval** site runs near the top of a pass: `cancel_timed_out_streams` is
+- An **eval** site runs near the top of a pass: `judge_streams` is
   the first thing `readable` does (§7.4 step 1), and the SETTINGS-ACK check
   (in `ConnectionH2::poll_read_target` and in `ConnectionH2::flush_pending_control_frames`, `h2.rs`)
   is step 2.
@@ -2279,6 +2490,24 @@ hand the tunnel over: the kernel refused that head, so it announces the room to
 `test_drain_keeps_a_websocket_session_upgraded_after_the_soft_stop`
 (`crates/testing/e2e/src/tests/drain_tests.rs`) and by the same simulation.
 
+A soft stop leaves an HTTP/1.1 client between two requests some time to send the next
+one (`SoftStopDrain::for_http1`, `crates/proto/src/lib.rs`), and does not call
+`Mux::shutting_down` before its end. It calls `Mux::announce_last_exchange`, which
+moves no byte and ends nothing: it marks the stream closing while no head of its
+response was read, and the connection with `ConnectionH1::closes_after_next`, which
+`ConnectionH1::handle_write` gives to the next request once
+`HttpContext::reset` made room for it. The stream alone would not do: marked behind
+a head that left already, it closes a connection that announced nothing. Both set
+`HttpContext::closes_after_grace` beside `closing`, so that a page of the operator says
+that the connection closes: no other close changes that page. A client whose
+first request is still to come has the time of §8.3 instead, and `sozu cluster
+close-sessions` gives none. Pinned by
+`a_request_of_a_stopping_worker_is_served_and_ends_its_connection`,
+`a_response_begun_before_the_stop_leaves_its_client_one_more_request`
+(`crates/proto/src/http.rs`) and
+`a_soft_stop_ends_a_request_without_a_backend_at_the_deadline_of_its_client`
+(`crates/proto/src/protocol/mux/mod.rs`).
+
 A backend may answer its 101 before it took the whole request. The client uses the
 new protocol once its request is sent, so the end of that request goes through the
 pipe first (RFC 9110 §7.8). `inherited_bytes` (`crates/proto/src/protocol/pipe.rs`)
@@ -2310,10 +2539,11 @@ the backend accounting `Mux::close` would have settled. The connection it hands
 to the `Pipe` is released by `Pipe::close` (`crates/proto/src/protocol/pipe.rs`): the
 `active_connections` reservation selection took and the `backend.connections`,
 `backend.pool.size` and `connections_per_backend` gauges `attach_dialed` raised.
-Every other connection the session still pools for another cluster is released
-by `Mux::release_backend_connections_except` (`crates/proto/src/protocol/mux/mod.rs`),
+Every other connection of the session is given back to the worker when it is at rest
+(`Mux::rest_backends`), and released otherwise, by
+`Mux::release_backend_connections_except` (`crates/proto/src/protocol/mux/mod.rs`),
 called by `Pipe::from_mux` once it holds the bytes of both sides, with the upgrading
-stream's backend token as the one it skips: it runs `Mux::close_backend_connections`
+stream's backend token as the one it skips: it then runs `Mux::close_backend_connections`
 and drains the ledger, because the mux does not outlive the upgrade to drain it
 later. The skip is what keeps the pipe's connection from being released twice. When
 its buffer cannot hold the end of the request (`UpgradeError::NoRoom`), no pipe
@@ -2467,10 +2697,13 @@ the same `Mux::log_and_recycle_open_streams` and
 `Mux::ready_inner` after the frontend write, before the `pending_links` pass,
 which skips every recycled stream, so nothing is re-linked; and again at the
 top of `Mux::ready_inner`, for a linger started by a timeout or a soft stop,
-neither of which holds the proxy. Recycled slots keep their buffers until the
-session drops, at the latest at the short deadline. With that, lingering after
-an error costs a session slot, two stream buffers per recycled slot and a
-socket for at most 1 s and 256 KiB of reads. The write side is shut by then, so
+neither of which holds the proxy. The stream table still names these streams:
+`ConnectionH2::timed_out_streams` judges none during a linger, or a late one
+is logged twice (`a_late_stream_of_a_connection_in_error_is_logged_once`).
+Recycled slots keep their buffers until the session drops, at the latest at
+the short deadline. With that, lingering after an error costs a session slot,
+two stream buffers per recycled slot and a socket for at most 1 s and 256 KiB
+of reads. The write side is shut by then, so
 what a recycled slot still holds does not delay the close that the client's EOF
 decides (`Mux::delay_close_for_frontend_flush`). A client can reset its
 connection between the last write and `shutdown_write`, which then fails:
@@ -2736,6 +2969,16 @@ RFC 9113 §§5.3, 6.9, 8.1.2.
 
 ### 8.3 Session drain
 
+A soft stop asks nothing of a session whose client has asked for nothing since it
+connected, for two seconds at most (`Worker::first_request_by`,
+`crates/proto/src/server.rs`): its first request is on its way, and no other
+worker can serve it. `Mux::awaits_first_request` (`mod.rs`) is the answer of this
+layer. Over HTTP/1.1 no request head is whole yet, over HTTP/2 the client has
+opened no stream and neither side has sent a GOAWAY
+(`ConnectionH2::awaits_first_stream`, `h2.rs`). Pinned by
+`a_client_awaits_its_first_request_until_it_has_sent_it` (`mod.rs`) and
+`test_a_drain_waits_for_the_first_request_of_a_client`.
+
 `Mux::shutting_down` (`mod.rs`) is called by the server loop during process
 shutdown or listener reload. It:
 
@@ -2806,7 +3049,11 @@ shutdown or listener reload. It:
    `LAST_READ_MAX_BYTES`, and starts no request. An idle session does not linger:
    it would hold the worker. What arrives after that read can still reset the
    connection, until the client has acknowledged the response: the worker asks
-   all its sessions before it closes one. Pinned by
+   all its sessions before it closes one. So it does for the idle connections that it
+   closes before their time, for a client that lacks a buffer
+   (`SessionManager::kept_idle`, `crates/proto/src/admission/sessions.rs`). Pinned by
+   `a_stopping_worker_resets_no_connection_that_it_closes_for_another`
+   (`crates/proto/src/server.rs`),
    `a_soft_stop_reads_what_no_event_has_announced_yet`,
    `a_soft_stop_reads_its_client_behind_the_response_it_ends` and
    `a_soft_stop_resets_no_client_over_tls` (`mod.rs`).
@@ -2819,7 +3066,7 @@ private fields. `begin_graceful_drain` arms `started_at` from the `now` it is
 handed, and the `debug_assert!` guarding that assignment states the invariant
 the budget rests on:
 
-```rust crates/proto/src/protocol/mux/h2_drain.rs:207-210
+```rust crates/proto/src/protocol/mux/h2_drain.rs:218-221
 debug_assert!(
     self.started_at.is_none(),
     "begin_graceful_drain must arm started_at exactly once, on the first call"
@@ -2932,10 +3179,12 @@ cleanly** (sozu-proxy/sozu#1642). `HttpContext::on_response_headers` forwards
 the backend's `Connection: close` to the client, so RFC 9112 §9.6 requires
 sozu to close the connection after the response and to process no further
 request on it; a close-delimited body, moreover, ends for the client only
-with the close (§6.3 rule 8). The `Terminated` branch of
-`ConnectionH1::handle_write` therefore keeps the connection only while both
-`keep_alive_frontend` and `keep_alive_backend` hold, and otherwise takes the
-same `defer_close_for_tls_flush("response-complete")` exit as a client
+with the close (§6.3 rule 8), which its response announces whatever the
+backend said (`crates/proto/src/protocol/kawa_h1/LIFECYCLE.md` §2). The
+`Terminated` branch of `ConnectionH1::handle_write` therefore keeps the
+connection only while both `keep_alive_frontend` and `keep_alive_backend` hold,
+and otherwise takes the same
+`defer_close_for_tls_flush("response-complete")` exit as a client
 `Connection: close`: write-only shutdown once the response is flushed, after
 its `H1::Complete` access log. A pipelined request already buffered in
 `stream.front` is dropped with the connection rather than parsed, so its
@@ -3137,7 +3386,11 @@ generates itself to a partly received request (400, 401, 413, 503, 504, or a
 408 after part of a head): each lingers, bounded by `request_timeout`. A
 whole request with another one behind it lingers too, whether the bytes of the
 next one are read already or wait in the socket: a client is not read while its
-request is in flight, but the READABLE event stays. Closed on those bytes, a
+request is in flight, but the READABLE event stays. A drain reads it all the same
+(§8.3), and a head that fills its buffer to the last byte has that read park and
+drop the event, so `parked_on_buffer_pressure` counts as bytes that wait: without
+it the client lost the page that answered it
+(`a_close_lingers_behind_a_head_that_filled_its_buffer`). Closed on those bytes, a
 client that pipelined behind a `Connection: close` lost the end of a large
 response. The next request may also come after the close, and then the reset
 still cuts what the client has not read. The two closes behind a response that
@@ -3483,6 +3736,14 @@ was it encoded for an H2 upstream?
 | written, replayable | no | `ReplayOnFreshBackend` — re-link and re-serialize the captured bytes |
 | written, not replayable | no | `SendDefault(502)` |
 
+A `Reconnect` also empties the back kawa and its storage (`Stream::relink`,
+`stream.rs`). Nothing of the request left, so what the lost connection said
+answers nobody: a backend can reset a connection that it kept open behind the
+start of a response. The response of the next backend used to be parsed behind
+these bytes, and the client got the two heads in one, or a 502 or a 507 when
+they did not parse or filled the buffer. Pinned by
+`a_request_sent_elsewhere_gets_nothing_of_the_first_backend` (`mod.rs`).
+
 An H2 backend's write pass HPACK-encodes the request into `front.out` and pops
 its blocks (`kawa.prepare`) before any byte is written, and the socket may take
 none of them. `front.consumed` is then still false, but the request is no
@@ -3523,8 +3784,8 @@ avoids the question by encoding at send time (`FramedWrite::buffer`). Pinned by
 `an_untouched_request_prepared_for_an_h1_backend_is_still_reconnected`
 (`stream.rs`).
 
-`ReplayOnFreshBackend` exists because a *pooled* H1 keep-alive upstream can be
-closed by its peer while idle, with no event sozu has processed yet. The next
+`ReplayOnFreshBackend` exists because an H1 connection at rest can be
+closed by its peer, with no event sozu has processed yet. The next
 request is written onto that socket, the read returns EOF, and before
 sozu-proxy/sozu#1442 the session answered `502 Bad Gateway` in well under a
 millisecond — a fast wrong answer no latency budget can see. Measured
@@ -3538,14 +3799,14 @@ observed by the client, so re-issuing is unobservable. It is narrowed by four
 further conditions, the first three carrying their precedent and the fourth a
 memory bound:
 
-- **Pooled connections only.** `ConnectionH1::reused_from_pool` is set on the
+- **Connections that served before only.** `ConnectionH1::reused_from_pool` is set on the
   `KeepAlive -> Connected` transition in `start_stream` and nowhere else, and
   only that path arms the capture. This is pingora's `RetryType::ReusedOnly`.
-  It is a POLICY, not a diagnosis: sozu cannot tell a stale pool socket from
+  It is a POLICY, not a diagnosis: sozu cannot tell a connection closed at rest from
   an origin that half-closed after processing the request, or from one that
   crashed mid-request — `ConnectionH1::handle_read` treats every `size == 0`
   alike, and an empty back buffer proves only that no response byte arrived.
-  Restricting the replay to pooled connections narrows it to the case where
+  Restricting the replay to these connections narrows it to the case where
   an unobserved idle close is plausible; the idempotence condition below is
   what makes re-issuing permissible at all.
 - **Idempotent methods only** (`Method::is_idempotent`, RFC 9110 §9.2.2).
@@ -3589,10 +3850,12 @@ memory bound:
   memory pressure, and why they are not pooled. The charge is owned by the
   `ReplayCapture` newtype and released by its `impl Drop`, so it is released
   wherever the capture is, including the `Stream` simply being dropped.
+  `Stream::recycle` drops it with the request: an HTTP/2 connection can keep a
+  recycled slot for as long as it stays open.
   `doc/configure.md`'s "Capture budget" carries the operator-facing version.
 
 The copy belongs to the attempt that armed it: `Router::plan_connect` drops
-what the attempt before left (`Stream::forget_upstream_replay`). A pooled
+what the attempt before left (`Stream::forget_upstream_replay`). A kept
 connection lost before it took a byte leaves its copy armed and empty, its
 request is untouched (`Reconnect`), and the connection dialled next copies
 nothing. Kept, that copy made the request replayable once the dialled backend
@@ -3605,14 +3868,18 @@ may be RE-ISSUED, but it
 is no longer the only thing that decides whether a replay happens at all —
 the capture budget above can decline the capture before any of this is
 reached. Given a capture, the capture is *taken*, not cloned, so it does not
-survive its own replay — but that does not make one request one replay:
-`start_stream` re-arms a fresh capture on every `KeepAlive -> Connected`
-transition and `reused_from_pool` is never cleared, so a replay that lands on
-another pooled connection may itself be replayed, budget permitting. The bound
-on that is the re-link going back through `Router::plan_connect`, whose
+survive its own replay. The replay goes on a new connection
+(`Stream::wants_new_connection`, `stream.rs`), where a request is not replayed, so
+the twenty connections that a backend left closed behind it cost a request one
+attempt and not twenty. One case is left: a backend at its `max_connections` may
+have no new connection, so the replay takes another one at rest there,
+`start_stream` arms a fresh capture on its `KeepAlive -> Connected` transition, and the
+request may be replayed again. The bound on that is the re-link going back
+through `Router::plan_connect`, whose
 gate of `stream.attempts` against `max_connection_attempts` (5 by default,
-`crates/command/src/config.rs`) answers 503 once the budget is spent. `backend.retry.stale_upstream` can therefore increment more
-than once for one client request.
+`crates/command/src/config.rs`) answers 503 once the budget is spent.
+`backend.retry.stale_upstream` can then increment more than once for one client
+request.
 
 `Router::plan_connect` skips `route_from_request` on a replay — `front.consumed` is
 the discriminator — because routing already ran and its rewrites are baked
@@ -3730,7 +3997,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
    and #1497 each performed faithfully on this file's HEADERS citation and each
    landed on the wrong statement. Do not convert it back.
 9. **Connection-level timer resets only on application activity.** H2 control
-   frames (PING / WINDOW_UPDATE / SETTINGS) do **not** push
+   frames (PING / WINDOW_UPDATE / SETTINGS / RST_STREAM) do **not** push
    `ConnectionH2.timeout_deadline` out. `arm_timeout()` has exactly three call
    sites: DATA payload (the `H2StreamId::Other` arm of `poll_read_target`), HEADERS
    (inside `handle_headers_frame`), and the `H2StreamId::Other` arm of
@@ -3751,6 +4018,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
    three.
    Pinned by `a_ping_only_peer_does_not_postpone_the_connection_deadline`,
    `a_settings_only_peer_does_not_postpone_the_connection_deadline`,
+   `a_reset_does_not_postpone_the_connection_deadline`,
    `a_write_pass_that_moves_stream_bytes_arms_the_connection_deadline` and
    `a_draining_write_pass_that_moves_stream_bytes_still_arms_the_deadline`.
    Each pairs its negative with a positive leg on the same connection: a build
@@ -3842,6 +4110,15 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `invariant_14_a_backend_provoked_stream_reset_releases_its_charge`
     (`h2.rs`).
 
+    A connection that Sōzu drops (`force_disconnect`) is
+    `BackendStatus::Disconnecting` until the sweep of the next iteration, and the
+    client side can end a stream of it in between, when it writes the last byte
+    of a response that was whole. `Connection::end_stream` releases that charge as
+    well, for a stream that the connection carries: the sweep counts the ones that
+    are still linked, and misses it. Pinned by
+    `a_stream_that_ends_on_a_connection_being_dropped_gives_its_charge_back`
+    (`h2.rs`).
+
     The release must also be recorded **while the stream is still in the
     reverse index**, or by the site that removes it: `Mux::close_backend_connections`
     and the dead-backend sweep of `Mux::ready_inner` count their
@@ -3927,7 +4204,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       `ConnectionClosed` is the one a WebSocket upgrade moves into a `Pipe`: it
       leaves `router.backends` with its `Backend` handle, and `Pipe::close`
       calls `Backend::dec_connections` itself. That is the single embedder-side
-      write to `active_connections` outside the ledger.
+      write to `active_connections` outside the ledger. A connection that no pipe
+      can take, because it is not an established HTTP/1.1 one, is released with
+      the others (`Pipe::from_mux`).
 
       A dial that connects but is then abandoned releases it too
       ([#1713](https://github.com/sozu-proxy/sozu/issues/1713)). Every exit
@@ -4218,12 +4497,13 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `context.backend_streams[&token]` is empty: no stream to answer or reap,
     and the shared tail, which closes the session unless a stream asked to
     keep it, would cut every stream the other backends still serve. The case
-    is a pooled H2 connection whose last stream has ended. `ConnectionH1`
-    clears its deadline when the backend's response terminates, so a pooled
+    is an idle H2 connection that the session keeps for its client, and whose
+    last stream has ended. `ConnectionH1`
+    clears its deadline when the backend's response terminates, so an idle
     H1 keep-alive backend never fires, but an H2 connection has no such edge
     and keeps the deadline its last DATA, HEADERS or stream write armed. `consume_timer_entry` has
     already cleared the elapsed deadline and `Mux::reschedule` cancels the
-    wheel entry; the connection stays pooled without a timer, exactly as an
+    wheel entry; the connection stays without a timer, exactly as an
     idle H1 keep-alive connection does, and its first write that moves a
     stream's bytes arms the deadline again (invariant 9). The frontend timer is
     not re-armed on that return. Pinned by
@@ -4258,16 +4538,16 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     THIS path relies on, not the only one in the module: `remove_backend_stream`
     also has direct callers in `h1.rs` and `h2.rs`, and extra eviction only
     strengthens the conclusion. Work attached to the backend afterwards does
-    not depend on this site either: a pooled backend stays in
+    not depend on this site either: a kept backend stays in
     `router.backends`, so `Mux::reschedule` keeps its handle armed at whatever
     deadline the core holds, on every pass. (`arm_timeout()` at the top of
     `ConnectionH1::{readable,writable}` and in
     `ConnectionH2::{handle_write,handle_headers_frame}` pushes that deadline
     out on the first pass a backend actually moves bytes on, but nothing hangs
-    on it — invariant 9.) That is what covers the
-    pool-reuse branch of `Router::plan_connect` never arming a timeout, unlike the
+    on it — invariant 9.) That is what covers
+    `Router::attach` never arming a timeout, unlike the
     fresh-dial branch. The early return at the start of this invariant drops
-    an idle pooled H2 connection's elapsed deadline without re-arming it, so a
+    an idle H2 connection's elapsed deadline without re-arming it, so a
     stream linked to that connection afterwards has no backend timer until the
     first pass that moves its bytes arms one. Asserted under `debug_assertions` at the
     re-arm site and pinned by
@@ -4885,6 +5165,10 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     never drain: `Connection::drop_output` drops it, and what that backend had
     sent is read to the end (pinned by
     `a_response_whose_h2_backend_left_without_reading_is_delivered`, `mod.rs`).
+    The rest of a cut frame goes with it, and a backend that only ended its own
+    side still reads, so a session that closes then does not hear it out
+    (`Connection::serves_nobody`, pinned by
+    `a_backend_that_hung_up_gets_nothing_behind_a_cut_frame`, `mod.rs`).
     Before #1604, `zero` was both the frame-header input buffer and the
     control-frame output buffer, stream frames were serialised against it
     only through `expect_write`, and a stream removed while parked mid-frame
@@ -5008,6 +5292,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `a_request_that_ends_behind_a_held_up_response_leaves_its_client_a_deadline`,
     `a_client_that_takes_a_byte_is_kept_past_its_deadline`,
     `an_h2_client_that_takes_nothing_is_closed_at_its_deadline`,
+    `what_a_client_took_before_it_acknowledged_the_settings_counts`,
     `an_early_delivery_keeps_what_the_client_had_taken`,
     `a_drain_pass_pushes_the_deadline_only_for_a_client_that_takes_something`
     and `bytes_behind_a_whole_request_move_no_deadline`

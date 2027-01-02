@@ -1,12 +1,19 @@
 //! Two peers that send bytes to each other: a TCP connection, or what follows a `101`.
 
-use std::{net::SocketAddr, rc::Rc};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    rc::Rc,
+};
 
 use futures::future;
-use moonpool_core::{LocalNetworkProvider, LocalProviders};
+use moonpool_core::LocalProviders;
+use sozu_sim::opening;
 
-use super::{Ear, Ending, Mouth, Shared, Side, Stream, Tally, World, speech, wire};
-use crate::scenario::{End, Pace, Paces, Proxied, Talk};
+use super::{Ear, Mouth, SERVED, Shared, Side, Stream, Tally, World, speech, wire};
+use crate::{
+    certificates,
+    scenario::{Asks, End, Header, Proxied, Relay, Source, Talk},
+};
 
 /// How many bytes each side received, `None` before it is there: the `101` can still be on
 /// its way to the client.
@@ -18,59 +25,89 @@ pub struct Progress {
     over: bool,
 }
 
+/// A PROXY header for a TCP connection over IPv4.
+pub fn proxy_header() -> Vec<u8> {
+    let header = Header {
+        source: Source::V4,
+        additions: 0,
+    };
+    header.of(0)
+}
+
+impl Header {
+    /// The one of client `number`.
+    pub(super) fn of(self, number: usize) -> Vec<u8> {
+        let port = 4_000 + number as u16;
+        let v4: (SocketAddr, SocketAddr) = (
+            (Ipv4Addr::new(198, 51, 100, 7), port).into(),
+            (Ipv4Addr::new(203, 0, 113, 9), 443).into(),
+        );
+        let (command, (from, to)) = match self.source {
+            Source::V4 => (opening::PROXY, v4),
+            Source::V6 => {
+                let address = |last| Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last);
+                let from = (address(7), port).into();
+                (opening::PROXY, (from, (address(9), 443).into()))
+            }
+            Source::Nobody => (opening::LOCAL, v4),
+        };
+        // A TLV of a type that everybody may use.
+        let additions = match self.additions.checked_sub(3) {
+            Some(length) => [vec![0xe0], opening::sized(2, vec![b'.'; length])].concat(),
+            None => Vec::new(),
+        };
+        opening::proxy_header(command, from, to, &additions)
+    }
+}
+
+/// What the PROXY header in front of `bytes` says, and its length, once all of it is there.
+pub(super) fn read_proxy_header(bytes: &[u8]) -> Option<(String, usize)> {
+    let (start, rest) = bytes.split_at_checked(16)?;
+    let length = usize::from(u16::from_be_bytes([start[14], start[15]]));
+    let body = rest.get(..length)?;
+    let port = |at: usize| u16::from_be_bytes([body[at], body[at + 1]]);
+    let (from, to, additions): (SocketAddr, SocketAddr, _) = match (&start[..12], &start[12..14]) {
+        (SIGNATURE, [0x20, _]) => return Some(("PROXY for nobody".to_owned(), 16 + length)),
+        (SIGNATURE, [0x21, 0x11]) if length >= 12 => {
+            let address = |at: usize| <[u8; 4]>::try_from(&body[at..at + 4]).expect("four bytes");
+            let (from, to) = ((address(0), port(8)), (address(4), port(10)));
+            (from.into(), to.into(), &body[12..])
+        }
+        (SIGNATURE, [0x21, 0x21]) if length >= 36 => {
+            let address = |at: usize| <[u8; 16]>::try_from(&body[at..at + 16]).expect("sixteen");
+            let (from, to) = ((address(0), port(32)), (address(16), port(34)));
+            (from.into(), to.into(), &body[36..])
+        }
+        _ => return Some((format!("no PROXY header: {start:?}"), bytes.len())),
+    };
+    let mut said = format!("PROXY from {from} to {to}");
+    if !additions.is_empty() {
+        said += &format!(" and {} bytes more", additions.len());
+    }
+    Some((said, 16 + length))
+}
+
 /// The first bytes of a PROXY header, version 2.
 const SIGNATURE: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
-pub(super) const PROXY_HEADER: usize = 28;
-
-/// A PROXY header for a TCP connection over IPv4, as its specification has it.
-pub fn proxy_header() -> Vec<u8> {
-    let mut header = SIGNATURE.to_vec();
-    header.extend([0x21, 0x11, 0, 12]);
-    header.extend([198, 51, 100, 7]);
-    header.extend([203, 0, 113, 9]);
-    header.extend(4000_u16.to_be_bytes());
-    header.extend(443_u16.to_be_bytes());
-    header
-}
-
-/// The two addresses that `header` gives.
-pub(super) fn read_proxy_header(header: &[u8]) -> String {
-    let (signature, rest) = header.split_at(SIGNATURE.len());
-    if signature != SIGNATURE || rest[..4] != [0x21, 0x11, 0, 12] {
-        return format!("no PROXY header: {header:?}");
-    }
-    let address = |ip: &[u8], port: &[u8]| {
-        let ip: [u8; 4] = ip.try_into().expect("four bytes");
-        let port = u16::from_be_bytes(port.try_into().expect("two bytes"));
-        SocketAddr::from((ip, port))
-    };
-    let from = address(&rest[4..8], &rest[12..14]);
-    let to = address(&rest[8..12], &rest[14..16]);
-    format!("PROXY from {from} to {to}")
-}
 
 /// One client of a TCP listener.
-pub async fn client<P: LocalProviders>(
-    world: &World<P>,
-    number: usize,
-    proxied: Proxied,
-    talk: Talk,
-    pace: Pace,
-) {
+pub async fn client<P: LocalProviders>(world: &World<P>, number: usize, relay: &Relay) {
     let who = format!("client {number}");
     let play = async {
-        let front = world.places.front.to_string();
-        let stream = match world.providers.network().connect(&front).await {
-            Ok(stream) => stream,
-            Err(error) => return world.fail(&who, format!("cannot connect: {:?}", error.kind())),
+        let header = relay.header.map(|header| header.of(number));
+        let mut first = header.unwrap_or_default();
+        let tls = match &relay.asks {
+            Some(Asks::InTls(tls)) => Some(tls),
+            Some(Asks::AndGoesOn) => {
+                first.extend(opening::client_hello(SERVED));
+                None
+            }
+            None => None,
         };
-        let (ear, mut mouth) = wire::open(world, Side::Client, stream, pace);
-        if matches!(proxied, Proxied::FromClient | Proxied::Through)
-            && let Err(error) = mouth.say(world, &proxy_header(), pace).await
-        {
-            return world.fail(&who, format!("cannot write: {:?}", error.kind()));
+        let reached = wire::reach(world, &who, relay.paces.client, &first, tls).await;
+        if let Some(both) = reached {
+            converse(world, &who, number, relay.talk, both, Vec::new()).await;
         }
-        converse(world, &who, number, talk, (ear, mouth), Vec::new()).await;
     };
     world.patiently(&who, play).await;
 }
@@ -79,32 +116,81 @@ pub async fn client<P: LocalProviders>(
 pub async fn backend<P: LocalProviders>(
     world: &World<P>,
     proxied: Proxied,
-    talks: &[(Talk, Paces)],
+    relays: &[Relay],
     stream: Stream<P>,
 ) {
     let play = async {
         // Nobody knows whose connection it is, so how it reads neither.
-        let pace = talks[0].1.backend;
-        let (mut ear, mouth) = wire::open(world, Side::Backend, stream, pace);
-        let mut first = Vec::new();
-        let has_header = matches!(proxied, Proxied::ToBackend | Proxied::Through);
-        let header = if has_header { PROXY_HEADER } else { 0 };
-        while first.len() <= header {
+        let pace = relays[0].paces.backend;
+        let (mut ear, mut mouth) = wire::open(world, Side::Backend, stream, pace);
+        let mut rest = Vec::new();
+        let mut header = None;
+        let has_header = proxied.goes_to_backends();
+        let hello = match relays[0].asks {
+            Some(Asks::AndGoesOn) => opening::client_hello(SERVED),
+            Some(Asks::InTls(_)) | None => Vec::new(),
+        };
+        while header.is_some() != has_header || rest.len() <= hello.len() {
             match ear.hear().await {
-                Ok(bytes) => first.extend_from_slice(bytes),
+                Ok(bytes) => rest.extend_from_slice(bytes),
                 Err(end) => {
-                    let line = format!("{} bytes, then {end}", first.len());
+                    let line = format!("{} bytes, then {end}", rest.len());
                     return world.say("backend of nobody", line);
                 }
             }
+            if has_header
+                && header.is_none()
+                && let Some((said, length)) = read_proxy_header(&rest)
+            {
+                rest.drain(..length);
+                header = Some(said);
+            }
         }
-        let rest = first.split_off(header);
+        if rest.drain(..hello.len()).ne(hello) {
+            world.fail("backend of nobody", "another name came");
+        }
+        let mut asked_for = None;
+        if let Some(Asks::InTls(tls)) = &relays[0].asks {
+            let greeted = ear
+                .serve(&mut mouth, certificates::SERVED, tls.goodbye, rest)
+                .await;
+            let heard = match greeted {
+                Ok(name) => {
+                    asked_for = Some(name);
+                    ear.hear().await.map(<[u8]>::to_vec)
+                }
+                Err(end) => Err(end),
+            };
+            rest = match heard {
+                Ok(bytes) => bytes,
+                Err(end) => return world.say("backend of nobody", format!("TLS, then {end}")),
+            };
+        }
         let number = usize::from(rest[0]);
         let who = format!("backend of {number}");
-        if has_header {
-            world.say(&who, read_proxy_header(&first));
+        if let Some(header) = header {
+            // Two workers that name somebody else would agree with each other.
+            if let Some(sent) = relays[number].header {
+                let told = |source, additions| {
+                    let header = Header { source, additions }.of(number);
+                    read_proxy_header(&header).expect("all of it").0
+                };
+                let is_right = match (proxied, sent.source) {
+                    // The worker names the proxy, not the addresses that count for nothing.
+                    (Proxied::Replaced, Source::Nobody) => header != told(Source::V4, 0),
+                    (Proxied::Replaced, source) => header == told(source, 0),
+                    (_, source) => header == told(source, sent.additions),
+                };
+                if !is_right {
+                    world.fail(&who, format!("its client sent {sent:?}"));
+                }
+            }
+            world.say(&who, header);
         }
-        let (talk, paces) = talks[number];
+        if let Some(name) = asked_for {
+            world.say(&who, format!("a session of TLS with {name}"));
+        }
+        let Relay { talk, paces, .. } = relays[number];
         ear.pace = paces.backend;
         converse(world, &who, number, talk, (ear, mouth), rest).await;
     };
@@ -141,6 +227,12 @@ pub(super) async fn converse<P: LocalProviders>(
         }
         let resets = match (talk.end, side) {
             (End::ClientEarly, Side::Client) | (End::BackendEarly, Side::Backend) => false,
+            (End::ClientOnceHeard, Side::Client) => {
+                heard
+                    .until(|heard| heard.over || heard.backend.is_some())
+                    .await;
+                false
+            }
             (End::Client, Side::Client) | (End::Backend, Side::Backend) => {
                 let has_everything = |heard: &Progress| match side {
                     Side::Client => heard.client >= Some(talk.down),
@@ -184,9 +276,6 @@ pub(super) async fn converse<P: LocalProviders>(
                     theirs.hear(bytes);
                     count(theirs.size);
                 }
-                // `Pipe::close` (`crates/proto/src/protocol/pipe.rs`) drops the `close_notify`
-                // that a full socket has no room for, so it depends on who is faster.
-                Err(Ending::Cut) => break Ending::End,
                 Err(end) => break end,
             }
         };

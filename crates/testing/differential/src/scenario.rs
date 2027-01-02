@@ -10,7 +10,13 @@ use rustls::{
 use sozu_command_lib::proto::command::ListenerType;
 use sozu_sim::tls::Offer;
 
-use crate::conversation::{Conversation, Does, Front, Refused};
+use crate::{
+    calls::{self, Calls, Mishap},
+    changes::Changes,
+    conversation::{Conversation, Does, Front, Refused},
+    flows::{BRIEF, Flows},
+    losses::{LASTS, Losses},
+};
 
 /// What clients and backends do, and the patience of the worker.
 ///
@@ -24,7 +30,8 @@ use crate::conversation::{Conversation, Does, Front, Refused};
 /// - nobody counts what came of an answer that its backend cut: the worker closes at once,
 ///   and drops what a slow client had not made room for. Its head may be in there, so the
 ///   backend waits until the client has it, unless there is room for it for sure;
-/// - a peer resets a connection that has nothing on its way;
+/// - a peer resets a connection that has nothing on its way, and nobody compares how the worker
+///   finds it out, which depends on whether it is done with the last answer;
 /// - who ends a raw stream behind its last byte leaves the other one nothing to say: a
 ///   worker does not pass on a half-close (`crates/proto/src/protocol/pipe.rs`), and ends
 ///   the connection once what came is delivered;
@@ -44,6 +51,10 @@ pub struct Scenario {
 /// What a socket of the worker holds at least, when no client naps.
 pub(crate) const LEAST_ROOM: usize = 4_096;
 
+/// What one may hold of what the worker sends: as much as Linux gives at first to a connection
+/// over a network, or less.
+pub(crate) const ROOMS: [usize; 3] = [87_040, 16_384, LEAST_ROOM];
+
 /// The deadlines of the listener, in seconds.
 #[derive(Clone, Copy, Debug)]
 pub struct Timeouts {
@@ -55,24 +66,99 @@ pub struct Timeouts {
 #[derive(Clone, Debug)]
 pub enum Traffic {
     Http(Vec<Client>),
-    Tcp(Proxied, Vec<(Talk, Paces)>),
+    /// One side of the worker speaks HTTP/2 at least.
+    Http2(Calls),
+    Tcp(Proxied, Vec<Relay>),
     /// No seed drew it. It only draws the network.
     Written(Conversation),
+    /// Orders come while clients are there.
+    Changed(Changes),
+    /// Clients send datagrams, and one of them asks something over HTTP now and then.
+    Flows(Flows),
+    /// The same, on a network that loses some of them.
+    Losses(Losses),
 }
 
 impl Traffic {
+    /// Whether somebody speaks HTTP/2.
+    pub(crate) fn has_http2(&self) -> bool {
+        match self {
+            Traffic::Http2(_) => true,
+            Traffic::Written(its) => its.speaks_http2 || its.is_served_in_http2,
+            _ => false,
+        }
+    }
+
+    /// Whether a client of HTTP says whose connection it is before anything else.
+    pub(crate) fn is_proxied(&self) -> bool {
+        match self {
+            Traffic::Http(clients) => clients.iter().any(|its| its.header.is_some()),
+            Traffic::Http2(calls) => calls.callers.iter().any(|its| its.header.is_some()),
+            _ => false,
+        }
+    }
+
+    /// Whether several clients ask the same backend at the same time, and get the connections
+    /// that the others give back.
+    pub(crate) fn shares_connections(&self) -> bool {
+        match self {
+            Traffic::Http(clients) => clients.len() > 1,
+            Traffic::Http2(calls) => calls.callers.len() > 1,
+            Traffic::Tcp(..)
+            | Traffic::Written(_)
+            | Traffic::Changed(_)
+            | Traffic::Flows(_)
+            | Traffic::Losses(_) => false,
+        }
+    }
+
+    /// Whether a backend stops in the middle of a call, beside others of the same client.
+    pub(crate) fn has_a_silent_backend(&self) -> bool {
+        self.has_a_mishap(|its| matches!(its, Mishap::Silence | Mishap::SilenceInside))
+    }
+
+    /// Whether a client gives up, before its answer, a call that leaves the connection to the
+    /// backend open.
+    pub(crate) fn has_a_call_given_up(&self) -> bool {
+        self.is_served_in_http2() && self.has_a_mishap(|its| matches!(its, Mishap::ClientLeaves(_)))
+    }
+
+    /// Whether `is_it` holds for what happens to a call over HTTP/2.
+    fn has_a_mishap(&self, is_it: impl Fn(Mishap) -> bool) -> bool {
+        let Traffic::Http2(calls) = self else {
+            return false;
+        };
+        let callers = calls.callers.iter();
+        let mut all = callers.flat_map(|its| its.waves.iter().flatten());
+        all.any(|call| call.mishap.is_some_and(&is_it))
+    }
+
+    /// Whether their backend speaks HTTP/2.
+    pub(crate) fn is_served_in_http2(&self) -> bool {
+        matches!(self, Traffic::Http2(calls) if calls.served.is_http2())
+    }
+
     /// What the worker listens for.
     pub(crate) fn listener(&self) -> ListenerType {
         match self {
             Traffic::Http(clients) if clients.iter().any(|its| its.tls.is_some()) => {
                 ListenerType::Https
             }
-            Traffic::Http(_) => ListenerType::Http,
+            Traffic::Http2(calls) if calls.callers.iter().any(|its| its.tls.is_some()) => {
+                ListenerType::Https
+            }
+            // Its first listeners speak HTTP, or the one beside those of datagrams.
+            Traffic::Http(_)
+            | Traffic::Http2(_)
+            | Traffic::Changed(_)
+            | Traffic::Flows(_)
+            | Traffic::Losses(_) => ListenerType::Http,
             Traffic::Tcp(..) => ListenerType::Tcp,
             Traffic::Written(conversation) => match conversation.front {
                 Front::Http => ListenerType::Http,
                 Front::Https => ListenerType::Https,
                 Front::Tcp(_) => ListenerType::Tcp,
+                Front::Udp => ListenerType::Udp,
             },
         }
     }
@@ -88,6 +174,43 @@ pub enum Proxied {
     ToBackend,
     /// The client sends one, and the worker hands it to the backend.
     Through,
+    /// The client sends one, and the worker writes another to the backend. It only does so
+    /// where the first bytes of the client choose the cluster.
+    Replaced,
+}
+
+impl Proxied {
+    /// Whether clients start with one.
+    pub(crate) fn comes_from_clients(self) -> bool {
+        match self {
+            Proxied::FromClient | Proxied::Through | Proxied::Replaced => true,
+            Proxied::Nowhere | Proxied::ToBackend => false,
+        }
+    }
+
+    /// Whether backends hear one first.
+    pub(crate) fn goes_to_backends(self) -> bool {
+        match self {
+            Proxied::ToBackend | Proxied::Through | Proxied::Replaced => true,
+            Proxied::Nowhere | Proxied::FromClient => false,
+        }
+    }
+}
+
+/// What a proxy in front of the worker says of a client, in a header of version 2.
+#[derive(Clone, Copy, Debug)]
+pub struct Header {
+    pub source: Source,
+    /// The length of what it says besides the addresses.
+    pub additions: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Source {
+    V4,
+    V6,
+    /// The proxy speaks for itself, so the addresses count for nothing.
+    Nobody,
 }
 
 /// How a peer uses its side of a connection.
@@ -124,6 +247,8 @@ pub struct Client {
     pub nap: Option<Nap>,
     pub leave: Leave,
     pub paces: Paces,
+    /// `None` without a proxy in front. All the clients of a listener have one, or none.
+    pub header: Option<Header>,
     /// `None` in the clear.
     pub tls: Option<Tls>,
 }
@@ -262,6 +387,28 @@ pub enum Fault {
     Silence(usize),
 }
 
+/// One connection to a TCP listener.
+#[derive(Clone, Debug)]
+pub struct Relay {
+    pub talk: Talk,
+    pub paces: Paces,
+    /// What the client starts with, where [`Proxied`] says that it does.
+    pub header: Option<Header>,
+    /// How it asks for a backend by its name. All the clients of a listener do, and in the
+    /// same way, or none.
+    pub asks: Option<Asks>,
+}
+
+/// How a client of a TCP listener says who it wants.
+#[derive(Clone, Debug)]
+pub enum Asks {
+    /// The two peers have a session of TLS. The worker reads the name in its first message,
+    /// and opens nothing of it.
+    InTls(Tls),
+    /// With such a message, and what the client has to say comes behind it at once.
+    AndGoesOn,
+}
+
 /// Two peers that send bytes to each other through the worker.
 #[derive(Clone, Copy, Debug)]
 pub struct Talk {
@@ -277,6 +424,8 @@ pub enum End {
     /// The client ends its stream behind its last byte, and the backend once it has the
     /// end of the client's.
     ClientEarly,
+    /// The same, but not before the backend heard something.
+    ClientOnceHeard,
     BackendEarly,
     /// The client ends its stream once it received everything.
     Client,
@@ -295,7 +444,8 @@ impl Scenario {
             _ => Mood::Awake,
         };
         let clients = 1 + rng.below(4);
-        let clients = (0..clients).map(|_| client(&mut rng, mood)).collect();
+        let mut clients: Vec<_> = (0..clients).map(|_| client(&mut rng, mood)).collect();
+        come_through_a_proxy(seed, clients.iter_mut().map(|client| &mut client.header));
         Scenario {
             seed,
             timeouts: timeouts(mood == Mood::Silent),
@@ -315,6 +465,24 @@ impl Scenario {
         scenario
     }
 
+    /// HTTP/2 on one side of the worker at least, one time in two over TLS.
+    pub fn http2(seed: u64) -> Self {
+        let mut rng = Rng::new(seed ^ 0x6832);
+        let mood = match rng.below(10) {
+            0 => Mood::Silent,
+            _ => Mood::Awake,
+        };
+        let is_secure = rng.chance(1, 2);
+        let mut calls = calls::draw(&mut rng, mood, is_secure);
+        let headers = calls.callers.iter_mut().map(|caller| &mut caller.header);
+        come_through_a_proxy(seed, headers);
+        Scenario {
+            seed,
+            timeouts: timeouts(mood == Mood::Silent),
+            traffic: Traffic::Http2(calls),
+        }
+    }
+
     /// `conversation`, over the network that `seed` draws.
     pub fn written(conversation: Conversation, seed: u64) -> Self {
         Scenario {
@@ -324,10 +492,100 @@ impl Scenario {
         }
     }
 
+    /// Orders of every kind while clients speak HTTP/1.1 and TCP, as `seed` says.
+    pub fn changed(seed: u64) -> Self {
+        // Nobody waits so long: a connection that the worker forgets is stuck.
+        let patience = 60;
+        Scenario {
+            seed,
+            timeouts: Timeouts {
+                front: patience,
+                back: patience,
+                request: patience,
+            },
+            traffic: Traffic::Changed(Changes::draw(&mut Rng::new(seed))),
+        }
+    }
+
+    /// The same with fewer orders, where clusters check their backends and find some of them
+    /// ill.
+    pub fn checked(seed: u64) -> Self {
+        // A worker takes seconds to know, and on mio nobody makes them shorter.
+        let patience = 600;
+        Scenario {
+            seed,
+            timeouts: Timeouts {
+                front: patience,
+                back: patience,
+                request: patience,
+            },
+            traffic: Traffic::Changed(Changes::draw_with_checks(&mut Rng::new(seed))),
+        }
+    }
+
+    /// Clients that send datagrams, and orders of every kind meanwhile.
+    pub fn with_datagrams(seed: u64) -> Self {
+        let flows = Flows::draw(&mut Rng::new(seed));
+        // Nobody waits so long: a flow that ends otherwise ends for a reason.
+        let (front, back) = if flows.are_brief { BRIEF } else { (60, 60) };
+        Scenario {
+            seed,
+            timeouts: Timeouts {
+                front,
+                back,
+                request: 60,
+            },
+            traffic: Traffic::Flows(flows),
+        }
+    }
+
+    /// One whose clients send datagrams that the network may lose.
+    pub fn with_losses(seed: u64) -> Self {
+        let (front, back) = LASTS;
+        Scenario {
+            seed,
+            timeouts: Timeouts {
+                front,
+                back,
+                request: 60,
+            },
+            traffic: Traffic::Losses(Losses::draw(&mut Rng::new(seed))),
+        }
+    }
+
+    /// How many scenarios of this kind play at the same time on real sockets. Most of them
+    /// wait for a peer that pauses, or for a probe.
+    pub(crate) fn at_once(&self) -> usize {
+        match &self.traffic {
+            Traffic::Changed(changes) if changes.checks => 100,
+            Traffic::Flows(_) => 24,
+            _ => 6,
+        }
+    }
+
+    /// Where its peers exchange datagrams with the worker, if they do: the first bytes of
+    /// their addresses. They are the same on both runtimes, because a cluster may choose a
+    /// backend by where the client comes from. So two processes that play one scenario at once
+    /// on real sockets hear each other.
+    pub(crate) fn network(&self) -> Option<[u8; 3]> {
+        let among_all = |number: u64| {
+            let [.., high, low] = number.to_be_bytes();
+            Some([127, 128 | high, low])
+        };
+        match &self.traffic {
+            Traffic::Flows(_) | Traffic::Losses(_) => among_all(self.seed),
+            Traffic::Written(its) if matches!(its.front, Front::Udp) => {
+                let name = its.name.bytes();
+                among_all(name.fold(0, |hash, byte| hash * 31 % 32_749 + u64::from(byte)))
+            }
+            _ => None,
+        }
+    }
+
     fn clients(&self) -> &[Client] {
         match &self.traffic {
             Traffic::Http(clients) => clients,
-            Traffic::Tcp(..) | Traffic::Written(_) => &[],
+            _ => &[],
         }
     }
 
@@ -347,6 +605,12 @@ impl Scenario {
         })
     }
 
+    /// Whether a client without TLS resets its connection behind its last answer.
+    pub(crate) fn resets_behind_an_answer(&self) -> bool {
+        let mut clients = self.clients().iter();
+        clients.any(|client| client.leave == Leave::Reset && client.tls.is_none())
+    }
+
     /// Whether a backend never answers a connection.
     pub(crate) fn has_a_backend_that_never_accepts(&self) -> bool {
         matches!(&self.traffic, Traffic::Written(its) if its.refused == Refused::Never)
@@ -361,6 +625,15 @@ impl Scenario {
         conversation.steps.iter().any(|step| step.has(does))
     }
 
+    /// Whether a request may cross the end of the kept connection that it would take.
+    pub(crate) fn crosses_an_end(&self) -> bool {
+        let Traffic::Written(conversation) = &self.traffic else {
+            return false;
+        };
+        let does = |does: &Does| matches!(does, Does::HearsAHeadAtMost(_));
+        conversation.steps.iter().any(|step| step.has(does))
+    }
+
     /// TCP, as `seed` says.
     pub fn tcp(seed: u64) -> Self {
         let mut rng = Rng::new(seed);
@@ -370,25 +643,72 @@ impl Scenario {
             Proxied::ToBackend,
             Proxied::Through,
         ];
-        let proxied = *rng.pick(&proxied).expect("four ways");
+        let mut proxied = *rng.pick(&proxied).expect("four ways");
         let clients = 1 + rng.below(4);
-        let clients = (0..clients).map(|_| (talk(&mut rng, 1), paces(&mut rng)));
+        let all = [Source::V4, Source::V6, Source::Nobody];
+        let clients = (0..clients).map(|_| Relay {
+            talk: talk(&mut rng, 1),
+            paces: paces(&mut rng),
+            header: proxied.comes_from_clients().then(|| header(&mut rng, &all)),
+            asks: None,
+        });
+        let mut clients: Vec<_> = clients.collect();
+        let ways = [None, Some(true), Some(false)];
+        if let Some(in_tls) = *rng.pick(&ways).expect("three ways") {
+            for client in &mut clients {
+                client.asks = Some(match in_tls {
+                    true => Asks::InTls(relayed_tls(&mut rng)),
+                    false => Asks::AndGoesOn,
+                });
+                if !in_tls {
+                    // A worker that chooses by name closes when its client leaves before the
+                    // backend is there (`SniPreread::front_gone`, in
+                    // `crates/proto/src/protocol/tcp_preread/shell.rs`), so who is faster
+                    // would decide.
+                    match client.talk.end {
+                        End::ClientEarly => client.talk.end = End::ClientOnceHeard,
+                        End::Client => client.talk.down = client.talk.down.max(1),
+                        _ => {}
+                    }
+                }
+            }
+            if proxied == Proxied::Through && rng.chance(1, 2) {
+                proxied = Proxied::Replaced;
+            }
+        }
         Scenario {
             seed,
             timeouts: timeouts(false),
-            traffic: Traffic::Tcp(proxied, clients.collect()),
+            traffic: Traffic::Tcp(proxied, clients),
         }
     }
 }
 
 /// What the peers of a scenario are ready to do beside the rest.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mood {
+pub(crate) enum Mood {
     Awake,
     /// Some go silent. Such a scenario lasts as long as a deadline.
     Silent,
     /// Some nap. The network that suits them is narrow, so nobody sends much.
     Sleepy,
+}
+
+/// One time in four, have the clients of HTTP come through a proxy.
+fn come_through_a_proxy<'a>(seed: u64, headers: impl Iterator<Item = &'a mut Option<Header>>) {
+    let mut rng = Rng::new(seed ^ 0x7078);
+    if rng.chance(1, 4) {
+        // An HTTP listener serves nobody behind a header that gives no address.
+        headers.for_each(|its| *its = Some(header(&mut rng, &[Source::V4, Source::V6])));
+    }
+}
+
+fn header(rng: &mut Rng, sources: &[Source]) -> Header {
+    Header {
+        source: *rng.pick(sources).expect("some"),
+        // The last one makes the longest header that the worker takes, for IPv6: 232 bytes.
+        additions: [0, 0, 5, 180][rng.below(4) as usize],
+    }
 }
 
 fn timeouts(silent: bool) -> Timeouts {
@@ -457,12 +777,13 @@ fn client(rng: &mut Rng, mood: Mood) -> Client {
         exchanges,
         leave,
         paces: paces(rng),
+        header: None,
         tls: None,
     }
 }
 
 /// An offer that the worker takes.
-fn tls(rng: &mut Rng) -> Tls {
+pub(crate) fn tls(rng: &mut Rng) -> Tls {
     let groups = [
         vec![NamedGroup::X25519],
         vec![NamedGroup::secp256r1, NamedGroup::X25519],
@@ -481,6 +802,16 @@ fn tls(rng: &mut Rng) -> Tls {
         goodbye: [Goodbye::Nothing, Goodbye::WithTheEnd, Goodbye::Alone][rng.below(3) as usize],
         is_eager: rng.chance(1, 3),
     }
+}
+
+/// The same, for a worker that lets it through.
+fn relayed_tls(rng: &mut Rng) -> Tls {
+    let mut tls = tls(rng);
+    // Such a worker does not close behind a last word.
+    if tls.goodbye == Goodbye::Alone {
+        tls.goodbye = Goodbye::WithTheEnd;
+    }
+    tls
 }
 
 /// One of `exchanges` but the last one, whose client naps before it has the whole answer.
@@ -608,7 +939,7 @@ fn exchange(rng: &mut Rng) -> Exchange {
 
 /// Most often none. The longest ones fill half a buffer of the worker, so that the next head
 /// is cut at its end.
-fn padding(rng: &mut Rng) -> usize {
+pub(crate) fn padding(rng: &mut Rng) -> usize {
     match rng.below(4) {
         0 => rng.below(8_000) as usize,
         _ => 0,
@@ -628,7 +959,7 @@ fn body(rng: &mut Rng) -> Body {
 
 /// Often around the size of a buffer of the worker (16 KiB), sometimes more than the network
 /// holds.
-fn size(rng: &mut Rng) -> usize {
+pub(crate) fn size(rng: &mut Rng) -> usize {
     let size = match rng.below(8) {
         0 => 0,
         1..=3 => rng.below(2_000),
@@ -662,7 +993,7 @@ fn talk(rng: &mut Rng, least: usize) -> Talk {
     }
 }
 
-fn paces(rng: &mut Rng) -> Paces {
+pub(crate) fn paces(rng: &mut Rng) -> Paces {
     Paces {
         client: pace(rng),
         backend: pace(rng),
@@ -720,6 +1051,11 @@ mod tests {
             "heard: false",
             "Silence(",
             "switch: Some(",
+            "header: None",
+            "source: V4",
+            "source: V6",
+            "additions: 0",
+            "additions: 180",
         ];
         for case in of_http {
             assert!(http.contains(case), "no {case} in HTTP");
@@ -739,18 +1075,56 @@ mod tests {
         for case in of_https {
             assert!(https.contains(case), "no {case} in HTTPS");
         }
+        let http2 = drawn(Scenario::http2);
+        let of_http2 = [
+            "speaks: Http1",
+            "speaks: Http2(",
+            "served: Http1",
+            "served: Http2(",
+            "tls: Some(",
+            "tls: None",
+            "header: Some(",
+            "initial_window: 1,",
+            "starts_alone: true",
+            "padding: Some(",
+            "waits_for_the_last_byte: true",
+            "has_trailers: true",
+            "parts: Ends",
+            "parts: GoesAway",
+            "parts: Resets",
+            "parts: Waits",
+            "mishap: Some(ClientLeaves(",
+            "mishap: Some(ClientLeavesInside(",
+            "mishap: Some(BackendLeaves(",
+            "mishap: Some(BackendLeavesInside(",
+            "mishap: Some(Silence)",
+            "mishap: Some(SilenceInside)",
+            "mishap: Some(BackendIsDone)",
+            "mishap: Some(BackendHangsUp)",
+        ];
+        for case in of_http2 {
+            assert!(http2.contains(case), "no {case} in HTTP/2");
+        }
         let tcp = drawn(Scenario::tcp);
         let of_tcp = [
             "Tcp(Nowhere",
             "Tcp(FromClient",
             "Tcp(ToBackend",
             "Tcp(Through",
+            "Tcp(Replaced",
             "end: ClientEarly",
             "end: BackendEarly",
             "end: Client ",
             "end: Backend ",
             "end: ClientResets",
             "end: BackendResets",
+            "source: V6",
+            "source: Nobody",
+            "additions: 180",
+            "asks: None",
+            "asks: Some(InTls(",
+            "asks: Some(AndGoesOn)",
+            "end: ClientOnceHeard",
         ];
         for case in of_tcp {
             assert!(tcp.contains(case), "no {case} in TCP");

@@ -1,0 +1,8 @@
+// The admin adds this block to each write that it sends to an instance: one target, one action, one
+// request. `deadline` is the one of the header `Operation-Deadline`.
+check if service_audience({audience});
+check if operation({operation});
+check if resource({kind}, {id});
+check if idempotency_key({idempotency_key});
+check if request_digest({request_digest});
+check if time($t), $t < {deadline};

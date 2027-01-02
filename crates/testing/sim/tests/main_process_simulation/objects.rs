@@ -6,12 +6,15 @@ use std::{
 };
 
 use sozu_command_lib::{
+    certificate::Fingerprint,
     listener_key::ListenerKey,
     proto::command::{
-        AddBackend, ListenerType, RemoveBackend, ReplaceHttpFrontend, request::RequestType,
+        AddBackend, ListenerType, RemoveBackend, ReplaceHttpFrontend, SocketAddress,
+        request::RequestType,
     },
     state::ConfigState,
 };
+use sozu_sim::certificates::{LEAVES, Offer, leaf_called, leaf_of};
 
 /// A listener: its type and its address.
 pub type Listener = (i32, ListenerKey);
@@ -33,6 +36,18 @@ pub fn are_alike(one: &ConfigState, other: &ConfigState) -> bool {
         && one.tcp_fronts == other.tcp_fronts
         && one.udp_fronts == other.udp_fronts
         && one.certificates == other.certificates
+        && expirations(one) == expirations(other)
+}
+
+/// The dates that orders gave to the certificates of `state`, instead of their own.
+fn expirations(state: &ConfigState) -> BTreeMap<(SocketAddr, Fingerprint), i64> {
+    let places = state.certificates.keys();
+    places
+        .flat_map(|address| {
+            let entries = state.ordered_certificate_entries(*address).into_iter();
+            entries.filter_map(|(leaf, _, given)| Some(((*address, leaf), given.expired_at?)))
+        })
+        .collect()
 }
 
 /// The objects that two configurations do not share, as each of them has them.
@@ -62,6 +77,7 @@ fn objects(state: &ConfigState) -> Objects {
             // Its activity is an object of its own.
             match &mut request {
                 RequestType::AddHttpListener(listener) => listener.active = false,
+                RequestType::AddHttpsListener(listener) => listener.active = false,
                 RequestType::AddTcpListener(listener) => listener.active = false,
                 RequestType::AddUdpListener(listener) => listener.active = false,
                 _ => {}
@@ -74,14 +90,21 @@ fn objects(state: &ConfigState) -> Objects {
 /// The names of the objects that an order changes. The last one is the one that
 /// it is about. A question changes none.
 fn names(request: &RequestType) -> Vec<String> {
-    let kind = |proxy: i32| ListenerType::try_from(proxy).expect("a type of listener");
-    let listener = |kind: ListenerType, key: ListenerKey| {
-        vec![
-            format!("activity of the {kind:?} listener {key}"),
-            format!("{kind:?} listener {key}"),
-        ]
-    };
-    let key = |address| ListenerKey::from(SocketAddr::from(address));
+    if let Some((kind, key)) = listener_of(request) {
+        let kind = ListenerType::try_from(kind).expect("a type of listener");
+        let listener = format!("{kind:?} listener {key}");
+        let activity = format!("activity of the {listener}");
+        return match request {
+            RequestType::ActivateListener(_) | RequestType::DeactivateListener(_) => {
+                vec![activity]
+            }
+            RequestType::UpdateHttpListener(_)
+            | RequestType::UpdateHttpsListener(_)
+            | RequestType::UpdateTcpListener(_)
+            | RequestType::UpdateUdpListener(_) => vec![listener],
+            _ => vec![activity, listener],
+        };
+    }
     match request {
         RequestType::AddCluster(cluster) => vec![format!("cluster {}", cluster.cluster_id)],
         RequestType::RemoveCluster(cluster) => vec![format!("cluster {cluster}")],
@@ -105,6 +128,29 @@ fn names(request: &RequestType) -> Vec<String> {
         | RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
             frontend: front, ..
         }) => vec![format!("Http frontend {front}")],
+        RequestType::AddHttpsFrontend(front)
+        | RequestType::AddHttpsFrontendWithPriority(front)
+        | RequestType::RemoveHttpsFrontend(front)
+        | RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
+            frontend: front, ..
+        }) => vec![format!("Https frontend {front}")],
+        RequestType::AddCertificate(add) => {
+            let leaf = Offer::of(&add.certificate, None).leaf;
+            vec![certificate(add.address, leaf)]
+        }
+        RequestType::RemoveCertificate(remove) => {
+            vec![certificate(
+                remove.address,
+                leaf_called(&remove.fingerprint),
+            )]
+        }
+        RequestType::ReplaceCertificate(replace) => {
+            let old = leaf_called(&replace.old_fingerprint);
+            let new = Offer::of(&replace.new_certificate, None).leaf;
+            [old, new]
+                .map(|leaf| certificate(replace.address, leaf))
+                .into()
+        }
         RequestType::AddTcpFrontend(front) | RequestType::RemoveTcpFrontend(front) => {
             vec![format!(
                 "Tcp frontend {} {:?}",
@@ -115,47 +161,75 @@ fn names(request: &RequestType) -> Vec<String> {
         RequestType::AddUdpFrontend(front) | RequestType::RemoveUdpFrontend(front) => {
             vec![format!("Udp frontend {}", SocketAddr::from(front.address))]
         }
-        RequestType::AddHttpListener(config) => listener(ListenerType::Http, config.listener_key()),
-        RequestType::AddTcpListener(config) => listener(ListenerType::Tcp, config.listener_key()),
-        RequestType::AddUdpListener(config) => listener(ListenerType::Udp, config.listener_key()),
-        RequestType::RemoveListener(remove) => listener(kind(remove.proxy), remove.listener_key()),
-        RequestType::UpdateHttpListener(patch) => {
-            listener(ListenerType::Http, key(patch.address)).split_off(1)
-        }
-        RequestType::UpdateTcpListener(patch) => {
-            listener(ListenerType::Tcp, key(patch.address)).split_off(1)
-        }
-        RequestType::UpdateUdpListener(patch) => {
-            listener(ListenerType::Udp, key(patch.address)).split_off(1)
-        }
-        RequestType::ActivateListener(activate) => {
-            let mut names = listener(kind(activate.proxy), activate.listener_key());
-            names.truncate(1);
-            names
-        }
-        RequestType::DeactivateListener(deactivate) => {
-            let mut names = listener(kind(deactivate.proxy), deactivate.listener_key());
-            names.truncate(1);
-            names
-        }
         _ => Vec::new(),
     }
 }
 
-/// Whether `request` changes a listener.
-pub fn is_about_listener(request: &RequestType) -> bool {
+/// The name of a certificate, one of [`LEAVES`], at the `address` of a listener.
+fn certificate(address: SocketAddress, leaf: usize) -> String {
+    let (label, address) = (LEAVES[leaf].label, SocketAddr::from(address));
+    format!("certificate {label} at {address}")
+}
+
+/// Whether `request` has the workers open a listening socket, or close it.
+pub fn opens_or_closes(request: &RequestType) -> bool {
     matches!(
         request,
-        RequestType::AddHttpListener(_)
-            | RequestType::AddTcpListener(_)
-            | RequestType::AddUdpListener(_)
-            | RequestType::UpdateHttpListener(_)
-            | RequestType::UpdateTcpListener(_)
-            | RequestType::UpdateUdpListener(_)
-            | RequestType::RemoveListener(_)
-            | RequestType::ActivateListener(_)
-            | RequestType::DeactivateListener(_)
+        RequestType::ActivateListener(_) | RequestType::DeactivateListener(_)
     )
+}
+
+/// The listener that `request` changes.
+pub fn listener_of(request: &RequestType) -> Option<Listener> {
+    let key = |address| ListenerKey::from(SocketAddr::from(address));
+    Some(match request {
+        RequestType::AddHttpListener(config) => (ListenerType::Http.into(), config.listener_key()),
+        RequestType::AddHttpsListener(config) => {
+            (ListenerType::Https.into(), config.listener_key())
+        }
+        RequestType::AddTcpListener(config) => (ListenerType::Tcp.into(), config.listener_key()),
+        RequestType::AddUdpListener(config) => (ListenerType::Udp.into(), config.listener_key()),
+        RequestType::UpdateHttpListener(patch) => (ListenerType::Http.into(), key(patch.address)),
+        RequestType::UpdateHttpsListener(patch) => (ListenerType::Https.into(), key(patch.address)),
+        RequestType::UpdateTcpListener(patch) => (ListenerType::Tcp.into(), key(patch.address)),
+        RequestType::UpdateUdpListener(patch) => (ListenerType::Udp.into(), key(patch.address)),
+        RequestType::RemoveListener(remove) => (remove.proxy, remove.listener_key()),
+        RequestType::ActivateListener(activate) => (activate.proxy, activate.listener_key()),
+        RequestType::DeactivateListener(deactivate) => {
+            (deactivate.proxy, deactivate.listener_key())
+        }
+        _ => return None,
+    })
+}
+
+/// The type and the address of the listeners that have the frontend or the certificate that
+/// `request` changes.
+pub fn listened_at(request: &RequestType) -> Option<(i32, SocketAddr)> {
+    let (kind, address) = match request {
+        RequestType::AddHttpFrontend(front)
+        | RequestType::AddHttpFrontendWithPriority(front)
+        | RequestType::RemoveHttpFrontend(front)
+        | RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
+            frontend: front, ..
+        }) => (ListenerType::Http, front.address),
+        RequestType::AddHttpsFrontend(front)
+        | RequestType::AddHttpsFrontendWithPriority(front)
+        | RequestType::RemoveHttpsFrontend(front)
+        | RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
+            frontend: front, ..
+        }) => (ListenerType::Https, front.address),
+        RequestType::AddCertificate(add) => (ListenerType::Https, add.address),
+        RequestType::RemoveCertificate(remove) => (ListenerType::Https, remove.address),
+        RequestType::ReplaceCertificate(replace) => (ListenerType::Https, replace.address),
+        RequestType::AddTcpFrontend(front) | RequestType::RemoveTcpFrontend(front) => {
+            (ListenerType::Tcp, front.address)
+        }
+        RequestType::AddUdpFrontend(front) | RequestType::RemoveUdpFrontend(front) => {
+            (ListenerType::Udp, front.address)
+        }
+        _ => return None,
+    };
+    Some((kind.into(), address.into()))
 }
 
 /// The object that `request` is about, if it changes one.
@@ -196,12 +270,17 @@ pub fn subject(request: &RequestType, is_replayed: bool) -> Option<(String, Undo
         RequestType::AddHttpFrontend(_)
         | RequestType::AddHttpFrontendWithPriority(_)
         | RequestType::ReplaceHttpFrontend(_)
+        | RequestType::AddHttpsFrontend(_)
+        | RequestType::AddHttpsFrontendWithPriority(_)
+        | RequestType::ReplaceHttpsFrontend(_)
         | RequestType::AddTcpFrontend(_)
         | RequestType::AddUdpFrontend(_)
         | RequestType::AddHttpListener(_)
+        | RequestType::AddHttpsListener(_)
         | RequestType::AddTcpListener(_)
         | RequestType::AddUdpListener(_)
         | RequestType::RemoveHttpFrontend(_)
+        | RequestType::RemoveHttpsFrontend(_)
         | RequestType::RemoveTcpFrontend(_)
         | RequestType::RemoveUdpFrontend(_) => Undo::Full,
         RequestType::ActivateListener(_) if !is_replayed => Undo::Full,
@@ -209,11 +288,24 @@ pub fn subject(request: &RequestType, is_replayed: bool) -> Option<(String, Undo
         | RequestType::RemoveListener(_)
         | RequestType::DeactivateListener(_)
         | RequestType::UpdateHttpListener(_)
+        | RequestType::UpdateHttpsListener(_)
         | RequestType::UpdateTcpListener(_)
         | RequestType::UpdateUdpListener(_) => Undo::None,
         _ => return None,
     };
     Some((whole(&object(request)?).to_owned(), undo))
+}
+
+/// Whether `request` removes a frontend of `cluster`.
+pub fn removes_a_frontend_of(request: &RequestType, cluster: &str) -> bool {
+    match request {
+        RequestType::RemoveHttpFrontend(front) | RequestType::RemoveHttpsFrontend(front) => {
+            front.cluster_id.as_deref() == Some(cluster)
+        }
+        RequestType::RemoveTcpFrontend(front) => front.cluster_id == cluster,
+        RequestType::RemoveUdpFrontend(front) => front.cluster_id == cluster,
+        _ => false,
+    }
 }
 
 /// The listener that the activity `name` belongs to, or the object `name` itself.
@@ -229,7 +321,9 @@ pub fn clusters(objects: &Objects) -> BTreeMap<&str, Vec<&RequestType>> {
             RequestType::AddCluster(cluster) => Some(&cluster.cluster_id),
             RequestType::AddBackend(backend) => Some(&backend.cluster_id),
             RequestType::AddHttpFrontend(front)
-            | RequestType::AddHttpFrontendWithPriority(front) => front.cluster_id.as_ref(),
+            | RequestType::AddHttpFrontendWithPriority(front)
+            | RequestType::AddHttpsFrontend(front)
+            | RequestType::AddHttpsFrontendWithPriority(front) => front.cluster_id.as_ref(),
             RequestType::AddTcpFrontend(front) => Some(&front.cluster_id),
             RequestType::AddUdpFrontend(front) => Some(&front.cluster_id),
             _ => None,
@@ -249,17 +343,25 @@ pub fn hashes(state: &ConfigState) -> BTreeMap<String, u64> {
         .collect()
 }
 
+/// The listeners of `state`, and whether each accepts traffic.
+pub fn listeners(state: &ConfigState) -> BTreeMap<Listener, bool> {
+    let http = state.http_listeners.iter();
+    let https = state.https_listeners.iter();
+    let tcp = state.tcp_listeners.iter();
+    let udp = state.udp_listeners.iter();
+    http.map(|(key, l)| ((ListenerType::Http.into(), key.to_owned()), l.active))
+        .chain(https.map(|(key, l)| ((ListenerType::Https.into(), key.to_owned()), l.active)))
+        .chain(tcp.map(|(key, l)| ((ListenerType::Tcp.into(), key.to_owned()), l.active)))
+        .chain(udp.map(|(key, l)| ((ListenerType::Udp.into(), key.to_owned()), l.active)))
+        .collect()
+}
+
 /// The listeners that accept traffic in `state`.
 pub fn active_listeners(state: &ConfigState) -> BTreeSet<Listener> {
-    let http = state.http_listeners.iter().filter(|(_, l)| l.active);
-    let https = state.https_listeners.iter().filter(|(_, l)| l.active);
-    let tcp = state.tcp_listeners.iter().filter(|(_, l)| l.active);
-    let udp = state.udp_listeners.iter().filter(|(_, l)| l.active);
-    http.map(|(key, _)| (ListenerType::Http as i32, key.to_owned()))
-        .chain(https.map(|(key, _)| (ListenerType::Https as i32, key.to_owned())))
-        .chain(tcp.map(|(key, _)| (ListenerType::Tcp as i32, key.to_owned())))
-        .chain(udp.map(|(key, _)| (ListenerType::Udp as i32, key.to_owned())))
-        .collect()
+    let active = listeners(state)
+        .into_iter()
+        .filter(|(_, is_active)| *is_active);
+    active.map(|(listener, _)| listener).collect()
 }
 
 /// A few words on `request`, for the log of a seed and for a failed assertion.
@@ -307,11 +409,19 @@ pub fn assert_same(
     (expected, actual)
 }
 
-/// The HTTP frontends of `state`, in the order of its replay. Those of one position
-/// (`files.rs`) answer in that order: the first one that matches wins.
+/// The HTTP and HTTPS frontends of `state` in the order of its replay, then its certificates in
+/// theirs. Of the frontends of one position (`files.rs`), the first one that matches wins, and
+/// of the certificates that expire together, the last one.
 pub fn rules(state: &ConfigState) -> Vec<(SocketAddr, String)> {
     let fronts = state.http_fronts_in_replay_order(None);
+    let fronts = fronts.chain(state.https_fronts_in_replay_order(None));
+    let places: BTreeSet<SocketAddr> = state.certificates.keys().copied().collect();
+    let certificates = places.into_iter().flat_map(|address| {
+        let entries = state.ordered_certificate_entries(address).into_iter();
+        entries.map(move |(leaf, ..)| (address, certificate(address.into(), leaf_of(&leaf))))
+    });
     fronts
         .map(|front| (front.address, front.hostname.to_owned()))
+        .chain(certificates)
         .collect()
 }

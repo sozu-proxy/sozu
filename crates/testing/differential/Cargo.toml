@@ -24,12 +24,17 @@ moonpool-core = { workspace = true, features = ["tokio-providers"] }
 moonpool-sim = { workspace = true }
 # The generator of random numbers that a seed starts.
 moonpool-walk = { workspace = true }
+# An access log is read in the format that a machine reads.
+prost = { workspace = true }
 # What a client of TLS offers and hears (`sozu_sim::tls`).
 rustls = { workspace = true }
+# The ids of the requests, in an access log.
+rusty_ulid = { workspace = true }
 socket2 = { workspace = true }
 sozu-command-lib = { workspace = true }
 sozu-lib = { workspace = true, features = ["crypto-aws-lc-rs"] }
 sozu-runtime-moonpool = { workspace = true }
 # The HTTP/1.1 of the peers (`sozu_sim::peer`), which shares no code with Sōzu's.
 sozu-sim = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt", "time"] }

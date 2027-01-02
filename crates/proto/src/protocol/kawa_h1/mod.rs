@@ -22,6 +22,7 @@
 //! Long-form map: `crates/proto/src/protocol/kawa_h1/LIFECYCLE.md`.
 
 pub mod answers;
+pub(crate) mod connection_auth;
 pub(crate) mod diagnostics;
 pub mod editor;
 pub mod parser;

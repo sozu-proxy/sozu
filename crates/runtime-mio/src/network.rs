@@ -4,7 +4,7 @@
 //! What it does with a connection is in [`socket`](crate::socket).
 
 use std::{
-    io,
+    fmt, io,
     net::SocketAddr,
     ops::Deref,
     os::fd::{AsRawFd, FromRawFd, RawFd},
@@ -19,7 +19,7 @@ use sozu_proto::{
     Interest, Token,
     runtime::WorkerNetwork,
     socket::ServerBindError,
-    transport::Network,
+    transport::{MakeRoom, Network},
     udp::{UdpNetwork, UdpProbeNetwork},
 };
 
@@ -46,9 +46,14 @@ pub fn connect_backend(address: SocketAddr, unix_path: Option<&str>) -> io::Resu
     };
     let unix_address = sozu_command_lib::config::parse_backend_unix_path(unix_path)
         .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
-    // The error names the socket: `address` is all the failure logs carry.
-    let stream = mio::net::UnixStream::connect_addr(&unix_address)
-        .map_err(|error| io::Error::new(error.kind(), format!("{unix_path}: {error}")))?;
+    // The error names the socket: `address` is all the failure logs carry. A process that
+    // lacks a descriptor says nothing about the socket, and `MioNetwork::with_room` has
+    // to recognize it.
+    let stream =
+        mio::net::UnixStream::connect_addr(&unix_address).map_err(|error| match error {
+            error if error.lacks_a_descriptor() => error,
+            error => io::Error::new(error.kind(), format!("{unix_path}: {error}")),
+        })?;
     let stream = TcpStream::from_std(std::net::TcpStream::from(std::os::fd::OwnedFd::from(
         stream,
     )));
@@ -62,32 +67,74 @@ pub fn connect_backend(address: SocketAddr, unix_path: Option<&str>) -> io::Resu
     Ok(stream)
 }
 
+/// An error of a call that opens a descriptor.
+trait OpenError {
+    /// Whether the call failed because the process, or the machine, has no descriptor left.
+    fn lacks_a_descriptor(&self) -> bool;
+}
+
+impl OpenError for io::Error {
+    fn lacks_a_descriptor(&self) -> bool {
+        matches!(self.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+    }
+}
+
+impl OpenError for ServerBindError {
+    fn lacks_a_descriptor(&self) -> bool {
+        matches!(self, Self::SocketCreationError(error) if error.lacks_a_descriptor())
+    }
+}
+
 /// The network of a worker of production: the sockets of the kernel, and the events that
 /// the `mio::Poll` of this registry returns.
-#[derive(Debug)]
-pub struct MioNetwork(pub Registry);
+pub struct MioNetwork {
+    registry: Registry,
+    /// See [`Network::make_room_with`].
+    make_room: Option<MakeRoom>,
+}
 
 impl MioNetwork {
     /// The network whose events `poll` returns.
     pub fn of(poll: &Poll) -> io::Result<Self> {
-        poll.registry().try_clone().map(Self)
+        poll.registry().try_clone().map(Self::from)
     }
 
     /// Another handle on the same network.
     pub fn try_clone(&self) -> io::Result<Self> {
-        self.0.try_clone().map(Self)
+        Ok(Self {
+            registry: self.registry.try_clone()?,
+            make_room: self.make_room.clone(),
+        })
+    }
+
+    /// Call `open`, and once more when it found no descriptor and the worker had one to
+    /// give back. What it gives back, it closes: one is enough for one call.
+    fn with_room<T, E: OpenError>(&self, open: impl Fn() -> Result<T, E>) -> Result<T, E> {
+        match (open(), &self.make_room) {
+            (Err(error), Some(make_room)) if error.lacks_a_descriptor() && make_room() => open(),
+            (opened, _) => opened,
+        }
     }
 }
 
 impl From<Registry> for MioNetwork {
     fn from(registry: Registry) -> Self {
-        Self(registry)
+        Self {
+            registry,
+            make_room: None,
+        }
+    }
+}
+
+impl fmt::Debug for MioNetwork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("MioNetwork").field(&self.registry).finish()
     }
 }
 
 impl AsRawFd for MioNetwork {
     fn as_raw_fd(&self) -> RawFd {
-        self.0.as_raw_fd()
+        self.registry.as_raw_fd()
     }
 }
 
@@ -95,7 +142,7 @@ impl Deref for MioNetwork {
     type Target = Registry;
 
     fn deref(&self) -> &Registry {
-        &self.0
+        &self.registry
     }
 }
 
@@ -103,16 +150,21 @@ impl Network for MioNetwork {
     type Stream = MioStream;
     type Listener = TcpListener;
 
+    fn make_room_with(&mut self, make_room: MakeRoom) {
+        self.make_room = Some(make_room);
+    }
+
     fn dial(&self, address: SocketAddr, unix_path: Option<&str>) -> io::Result<MioStream> {
-        connect_backend(address, unix_path).map(MioStream)
+        let stream = self.with_room(|| connect_backend(address, unix_path))?;
+        Ok(MioStream(stream))
     }
 
     fn register(&self, stream: &mut MioStream, token: Token, interest: Interest) -> io::Result<()> {
-        register(&self.0, &mut stream.0, token, interest)
+        register(&self.registry, &mut stream.0, token, interest)
     }
 
     fn deregister(&self, stream: &mut MioStream) -> io::Result<()> {
-        self.0.deregister(&mut stream.0)
+        self.registry.deregister(&mut stream.0)
     }
 
     fn listen(
@@ -120,7 +172,7 @@ impl Network for MioNetwork {
         address: SocketAddr,
         interface: Option<&str>,
     ) -> Result<TcpListener, ServerBindError> {
-        server_bind(address, interface)
+        self.with_room(|| server_bind(address, interface))
     }
 
     fn set_listener_nodelay(&self, listener: &TcpListener) -> io::Result<()> {
@@ -128,15 +180,15 @@ impl Network for MioNetwork {
     }
 
     fn register_listener(&self, listener: &mut TcpListener, token: Token) -> io::Result<()> {
-        register(&self.0, listener, token, Interest::READABLE)
+        register(&self.registry, listener, token, Interest::READABLE)
     }
 
     fn deregister_listener(&self, listener: &mut TcpListener) -> io::Result<()> {
-        self.0.deregister(listener)
+        self.registry.deregister(listener)
     }
 
     fn accept(&self, listener: &TcpListener) -> io::Result<(MioStream, SocketAddr)> {
-        let (stream, peer) = listener.accept()?;
+        let (stream, peer) = self.with_room(|| listener.accept())?;
         Ok((MioStream(stream), peer))
     }
 }
@@ -146,15 +198,16 @@ impl UdpProbeNetwork for MioNetwork {
     type Datagram = UdpSocket;
 
     fn connect_datagram(&self, address: SocketAddr) -> io::Result<UdpSocket> {
-        udp_connect(address).map_err(io::Error::other)
+        self.with_room(|| udp_connect(address))
+            .map_err(io::Error::other)
     }
 
     fn register_datagram(&self, socket: &mut UdpSocket, token: Token) -> io::Result<()> {
-        register(&self.0, socket, token, Interest::READABLE)
+        register(&self.registry, socket, token, Interest::READABLE)
     }
 
     fn deregister_datagram(&self, socket: &mut UdpSocket) -> io::Result<()> {
-        self.0.deregister(socket)
+        self.registry.deregister(socket)
     }
 
     fn send(&self, socket: &UdpSocket, payload: &[u8]) -> io::Result<usize> {
@@ -172,7 +225,7 @@ impl UdpNetwork for MioNetwork {
         address: SocketAddr,
         interface: Option<&str>,
     ) -> Result<UdpSocket, ServerBindError> {
-        udp_bind(address, interface)
+        self.with_room(|| udp_bind(address, interface))
     }
 
     fn datagram_address(&self, socket: &UdpSocket) -> io::Result<SocketAddr> {
@@ -185,7 +238,7 @@ impl UdpNetwork for MioNetwork {
         token: Token,
         interest: Interest,
     ) -> io::Result<()> {
-        reregister(&self.0, socket, token, interest)
+        reregister(&self.registry, socket, token, interest)
     }
 
     fn send_to(

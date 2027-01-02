@@ -10,11 +10,15 @@
 //! 2. call `Worker::start`, once;
 //! 3. then, until a turn answers [`AfterTurn::Stop`](crate::turn::AfterTurn), call
 //!    `Worker::before_wait`, wait for an event for as long as it says at most, and give
-//!    the events to `Worker::turn`, in their order.
+//!    the events to `Worker::turn`, in their order. A wait that leaves some for the next
+//!    gives [`EVENTS_PER_TURN`](crate::turn::EVENTS_PER_TURN) of them or more, the first
+//!    that came: the worker takes fewer for all there was, and judges the deadlines of
+//!    the peers it did not hear of.
 //!
 //! `sozu_runtime_mio::server::Server` is that loop on mio, over the sockets of the kernel.
 //! Two things are of the thread and not of the runtime: the clock ([`clock`](crate::clock)) and
-//! the timers ([`TIMER`](crate::server::TIMER)).
+//! the timers ([`TIMER`](crate::server::TIMER)). A simulation that runs several workers on one
+//! thread keeps each of them in a [`GivenThread`](crate::thread::GivenThread).
 
 use std::{io, os::fd::RawFd};
 

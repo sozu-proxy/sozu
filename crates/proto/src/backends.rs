@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
+    io,
     net::SocketAddr,
     num::NonZeroU64,
     ops::Deref,
@@ -338,6 +339,25 @@ pub(crate) fn publish_availability(
     }
 }
 
+/// Push the event of a verdict that active health checks just changed: they marked
+/// `backend` UP or DOWN. `HealthChecker` (`crates/proto/src/health_check.rs`) and
+/// `UdpHealthChecker` (`crates/proto/src/udp/health.rs`) say it the same way.
+pub(crate) fn push_health_event(backend: &Backend, cluster_id: &str) {
+    let kind = if backend.health.is_healthy() {
+        EventKind::HealthCheckHealthy
+    } else {
+        EventKind::HealthCheckUnhealthy
+    };
+    push_event(Event {
+        kind: kind as i32,
+        cluster_id: Some(cluster_id.to_owned()),
+        backend_id: Some(backend.backend_id.to_owned()),
+        address: Some(backend.address.into()),
+        metric_detail: None,
+        worker_id: None,
+    });
+}
+
 /// Publish a [`PassiveOutcome`] of `backend` in `cluster_id`: the
 /// `backend.passive.errors.<kind>` counter of a counted failure, then for its
 /// transition the `backend.down` / `backend.up` counters, the
@@ -441,7 +461,19 @@ pub struct Backend {
     pub address: SocketAddr,
     pub status: BackendStatus,
     pub retry_policy: retry::RetryPolicyWrapper,
+    /// The connections open to this backend in this worker, at rest or not:
+    /// what its cap is about ([`Self::has_connection_room`]).
     pub active_connections: usize,
+    /// How many of `active_connections` are at rest: no session holds them, and the
+    /// next request may go on one of them. They count for the cap and are no
+    /// load ([`Self::connections_in_use`]). Changed only by
+    /// [`Self::rest_connection`] and [`Self::resume_connection`].
+    pub(crate) idle_connections: usize,
+    /// How many times an update changed the way this backend is dialed
+    /// (`unix_path`), in `BackendList::add_backend`. A connection remembers
+    /// the value it was dialed under, and one of an older value leads
+    /// elsewhere than a new dial would.
+    pub(crate) dial_generation: u64,
     pub active_requests: usize,
     /// The UDP flows open on this backend in this worker, counted by
     /// [`Self::open_flow`] and [`Self::close_flow`]. Apart from
@@ -517,6 +549,8 @@ impl Backend {
             status: BackendStatus::Normal,
             retry_policy: desired_policy.into(),
             active_connections: 0,
+            idle_connections: 0,
+            dial_generation: 0,
             active_requests: 0,
             active_flows: 0,
             failures: 0,
@@ -576,8 +610,8 @@ impl Backend {
     /// leaves selection only until one of its connections closes. Its
     /// `active_connections` counts every connection it carries in this
     /// worker: a TCP session's, an HTTP dial reserved by
-    /// `BackendMap::reserve_backend` and the connection it becomes, pooled
-    /// and idle or not.
+    /// `BackendMap::reserve_backend` and the connection it becomes, at rest
+    /// or not. An HTTP request may do with less: [`Self::has_request_room`].
     pub fn has_connection_room(&self, cluster_default: Option<u32>) -> bool {
         let room = self
             .connection_limit(cluster_default)
@@ -587,6 +621,80 @@ impl Backend {
             "only a capped backend can run out of room"
         );
         room
+    }
+
+    /// Whether one more HTTP request can go to this backend without passing
+    /// its connection cap: it may take a new connection
+    /// ([`Self::has_connection_room`]), or one of those it has is at rest.
+    /// Without the second case, a backend at its cap would refuse requests
+    /// while its connections wait for one.
+    pub fn has_request_room(&self, cluster_default: Option<u32>) -> bool {
+        let room = self.idle_connections > 0 || self.has_connection_room(cluster_default);
+        debug_assert!(
+            room || self.connection_limit(cluster_default).is_some(),
+            "only a capped backend can run out of room"
+        );
+        debug_assert!(
+            room || self.connections_in_use() == self.active_connections,
+            "a backend without room has no connection at rest"
+        );
+        room
+    }
+
+    /// The connections that a session holds: what a policy weighs as the load
+    /// of this backend. Those at rest do nothing, and a backend that
+    /// answered many clients a moment ago is no busier for it.
+    pub fn connections_in_use(&self) -> usize {
+        self.check_connections();
+        self.active_connections
+            .saturating_sub(self.idle_connections)
+    }
+
+    /// The connections at rest are among those that are open.
+    fn check_connections(&self) {
+        debug_assert!(
+            self.idle_connections <= self.active_connections,
+            "{} connections at rest among {} open ones",
+            self.idle_connections,
+            self.active_connections
+        );
+        debug_assert!(
+            self.status != BackendStatus::Closed || self.active_connections == 0,
+            "a closed backend has no connection left"
+        );
+    }
+
+    /// One of the connections in use comes to rest: its session gives it
+    /// back, still open. `active_connections` does not move.
+    pub fn rest_connection(&mut self) {
+        debug_assert!(
+            self.connections_in_use() > 0,
+            "only a connection in use comes to rest"
+        );
+        debug_assert_eq!(
+            self.status,
+            BackendStatus::Normal,
+            "a connection of a removed backend is closed, never kept for a request"
+        );
+        self.idle_connections += 1;
+        self.check_connections();
+    }
+
+    /// A connection at rest is taken: by a session that has a request for it,
+    /// or to be closed, which [`Self::dec_connections`] then counts.
+    /// `active_connections` does not move.
+    pub fn resume_connection(&mut self) {
+        debug_assert!(
+            self.idle_connections > 0,
+            "no connection of this backend is at rest"
+        );
+        let in_use = self.connections_in_use();
+        self.idle_connections = self.idle_connections.saturating_sub(1);
+        debug_assert_eq!(
+            self.connections_in_use(),
+            in_use + 1,
+            "a connection taken from rest is in use"
+        );
     }
 
     /// This backend, dialed over the UNIX domain socket `unix_path` instead
@@ -940,9 +1048,16 @@ impl Backend {
         }
     }
 
+    /// A connection in use closes. One at rest is taken first
+    /// ([`Self::resume_connection`]).
+    ///
     /// TODO: normalize with saturating_sub()
     pub fn dec_connections(&mut self) -> Option<usize> {
         let before = self.active_connections;
+        debug_assert!(
+            before == 0 || self.connections_in_use() > 0,
+            "a connection at rest must be taken before it closes"
+        );
         match self.status {
             BackendStatus::Normal => {
                 if self.active_connections > 0 {
@@ -1067,9 +1182,10 @@ impl Backend {
         self.connection_time.observe(dur.as_nanos() as f64, now);
     }
 
-    /// The connection-time cost of this backend, as seen at `now`.
+    /// The connection-time cost of this backend, as seen at `now`, for the
+    /// connections in use.
     pub fn peak_ewma_connection(&mut self, now: Instant) -> f64 {
-        self.connection_time.get(self.active_connections, now)
+        self.connection_time.get(self.connections_in_use(), now)
     }
 
     /// Open a connection to this backend on `network`. A failure at `now` arms
@@ -1080,35 +1196,39 @@ impl Backend {
         now: Instant,
         rng: &mut R,
     ) -> Result<N::Stream, BackendError> {
-        self.try_connect_observed(network, now, rng).0
+        let (address, unix_path) = self.dial_target()?;
+        let dialed = network.dial(address, unix_path.as_deref());
+        self.count_dial(dialed, now, rng).0
     }
 
-    /// [`Self::try_connect`], also returning what a failure did to passive
-    /// detection, for [`BackendMap::backend_from_cluster_id`] to publish
-    /// under the cluster's id.
-    fn try_connect_observed<N: Network, R: Rng + ?Sized>(
+    /// Where a connection to this backend leads: its address, and its Unix socket when it
+    /// has one. It is a copy, because nobody holds a backend while it dials
+    /// ([`Network::make_room_with`]).
+    fn dial_target(&self) -> Result<(SocketAddr, Option<String>), BackendError> {
+        if self.status != BackendStatus::Normal {
+            return Err(BackendError::Status(self.status.to_owned()));
+        }
+        Ok((self.address, self.unix_path.clone()))
+    }
+
+    /// Count what became of a dial to [`Self::dial_target`]: one more connection, or one
+    /// more failure. Also returns what a failure did to passive detection, for
+    /// [`BackendMap::backend_from_cluster_id`] to publish under the cluster's id.
+    fn count_dial<S, R: Rng + ?Sized>(
         &mut self,
-        network: &N,
+        dialed: io::Result<S>,
         now: Instant,
         rng: &mut R,
-    ) -> (Result<N::Stream, BackendError>, PassiveOutcome) {
-        if self.status != BackendStatus::Normal {
-            return (
-                Err(BackendError::Status(self.status.to_owned())),
-                PassiveTransition::Unchanged.into(),
-            );
-        }
-        // Reaching the connect attempt implies we passed the status gate; the
-        // failure counter is whatever prior attempts accumulated.
+    ) -> (Result<S, BackendError>, PassiveOutcome) {
         debug_assert_eq!(
             self.status,
             BackendStatus::Normal,
-            "try_connect only attempts a connection on a Normal backend"
+            "only a Normal backend is dialed"
         );
         let failures_before = self.failures;
         let connections_before = self.active_connections;
 
-        match network.dial(self.address, self.unix_path.as_deref()) {
+        match dialed {
             Ok(tcp_stream) => {
                 //self.retry_policy.succeed();
                 self.inc_connections();
@@ -1720,6 +1840,23 @@ impl BackendMap {
         }
     }
 
+    /// The backend of `cluster_id` that `backend_id` and `address` identify.
+    pub fn find_backend(
+        &self,
+        cluster_id: &str,
+        backend_id: &str,
+        address: &SocketAddr,
+    ) -> Option<Rc<RefCell<Backend>>> {
+        let backends = self.backends.get(cluster_id)?;
+        let found = backends.find_backend_by_identity(backend_id, address)?;
+        debug_assert_eq!(
+            found.borrow().status,
+            BackendStatus::Normal,
+            "a backend leaves its cluster when it is removed"
+        );
+        Some(Rc::clone(found))
+    }
+
     /// Whether `cluster_id` still holds a backend carrying `backend_id`, at
     /// any address. Backend metrics are labelled by id alone, so every entry
     /// sharing an id feeds one metrics row.
@@ -1764,24 +1901,29 @@ impl BackendMap {
         key: Option<u64>,
         now: Instant,
     ) -> Result<(Rc<RefCell<Backend>>, N::Stream), BackendError> {
-        let next_backend =
-            self.select_backend(cluster_id, key, now, &[], RequestUnit::Session, false)?;
+        let demand = Demand::Connection(RequestUnit::Session);
+        let next_backend = self.select_backend(cluster_id, key, now, &[], demand, false)?;
 
-        let tcp_stream = {
-            let mut borrowed_backend = next_backend.borrow_mut();
-
+        let target = {
+            let backend = next_backend.borrow();
             debug!(
                 "Connecting {} -> {:?}",
                 cluster_id,
                 (
-                    borrowed_backend.address,
-                    borrowed_backend.active_connections,
-                    borrowed_backend.failures
+                    backend.address,
+                    backend.active_connections,
+                    backend.failures
                 )
             );
-
-            let (connected, outcome) =
-                borrowed_backend.try_connect_observed(network, now, &mut self.rng);
+            backend.dial_target()
+        };
+        let dialed = target.map(|(address, unix_path)| network.dial(address, unix_path.as_deref()));
+        let tcp_stream = {
+            let mut borrowed_backend = next_backend.borrow_mut();
+            let (connected, outcome) = match dialed {
+                Ok(dialed) => borrowed_backend.count_dial(dialed, now, &mut self.rng),
+                Err(refused) => (Err(refused), PassiveTransition::Unchanged.into()),
+            };
             if outcome != PassiveTransition::Unchanged.into() {
                 log_passive_transition(
                     outcome.transition,
@@ -1863,47 +2005,133 @@ impl BackendMap {
         now: Instant,
         exclude: &[SocketAddr],
     ) -> Result<Rc<RefCell<Backend>>, BackendError> {
-        self.reserve_selected(cluster_id, key, now, exclude, false)
+        let demand = Demand::Connection(RequestUnit::Request);
+        let backend = self.choose(cluster_id, None, key, now, exclude, demand)?;
+        self.reserve_chosen(cluster_id, &backend)?;
+        Ok(backend)
     }
 
-    /// [`Self::reserve_backend_excluding`], for a client whose sticky backend
-    /// was skipped for being at its connection cap (`sticky_at_cap`), which
-    /// the selection then counts as one that skipped a full backend.
-    fn reserve_selected(
+    /// Choose the backend of one HTTP request of `cluster_id` at `now`, and
+    /// reserve nothing: the request may go on a connection that is already
+    /// open. When it needs a new one, [`Self::reserve_chosen`] comes next, with
+    /// nothing in between that yields.
+    ///
+    /// `sticky_session` is the cookie of the client on a frontend that sticks,
+    /// `key` its affinity key and `exclude` the backends that this request
+    /// already failed to connect to, as for
+    /// [`Self::reserve_sticky_backend_excluding`]. A backend at its connection
+    /// cap stays a candidate while it has a connection at rest, or while
+    /// `has_stream_room` says that the session of the request holds an HTTP/2
+    /// connection to it with room for a stream.
+    pub fn select_for_request(
         &mut self,
         cluster_id: &str,
+        sticky_session: Option<&str>,
         key: Option<u64>,
         now: Instant,
         exclude: &[SocketAddr],
-        sticky_at_cap: bool,
+        has_stream_room: HasStreamRoom<'_>,
     ) -> Result<Rc<RefCell<Backend>>, BackendError> {
-        let backend = self.select_backend(
-            cluster_id,
-            key,
-            now,
-            exclude,
-            RequestUnit::Request,
-            sticky_at_cap,
-        )?;
+        let demand = Demand::Request(has_stream_room);
+        self.choose(cluster_id, sticky_session, key, now, exclude, demand)
+    }
+
+    /// How many connections `backend`, of `cluster_id`, may have
+    /// ([`Backend::connection_limit`]); `None` for as many as it needs.
+    pub fn connection_limit(&self, cluster_id: &str, backend: &Backend) -> Option<usize> {
+        let default =
+            (self.backends.get(cluster_id)).and_then(BackendList::max_connections_per_backend);
+        backend.connection_limit(default)
+    }
+
+    /// Whether `backend`, of `cluster_id`, may have one more connection
+    /// ([`Backend::has_connection_room`]).
+    pub fn has_connection_room(&self, cluster_id: &str, backend: &Backend) -> bool {
+        let default =
+            (self.backends.get(cluster_id)).and_then(BackendList::max_connections_per_backend);
+        backend.has_connection_room(default)
+    }
+
+    /// Reserve, on the `backend` of `cluster_id` that a selection has just
+    /// chosen, the connection that its caller is about to dial: see
+    /// [`Self::reserve_backend`] for what releases it.
+    ///
+    /// The backend must be below its cap. One that [`Self::select_for_request`]
+    /// chose at its cap for its connections at rest has to lose one of them
+    /// first.
+    pub fn reserve_chosen(
+        &self,
+        cluster_id: &str,
+        backend: &Rc<RefCell<Backend>>,
+    ) -> Result<(), BackendError> {
+        // Re-evaluate on a successful selection, as the connecting path does
+        // on a successful connect, so an AllDown -> Available recovery is
+        // reported the moment a request reaches a backend again.
+        self.record_cluster_availability(cluster_id);
         // No other selection runs between the choice and this reservation:
         // the worker is single-threaded and nothing in between yields. The
         // backend was below its cap when chosen, so the reservation keeps
         // `active_connections` within it.
         debug_assert!(
-            {
-                let cluster_default = self
-                    .backends
-                    .get(cluster_id)
-                    .and_then(BackendList::max_connections_per_backend);
-                backend.borrow().has_connection_room(cluster_default)
-            },
+            self.has_connection_room(cluster_id, &backend.borrow()),
             "a backend reserved by selection must be below its connection cap"
         );
-        backend.borrow_mut().reserve_connection()?;
-        // Re-evaluate on a successful selection, as the connecting path does
-        // on a successful connect, so an AllDown -> Available recovery is
-        // reported the moment a request reaches a backend again.
-        self.record_cluster_availability(cluster_id);
+        debug_assert!(
+            self.backends.get(cluster_id).is_some_and(|list| {
+                let mut backends = list.backends.iter();
+                backends.any(|known| Rc::ptr_eq(known, backend))
+            }),
+            "a connection is reserved on a backend of its cluster"
+        );
+        backend.borrow_mut().reserve_connection()
+    }
+
+    /// Choose a backend of `cluster_id` for `demand`: the one that
+    /// `sticky_session` names if it can take it, else the pick of the policy.
+    fn choose(
+        &mut self,
+        cluster_id: &str,
+        sticky_session: Option<&str>,
+        key: Option<u64>,
+        now: Instant,
+        exclude: &[SocketAddr],
+        demand: Demand<'_>,
+    ) -> Result<Rc<RefCell<Backend>>, BackendError> {
+        let mut sticky_at_cap = false;
+        if let Some(sticky_session) = sticky_session {
+            let sticky = self
+                .backends
+                .get_mut(cluster_id)
+                .and_then(|list| list.find_sticky_for(sticky_session, now, demand))
+                .filter(|backend| !exclude.contains(&backend.borrow().address));
+            if let Some(backend) = sticky {
+                return Ok(Rc::clone(backend));
+            }
+            // A sticky backend at its connection cap is skipped like any
+            // other full backend: the client is served by an ordinary
+            // selection, and answered a cookie for the backend it lands
+            // on (sozu-proxy/sozu#1984).
+            sticky_at_cap = self
+                .backends
+                .get(cluster_id)
+                .is_some_and(|list| list.sticky_at_cap(sticky_session, now, exclude));
+            debug!(
+                "Couldn't find a backend corresponding to sticky_session {} for cluster {}{}",
+                sticky_session,
+                cluster_id,
+                if sticky_at_cap {
+                    ": it is at its max_connections"
+                } else {
+                    ""
+                }
+            );
+        }
+        let backend = self.select_backend(cluster_id, key, now, exclude, demand, sticky_at_cap)?;
+        debug_assert_eq!(
+            backend.borrow().status,
+            BackendStatus::Normal,
+            "only a backend of the configuration can be chosen"
+        );
         Ok(backend)
     }
 
@@ -1935,44 +2163,14 @@ impl BackendMap {
         now: Instant,
         exclude: &[SocketAddr],
     ) -> Result<Rc<RefCell<Backend>>, BackendError> {
-        let sticky = self
-            .backends
-            .get_mut(cluster_id)
-            .and_then(|cluster_backends| cluster_backends.find_sticky(sticky_session, now))
-            .filter(|backend| !exclude.contains(&backend.borrow().address))
-            .cloned();
-        match sticky {
-            Some(backend) => {
-                backend.borrow_mut().reserve_connection()?;
-                Ok(backend)
-            }
-            None => {
-                // A sticky backend at its connection cap is skipped like any
-                // other full backend: the client is served by an ordinary
-                // selection, and answered a cookie for the backend it lands
-                // on (sozu-proxy/sozu#1984).
-                let sticky_at_cap = self
-                    .backends
-                    .get(cluster_id)
-                    .is_some_and(|list| list.sticky_at_cap(sticky_session, now, exclude));
-                debug!(
-                    "Couldn't find a backend corresponding to sticky_session {} for cluster {}{}",
-                    sticky_session,
-                    cluster_id,
-                    if sticky_at_cap {
-                        ": it is at its max_connections"
-                    } else {
-                        ""
-                    }
-                );
-                self.reserve_selected(cluster_id, key, now, exclude, sticky_at_cap)
-            }
-        }
+        let demand = Demand::Connection(RequestUnit::Request);
+        let backend = self.choose(cluster_id, Some(sticky_session), key, now, exclude, demand)?;
+        self.reserve_chosen(cluster_id, &backend)?;
+        Ok(backend)
     }
 
-    /// Choose a backend of `cluster_id` at `now`, counting the selection in
-    /// `unit`, and publish the cluster's availability when nothing can be
-    /// chosen.
+    /// Choose by its policy a backend of `cluster_id` for `demand` at `now`, and
+    /// publish the cluster's availability when nothing can be chosen.
     ///
     /// `sticky_at_cap` says the client's sticky backend was already skipped
     /// for being at its connection cap, so a pick here counts as a selection
@@ -1986,7 +2184,7 @@ impl BackendMap {
         key: Option<u64>,
         now: Instant,
         exclude: &[SocketAddr],
-        unit: RequestUnit,
+        demand: Demand<'_>,
         sticky_at_cap: bool,
     ) -> Result<Rc<RefCell<Backend>>, BackendError> {
         let cluster_backends = self
@@ -2009,8 +2207,7 @@ impl BackendMap {
             "selection runs only on a non-empty backend list"
         );
 
-        let (picked, outcome, capacity) =
-            cluster_backends.select_with_key_excluding(key, now, exclude, unit);
+        let (picked, outcome, capacity) = cluster_backends.select_for(key, now, exclude, demand);
         let capacity = match capacity {
             CapacityOutcome::Unconstrained if sticky_at_cap => CapacityOutcome::SkippedFull,
             capacity => capacity,
@@ -2018,8 +2215,17 @@ impl BackendMap {
         record_shard_outcome(cluster_id, outcome, picked.is_some());
         record_capacity_outcome(cluster_id, capacity, picked.is_some());
         cluster_backends.latch_all_full_warning(cluster_id, capacity, picked.is_some());
+        // A request that finds an open connection reserves none, and is the first to
+        // tell that an outage is over. Otherwise it has nothing new to tell.
+        let ends_outage = matches!(demand, Demand::Request(_))
+            && cluster_backends.availability.get() == ClusterAvailability::AllDown;
         match picked {
-            Some(backend) => Ok(backend),
+            Some(backend) => {
+                if ends_outage {
+                    self.record_cluster_availability(cluster_id);
+                }
+                Ok(backend)
+            }
             None => {
                 // Drop the &mut BackendList before the &self helper call.
                 // The helper observes (available=0, total>0) and emits the
@@ -2316,6 +2522,52 @@ pub struct BackendList {
     /// finds a backend. The refusal is counted on every request, the log line
     /// once per episode.
     all_full_warned: bool,
+}
+
+/// Whether an HTTP/2 connection that the session of a request holds to this
+/// backend has room for one more stream.
+pub type HasStreamRoom<'a> = &'a dyn Fn(&Rc<RefCell<Backend>>) -> bool;
+
+/// What a selection serves: the unit its policy counts in, and the room that a
+/// backend needs to be a candidate.
+#[derive(Clone, Copy)]
+pub(crate) enum Demand<'a> {
+    /// A connection to open, counted in this unit. The backend is below its
+    /// cap ([`Backend::has_connection_room`]).
+    Connection(RequestUnit),
+    /// An HTTP request, which can also go on a connection already open: one
+    /// at rest ([`Backend::has_request_room`]), or an HTTP/2 one of its own
+    /// session, which is asked about only at the cap.
+    Request(HasStreamRoom<'a>),
+}
+
+impl Demand<'_> {
+    /// What the policy counts as one request.
+    fn unit(self) -> RequestUnit {
+        match self {
+            Demand::Connection(unit) => unit,
+            Demand::Request(_) => RequestUnit::Request,
+        }
+    }
+
+    /// Whether `backend` has the room this demand needs, in a cluster whose
+    /// default cap is `cluster_default`.
+    fn has_room(self, backend: &Rc<RefCell<Backend>>, cluster_default: Option<u32>) -> bool {
+        let room = match self {
+            Demand::Connection(_) => backend.borrow().has_connection_room(cluster_default),
+            Demand::Request(has_stream_room) => {
+                // Not in the operand of `||`, which would hold the borrow
+                // while the session is asked.
+                let has_request_room = backend.borrow().has_request_room(cluster_default);
+                has_request_room || has_stream_room(backend)
+            }
+        };
+        debug_assert!(
+            room || !backend.borrow().has_connection_room(cluster_default),
+            "a backend below its cap has room for whatever is asked"
+        );
+        room
+    }
 }
 
 /// How backend connection caps shaped one selection (sozu-proxy/sozu#1984),
@@ -2616,7 +2868,10 @@ impl BackendList {
                 b.load_balancing_parameters
                     .clone_from(&backend.load_balancing_parameters);
                 b.backup = backend.backup;
-                b.unix_path.clone_from(&backend.unix_path);
+                if b.unix_path != backend.unix_path {
+                    b.unix_path.clone_from(&backend.unix_path);
+                    b.dial_generation += 1;
+                }
                 // A lowered cap closes nothing: the backend takes no new
                 // connection until enough of its open ones have closed.
                 b.max_connections = backend.max_connections;
@@ -2852,35 +3107,36 @@ impl BackendList {
         );
     }
 
-    /// Drop from the candidates every backend at its connection cap, keeping
-    /// the others in list order, and return how many remain. Sets
-    /// `skipped_full` when it drops one. Allocation-free: a filter of the
-    /// reused buffer.
-    fn retain_candidates_with_room(&mut self, skipped_full: &mut bool) -> usize {
+    /// Drop from the candidates every backend whose connection cap leaves no
+    /// room for `demand`, keeping the others in list order, and return how many
+    /// remain. Sets `skipped_full` when it drops one. Allocation-free: a filter
+    /// of the reused buffer.
+    fn retain_candidates_with_room(
+        &mut self,
+        demand: Demand<'_>,
+        skipped_full: &mut bool,
+    ) -> usize {
         let before = self.candidates.len();
         let cluster_default = self.max_connections_per_backend;
         let backends = &self.backends;
-        self.candidates.retain(|&index| {
-            backends[index]
-                .borrow()
-                .has_connection_room(cluster_default)
-        });
+        self.candidates
+            .retain(|&index| demand.has_room(&backends[index], cluster_default));
         let after = self.candidates.len();
         *skipped_full |= after != before;
         debug_assert!(after <= before, "a filter never adds a candidate");
         debug_assert!(
-            self.candidates.iter().all(|&index| self.backends[index]
-                .borrow()
-                .has_connection_room(cluster_default)),
-            "no candidate left may be at its connection cap"
+            self.candidates
+                .iter()
+                .all(|&index| demand.has_room(&self.backends[index], cluster_default)),
+            "no candidate left may be without room"
         );
         after
     }
 
     /// Whether the backend `sticky_session` names is one a selection would
     /// take at `now` but for its connection cap: it can open, is not in
-    /// `exclude`, and is at its cap. [`Self::find_sticky`] does not return
-    /// it, and the client falls back to an ordinary selection.
+    /// `exclude`, and is at its cap. Asked once [`Self::find_sticky_for`] did
+    /// not return it, when the client falls back to an ordinary selection.
     fn sticky_at_cap(&self, sticky_session: &str, now: Instant, exclude: &[SocketAddr]) -> bool {
         let cluster_default = self.max_connections_per_backend;
         let at_cap = self.backends.iter().any(|backend| {
@@ -3102,6 +3358,17 @@ impl BackendList {
         sticky_session: &str,
         now: Instant,
     ) -> Option<&mut Rc<RefCell<Backend>>> {
+        let demand = Demand::Connection(RequestUnit::Request);
+        self.find_sticky_for(sticky_session, now, demand)
+    }
+
+    /// [`Self::find_sticky`], for a backend that has room for `demand`.
+    fn find_sticky_for(
+        &mut self,
+        sticky_session: &str,
+        now: Instant,
+        demand: Demand<'_>,
+    ) -> Option<&mut Rc<RefCell<Backend>>> {
         let cluster_default = self.max_connections_per_backend;
         let position = |names: &dyn Fn(&Backend) -> bool| {
             self.backends
@@ -3110,9 +3377,8 @@ impl BackendList {
         };
         let named = position(&|backend| backend.sticky_id.as_deref() == Some(sticky_session))
             .or_else(|| position(&|backend| backend.sticky_cookie() == sticky_session))?;
-        self.backends.get_mut(named).filter(|b| {
-            let backend = b.borrow();
-            backend.can_open(now) && backend.has_connection_room(cluster_default)
+        self.backends.get_mut(named).filter(|backend| {
+            backend.borrow().can_open(now) && demand.has_room(backend, cluster_default)
         })
     }
 
@@ -3202,8 +3468,20 @@ impl BackendList {
         key: Option<u64>,
         now: Instant,
     ) -> (Option<Rc<RefCell<Backend>>>, ShardOutcome) {
-        let (picked, shard, _capacity) = self.select_tiers(key, now, &[], RequestUnit::Request);
+        let demand = Demand::Connection(RequestUnit::Request);
+        let (picked, shard, _capacity) = self.select_tiers(key, now, &[], demand);
         (picked, shard)
+    }
+
+    /// [`Self::select_for`], for a connection to open, counted in `unit`.
+    pub(crate) fn select_with_key_excluding(
+        &mut self,
+        key: Option<u64>,
+        now: Instant,
+        exclude: &[SocketAddr],
+        unit: RequestUnit,
+    ) -> (Option<Rc<RefCell<Backend>>>, ShardOutcome, CapacityOutcome) {
+        self.select_for(key, now, exclude, Demand::Connection(unit))
     }
 
     /// [`Self::select_with_key`] for a request that already failed to connect
@@ -3225,17 +3503,18 @@ impl BackendList {
     /// expires while the request is still retrying, which a connect timeout as
     /// long as the back-off makes routine.
     ///
-    /// `unit` is what one request is for the datapath selecting: the policy
-    /// reads `load_metric = "REQUESTS"` in that unit ([`RequestUnit`]).
-    pub(crate) fn select_with_key_excluding(
+    /// `demand` is what the selection serves: the room that a backend needs, and
+    /// what one request is for the datapath selecting, since the policy reads
+    /// `load_metric = "REQUESTS"` in that unit ([`RequestUnit`]).
+    fn select_for(
         &mut self,
         key: Option<u64>,
         now: Instant,
         exclude: &[SocketAddr],
-        unit: RequestUnit,
+        demand: Demand<'_>,
     ) -> (Option<Rc<RefCell<Backend>>>, ShardOutcome, CapacityOutcome) {
         if !exclude.is_empty() {
-            let selection = self.select_tiers(key, now, exclude, unit);
+            let selection = self.select_tiers(key, now, exclude, demand);
             if selection.0.is_some() {
                 debug_assert!(
                     selection
@@ -3247,21 +3526,21 @@ impl BackendList {
                 return selection;
             }
         }
-        self.select_tiers(key, now, &[], unit)
+        self.select_tiers(key, now, &[], demand)
     }
 
     /// The selection itself. A non-empty `exclude` removes those addresses
     /// from the healthy tiers and skips the fail-open regime, which
-    /// [`Self::select_with_key_excluding`] reaches through a second call
-    /// without exclusion. Both the healthy and the fail-open selection count
-    /// in `unit`. Such a call reports no capacity outcome when it selects
-    /// nothing: the second call decides it.
+    /// [`Self::select_for`] reaches through a second call without exclusion.
+    /// Such a call reports no capacity outcome when it selects nothing: the
+    /// second call decides it. Both the healthy and the fail-open selection
+    /// serve `demand`.
     fn select_tiers(
         &mut self,
         key: Option<u64>,
         now: Instant,
         exclude: &[SocketAddr],
-        unit: RequestUnit,
+        demand: Demand<'_>,
     ) -> (Option<Rc<RefCell<Backend>>>, ShardOutcome, CapacityOutcome) {
         let candidate = |backend: &Backend, backup: bool| {
             is_tier_candidate(backend, backup, now) && !exclude.contains(&backend.address)
@@ -3293,7 +3572,7 @@ impl BackendList {
             let primaries_can_open = available != 0;
             let mut in_shard = self.retain_shard_candidates();
             if in_shard != 0 {
-                in_shard = self.retain_candidates_with_room(&mut skipped_full);
+                in_shard = self.retain_candidates_with_room(demand, &mut skipped_full);
             }
             if in_shard != 0 {
                 available = in_shard;
@@ -3316,18 +3595,18 @@ impl BackendList {
                 outcome = ShardOutcome::SpilledOver;
                 available = self.collect_candidates(|backend| candidate(backend, false));
                 if available != 0 {
-                    available = self.retain_candidates_with_room(&mut skipped_full);
+                    available = self.retain_candidates_with_room(demand, &mut skipped_full);
                 }
             }
         } else if available != 0 {
-            available = self.retain_candidates_with_room(&mut skipped_full);
+            available = self.retain_candidates_with_room(demand, &mut skipped_full);
         }
 
         if available == 0 && !strict {
             // Backups also take the overflow of primaries at their cap.
             available = self.collect_candidates(|backend| candidate(backend, true));
             if available != 0 {
-                available = self.retain_candidates_with_room(&mut skipped_full);
+                available = self.retain_candidates_with_room(demand, &mut skipped_full);
             }
         }
 
@@ -3356,7 +3635,7 @@ impl BackendList {
                     &self.sibling_ring,
                     now,
                 )
-                .counted_in(unit),
+                .counted_in(demand.unit()),
             );
             debug_assert!(
                 picked.as_ref().is_none_or(|b| {
@@ -3376,10 +3655,10 @@ impl BackendList {
                 "an in-shard selection must return a member of the shard"
             );
             debug_assert!(
-                picked.as_ref().is_none_or(|b| b
-                    .borrow()
-                    .has_connection_room(self.max_connections_per_backend)),
-                "selection must never return a backend at its connection cap"
+                picked
+                    .as_ref()
+                    .is_none_or(|b| demand.has_room(b, self.max_connections_per_backend)),
+                "selection must never return a backend without room"
             );
             let outcome = self.settle_spill_outcome(outcome, picked.as_ref());
             return (picked, outcome, capacity_pick(skipped_full));
@@ -3395,7 +3674,7 @@ impl BackendList {
         // itself. Ref: Amazon "Implementing Health Checks".
         //
         // An excluding selection stops before this regime: it is decided by
-        // the second, unexcluding call `select_with_key_excluding` makes. A
+        // the second, unexcluding call `select_for` makes. A
         // cluster with `fail_open = false` refuses below instead of routing.
         //
         // A backend passive detection marked down (`on_error = mark_down`,
@@ -3411,8 +3690,8 @@ impl BackendList {
             // backends health checks took out, so refuse instead.
             debug_assert!(
                 self.backends.iter().any(|b| {
-                    let b = b.borrow();
-                    b.can_open(now) && !b.has_connection_room(self.max_connections_per_backend)
+                    b.borrow().can_open(now)
+                        && !demand.has_room(b, self.max_connections_per_backend)
                 }),
                 "an all-full refusal needs a backend that can open but is at its cap"
             );
@@ -3437,7 +3716,7 @@ impl BackendList {
             }
         }
         if available != 0 {
-            available = self.retain_candidates_with_room(&mut skipped_full);
+            available = self.retain_candidates_with_room(demand, &mut skipped_full);
         }
 
         if available == 0 {
@@ -3499,13 +3778,13 @@ impl BackendList {
         let picked = self.load_balancing.next_available_backend(
             key,
             Candidates::with_siblings(&self.backends, &self.candidates, &self.sibling_ring, now)
-                .counted_in(unit),
+                .counted_in(demand.unit()),
         );
         debug_assert!(
-            picked.as_ref().is_none_or(|b| b
-                .borrow()
-                .has_connection_room(self.max_connections_per_backend)),
-            "a fail-open selection must never return a backend at its connection cap"
+            picked
+                .as_ref()
+                .is_none_or(|b| demand.has_room(b, self.max_connections_per_backend)),
+            "a fail-open selection must never return a backend without room"
         );
         let outcome = self.settle_spill_outcome(outcome, picked.as_ref());
         (picked, outcome, capacity_pick(skipped_full))
@@ -4451,6 +4730,26 @@ mod backends_test {
             map.backends.get(cluster_id).unwrap().availability.get(),
             "healed backend must flip the cell back to Available"
         );
+    }
+
+    /// The first request behind an outage may go on a connection that is open already. It
+    /// dials nothing, and tells that the cluster is back all the same.
+    ///
+    /// TO SEE THIS RED: leave out `ends_outage` in `BackendMap::select_backend`.
+    #[test]
+    fn a_request_on_an_open_connection_ends_an_outage() {
+        let mut map = BackendMap::new();
+        let cluster_id = "c-recover-open";
+        map.add_backend(cluster_id, unhealthy_backend("b1", 9302));
+        let latched = |map: &BackendMap| map.backends[cluster_id].availability.get();
+        assert_eq!(ClusterAvailability::AllDown, latched(&map));
+        (map.backends[cluster_id].backends[0].borrow_mut())
+            .health
+            .status = HealthStatus::Healthy;
+        let now = Instant::now();
+        let chosen = map.select_for_request(cluster_id, None, None, now, &[], &|_| true);
+        assert!(chosen.is_ok(), "the backend is back: {:?}", chosen.err());
+        assert_eq!(ClusterAvailability::Available, latched(&map));
     }
 
     #[test]
@@ -7592,6 +7891,155 @@ pub(crate) mod max_connections_tests {
             Some(address(9301)),
             "one flow against two at the shared address"
         );
+    }
+
+    /// A connection at rest is one of the open ones, and no session holds it.
+    #[test]
+    fn a_connection_at_rest_is_open_and_not_in_use() {
+        let mut backend = backend(0).with_max_connections(Some(2));
+        for _ in 0..2 {
+            backend.reserve_connection().expect("the backend is normal");
+        }
+        assert!(!backend.has_request_room(None), "two sessions fill it");
+
+        let counts = |backend: &Backend| {
+            (
+                backend.active_connections,
+                backend.connections_in_use(),
+                backend.has_connection_room(None),
+                backend.has_request_room(None),
+            )
+        };
+        backend.rest_connection();
+        assert_eq!(counts(&backend), (2, 1, false, true));
+        backend.rest_connection();
+        assert_eq!(counts(&backend), (2, 0, false, true));
+        backend.resume_connection();
+        assert_eq!(counts(&backend), (2, 1, false, true));
+        assert_eq!(backend.dec_connections(), Some(1));
+        assert_eq!(counts(&backend), (1, 0, true, true));
+
+        // Its removal closes the one at rest, and nothing keeps it from its end.
+        backend.set_closing();
+        backend.resume_connection();
+        assert_eq!(backend.dec_connections(), None);
+        assert_eq!(backend.status, BackendStatus::Closed);
+        assert_eq!(counts(&backend), (0, 0, true, true));
+    }
+
+    /// A backend at its cap takes a request while it has a connection for it:
+    /// one at rest, or an HTTP/2 one of the session of the request with room for a
+    /// stream. It takes no new connection for all that.
+    ///
+    /// TO SEE THIS RED: in `Demand::has_room`, ask for
+    /// `Backend::has_connection_room` whatever the demand.
+    #[test]
+    fn a_full_backend_takes_a_request_that_needs_no_new_connection() {
+        let now = Instant::now();
+        let no_stream = |_: &Rc<RefCell<Backend>>| false;
+        for policy in POLICIES {
+            let mut list = list(policy, 2);
+            fill(&list, 0, 3);
+            fill(&list, 1, 3);
+            let pick = |list: &mut BackendList, demand| {
+                let (picked, _, capacity) = list.select_for(Some(7), now, &[], demand);
+                (picked_address(picked), capacity)
+            };
+            let refused = (None, CapacityOutcome::AllFull);
+            let second = (Some(address(9301)), CapacityOutcome::SkippedFull);
+            let dial = Demand::Connection(RequestUnit::Request);
+            assert_eq!(pick(&mut list, dial), refused, "{policy:?}");
+            let request = Demand::Request(&no_stream);
+            assert_eq!(pick(&mut list, request), refused, "{policy:?}");
+
+            let holder = Rc::clone(&list.backends[1]);
+            let has_stream_room = |backend: &Rc<RefCell<Backend>>| Rc::ptr_eq(backend, &holder);
+            let request = Demand::Request(&has_stream_room);
+            assert_eq!(pick(&mut list, request), second, "{policy:?}");
+
+            list.backends[1].borrow_mut().rest_connection();
+            let request = Demand::Request(&no_stream);
+            assert_eq!(pick(&mut list, request), second, "{policy:?}");
+            assert_eq!(pick(&mut list, dial), refused, "{policy:?}");
+        }
+    }
+
+    /// The selection of a request reserves nothing. A cookie still leads to its
+    /// backend when that one is at its cap with a connection at rest, and to
+    /// another one when it has none.
+    ///
+    /// TO SEE THIS RED: call `BackendList::find_sticky` in `BackendMap::choose`.
+    #[test]
+    fn a_request_is_given_a_backend_without_a_reservation() {
+        const CLUSTER: &str = "selected-for-a-request";
+        let now = Instant::now();
+        let no_stream = |_: &Rc<RefCell<Backend>>| false;
+        let mut map = BackendMap::with_seed(124);
+        let policy = LoadBalancingAlgorithms::RoundRobin;
+        map.set_load_balancing_policy_for_cluster(CLUSTER, policy, None);
+        for index in 0..2 {
+            let backend = backend(index).with_max_connections(Some(1));
+            map.add_backend(CLUSTER, backend);
+        }
+        let full = map
+            .reserve_sticky_backend(CLUSTER, "b0", None, now)
+            .expect("the backend has room");
+        let select = |map: &mut BackendMap, cookie| {
+            map.select_for_request(CLUSTER, cookie, None, now, &[], &no_stream)
+                .map(|backend| backend.borrow().address)
+                .ok()
+        };
+
+        for cookie in [Some("b0"), None] {
+            assert_eq!(select(&mut map, cookie), Some(address(9301)), "{cookie:?}");
+        }
+        full.borrow_mut().rest_connection();
+        for _ in 0..3 {
+            // Round robin alone would give the other one in between.
+            assert_eq!(select(&mut map, Some("b0")), Some(address(9300)));
+        }
+        // Under round robin, both serve the clients without a cookie.
+        let without_cookie = [select(&mut map, None), select(&mut map, None)];
+        assert!(without_cookie.contains(&Some(address(9300))));
+        assert!(without_cookie.contains(&Some(address(9301))));
+        let excluded = map
+            .select_for_request(CLUSTER, Some("b0"), None, now, &[address(9300)], &no_stream)
+            .expect("the other backend is free");
+        assert_eq!(excluded.borrow().address, address(9301));
+
+        assert_eq!(full.borrow().active_connections, 1, "nothing was reserved");
+        assert_eq!(excluded.borrow().active_connections, 0);
+        map.reserve_chosen(CLUSTER, &excluded)
+            .expect("it is below its cap");
+        assert_eq!(excluded.borrow().active_connections, 1);
+        assert_eq!(select(&mut map, None), Some(address(9300)));
+        full.borrow_mut().resume_connection();
+        assert_eq!(select(&mut map, None), None, "both are full");
+    }
+
+    /// An update that sends the next dials elsewhere says so, for the
+    /// connections that were dialed before it.
+    ///
+    /// TO SEE THIS RED: in `BackendList::add_backend`, raise the generation on
+    /// each update, or on none.
+    #[test]
+    fn an_update_of_the_way_to_a_backend_raises_its_dial_generation() {
+        let mut list = list(LoadBalancingAlgorithms::RoundRobin, 1);
+        let generation = |list: &BackendList| list.backends[0].borrow().dial_generation;
+        let socket = |path: &str| backend(0).with_unix_path(Some(path.to_owned()));
+        for (update, expected) in [
+            (backend(0), 0),
+            (backend(0).with_max_connections(Some(3)), 0),
+            (socket("/run/a.sock"), 1),
+            (socket("/run/a.sock"), 1),
+            (socket("/run/b.sock"), 2),
+            (backend(0), 3),
+        ] {
+            let path = update.unix_path.clone();
+            list.add_backend(update);
+            assert_eq!(generation(&list), expected, "{path:?}");
+            assert_eq!(list.backends[0].borrow().unix_path, path);
+        }
     }
 }
 

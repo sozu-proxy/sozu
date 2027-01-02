@@ -39,6 +39,8 @@ use sozu_runtime_moonpool::net::{
 
 use crate::{campaign_seeds, env_usize, seed_base};
 
+#[cfg(test)]
+mod datagram;
 pub mod listener;
 
 /// How long the machine may take to do what the simulated kernel does at once.

@@ -1616,56 +1616,41 @@ impl Router {
         }
     }
 
-    /// Returns true if any route (pre, tree, or post) references the given
-    /// hostname, declared in the same spelling: with the absolute-form
-    /// trailing dot when `hostname` has it, without it when it has not.
+    /// Returns true if any route (pre, tree, or post) is declared with the given
+    /// hostname, in the same spelling: with the absolute-form trailing dot when
+    /// `hostname` has it, without it when it has not.
     ///
     /// This is used after removing a frontend to decide whether the hostname's
     /// tags should be cleaned up. Tags must only be removed when no routes remain.
     /// The listener caches tags under the declared hostname, so
     /// `x.example.net` and `x.example.net.` are two entries: removing one
     /// spelling must drop its entry even while the other spelling, which
-    /// routes the same requests, stays installed.
+    /// routes the same requests, stays installed. So must removing a hostname
+    /// that `*`, a wildcard or a regex still serves: each has its own entry.
     pub fn has_hostname(&self, hostname: &str) -> bool {
-        // Same normalisation as `lookup`, for the same reason: the
-        // pre/post arms compare byte-exact against `DomainRule`s the add
-        // path already lowercased. Answering `false` for a hostname whose
-        // route is still installed would drop the frontend's cached tags
-        // from under a live route.
-        let declared = hostname;
-        let form = split_absolute_form(declared).1;
-        let normalized_hostname = normalize_hostname(declared);
-        let hostname = normalized_hostname.as_ref();
-        let hostname_b = hostname.as_bytes();
-
-        // Check pre rules
-        for rule in &self.pre {
-            if rule.domain.form() == form && rule.domain.matches(hostname_b) {
-                return true;
-            }
-        }
-
-        // Check tree rules (exact match only, no wildcard resolution),
-        // under the key and form the add path derived. Lowercasing first
-        // keeps what this arm always looked up for a hostname whose
-        // regex segment carries uppercase.
-        if let Some((key, tree_form)) = tree_rule_key(&declared.to_ascii_lowercase())
+        // Tree rules (exact match only, no wildcard resolution), under the key
+        // and form the add path derived. Lowercasing first keeps what this arm
+        // always looked up for a hostname whose regex segment carries uppercase.
+        if let Some((key, form)) = tree_rule_key(&hostname.to_ascii_lowercase())
             && self
                 .tree
                 .domain_lookup(key.as_bytes(), false)
-                .is_some_and(|(_, rules)| rules.iter().any(|rule| rule.form == tree_form))
+                .is_some_and(|(_, rules)| rules.iter().any(|rule| rule.form == form))
         {
             return true;
         }
-
-        // Check post rules
-        for rule in &self.post {
-            if rule.domain.form() == form && rule.domain.matches(hostname_b) {
-                return true;
-            }
+        if self.pre.is_empty() && self.post.is_empty() {
+            return false;
         }
-
-        false
+        // Pre and post rules, compared with the rule that the add path makes of
+        // this hostname, under the same bound.
+        hostname.len() <= MAX_HOSTNAME_LENGTH
+            && hostname.parse::<DomainRule>().is_ok_and(|domain| {
+                self.pre
+                    .iter()
+                    .chain(&self.post)
+                    .any(|rule| rule.domain == domain)
+            })
     }
 }
 
@@ -2547,16 +2532,6 @@ impl DomainRule {
                 );
                 is_a_match
             }
-        }
-    }
-
-    /// The spelling this rule's hostname was declared with.
-    /// [`DomainRule::Any`] and [`DomainRule::Regex`] are always
-    /// [`HostnameForm::Relative`]: their hostname cannot end in a dot.
-    fn form(&self) -> HostnameForm {
-        match self {
-            DomainRule::Exact(s) | DomainRule::Wildcard(s) => split_absolute_form(s).1,
-            DomainRule::Any | DomainRule::Regex(_) => HostnameForm::Relative,
         }
     }
 
@@ -11104,13 +11079,48 @@ pub(crate) mod tests {
         }
     }
 
+    /// A hostname whose last rule is removed is not declared any more, even when
+    /// `*`, a wildcard or a regex still serves it: its tags must go. Those rules
+    /// are declared under their own hostname, which keeps their tags.
+    ///
+    /// TO SEE THIS RED: in `has_hostname`, have a pre or post rule answer with
+    /// `DomainRule::matches`. The removed hostname is still reported, and the
+    /// regex is not.
+    #[test]
+    fn a_hostname_that_a_broader_rule_serves_is_not_declared() {
+        for position in [RulePosition::Pre, RulePosition::Post] {
+            for broad in ["*", "*.example.net", "/x|y/.example.net"] {
+                let mut router = Router::new();
+                let front = |hostname, cluster| HttpFrontend {
+                    position,
+                    ..twin(hostname, cluster)
+                };
+                let removed = front("x.example.net", "GONE");
+                router.add_http_front(&removed).expect("a hostname");
+                assert!(!router.has_hostname(broad), "{position:?} {broad}");
+                router
+                    .add_http_front(&front(broad, "BROAD"))
+                    .expect("a broader one");
+                assert!(router.has_hostname("x.example.net"));
+                router.remove_http_front(&removed).expect("its removal");
+                assert!(
+                    !router.has_hostname("x.example.net"),
+                    "{position:?} {broad}: the hostname is gone"
+                );
+                assert!(router.has_hostname(broad), "{position:?} {broad} stays");
+                assert_eq!(resolve(&router, "x.example.net").as_deref(), Some("BROAD"));
+            }
+        }
+    }
+
     /// `has_hostname` answers for the spelling it is given: the listener
     /// caches tags under the declared hostname, so removing one twin must
     /// let its own entry go while the other twin still routes both
     /// spellings.
     ///
-    /// To SEE THIS RED: drop the `form` comparisons from `has_hostname`.
-    /// The removed spelling is then still reported, in every position.
+    /// To SEE THIS RED: in `has_hostname`, drop the comparison of `form`, and
+    /// have a pre or post rule answer with `DomainRule::matches`. The removed
+    /// spelling is then still reported, in every position.
     #[test]
     fn has_hostname_answers_for_the_declared_spelling_only() {
         for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {

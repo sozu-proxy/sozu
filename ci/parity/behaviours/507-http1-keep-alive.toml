@@ -56,6 +56,14 @@ runtimes = [
 ]
 
 [[behaviour]]
+name = "A response that only the close of the connection ends announces that close, whatever its backend said"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not",
+]
+gap = "The initial state sent such a response as it came, and this test checked that. It checks the close since Florentin Dubois agreed to it."
+runtimes = ["answer_until_the_end_of_the_stream", "answer_in_another_coding"]
+
+[[behaviour]]
 name = "An HTTP/1.0 response with a length and keep-alive keeps its backend connection, and no close is announced to the client"
 tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::an_http10_keep_alive_response_is_forwarded_as_http11",
@@ -145,7 +153,13 @@ name = "Bytes an idle HTTP/1.1 backend sends out of turn never answer the next H
 tests = [
   "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h2_bytes_an_h1_backend_sends_while_idle_never_answer_the_next_stream",
 ]
-one_runtime = "It is about HTTP/2, which is the next step of the second runtime."
+runtimes = ["idle_backend_that_speaks_behind_http2"]
+
+[[behaviour]]
+name = "A request that goes to another backend before any of it left gets nothing of what the first one said"
+tests = []
+gap = "In the initial state, the start of a response that the first backend had sent out of turn stayed in front of the response of the next one. `a_request_sent_elsewhere_gets_nothing_of_the_first_backend` came with the fix."
+core = true
 
 [[behaviour]]
 name = "A request sent on a kept-alive HTTP/1.1 backend connection counts as in flight until it ends"

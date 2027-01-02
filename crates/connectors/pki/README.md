@@ -43,7 +43,9 @@ them: a key of a later file replaces the same key of an earlier one. With
 At each `interval`, the connector sends Sōzu the certificates that were added,
 renewed or deleted in the pki directory since the last check, and those whose
 chain or `options.json` changed. A request that Sōzu refuses is sent again at the
-next one.
+next one. When Sōzu refuses to replace a renewed certificate, for example because
+another client removed the last certificate of the listener, the connector adds the
+new one at once and tries the replacement again at the next check.
 
 A certificate is deleted when its directory is removed, or holds neither the
 `.crt` nor the `.key` any more. A directory that has one of them and cannot be

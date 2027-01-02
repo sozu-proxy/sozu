@@ -443,8 +443,20 @@ impl Probe {
         self.started + self.policy.timeout
     }
 
+    /// What must have become of the probe at `now`. Past its deadline, it is judged on
+    /// what had come by the turn that found it so.
     fn verdict(&self, connection: &Connection, now: Duration) -> Verdict {
-        if now > self.deadline() || connection.accepted == Some(false) {
+        match self.judge(connection) {
+            Verdict::Running | Verdict::Passing | Verdict::Doomed if now > self.deadline() => {
+                Verdict::Failed
+            }
+            verdict => verdict,
+        }
+    }
+
+    /// What must have become of a probe that has all its time.
+    fn judge(&self, connection: &Connection) -> Verdict {
+        if connection.accepted == Some(false) {
             return Verdict::Failed;
         }
         if connection.accepted.is_none() {
@@ -1005,14 +1017,14 @@ impl Model {
             let (backend, address) = identity.to_owned();
             self.notices.push((kind, id.to_owned(), backend, address));
         };
+        if changed {
+            notice(if up {
+                EventKind::HealthCheckHealthy
+            } else {
+                EventKind::HealthCheckUnhealthy
+            });
+        }
         if is_check {
-            if changed {
-                notice(if up {
-                    EventKind::HealthCheckHealthy
-                } else {
-                    EventKind::HealthCheckUnhealthy
-                });
-            }
             if reinstated {
                 notice(EventKind::BackendUp);
             }

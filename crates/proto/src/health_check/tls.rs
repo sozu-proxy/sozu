@@ -324,6 +324,12 @@ impl TlsProbe {
         self.stage
     }
 
+    /// Whether the backend has all that it needs to answer: the request, or the start
+    /// of the handshake when that is all the probe wants.
+    pub(super) fn has_asked(&self) -> bool {
+        self.sent || self.handshake_only && self.session.is_some()
+    }
+
     /// Do all that `stream` allows now, in both directions whatever the event was: a
     /// handshake reads and writes in turn, and each event comes once. `judge` says what
     /// the response means once enough of it is in `response`. `None` when the probe
@@ -982,6 +988,26 @@ mod tests {
                 }
             }
             None
+        }
+    }
+
+    /// A backend that has not verified itself was asked for nothing, whatever waits in
+    /// the socket: a probe that is out of time then does not send its request.
+    ///
+    /// TO SEE THIS RED: count a session that began as a request in
+    /// `TlsProbe::has_asked`.
+    #[test]
+    fn a_probe_has_asked_once_its_request_left() {
+        let by = Authority::new();
+        let server = by.server(&[dns(NAME)], &[]);
+        for (request, once_begun) in [(Some(false), false), (None, true)] {
+            let client = by.client(Some(NAME));
+            let mut meeting = Meeting::new(client, "192.0.2.1", request, &server);
+            assert!(!meeting.probe.has_asked(), "{request:?}");
+            meeting.begin();
+            assert_eq!(meeting.probe.has_asked(), once_begun, "{request:?}");
+            meeting.settle();
+            assert!(meeting.probe.has_asked(), "{request:?}");
         }
     }
 

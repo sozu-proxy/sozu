@@ -55,7 +55,7 @@ use sozu_command::{
     state::ClusterId,
 };
 
-use crate::backends::{Backend, BackendMap, publish_availability};
+use crate::backends::{Backend, BackendMap, publish_availability, push_health_event};
 use crate::metrics::names;
 use crate::probe_schedule::ProbeSchedule;
 use crate::probe_tokens::ProbeTokens;
@@ -218,6 +218,13 @@ struct InFlightProbe<N: UdpProbeNetwork> {
     fall: u32,
 }
 
+impl<N: UdpProbeNetwork> InFlightProbe<N> {
+    /// When the probe is judged, answered or not.
+    fn deadline(&self) -> Instant {
+        self.started_at + self.timeout
+    }
+}
+
 /// Timer-driven, non-blocking UDP backend health prober. Owned by `UdpProxy`;
 /// driven from the server event loop exactly like the HTTP `HealthChecker`
 /// (`poll` once per iteration, `ready(token)` on owned readiness).
@@ -248,6 +255,11 @@ impl<N: UdpProbeNetwork> Default for UdpHealthChecker<N> {
 impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Number of probes in flight, each with its socket.
+    pub(crate) fn in_flight_len(&self) -> usize {
+        self.in_flight.len()
     }
 
     /// Register (or replace) a cluster's health settings. `None` removes them
@@ -553,16 +565,23 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
         });
     }
 
+    /// When the first of the probes in flight has to be judged, as
+    /// `HealthChecker::next_deadline` (`crates/proto/src/health_check.rs`) says for the
+    /// other checks.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.in_flight.iter().map(InFlightProbe::deadline).min()
+    }
+
     fn progress(&mut self, backends: &Rc<RefCell<BackendMap>>, network: &N, now: Instant) {
         let ready = std::mem::take(&mut self.ready_tokens);
         let mut completed: Vec<(usize, bool)> = Vec::new();
 
         for (idx, probe) in self.in_flight.iter_mut().enumerate() {
-            if now.duration_since(probe.started_at) > probe.timeout {
-                completed.push((idx, false));
-                continue;
-            }
-            if !ready.contains(&probe.token) {
+            // Read once more before it is judged, as `HealthChecker` does
+            // (`crates/proto/src/health_check.rs`): the reply waits in the socket when the
+            // worker was held up.
+            let is_late = now >= probe.deadline();
+            if !is_late && !ready.contains(&probe.token) {
                 continue;
             }
             let success = match &mut probe.socket {
@@ -572,20 +591,20 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
                 // in-progress connect in flight until a later edge or timeout.
                 ProbeSocket::Tcp(stream) => match stream.connect_outcome() {
                     Ok(true) => true,
-                    Ok(false) => continue,
-                    Err(_) => false,
+                    Ok(false) if !is_late => continue,
+                    Ok(false) | Err(_) => false,
                 },
-                // ANY readable reply on the connected UDP probe socket within the
-                // timeout is success; a `WouldBlock` here means the readiness was
-                // spurious (no datagram yet) — leave it in flight to either read
-                // a reply on a later edge or time out.
+                // ANY readable reply on the connected UDP probe socket is success; a
+                // `WouldBlock` here means the readiness was spurious (no datagram
+                // yet) — leave it in flight to either read a reply on a later edge or
+                // time out.
                 ProbeSocket::Udp(socket) => {
                     let mut scratch = [0u8; 16];
                     match network.recv(socket, &mut scratch) {
                         Ok(_) => true,
-                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => continue,
-                        // A connected UDP socket surfaces a prior ICMP
-                        // port-unreachable as ECONNREFUSED on recv → failure.
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock && !is_late => continue,
+                        // Too late, or a refusal: a connected UDP socket surfaces a
+                        // prior ICMP port-unreachable as ECONNREFUSED on recv → failure.
                         Err(_) => false,
                     }
                 }
@@ -612,7 +631,8 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
 
     /// Apply a probe result to the `HealthState` of the backend
     /// `incarnation` it was launched for, with rise/fall hysteresis, log +
-    /// count transitions, and re-evaluate cluster availability so fail-open /
+    /// count transitions, tell the readers of the events, and re-evaluate cluster
+    /// availability so fail-open /
     /// recovery transitions surface. A result whose incarnation left the
     /// cluster (removed, or replaced by a re-add of the same id and address)
     /// is dropped; it never lands on a sibling at the same address nor on the
@@ -651,6 +671,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
                 );
                 incr!(names::udp::BACKEND_HEALTH);
                 publish_availability(&backend, Some(cluster_id), None);
+                push_health_event(&backend, cluster_id);
             }
         } else if backend.health.record_failure(fall) {
             warn!(
@@ -662,6 +683,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
             );
             incr!(names::udp::BACKEND_HEALTH);
             publish_availability(&backend, Some(cluster_id), None);
+            push_health_event(&backend, cluster_id);
         }
         drop(backend);
         backend_map.record_cluster_availability(cluster_id);
@@ -864,6 +886,54 @@ mod tests {
         assert!(is_healthy(&backend_map));
     }
 
+    /// A backend marked DOWN, then UP, is said on the events as it is for the HTTP and TCP
+    /// checks: once each time, with the backend.
+    ///
+    /// To SEE THIS RED: in `UdpHealthChecker::record`, drop a call of `push_health_event`.
+    #[test]
+    fn a_verdict_that_changes_is_an_event() {
+        use sozu_command::proto::command::{Event, EventKind, response_content::ContentType};
+
+        use crate::server::QUEUE;
+
+        let cluster = "dns";
+        let address: SocketAddr = ([127, 0, 0, 1], 5353).into();
+        let backend_map = Rc::new(RefCell::new(BackendMap::new()));
+        backend_map
+            .borrow_mut()
+            .add_backend(cluster, Backend::new("b1", address, None, None, None));
+        let b1 = Rc::downgrade(&backend_map.borrow().backends[cluster].backends[0]);
+        QUEUE.with(|queue| queue.borrow_mut().clear());
+
+        // One more of each than it takes: only the change is an event.
+        for success in [false, false, false, true, true, true] {
+            UdpHealthChecker::record(&backend_map, cluster, &b1, success, 2, 2);
+        }
+
+        let queued = QUEUE.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+        let verdicts: Vec<Event> = queued
+            .into_iter()
+            .filter_map(|response| match response.content?.content_type? {
+                ContentType::Event(event) => Some(event),
+                _ => None,
+            })
+            .filter(|event| event.backend_id.is_some())
+            .collect();
+        let expected = [
+            EventKind::HealthCheckUnhealthy,
+            EventKind::HealthCheckHealthy,
+        ];
+        let expected = expected.map(|kind| Event {
+            kind: kind as i32,
+            cluster_id: Some(cluster.to_owned()),
+            backend_id: Some("b1".to_owned()),
+            address: Some(address.into()),
+            metric_detail: None,
+            worker_id: None,
+        });
+        assert_eq!(verdicts, expected);
+    }
+
     /// The health of the backend `backend_id` in `cluster`.
     fn is_healthy_by_id(map: &Rc<RefCell<BackendMap>>, cluster: &str, backend_id: &str) -> bool {
         map.borrow().backends[cluster]
@@ -1047,7 +1117,7 @@ mod tests {
         checker.set_cluster(cluster, Some(settings), &MioNetwork::of(&poll).unwrap());
 
         // What a turn leaves in flight: the second at which each probe left. The
-        // checker is never told that a socket is ready, so they end out of time.
+        // checker is never told that a socket is ready, so they end at their deadline.
         let start = Instant::now();
         let mut turn = |second| {
             let now = start + Duration::from_secs(second);
@@ -1065,5 +1135,76 @@ mod tests {
         assert_eq!(turn(1_301), [2, 1_301]);
         assert_eq!(turn(5_003), [1_301], "the probe of `b1` ran out of time");
         assert_eq!(turn(5_004), [1_301, 5_004]);
+    }
+
+    /// As `a_probe_past_its_deadline_is_read_before_it_is_judged` of the other
+    /// checker: a worker that was held up finds the reply in the socket.
+    ///
+    /// To SEE THIS RED: in `progress`, count a late probe as failed before it is
+    /// read, or read it only when `ready` has its token.
+    #[test]
+    fn a_probe_past_its_deadline_is_read_before_it_is_judged() {
+        use crate::backends::{Backend, BackendMap};
+
+        let cluster = "dns";
+        // (mode, whether the backend replied, whether the probe passes)
+        let cases = [
+            (UdpHealthMode::UdpProbe, true, true),
+            (UdpHealthMode::UdpProbe, false, false),
+            // The connection is all that it asks for.
+            (UdpHealthMode::TcpProbe, false, true),
+        ];
+        for (mode, replies, passes) in cases {
+            let case = format!("{mode:?}, replies: {replies}");
+            // The UDP port of the same number may be taken.
+            let (address, listener, service) = (0..100)
+                .find_map(|_| {
+                    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let address = listener.local_addr().unwrap();
+                    let service = std::net::UdpSocket::bind(address).ok()?;
+                    Some((address, listener, service))
+                })
+                .expect("a port free for both");
+            let poll = mio::Poll::new().unwrap();
+            let network = MioNetwork::of(&poll).unwrap();
+            let backend_map = Rc::new(RefCell::new(BackendMap::new()));
+            let backend = Backend::new("b1", address, None, None, None);
+            backend_map.borrow_mut().add_backend(cluster, backend);
+            let settings = UdpHealthSettings::from_proto(&UdpHealthConfig {
+                mode: Some(mode as i32),
+                rise: Some(1),
+                fall: Some(1),
+                udp_probe_payload: Some(b"ping".to_vec()),
+                ..Default::default()
+            });
+            let mut checker = UdpHealthChecker::new();
+            checker.set_cluster(cluster, Some(settings), &network);
+            checker.initiate(&backend_map, &network, Instant::now());
+            if mode == UdpHealthMode::UdpProbe {
+                let (_, from) = service.recv_from(&mut [0; 16]).expect("the probe");
+                if replies {
+                    service.send_to(b"pong", from).unwrap();
+                }
+            }
+            // Until it is there, `peek` finds nothing, and `accept` waits.
+            match &mut checker.in_flight[0].socket {
+                ProbeSocket::Udp(socket) if replies => {
+                    while socket.peek(&mut [0; 16]).is_err() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                ProbeSocket::Tcp(_) => drop(listener.accept().expect("the probe")),
+                _ => {}
+            }
+            let deadline = checker.next_deadline().expect("a probe is in flight");
+            checker.progress(&backend_map, &network, deadline);
+
+            assert_eq!(checker.next_deadline(), None, "{case}: it is over");
+            assert_eq!(
+                is_healthy_by_id(&backend_map, cluster, "b1"),
+                passes,
+                "{case}"
+            );
+        }
     }
 }

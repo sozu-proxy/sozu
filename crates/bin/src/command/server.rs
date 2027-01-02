@@ -97,6 +97,10 @@ use crate::{
 /// two sendings of one metric.
 const METRICS_SEND_INTERVAL: Duration = Duration::from_millis(1010);
 
+/// How long the main process waits before it accepts again on a socket where it could not,
+/// when no other event wakes it.
+const ACCEPT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Token of the read end of the `SIGTERM` self-pipe. `Token(0)` is the
 /// command socket and sessions count up from 1 (`next_session_token`), so the
 /// top of the range never collides with a session.
@@ -368,6 +372,9 @@ pub struct CommandHub {
     /// The instant clients that still hold unflushed bytes stop being waited
     /// for once the main is `Stopping`; set when the loop first sees that state.
     stopping_flush_deadline: Option<Instant>,
+    /// The listening sockets where a client waits that could not be accepted, for want
+    /// of a descriptor for example. Mio reported it once: each turn tries again.
+    unaccepted: BTreeSet<Token>,
 }
 
 /// The tests of the supervisor name the tasks and their routes as fields of the
@@ -474,6 +481,7 @@ impl PausedCommandHub {
     /// before COMMIT changes nothing the old main can observe.
     pub fn enable_cloexec_after_upgrade(&self) -> Result<(), ServerError> {
         let fds = std::iter::once(self.server.unix_listener.as_raw_fd())
+            .chain(self.events_listener.iter().map(AsRawFd::as_raw_fd))
             .chain(self.clients.iter().map(PausedClientSession::channel_fd))
             .chain(
                 self.workers
@@ -514,6 +522,7 @@ impl PausedCommandHub {
             event_readers: BTreeMap::new(),
             events_socket_path: self.events_socket_path,
             stopping_flush_deadline: None,
+            unaccepted: BTreeSet::new(),
         };
         hub.register_events_listener()?;
         Ok(hub)
@@ -649,6 +658,7 @@ impl CommandHub {
             .filter_map(|task| task.job.upgrading_worker_id())
             .collect();
         self.server.note_listener_handoffs();
+        self.server.close_abandoned_handoffs();
         undo_what_waited(&mut self.server);
     }
 
@@ -859,6 +869,7 @@ impl CommandHub {
             event_readers: BTreeMap::new(),
             events_socket_path,
             stopping_flush_deadline: None,
+            unaccepted: BTreeSet::new(),
         };
         hub.register_events_listener()?;
         Ok(hub)
@@ -1946,6 +1957,12 @@ impl CommandHub {
             }));
         }
 
+        if !self.unaccepted.is_empty() {
+            poll_timeout = Some(poll_timeout.map_or(ACCEPT_RETRY_INTERVAL, |timeout| {
+                timeout.min(ACCEPT_RETRY_INTERVAL)
+            }));
+        }
+
         if self.run_state == ServerState::Stopping {
             debug_assert!(self.server.listener_handoff_replacements.is_empty());
             debug_assert!(self.server.pending_stop.is_none());
@@ -2070,7 +2087,12 @@ impl CommandHub {
 
         self.automatic_worker_spawn(workers_to_spawn);
 
-        for (token, ready) in sessions_to_tick.into_iter().chain(events) {
+        let unaccepted: Vec<_> = self
+            .unaccepted
+            .iter()
+            .map(|token| (*token, Ready::READABLE))
+            .collect();
+        for (token, ready) in unaccepted.into_iter().chain(sessions_to_tick).chain(events) {
             match token {
                 Token(0) => {
                     if run_state == ServerState::Stopping {
@@ -2078,7 +2100,7 @@ impl CommandHub {
                         continue;
                     }
                     if ready.is_readable() {
-                        while let Ok((stream, _addr)) = self.unix_listener.accept() {
+                        for stream in self.accept_all(token, "command") {
                             self.register_client(stream);
                         }
                     }
@@ -2088,17 +2110,7 @@ impl CommandHub {
                         continue;
                     }
                     if ready.is_readable() {
-                        // Collected first: `events_listener` is an
-                        // `Option` field, so holding `&self` across
-                        // `register_event_reader(&mut self)` would not
-                        // borrow-check the way the `Token(0)` arm does.
-                        let mut accepted = Vec::new();
-                        if let Some(listener) = self.events_listener.as_ref() {
-                            while let Ok((stream, _addr)) = listener.accept() {
-                                accepted.push(stream);
-                            }
-                        }
-                        for stream in accepted {
+                        for stream in self.accept_all(token, "events") {
                             self.register_event_reader(stream);
                         }
                     }
@@ -2189,6 +2201,44 @@ impl CommandHub {
         }
 
         ControlFlow::Continue(())
+    }
+
+    /// Accept every client that waits on the listening socket of `token`. One that stays
+    /// there, because the process has no descriptor left for example, is noted in
+    /// [`Self::unaccepted`].
+    fn accept_all(&mut self, token: Token, name: &str) -> Vec<UnixStream> {
+        let listener = if token == EVENTS_LISTENER_TOKEN {
+            self.events_listener.as_ref()
+        } else {
+            Some(&self.server.unix_listener)
+        };
+        let mut accepted = Vec::new();
+        let Some(listener) = listener else {
+            return accepted;
+        };
+        loop {
+            match listener.accept() {
+                Ok((stream, _addr)) => accepted.push(stream),
+                Err(error) => match error.kind() {
+                    ErrorKind::WouldBlock => {
+                        self.unaccepted.remove(&token);
+                        break;
+                    }
+                    ErrorKind::Interrupted | ErrorKind::ConnectionAborted => {}
+                    _ => {
+                        // Said once, and not at each turn that tries again.
+                        if self.unaccepted.insert(token) {
+                            warn!(
+                                "Could not accept a client on the {} socket, trying again: {}",
+                                name, error
+                            );
+                        }
+                        break;
+                    }
+                },
+            }
+        }
+        accepted
     }
 
     /// How long the event loop may block in `poll` before a task deadline
@@ -2518,6 +2568,9 @@ pub struct Server {
     /// How many pauses in a row followed a worker that was not ready when it ended:
     /// each one is longer. Never part of a snapshot either.
     failed_starts: u32,
+    /// The last worker that did not become ready, and what it answered
+    /// ([`Self::note_start_refusal`]). Never part of a snapshot either.
+    start_refusal: Option<(WorkerId, String)>,
     /// The changes that `automatic_state_save` still has to write
     /// (`crates/bin/src/command/state_save.rs`).
     pub(super) state_save: StateSave,
@@ -2648,6 +2701,7 @@ impl Server {
             bootstrapping_workers: HashSet::new(),
             spawn_retry_at: None,
             failed_starts: 0,
+            start_refusal: None,
             state_save: StateSave::default(),
         })
     }
@@ -2944,6 +2998,16 @@ impl Server {
             } else {
                 HashMap::new()
             };
+        // A worker that leaves has closed its listening sockets and refuses these orders. Its
+        // refusal would fail an order that the workers which go on serving apply, so it is
+        // asked only when nobody else is.
+        let spares_leaving_workers = matches!(
+            request.request_type,
+            Some(RequestType::ActivateListener(_) | RequestType::DeactivateListener(_))
+        ) && self
+            .workers
+            .values()
+            .any(|worker| worker.is_active() && Self::receives_broadcast(worker, &startup_workers));
         self.scatter_on_matching(request, task_id, request_id, &|worker| match target {
             Some(id) => id == worker.id && worker.takes_orders(),
             None if is_stop => match shutdown_replacements.get(&worker.id) {
@@ -2957,7 +3021,10 @@ impl Server {
                 // (`CommandHub::fail_in_flight_requests_of_worker`).
                 None => worker.run_state != RunState::Stopped,
             },
-            None => Self::receives_broadcast(worker, &startup_workers),
+            None => {
+                Self::receives_broadcast(worker, &startup_workers)
+                    && (worker.is_active() || !spares_leaving_workers)
+            }
         });
     }
 
@@ -3615,7 +3682,7 @@ pub(super) mod tests {
             RequestTcpFrontend, SocketAddress, SoftStop, Status, WorkerResponse,
             request::RequestType, response_content::ContentType,
         },
-        scm_socket::{Listeners, ScmSocket},
+        scm_socket::{Listeners, ScmSocket, ScmSocketError},
     };
     use sozu_lib::metrics::METRICS;
 
@@ -4182,7 +4249,7 @@ pub(super) mod tests {
 
     /// What a main process hands over that has two clients, one of which asked for this, and
     /// two workers that have stopped for sure: nobody needs their processes. The descriptors
-    /// are copies, for the new main process to own.
+    /// are copies, for the new main process to own, and stay open on `exec`.
     fn handed_over(prepare: impl FnOnce(&mut CommandHub)) -> serde_json::Value {
         use std::os::fd::BorrowedFd;
 
@@ -4205,23 +4272,32 @@ pub(super) mod tests {
         let client = *hub.clients.keys().next().expect("a client");
         let data = hub.generate_upgrade_data(client).expect("a snapshot");
         let mut wire = serde_json::to_value(data).expect("a snapshot on the wire");
-        for field in [
-            "command_socket_fd",
-            "clients/0/channel_fd",
-            "clients/1/channel_fd",
-            "workers/0/channel_fd",
-            "workers/0/scm_fd",
-            "workers/1/channel_fd",
-            "workers/1/scm_fd",
-        ] {
+        for field in DESCRIPTORS {
             let fd = field_of(&mut wire, field);
-            let number = fd.as_i64().expect("a descriptor") as i32;
+            let Some(number) = fd.as_i64() else {
+                assert_eq!(field, "events_socket_fd", "the other descriptors are there");
+                continue;
+            };
             // SAFETY: `hub` holds it open.
-            let copy = unsafe { BorrowedFd::borrow_raw(number) }.try_clone_to_owned();
-            *fd = copy.expect("a copy").into_raw_fd().into();
+            let copy = unsafe { BorrowedFd::borrow_raw(number as i32) }.try_clone_to_owned();
+            let copy = copy.expect("a copy").into_raw_fd();
+            disable_close_on_exec(copy).expect("a flag of the copy");
+            *fd = copy.into();
         }
         wire
     }
+
+    /// The descriptors of `handed_over`. The one of the events socket is null without it.
+    const DESCRIPTORS: [&str; 8] = [
+        "command_socket_fd",
+        "events_socket_fd",
+        "clients/0/channel_fd",
+        "clients/1/channel_fd",
+        "workers/0/channel_fd",
+        "workers/0/scm_fd",
+        "workers/1/channel_fd",
+        "workers/1/scm_fd",
+    ];
 
     fn field_of<'a>(wire: &'a mut serde_json::Value, field: &str) -> &'a mut serde_json::Value {
         let field = wire.pointer_mut(&format!("/snapshot/{field}"));
@@ -4275,6 +4351,29 @@ pub(super) mod tests {
         assert_eq!(held.certificate, certificate);
         let chain: Vec<_> = held.certificate_chain.iter().map(|c| c.trim()).collect();
         assert_eq!(chain, [link.trim()]);
+    }
+
+    /// The descriptors that the new main process took over stay with it: a worker that it
+    /// starts, or the next main process that fails to take over, must not hold a listener
+    /// that still answers once its owner has closed it.
+    ///
+    /// TO SEE THIS RED: leave the events listener out of
+    /// `PausedCommandHub::enable_cloexec_after_upgrade`.
+    #[test]
+    fn what_a_new_main_process_takes_over_closes_on_exec_again() {
+        let mut wire = handed_over(|hub| {
+            let directory = tempfile::tempdir().expect("a directory");
+            let listener = UnixListener::bind(directory.path().join("events.sock"));
+            hub.events_listener = Some(listener.expect("the events socket"));
+        });
+        let hub = new_main_process(wire.clone()).expect("a new main process");
+        hub.enable_cloexec_after_upgrade().expect("the flags");
+        for field in DESCRIPTORS {
+            let fd = field_of(&mut wire, field).as_i64().expect("a descriptor") as i32;
+            // SAFETY: F_GETFD only reads a flag of a descriptor that `hub` owns.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC, "{field}");
+        }
     }
 
     /// A reader of the events socket takes a `sequence` that goes back for a publisher that
@@ -4753,7 +4852,8 @@ pub(super) mod tests {
         );
         let (scm_owner, scm_peer) =
             std::os::unix::net::UnixStream::pair().expect("could not create worker scm pair");
-        let main_scm = ScmSocket::new(scm_owner.as_raw_fd()).expect("could not create main SCM");
+        // The main process closes it.
+        let main_scm = ScmSocket::new(scm_owner.into_raw_fd()).expect("could not create main SCM");
         let peer_scm = ScmSocket::new(scm_peer.as_raw_fd()).expect("could not create peer SCM");
         hub.server
             .register_worker(7, 0, main_channel, main_scm)
@@ -5691,6 +5791,31 @@ pub(super) mod tests {
         );
     }
 
+    /// The client that upgrades a worker is told why the new one does not start.
+    ///
+    /// TO SEE THIS RED: in `UpgradeWorkerTask::on_message`
+    /// (`crates/bin/src/command/upgrade.rs`), delete the call of
+    /// `Server::note_start_refusal`.
+    #[test]
+    fn a_failed_worker_upgrade_says_why_the_new_worker_does_not_start() {
+        let mut fixture = upgrade_readiness_fixture();
+        let id = fixture.readiness_id.clone();
+        let refusal = WorkerResponse::error(id, "no way to bind");
+        fixture.hub.handle_worker_response(8, refusal);
+        fixture.hub.finish_ready_tasks(Instant::now());
+        for request in reactivation_requests(&mut fixture) {
+            let listens = status_answer(&request.id, ResponseStatus::Ok);
+            fixture.hub.handle_worker_response(7, listens);
+        }
+        fixture.hub.finish_ready_tasks(Instant::now());
+
+        let answers = client_messages(&mut fixture);
+        let last = answers.last().expect("the client is answered");
+        assert_eq!(last.status, ResponseStatus::Failure as i32, "{last:?}");
+        let said = "never confirmed it was ready (rejected: no way to bind)";
+        assert!(last.message.contains(said), "{}", last.message);
+    }
+
     #[test]
     fn upgrade_readiness_failure_does_not_claim_the_old_worker_serves_when_it_cannot_listen() {
         let mut fixture = upgrade_readiness_fixture();
@@ -6053,13 +6178,14 @@ pub(super) mod tests {
     ) {
         let (main_sock, worker_sock) = UnixStream::pair().expect("worker command pair");
         let (scm_main, scm_peer) = std::os::unix::net::UnixStream::pair().expect("worker SCM pair");
-        let scm_owner = OwnedFd::from(scm_main);
+        // The main process closes its own copy.
+        let scm_owner = OwnedFd::from(scm_main.try_clone().expect("another copy"));
         hub.server
             .register_worker(
                 7,
                 0,
                 Channel::new(main_sock, 4096, 65536),
-                ScmSocket::new(scm_owner.as_raw_fd()).expect("main SCM socket"),
+                ScmSocket::new(scm_main.into_raw_fd()).expect("main SCM socket"),
             )
             .expect("register the old worker")
             .run_state = RunState::Running;
@@ -6592,6 +6718,247 @@ pub(super) mod tests {
             .expect("no handoff is in doubt any more");
     }
 
+    /// Have `test` run again in a process where nothing else does, and return whether this is
+    /// that one.
+    ///
+    /// Other tests of this binary fork. Until the child ends or calls `exec`, it holds a copy
+    /// of every descriptor of this process, so a socket that a test closes stays open.
+    fn is_alone(test: &str) -> bool {
+        const ALONE: &str = "SOZU_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let run = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", &format!("command::server::tests::{test}")])
+            .env(ALONE, "1")
+            .output()
+            .expect("run the test on its own");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        false
+    }
+
+    /// Worker 7, which has one listener and was asked to hand it over, in one message or in
+    /// several. Its upgrade may be given up since.
+    struct HandingWorker {
+        hub: CommandHub,
+        token: Token,
+        scm: std::os::unix::net::UnixStream,
+        listener: std::net::TcpListener,
+        address: std::net::SocketAddr,
+        queued_peer: std::net::TcpStream,
+        client: (Token, Channel<Request, Response>),
+        commands: Channel<WorkerResponse, WorkerRequest>,
+        /// The last order to hand the listener over.
+        order: WorkerRequest,
+    }
+
+    impl HandingWorker {
+        fn new(takes_several: bool, is_given_up: bool) -> Self {
+            let mut hub = create_test_hub();
+            hub.server.config.worker_timeout = 60;
+            let (client, mut client_peer) = register_observable_client(&mut hub);
+            let (mut commands, _, scm) = listener_handoff_test_worker(&mut hub);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+            let address = listener.local_addr().unwrap();
+            let queued_peer = std::net::TcpStream::connect(address).expect("queue connection");
+            add_active_http_listener(&mut hub, address.port());
+            if takes_several {
+                let others = (10_000..).filter(|port| *port != address.port());
+                for port in others.take(200) {
+                    add_active_http_listener(&mut hub, port);
+                }
+            }
+            upgrade_worker_7_answer(&mut hub, client, &mut client_peer);
+            let mut order = next_listener_handoff_order(&mut hub, &mut commands);
+            if takes_several {
+                hub.handle_worker_response(7, status_answer(&order.id, ResponseStatus::Ok));
+                hub.finish_ready_tasks(Instant::now());
+                order = next_listener_handoff_order(&mut hub, &mut commands);
+            }
+            assert_eq!(
+                matches!(
+                    order.content.request_type,
+                    Some(RequestType::ReturnListenSockets(_))
+                ),
+                !takes_several
+            );
+            if is_given_up {
+                // The order, then the barrier behind it.
+                for _ in 0..2 {
+                    hub.finish_ready_tasks(Instant::now() + Duration::from_secs(61));
+                }
+            }
+            assert_eq!(hub.server.worker_upgrade_in_flight(7), !is_given_up);
+            let token = *hub.server.workers.keys().next().expect("worker 7");
+            HandingWorker {
+                hub,
+                token,
+                scm,
+                listener,
+                address,
+                queued_peer,
+                client: (client, client_peer),
+                commands,
+                order,
+            }
+        }
+
+        /// Hand the listener over.
+        fn send(&self) -> Result<(), ScmSocketError> {
+            let scm = ScmSocket::new(self.scm.as_raw_fd()).expect("worker SCM socket");
+            scm.send_listeners(&Listeners {
+                http: vec![(self.address.into(), self.listener.as_raw_fd())],
+                ..Listeners::default()
+            })
+        }
+
+        /// The process of the worker leaves, and nothing tells that it has ended.
+        fn die(&mut self) {
+            let worker = self.hub.server.workers.get_mut(&self.token).unwrap();
+            worker.run_state = RunState::Stopped;
+            self.hub.on_worker_channel_closed(&self.token, 7);
+        }
+
+        /// The worker closes its own socket. Nobody holds another one, if the test [`is_alone`].
+        fn assert_nobody_listens(self) {
+            drop(self.listener);
+            assert_rejected_listener_closed(self.queued_peer);
+            let refused = std::net::TcpStream::connect(self.address);
+            assert_eq!(
+                refused.map_err(|error| error.kind()).err(),
+                Some(ErrorKind::ConnectionRefused)
+            );
+        }
+    }
+
+    /// An operator stops Sōzu while a worker hands its listening sockets over, or after this
+    /// was given up. The main process closes those that wait unread, and takes no other one:
+    /// the worker then keeps its own, which it closes as it stops. A client that connects is
+    /// refused at once, instead of waiting until the last session of the worker is over.
+    ///
+    /// TO SEE THIS RED: have `Server::close_abandoned_handoffs` leave the workers of a main
+    /// process that stops alone. Nobody closes the queued connection.
+    #[test]
+    fn a_stop_closes_the_listening_sockets_that_wait_unread() {
+        if !is_alone("a_stop_closes_the_listening_sockets_that_wait_unread") {
+            return;
+        }
+        for (takes_several, is_given_up) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut worker = HandingWorker::new(takes_several, is_given_up);
+            worker.send().expect("the worker hands its listener over");
+            begin_stop(&mut worker.hub.server, None, false);
+            worker.hub.finish_ready_tasks(Instant::now());
+            worker.assert_nobody_listens();
+
+            let mut worker = HandingWorker::new(takes_several, is_given_up);
+            begin_stop(&mut worker.hub.server, None, false);
+            worker.hub.finish_ready_tasks(Instant::now());
+            worker.send().expect_err("nobody takes the listener");
+            worker.assert_nobody_listens();
+        }
+    }
+
+    /// A worker sends its listening sockets once. If more waits behind them, the main process
+    /// trusts none: it closes them all, and has the worker listen again.
+    ///
+    /// TO SEE THIS RED: in `UpgradeWorkerTask::receive_listen_sockets`
+    /// (`crates/bin/src/command/upgrade.rs`), treat `Ok(true)` as `Ok(false)`.
+    #[test]
+    fn listening_sockets_that_come_twice_are_closed() {
+        if !is_alone("listening_sockets_that_come_twice_are_closed") {
+            return;
+        }
+        let mut worker = HandingWorker::new(false, false);
+        worker.send().expect("the worker hands its listener over");
+        worker.send().expect("it does so again");
+        let answer = status_answer(&worker.order.id, ResponseStatus::Ok);
+        worker.hub.handle_worker_response(7, answer);
+        worker.hub.finish_ready_tasks(Instant::now());
+        let next = next_listener_handoff_order(&mut worker.hub, &mut worker.commands);
+        assert!(
+            matches!(
+                next.content.request_type,
+                Some(RequestType::ActivateListener(_))
+            ),
+            "{next:?}"
+        );
+        let answer = status_answer(&next.id, ResponseStatus::Ok);
+        worker.hub.handle_worker_response(7, answer);
+        worker.hub.finish_ready_tasks(Instant::now());
+        let (client, peer) = &mut worker.client;
+        let answer = last_answer(&mut worker.hub, *client, peer);
+        let answer = answer.expect("the client gets an answer");
+        assert_eq!(answer.status(), ResponseStatus::Failure);
+        assert!(
+            answer.message.contains("unexpected trailing data"),
+            "{answer:?}"
+        );
+        worker.assert_nobody_listens();
+    }
+
+    /// The main process stays when it cannot tell that a worker has ended. The workers were
+    /// told to leave all the same: none is upgraded any more, and nobody listens.
+    ///
+    /// TO SEE THIS RED: as for `a_stop_closes_the_listening_sockets_that_wait_unread`.
+    #[test]
+    fn a_stop_that_is_given_up_leaves_no_listening_socket_and_upgrades_nobody() {
+        if !is_alone("a_stop_that_is_given_up_leaves_no_listening_socket_and_upgrades_nobody") {
+            return;
+        }
+        let mut worker = HandingWorker::new(false, false);
+        worker.send().expect("the worker hands its listener over");
+        begin_stop(&mut worker.hub.server, None, false);
+        worker.hub.finish_ready_tasks(Instant::now());
+        worker.die();
+        worker.hub.finish_ready_tasks(Instant::now());
+        assert!(worker.hub.server.pending_stop.is_none(), "it is given up");
+        assert_eq!(worker.hub.server.run_state, ServerState::WorkersStopping);
+
+        // It sees the end of the process later, and stays as it is.
+        for reason in [
+            UNCONFIRMED_WORKER_EXIT,
+            "Worker upgrades are unavailable during supervisor shutdown",
+        ] {
+            let (client, peer) = &mut worker.client;
+            let answer = upgrade_worker_7_answer(&mut worker.hub, *client, peer);
+            let answer = answer.expect("the client gets an answer");
+            assert_eq!(answer.status(), ResponseStatus::Failure);
+            assert_eq!(answer.message, reason);
+            let old = worker.hub.server.workers.get_mut(&worker.token).unwrap();
+            old.process_stop_proven = true;
+        }
+        worker.assert_nobody_listens();
+    }
+
+    /// A worker dies with its listening sockets on their way to the main process, which has no
+    /// proof yet that its process has ended. They do not wait for it.
+    ///
+    /// TO SEE THIS RED: have `Server::close_abandoned_handoffs` leave the dead workers alone.
+    /// Nobody closes the queued connection.
+    #[test]
+    fn the_listening_sockets_of_a_dead_worker_do_not_outlive_it() {
+        if !is_alone("the_listening_sockets_of_a_dead_worker_do_not_outlive_it") {
+            return;
+        }
+        for (takes_several, is_given_up) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut worker = HandingWorker::new(takes_several, is_given_up);
+            worker.send().expect("the worker hands its listener over");
+            worker.die();
+            worker.hub.finish_ready_tasks(Instant::now());
+            assert!(worker.hub.server.workers.contains_key(&worker.token));
+            worker.assert_nobody_listens();
+        }
+    }
+
     /// A client that asks for the upgrade of a worker while the main process looks for its
     /// listening sockets on its own takes this over. A worker that is busy answers the
     /// barrier once it has treated all that came before: the client waits for it, as it
@@ -7029,6 +7396,190 @@ pub(super) mod tests {
 
         hub.handle_worker_response(7, WorkerResponse::ok(&farewell.id));
         assert!(!hub.server.is_worker_reachable(7));
+    }
+
+    /// The replacement of worker 7 is ready: worker 7 drains and worker 8 serves. The main
+    /// process knows an HTTP listener that nobody listens on. Returns its activation and
+    /// its deactivation.
+    fn drain_the_old_worker(fixture: &mut UpgradeReadinessFixture) -> [RequestType; 2] {
+        use sozu_command_lib::proto::command::{
+            ActivateListener, DeactivateListener, ListenerType,
+        };
+
+        let hub = &mut fixture.hub;
+        next_listener_handoff_order(hub, &mut fixture._new_side);
+        hub.handle_worker_response(8, status_answer(&fixture.readiness_id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        next_listener_handoff_order(hub, &mut fixture.old_side);
+        assert_eq!(worker_state(&hub.server, 7), Some(RunState::Stopping));
+        assert_eq!(worker_state(&hub.server, 8), Some(RunState::Running));
+
+        let address = add_active_http_listener(hub, 8093);
+        let deactivation = RequestType::DeactivateListener(DeactivateListener {
+            address,
+            proxy: ListenerType::Http.into(),
+            to_scm: false,
+            interface: None,
+        });
+        let accepted = hub.server.state.dispatch(&deactivation.to_owned().into());
+        accepted.expect("an active listener");
+        let activation = RequestType::ActivateListener(ActivateListener {
+            address,
+            proxy: ListenerType::Http.into(),
+            from_scm: false,
+            interface: None,
+        });
+        [activation, deactivation]
+    }
+
+    /// A worker that leaves refuses to listen and to stop listening: it has closed its
+    /// sockets. The client was told that the order had failed, though the worker that takes
+    /// over had done it. Every other order still goes to both.
+    ///
+    /// TO SEE THIS RED: in `Server::scatter_on`, let `spares_leaving_workers` be `false`.
+    #[test]
+    fn a_worker_that_leaves_is_not_asked_to_listen_nor_to_stop_listening() {
+        use sozu_command_lib::proto::command::Cluster;
+
+        let mut fixture = upgrade_readiness_fixture();
+        let orders = drain_the_old_worker(&mut fixture);
+        let hub = &mut fixture.hub;
+        let (token, mut client_peer) = register_observable_client(hub);
+        let cluster = RequestType::AddCluster(Cluster {
+            cluster_id: "red".to_owned(),
+            ..Default::default()
+        });
+        for (order, is_for_both) in [(cluster, true)]
+            .into_iter()
+            .chain(orders.map(|order| (order, false)))
+        {
+            let (server, client) = hub.get_client_mut(&token).expect("client");
+            server.handle_client_request(client, order.to_owned().into());
+            let to_new = next_listener_handoff_order(hub, &mut fixture._new_side);
+            assert_eq!(to_new.content.request_type.as_ref(), Some(&order));
+            hub.handle_worker_response(8, WorkerResponse::ok(&to_new.id));
+            let to_old = drain_worker_requests(&mut hub.server, &mut fixture.old_side);
+            assert_eq!(to_old.len(), usize::from(is_for_both), "{to_old:?}");
+            for order in to_old {
+                hub.handle_worker_response(7, WorkerResponse::ok(&order.id));
+            }
+            hub.finish_ready_tasks(Instant::now());
+            flush_client_responses(hub, token, &mut client_peer);
+            let progress = client_peer.read_message().expect("the order is accepted");
+            assert_eq!(progress.status(), ResponseStatus::Processing);
+            let answer = client_peer.read_message().expect("the order is over");
+            assert_eq!(answer.status(), ResponseStatus::Ok, "{answer:?}");
+        }
+    }
+
+    /// The same, for the activation that a saved state holds.
+    ///
+    /// TO SEE THIS RED: in `Server::scatter_on`, let `spares_leaving_workers` be `false`.
+    #[test]
+    fn a_state_loaded_while_a_worker_leaves_has_the_others_listen() {
+        let mut fixture = upgrade_readiness_fixture();
+        let [activation, _] = drain_the_old_worker(&mut fixture);
+        let hub = &mut fixture.hub;
+        let accepted = hub.server.state.dispatch(&activation.to_owned().into());
+        accepted.expect("an inactive listener");
+        let files = tempfile::tempdir().expect("a directory");
+        let path = files.path().join("state.json");
+        crate::command::requests::write_state_file(&hub.server.state, &path).expect("saved");
+        hub.server.state = ConfigState::new();
+
+        let (token, mut client_peer) = register_observable_client(hub);
+        let (server, client) = hub.get_client_mut(&token).expect("client");
+        let path = path.display().to_string();
+        crate::command::requests::load_state(server, Some(client), &path);
+        let is_activation =
+            |order: &WorkerRequest| order.content.request_type.as_ref() == Some(&activation);
+        for (worker, side, activations) in [
+            (7, &mut fixture.old_side, 0),
+            (8, &mut fixture._new_side, 1),
+        ] {
+            let orders = drain_worker_requests(&mut hub.server, side);
+            let asked = orders.iter().filter(|order| is_activation(order)).count();
+            assert_eq!(asked, activations, "worker {worker}: {orders:?}");
+            assert_eq!(orders.len(), 1 + activations, "worker {worker}: {orders:?}");
+            for order in orders {
+                hub.handle_worker_response(worker, WorkerResponse::ok(&order.id));
+            }
+        }
+        hub.finish_ready_tasks(Instant::now());
+        flush_client_responses(hub, token, &mut client_peer);
+        let mut answers = std::iter::from_fn(|| client_peer.read_message().ok());
+        let answer = answers.by_ref().last().expect("the load is over");
+        assert_eq!(answer.status(), ResponseStatus::Ok, "{answer:?}");
+        assert_eq!(hub.server.state.http_listeners.len(), 1);
+        assert!(hub.server.state.http_listeners.values().all(|l| l.active));
+    }
+
+    /// When every worker leaves, they are asked all the same: with nobody to ask, the order
+    /// would be reported as done.
+    ///
+    /// TO SEE THIS RED: in `Server::scatter_on`, let `spares_leaving_workers` look at the
+    /// order only.
+    #[test]
+    fn an_activation_is_refused_when_every_worker_leaves() {
+        let mut fixture = upgrade_readiness_fixture();
+        let [activation, _] = drain_the_old_worker(&mut fixture);
+        let hub = &mut fixture.hub;
+        for worker in hub.server.workers.values_mut() {
+            worker.run_state = RunState::Stopping;
+        }
+        let (token, mut client_peer) = register_observable_client(hub);
+        let (server, client) = hub.get_client_mut(&token).expect("client");
+        server.handle_client_request(client, activation.to_owned().into());
+        for (worker, side) in [
+            (7, &mut fixture.old_side),
+            (8, &mut fixture._new_side),
+            (9, &mut fixture._other_side),
+        ] {
+            let order = next_listener_handoff_order(hub, side);
+            assert_eq!(order.content.request_type.as_ref(), Some(&activation));
+            hub.handle_worker_response(worker, WorkerResponse::error(&order.id, "it leaves"));
+        }
+        hub.finish_ready_tasks(Instant::now());
+        flush_client_responses(hub, token, &mut client_peer);
+        let progress = client_peer.read_message().expect("the order is accepted");
+        assert_eq!(progress.status(), ResponseStatus::Processing);
+        let answer = client_peer.read_message().expect("the order is over");
+        assert_eq!(answer.status(), ResponseStatus::Failure, "{answer:?}");
+    }
+
+    /// A worker that is starting gets no order sent to all before it is ready, so those that
+    /// leave are still the only ones to ask.
+    ///
+    /// TO SEE THIS RED: in `Server::scatter_on`, let `spares_leaving_workers` not look at
+    /// `Server::receives_broadcast`.
+    #[test]
+    fn an_activation_is_refused_when_the_worker_that_stays_is_starting() {
+        let mut fixture = upgrade_readiness_fixture();
+        let [activation, _] = drain_the_old_worker(&mut fixture);
+        let hub = &mut fixture.hub;
+        for worker in hub.server.workers.values_mut() {
+            worker.run_state = match worker.id {
+                8 => RunState::NotAnswering,
+                _ => RunState::Stopping,
+            };
+        }
+        assert!(hub.server.startup_workers.is_empty(), "premise");
+        let (token, mut client_peer) = register_observable_client(hub);
+        let (server, client) = hub.get_client_mut(&token).expect("client");
+        server.handle_client_request(client, activation.to_owned().into());
+        for (worker, side) in [(7, &mut fixture.old_side), (9, &mut fixture._other_side)] {
+            let order = next_listener_handoff_order(hub, side);
+            assert_eq!(order.content.request_type.as_ref(), Some(&activation));
+            hub.handle_worker_response(worker, WorkerResponse::error(&order.id, "it leaves"));
+        }
+        let to_new = drain_worker_requests(&mut hub.server, &mut fixture._new_side);
+        assert!(to_new.is_empty(), "{to_new:?}");
+        hub.finish_ready_tasks(Instant::now());
+        flush_client_responses(hub, token, &mut client_peer);
+        let progress = client_peer.read_message().expect("the order is accepted");
+        assert_eq!(progress.status(), ResponseStatus::Processing);
+        let answer = client_peer.read_message().expect("the order is over");
+        assert_eq!(answer.status(), ResponseStatus::Failure, "{answer:?}");
     }
 
     /// A worker that has finished its stop did not do what it was asked before, and did
@@ -7836,6 +8387,104 @@ pub(super) mod tests {
         );
     }
 
+    /// A worker that handed its listeners over in several messages is waited for as long as
+    /// they leave its sessions, and one `worker_timeout` more to answer. One that answers in
+    /// time has stopped, and one that does not is reported.
+    ///
+    /// TO SEE THIS RED: in `UpgradeWorkerTask::stop_old_activate_new`
+    /// (`crates/bin/src/command/upgrade.rs`), give `Timeout::Default` to an
+    /// `already_activated` replacement, or `Timeout::None`.
+    #[test]
+    fn a_batched_upgrade_waits_for_the_drain_of_its_old_worker() {
+        use sozu_command_lib::proto::command::{
+            HttpListenerConfig, HttpsListenerConfig, TcpListenerConfig, UpdateTcpListenerConfig,
+        };
+
+        let address = |port| SocketAddress::new_v4(127, 0, 0, 1, port);
+        // What the HTTP and the HTTPS listener say, then what a patch says to the TCP one.
+        for (http, https, tcp, drain) in [
+            (Some(0), None, None, 5),
+            (None, Some(0), Some(3), 5),
+            (Some(0), Some(12), Some(3), 12),
+            (Some(0), Some(0), Some(30), 30),
+            (Some(0), Some(0), None, 0),
+            (Some(u32::MAX), None, None, u32::MAX),
+        ] {
+            for answers in [true, false] {
+                let case = format!("{http:?}, {https:?}, {tcp:?}, answers: {answers}");
+                let mut hub = create_test_hub();
+                hub.server.config.worker_timeout = 10;
+                let http = HttpListenerConfig {
+                    address: address(80),
+                    drain_timeout_seconds: http,
+                    ..Default::default()
+                };
+                let https = HttpsListenerConfig {
+                    address: address(443),
+                    drain_timeout_seconds: https,
+                    ..Default::default()
+                };
+                let listener = TcpListenerConfig {
+                    address: address(25),
+                    ..Default::default()
+                };
+                let patch = UpdateTcpListenerConfig {
+                    address: address(25),
+                    drain_timeout_seconds: tcp,
+                    ..Default::default()
+                };
+                for order in [
+                    RequestType::AddHttpListener(http),
+                    RequestType::AddHttpsListener(https),
+                    RequestType::AddTcpListener(listener),
+                    RequestType::UpdateTcpListener(patch),
+                ] {
+                    let applied = hub.server.state.dispatch(&order.into());
+                    applied.expect("the state takes it");
+                }
+                let (client, mut client_peer) = register_observable_client(&mut hub);
+                let (mut source, _source_scm) =
+                    register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+                let (mut replacement, _replacement_scm) =
+                    register_test_worker(&mut hub.server, 8, 4096, 65536);
+                let activate = start_unacknowledged_replacement_activation(
+                    &mut hub,
+                    client,
+                    (7, 8),
+                    &mut replacement,
+                );
+                let wait = Duration::from_secs(10 + u64::from(drain));
+                let before = Instant::now() + wait;
+                hub.handle_worker_response(8, status_answer(&activate.id, ResponseStatus::Ok));
+                hub.finish_ready_tasks(Instant::now());
+                let after = Instant::now() + wait;
+                let stop = next_listener_handoff_order(&mut hub, &mut source);
+
+                hub.finish_ready_tasks(before - Duration::from_millis(1));
+                assert_eq!(hub.live_task_count(), 1, "{case}: it has time left");
+                if answers {
+                    hub.handle_worker_response(7, status_answer(&stop.id, ResponseStatus::Ok));
+                    hub.finish_ready_tasks(before - Duration::from_millis(1));
+                } else {
+                    hub.finish_ready_tasks(after);
+                }
+                assert_eq!(hub.live_task_count(), 0, "{case}");
+                flush_client_responses(&mut hub, client, &mut client_peer);
+                let replies = crate::command::sessions::extract_messages(&mut client_peer);
+                let last = replies.last().expect("the client has its answer");
+                let (status, text) = match answers {
+                    true => (ResponseStatus::Ok, "Upgrade successful"),
+                    false => (
+                        ResponseStatus::Failure,
+                        "did not confirm completion of its soft stop before the deadline",
+                    ),
+                };
+                assert_eq!(last.status(), status, "{case}: {last:?}");
+                assert!(last.message.contains(text), "{case}: {last:?}");
+            }
+        }
+    }
+
     #[test]
     fn reversible_activation_rejection_fences_but_disconnect_waits_for_exit() {
         for rejected in [true, false] {
@@ -8477,6 +9126,51 @@ pub(super) mod tests {
         );
     }
 
+    /// The main process has no descriptor left when a client comes. Mio says once that the
+    /// client waits, which only the arrival of another one repeats.
+    ///
+    /// TO SEE THIS RED: in [`CommandHub::accept_all`], note nothing in `unaccepted`.
+    #[test]
+    fn a_client_that_could_not_be_accepted_is_accepted_later() {
+        let dir = tempfile::tempdir().expect("Could not create temp dir");
+        let (commands, events) = (dir.path().join("sozu.sock"), dir.path().join("events.sock"));
+        let bind = |path| UnixListener::bind(path).expect("Could not bind socket");
+        let mut hub = CommandHub::new(
+            bind(&commands),
+            Some(bind(&events)),
+            Config {
+                events_socket_max_readers: 1,
+                ..Default::default()
+            },
+            "sozu".to_owned(),
+        )
+        .expect("Could not create the hub");
+        let _clients = [&commands, &events]
+            .map(|path| std::os::unix::net::UnixStream::connect(path).expect("Could not connect"));
+
+        // `accept(2)` fails on a socket that does not listen, as it does without descriptors.
+        let deaf = || {
+            let (socket, _) = UnixStream::pair().expect("a pair of sockets");
+            // SAFETY: the descriptor comes from the socket that gives it up here.
+            unsafe { UnixListener::from_raw_fd(socket.into_raw_fd()) }
+        };
+        let commands = std::mem::replace(&mut hub.server.unix_listener, deaf());
+        let events = hub.events_listener.replace(deaf());
+        assert_eq!(hub.turn(), ControlFlow::Continue(()));
+        assert_eq!((hub.clients.len(), hub.event_readers.len()), (0, 0));
+        assert_eq!(
+            hub.unaccepted.len(),
+            2,
+            "the next turn tries both sockets again"
+        );
+
+        hub.server.unix_listener = commands;
+        hub.events_listener = events;
+        assert_eq!(hub.turn(), ControlFlow::Continue(()));
+        assert_eq!((hub.clients.len(), hub.event_readers.len()), (1, 1));
+        assert!(hub.unaccepted.is_empty(), "nobody waits any more");
+    }
+
     /// A main process starts its workers, then sends them the static
     /// configuration, then the saved state. systemd hears that it is ready once
     /// they have applied everything.
@@ -9001,11 +9695,13 @@ pub(super) mod tests {
         // back buffer is under test here.
         let worker_side: Channel<WorkerResponse, WorkerRequest> =
             Channel::new(worker_sock, 4096, 65536);
-        // `ScmSocket` borrows the descriptor; the stream is returned so it
-        // outlives the worker session.
+        // `ScmSocket` takes the descriptor, which the main process closes; the
+        // stream that is returned is another copy.
         let (scm_main, _scm_worker) =
             std::os::unix::net::UnixStream::pair().expect("could not create an scm pair");
-        let scm_socket = ScmSocket::new(scm_main.as_raw_fd()).expect("could not create scm socket");
+        let scm_copy = scm_main.try_clone().expect("could not copy the scm end");
+        let scm_socket =
+            ScmSocket::new(scm_copy.into_raw_fd()).expect("could not create scm socket");
         server
             .register_worker(worker_id, 0, main_side, scm_socket)
             .expect("could not register the test worker");
@@ -9589,7 +10285,9 @@ pub(super) mod tests {
             std::os::unix::net::UnixStream::pair().expect("replacement SCM pair");
         nix::sys::socket::setsockopt(&sender, nix::sys::socket::sockopt::SndBuf, &1024)
             .expect("use a small SCM send buffer");
-        let scm = ScmSocket::new(sender.as_raw_fd()).expect("replacement SCM socket");
+        // The main process closes its own copy.
+        let copy = sender.try_clone().expect("another copy").into_raw_fd();
+        let scm = ScmSocket::new(copy).expect("replacement SCM socket");
         let token = hub
             .server
             .register_worker(8, 0, Channel::new(replacement_command, 4096, 65536), scm)

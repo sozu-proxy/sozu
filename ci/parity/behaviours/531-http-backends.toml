@@ -9,12 +9,14 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::test_extract_route_no_method",
   "sozu_lib::protocol::kawa_h1::editor::tests::test_extract_route_no_path",
 ]
+core = true
 
 [[behaviour]]
 name = "A request path that does not start with a slash is refused before any frontend is looked up"
 tests = [
   "sozu_lib::protocol::mux::router::tests::a_path_without_a_leading_slash_is_refused_before_the_lookup",
 ]
+core = true
 
 [[behaviour]]
 name = "A request path that leaves its frontend once its dot segments are resolved is refused before any rewrite"
@@ -23,6 +25,7 @@ tests = [
   "sozu_lib::protocol::mux::router::tests::divergence_then_rewritten_path_then_rewritten_host_each_with_its_own_counter",
   "sozu_lib::protocol::mux::router::tests::each_path_refusal_keeps_its_own_counter_and_log_line",
 ]
+core = true
 
 [[behaviour]]
 name = "A header condition of a frontend ignores the fields the client names in Connection, as the backend does"
@@ -30,22 +33,44 @@ tests = [
   "sozu_e2e::tests::h1_connection_nomination_tests::test_h1_header_predicate_sees_the_fields_the_backend_receives",
   "sozu_lib::protocol::mux::router::upgrade_request_tests::a_header_predicate_reads_the_fields_the_backend_receives",
 ]
+core = true
 
 [[behaviour]]
 name = "The protocol spoken to a backend follows the cluster configuration given to the routing decision"
 tests = [
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::the_routing_decision_reads_cluster_config_from_the_view",
 ]
+core = true
 
 [[behaviour]]
 name = "Choosing to open a backend connection changes nothing in the session before it is opened"
 tests = [
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::a_dial_plan_performs_no_effect_of_its_own",
 ]
+core = true
 
 [[behaviour]]
 name = "Concurrent streams of one connection are spread over several backends of the cluster"
 tests = ["sozu_e2e::tests::h2_tests::test_h2_concurrent_requests_different_backends"]
+runtimes = ["streams_over_two_backends"]
+
+[[behaviour]]
+name = "The policy of a cluster chooses a backend for each request, also for those of a client that keeps its connection"
+tests = []
+gap = "The initial state chose a backend for each connection that it opened, so a client stayed on one. `round_robin_shares_the_requests_of_one_connection` and `random_shares_the_requests_of_one_connection` came with the connections at rest."
+runtimes = ["requests_of_one_client_over_two_backends"]
+
+[[behaviour]]
+name = "A backend connection at rest serves the next request to its backend, whichever client sends it, and one client at a time"
+tests = []
+gap = "The initial state kept no connection for another client. `a_client_gets_the_connection_that_another_one_gave_back` and the other tests of `backend_pool_tests.rs` came with the connections at rest."
+runtimes = ["many_requests_of_two_clients", "client_that_ends_behind_its_request", "http1_beside_http2"]
+
+[[behaviour]]
+name = "A backend connection that a client authenticated, or that carried a body on a method that gives it no meaning, serves no other client"
+tests = []
+gap = "The initial state kept no connection for another client. `a_connection_that_a_client_authenticated_serves_no_other` and `a_body_that_a_server_may_ignore_makes_its_connection_private` came with the connections at rest."
+core = true
 
 [[behaviour]]
 name = "Which of several equivalent open backend connections a request takes is always the same, never left to chance"
@@ -54,6 +79,7 @@ tests = [
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::an_h1_keep_alive_reuse_always_picks_the_lowest_backend_token",
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::an_h2_stream_count_tie_always_picks_the_lowest_backend_token",
 ]
+core = true
 
 [[behaviour]]
 name = "A connection to a backend removed from the configuration takes no new request, and is closed once idle"
@@ -61,6 +87,7 @@ tests = [
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::a_retired_backend_connection_is_never_reused",
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::idle_pooled_backend_names_only_streamless_pooled_connections",
 ]
+runtimes = ["removed_backend_whose_connection_rests", "removed_backend_that_still_answers"]
 
 [[behaviour]]
 name = "A backend connection is told apart as accepted, refused or still unanswered, over TCP and UNIX sockets"
@@ -70,12 +97,14 @@ tests = [
   "sozu_lib::protocol::mux::connect_outcome_tests::an_accepted_dial_is_connected",
   "sozu_lib::protocol::mux::connect_outcome_tests::an_accepted_unix_dial_is_connected",
 ]
+runtimes = ["backend_that_never_accepts", "backend_that_refuses_every_request"]
 
 [[behaviour]]
 name = "A backend connection that is opened counts once on its backend"
 tests = [
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::a_successful_dial_counts_its_connection_once",
 ]
+core = true
 
 [[behaviour]]
 name = "A backend connection that could not be set up no longer counts on its backend"
@@ -86,6 +115,7 @@ tests = [
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::an_h2_client_the_pool_cannot_build_releases_its_reservation",
   "sozu_lib::protocol::mux::router::backend_selector_tests::a_failed_dial_releases_its_reservation_and_records_the_failure",
 ]
+core = true
 
 [[behaviour]]
 name = "A backend connection the network refuses is recorded as a failure of the backend"
@@ -93,6 +123,7 @@ tests = [
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::a_synchronously_failed_dial_releases_its_reservation",
   "sozu_lib::protocol::mux::router::backend_selector_tests::a_failed_dial_releases_its_reservation_and_records_the_failure",
 ]
+runtimes = ["backend_that_refuses_every_request", "request_that_a_refusal_sends_elsewhere"]
 
 [[behaviour]]
 name = "Load-aware balancing counts the connections already promised to a backend but not opened yet"
@@ -100,6 +131,7 @@ tests = [
   "sozu_lib::protocol::mux::router::backend_selector_tests::a_second_selection_observes_the_first_selections_reservation",
   "sozu_lib::protocol::mux::router::backend_selector_tests::power_of_two_weighs_every_reservation",
 ]
+core = true
 
 [[behaviour]]
 name = "A request releases the load it counted on its backend exactly once, however it ends, and only if it counted any"
@@ -110,11 +142,17 @@ tests = [
   "sozu_lib::protocol::mux::tests::a_complete_response_on_a_closing_h1_frontend_releases_the_backend_stream_charge",
   "sozu_lib::protocol::mux::tests::close_does_not_release_a_charge_for_a_stream_linked_to_a_connecting_backend",
 ]
+core = true
 
 [[behaviour]]
 name = "A request of which an HTTP/1.1 backend took no byte is sent again when that backend goes away"
 tests = [
   "sozu_lib::protocol::mux::stream::tests::an_untouched_request_prepared_for_an_h1_backend_is_still_reconnected",
+]
+runtimes = [
+  "kept_connection_that_ends_under_a_request",
+  "kept_connection_that_ends_as_the_request_leaves",
+  "kept_connection_that_ends_behind_a_byte",
 ]
 
 [[behaviour]]
@@ -122,10 +160,12 @@ name = "Backend health learns from responses only when the cluster asks to obser
 tests = [
   "sozu_lib::protocol::mux::tests::observed_responses_drive_passive_detection_through_the_drain",
 ]
+core = true
 
 [[behaviour]]
 name = "A listener keeps accepting connections after requests to a backend that refuses them"
 tests = ["sozu_e2e::tests::mux_tests::test_backend_refused_no_error_inflation"]
+runtimes = ["backend_that_refuses_every_request"]
 
 [[behaviour]]
 name = "A client network at its connection limit for a cluster is refused whichever of its addresses it uses, and by default has no limit"
@@ -133,23 +173,28 @@ tests = [
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::a_subnet_cap_refuses_a_fresh_address_from_an_already_counted_subnet",
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::an_unset_subnet_cap_leaves_the_admission_path_untouched",
 ]
+core = true
 
 [[behaviour]]
 name = "A client connection admitted under the limit per source IP counts at once for the next one"
 tests = [
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::an_admitted_stream_is_counted_before_the_decision_resumes",
 ]
+core = true
 
 [[behaviour]]
 name = "An HTTP-to-HTTPS redirect does not use up a slot of the connection limit per source IP"
 tests = []
 gap = "No test of the initial state. `router::backend_selection_order_tests::a_redirect_to_https_takes_no_connection_of_the_limit_per_address` proves it since."
+core = true
 
 [[behaviour]]
 name = "An HTTP/1.1 request over TLS whose Host is outside the served certificate is answered 421"
 tests = []
 gap = "No test of the initial state. `router::backend_selection_order_tests::an_http1_request_for_a_host_outside_the_certificate_is_answered_421` proves it since."
+runtimes = ["authority_that_the_certificate_does_not_cover"]
 
 [[behaviour]]
 name = "When the backend a client was using stops, the next request of its connection is answered by another backend within 100 ms"
 tests = ["sozu_e2e::tests::tests::test_issue_806"]
+runtimes = ["next_request_once_its_backend_stopped", "request_that_a_refusal_sends_elsewhere"]

@@ -44,12 +44,45 @@ poller, then loops in `Server::run`:
    `Worker::ready` to the session that owns it, unless the token was given since
    `epoll_wait` returned: `Worker::ready_if_same_socket` drops the event of a
    socket that closed earlier in the same result (§11);
-3. `handle_remaining_readiness`, `create_sessions` (the accept queue, §3.2),
+3. the deadlines that elapsed (`Worker::timeout`), under the rule below;
+4. `handle_remaining_readiness`, `create_sessions` (the accept queue, §3.2),
    `zombie_check`, the health checkers' `poll` and `UdpProxy::health_poll`;
-4. the gauges, the metrics flush, and — during a soft stop — one
+5. the gauges, the metrics flush, and — during a soft stop — one
    `shut_down_sessions` pass (§10).
 
-`Server` only waits. Steps 2 to 4 are `Worker::turn`, which gets the events and does
+**A deadline is judged after a wait that began once it had elapsed.** A worker can be
+held up for seconds: the machine is short of CPU, or a turn is long. What a peer sent
+in time then waits in its socket, and a worker that judged first would cut that peer.
+So `turn::Heard` (`crates/proto/src/turn.rs`) keeps the date up to which the worker has
+heard its peers, that of its last request for events, and a turn judges the deadlines
+that had elapsed by then. One that elapses later makes the next wait return at once.
+One wait reports `turn::EVENTS_PER_TURN` (1024) events at most. When it reports that
+many, others may be left, and that date stays where it was until the worker was given as
+many events as it had sockets: the kernel reports the sockets in turn, so it has heard
+them all then.
+**This is the worst case for the protection against silent peers**: while more than 1024
+sockets are ready at every turn, a deadline is judged once the worker has gone round all
+its sockets. With 10 000 sockets, all of them always ready, that is 10 turns.
+It judges after one second of these turns all the same (`turn::HEARS_AT_MOST`), so that
+whoever makes the turns very long does not keep silent peers. What is not reported by then
+is judged unread. One turn counts for half a second of it at most: a worker that is held up
+on the way goes on with what waits. So a silent peer is cut less than a second and a half
+later than by a worker that judges first, plus what two of these turns last beyond half a
+second.
+Measured with one worker and 2000 to 40 000 connections busy without a stop, on a machine
+with a load of 7 to 13: in 21 runs, a silent client was cut 2.0 s later at most than a worker
+that judges first would have cut it in the same run. Counted from its deadline, and over all
+the runs, it was cut 6.6 s late at most, in one with turns of up to 3.4 s, and 3.4 s late by
+a worker that judges first. Turns that long came from 28 000 busy TCP connections; clients
+that begin one TLS handshake after another gave turns of 1 to 2 s.
+A timeout that stands for several deadlines, like that of the flows of a UDP listener, is
+judged by the same date (`Timer::polled_at`), not by the clock. The health probes and the
+streams of an HTTP/2 connection have deadlines of their own, which no timer holds. They are
+read before they are judged too: see "Read before judging" in
+[the lifecycle of the multiplexer](../crates/proto/src/protocol/mux/LIFECYCLE.md).
+A soft stop gives up the clients whose connection is opening by that date too (§12).
+
+`Server` only waits. Steps 2 to 5 are `Worker::turn`, which gets the events and does
 not know what waited for them: `Worker<R>` is generic over a `Runtime`
 (`crates/proto/src/runtime.rs`), which gives it its network, the channel to the main
 process and the hand-off of the listening sockets. `Mio` is the runtime of
@@ -59,7 +92,7 @@ What a turn does with a session is in `crates/proto/src/turn.rs`, apart from the
 sockets, so that a simulated worker does the same: how long to wait, what a run
 or a deadline leaves to do, which sessions to come back to, how to close one.
 
-Nothing in steps 2 to 4 issues a system call per turn unless a socket has work:
+Nothing in steps 2 to 5 issues a system call per turn unless a socket has work:
 `UdpProxy::health_poll` borrows the network of the proxy instead of cloning it,
 which used to cost an `fcntl(F_DUPFD_CLOEXEC)` and a `close(2)` on every turn
 whether or not a UDP cluster existed
@@ -200,6 +233,13 @@ the reactivated socket registered under a token the slab no longer knows, and
 `Worker::ready` silently drops an event whose token has no slab entry.
 `Worker::reserve_listen_token` (`crates/proto/src/server.rs`) holds this invariant.
 
+The flows of a UDP listener have slots there too, one for each upstream socket,
+from its opening to the end of the flow (`SessionManager::insert_flow_slot` and
+`SessionManager::remove_flow_slot`). They are charged to neither of the two
+either: `max_flows` bounds them, and anyone can open one with a single datagram
+from an address that nothing proves. Charged to the gate, they would close it to
+the clients of HTTP and TCP.
+
 In `Worker::notify_activate_listener` (`crates/proto/src/server.rs`), a repeated activation
 of a live HTTP, HTTPS, or TCP listener acknowledges the request and leaves the
 socket's backlog to normal readiness handling. A newly activated stream
@@ -234,7 +274,8 @@ share of its connections. The sockets are therefore in a table of the proxy,
 `ListenSockets` (`crates/proto/src/listen_socket.rs`), and each proxy's
 `remove_listener` deregisters and closes the one of its listener
 (`ListenSockets::close`), as the soft stop does for all of them. The sessions in flight keep running on their own sockets; only the
-listening socket goes. The UDP proxy already closes its flows on removal.
+listening socket goes. The UDP proxy closes its flows on removal, then deregisters and
+closes the socket of the listener.
 
 `remove-listener` also closes the connections the listener accepted that have
 not yet become sessions. `Admission::accept_queue` (§3.2) identifies the listener
@@ -246,7 +287,7 @@ releases the slot and purges `Admission::accept_ready`
 (`Admission::listener_removed`); their clients see the connection close.
 
 A `remove-listener` that matches no listener of the
-proxy (an address it never held, or one a draining worker already emptied) is
+proxy (an address it never held, or one it removed already) is
 still answered `ok`, leaves the proxy's listeners as they are, and logs
 `no HTTP listener to remove` / `no HTTPS listener to remove` at `info`; the TCP
 and UDP proxies answer an error instead.
@@ -372,9 +413,13 @@ an upload for want of room reads on when its backend takes some of it, and finds
 the client's next stream behind. `Worker::serve` makes room the same way for a
 session that runs after a yield or a timeout. A session that needs no more
 buffers, such as an HTTP/1.1 one whose backends speak HTTP/1.1, is never held
-back. Room is made for one request at a time: of the streams that an HTTP/2
-client opens in one segment, those behind the first can still be refused with
-`REFUSED_STREAM`, which the client may send again.
+back. Nor is one that is connected to a backend already, since its next request
+most often goes there too. When that request needs an HTTP/2 connection to another
+backend and the pool has no buffer for it, the session yields, and the request is
+served on the next turn, once `Worker::serve` has made room
+(`Context::dial_lacks_buffer`). Room is made for one request at a time: of the
+streams that an HTTP/2 client opens in one segment, those behind the first can
+still be refused with `REFUSED_STREAM`, which the client may send again.
 
 When the worker gives up on a connection for want of room
 (`SessionManager::refuse_a_session`), the accept gate closes
@@ -398,8 +443,8 @@ count cannot be below.
 That reopening has a blind spot, because nothing else reopens the gate: a gate
 closed while no counted session is alive has no session left to close. The slab
 test of `check_limits` (`10 + 2 * max_connections` entries) counts every slab
-entry but the listener slots, UDP flows included, which take a slot without
-consulting it, and the buffer pool can run dry with no counted session left
+entry but the slots of listeners and of UDP flows, so also what is not a
+counted session, and the buffer pool can run dry with no counted session left
 to hand buffers back. Every turn,
 `Worker::handle_remaining_readiness` therefore calls
 `SessionManager::reopen_accept_gate`, whose first half
@@ -489,6 +534,17 @@ reopens a gate the cap had closed, so the listeners keep being drained while
 silent sessions remain to be evicted, instead of waiting for 10% of the
 sessions to close on their own. `sessions.evicted` counts every eviction,
 `sessions.evicted_silent` the silent ones among them.
+
+A worker that stops evicts none of these sessions. It has others to close: the idle
+HTTP/1.1 connections that it left open for one more request ("Idle HTTP/1.1" in §12).
+The first client that lacks room while there are some ends that for all of them (`IdleGrace`,
+`crates/proto/src/admission/mod.rs`), be it a connection of the accept queue, a session
+that `Admission::may_lack_buffers` holds back, or an HTTP/2 stream in the middle of a
+read (`Context::stream_lacks_buffers`, `crates/proto/src/protocol/mux/mod.rs`). Each of
+them is asked `ProxySession::shutting_down` first, as at its deadline: what its client has
+sent is read, so that the close does not reset the connection, and one whose request had
+been announced in the same turn stays and is served (`SessionManager::kept_idle`). A TCP
+connection of the queue gets no session then, and closes nobody.
 
 ### 3.4 Zombie detection
 
@@ -690,35 +746,44 @@ shared with the route table
 Basic-auth check (`check_basic`, `crates/proto/src/protocol/mux/auth.rs`) runs here. The
 per-(cluster, source-IP) admission gate, `consult_ip_gate`
 (`crates/proto/src/protocol/mux/mod.rs`), tracks the session under that same shared id.
-Then `Router::decide_after_gate` either reuses a backend connection the session
-already holds or asks for a dial.
+Then `Router::decide_after_gate` puts the request on the connection that only this
+client may use, if the session has one (§6.6), or asks for a backend.
 
-### 6.3 Connect, or reuse, a backend
+### 6.3 Choose a backend, then a connection to it
 
-A session's backend connections live in its own `Router::backends`
-(`BackendConnections`: the first connection inline, the others in a
-`BTreeMap`). A keep-alive H1 backend whose previous response completed is
-reused, unless its backend was removed from the cluster since, with no system call and no liveness probe; a request that finds the
-reused connection already closed by the backend is replayed on a fresh one,
-from a copy of the bytes it sent (`ReplayOnFreshBackend`, `mux/LIFECYCLE.md`
-§8.5). Keeping that copy costs one allocation per request on a reused
-connection (the replay capture of `ConnectionH1::capture_request`).
+Each request chooses its backend: the sticky cookie first, then the policy of the
+cluster. `Mux::connect_to_backend` then takes the first of these connections to that
+backend, with no liveness probe:
+
+1. one that the session holds already, an HTTP/2 one with room for a stream
+   (`Router::open_connection`);
+2. the one that came to rest last in the worker, whichever client used it before
+   (`IdleBackends::check_out`, `crates/proto/src/protocol/mux/idle_backends.rs`):
+   no system call;
+3. a new one.
+
+A session holds its connections in `Router::backends` (`BackendConnections`: the
+first one inline, the others in a `BTreeMap`). A request that finds its HTTP/1.1
+connection closed by the backend is sent again on a new one, from a copy of the
+bytes it sent (`ReplayOnFreshBackend`, `mux/LIFECYCLE.md` §8.5). Keeping that copy
+costs one allocation per request on a connection that
+served before (the replay capture of `ConnectionH1::capture_request`).
 
 A connection whose backend sent bytes no request asked for is not reused: past
-the end of a response it is closed instead of pooled, and while idle it is
-closed in the pass that reports the bytes (RFC 9112 §9.2, `mux/LIFECYCLE.md`
-§3.2). Otherwise those bytes would answer the next request written to it. The
-check reads the readiness the poller already recorded, and asks the socket,
+the end of a response it is closed instead of kept, and while at rest it is
+closed in the turn that reports the bytes, before any session runs (RFC 9112 §9.2,
+`mux/LIFECYCLE.md` §3.2). Otherwise those bytes would answer the next request
+written to it, which may be that of another client. The check reads the readiness the poller already recorded, and asks the socket,
 with one `recv(MSG_PEEK)`, only when an input edge is recorded with no
 request outstanding; a response that ended on a short read costs nothing
 more.
 
-Otherwise `Mux::dial_backend` lends the router a `BackendSelector` for one call;
-`BackendSelector::select` picks a backend through the cluster's
+To choose, `Mux::connect_to_backend` lends the router a `BackendSelector` for one
+call; `BackendSelector::select` picks a backend through the cluster's
 load-balancing policy over a borrowed `Candidates` view (no candidate `Vec`, no
 `Rc` clone but the chosen one,
-[#1557](https://github.com/sozu-proxy/sozu/pull/1557)) and reserves a
-connection on it, and `Mux::dial_backend` then connects it
+[#1557](https://github.com/sozu-proxy/sozu/pull/1557)). A new connection is
+reserved on it, and `Mux::dial_backend` connects it
 ([#1684](https://github.com/sozu-proxy/sozu/issues/1684)). Under `HRW` or
 `MAGLEV` the policy is handed the client affinity key `Router::plan_connect`
 derived when it routed the request: the hash of the cluster's `affinity_header`
@@ -786,11 +851,14 @@ request, and repeated on every later line of the connection (`memoized_rtt`,
 `ConnectionH1::handle_write` keeps the client connection only while both
 `keep_alive_frontend` and `keep_alive_backend` hold, so a backend's
 `Connection: close` also closes the client connection once the response is
-flushed ([#1648](https://github.com/sozu-proxy/sozu/pull/1648)). So does a
-response that some clients end before Sōzu does, such as a 205 with content,
-because they would read the rest as the answer to their next request. The
-backend connection closes behind an upgrade request that has a body, because some
-servers read that body as another request. On keep-alive,
+flushed ([#1648](https://github.com/sozu-proxy/sozu/pull/1648)). So do a
+response without a length, which only that close ends, and one that some
+clients end before Sōzu does, such as a 205 with content, because they would
+read the rest as the answer to their next request. Both announce it with
+`Connection: close`, whatever the backend said
+(`crates/proto/src/protocol/kawa_h1/LIFECYCLE.md` §2). The backend connection
+closes behind an upgrade request that has a body, because some servers read that
+body as another request. On keep-alive,
 `HttpContext::reset` clears the request-scoped fields — the sticky-session
 answer among them, so a request to a frontend that does not stick never
 carries the previous request's `Set-Cookie`
@@ -798,8 +866,21 @@ carries the previous request's `Set-Cookie`
 request's id, minted by `Context::next_request_id` from the pass's wall-clock
 snapshot and the session's seeded RNG — no system call, no allocation
 ([#1635](https://github.com/sozu-proxy/sozu/pull/1635)) — while the session id,
-the TLS state, the forwarding hop and the backend connection stay. A request
+the TLS state and the forwarding hop stay. A request
 already pipelined behind the first is parsed, routed and edited on its own.
+
+The backend connection does not stay with the client. Once its exchange is over,
+`Mux::rest_backends` (`crates/proto/src/protocol/mux/mod.rs`) gives it to the worker,
+at the end of the pass or as the session closes. It is **at rest** there, in
+`IdleBackends`: open, in the epoll set, without a buffer. The next request to its
+backend takes it, from any client. Otherwise it closes after `back_timeout`, when
+its backend ends it, or when the worker needs its descriptor.
+
+Some connections stay with their client and close with it: one that the client
+authenticated with NTLM or Negotiate, one that carried a body its method gives no
+meaning to, and an HTTP/2 one that left a request without any answer. "Shared backend
+connections" in [`configure.md`](./configure.md) has the whole rule, and
+`mux/LIFECYCLE.md` §3.4 how it is held.
 
 ### 6.7 What a request still costs
 
@@ -818,6 +899,11 @@ intentrace and an `LD_PRELOAD` descriptor tracer, method in
 There is no `shutdown(2)` when the peer has already closed (§11), no
 `EPOLL_CTL_DEL`, no `getpeername(2)`, no per-connection `setsockopt` on the
 frontend and no read that ends in `EAGAIN`.
+
+The test backend speaks HTTP/1.0 and closes after each response. With one that keeps
+its connections, a client that sends one request per connection finds one at rest
+([#124](https://github.com/sozu-proxy/sozu/issues/124)): the `socket`, `connect`,
+`setsockopt`, `epoll_ctl` and `close` of the backend side are gone from its request.
 
 ## 7. HTTP/2 request lifecycle
 
@@ -861,9 +947,10 @@ backend connection are the H1 ones (§6.2, §6.3).
 
 The H2 frontend's streams share the session's backend connections: H1
 backends carry one request at a time, an H2 backend multiplexes the
-concurrent streams of this one frontend connection. A backend connection
-belongs to one `Mux` session (`Mux::router`) and is never shared with another
-client connection.
+concurrent streams of this one frontend connection. While it has a stream, a
+backend connection belongs to one `Mux` session (`Mux::router`), and never
+carries the streams of two client connections at once. Once it has none, it goes
+to rest and another client may have it (§6.6).
 
 `H2Shell::write_streams` prepares each stream's frames, then writes the output
 queue followed by the stream's `kawa.out` blocks as `IoSlice`s into one
@@ -1145,12 +1232,20 @@ refused (at most 64 KiB) stays inside rustls: `Pipe::check_connections` counts
 flushes rustls on a WRITABLE edge that finds `backend_buffer` empty
 (`Pipe::flush_frontend_records`, then the same `check_connections` gate as any
 other drain), and `Pipe::backend_hup` keeps the session for the next WRITABLE
-edge instead of closing over those records. `Pipe::close` then queues the TLS
-`close_notify` and flushes it, and whatever rustls still held, with
-`drain_tls_close_notify` (`crates/proto/src/protocol/mux/shared.rs`, bounded to 16 empty
-writes), before `HttpsSession::close` shuts the write side down: a client sees
-`Ok(0)` and not an `UnexpectedEof`. A plaintext frontend has neither a
-`close_notify` nor records to flush, so `ws://` and TCP are unchanged.
+edge instead of closing over those records.
+
+A `wss://` tunnel with nothing left to carry (`Pipe::end`) then tells its client so:
+`Pipe::say_goodbye` queues the TLS `close_notify` and flushes it, before
+`HttpsSession::close` shuts the write side down. A client sees `Ok(0)` and not an
+`UnexpectedEof`. The last bytes of the backend can fill the client's socket, which then
+refuses the `close_notify`. The session waits for the next WRITABLE edge, and carries
+nothing more in the meantime. The timeouts of the tunnel run on and bound this wait. The
+access log line comes when the session closes, and is a success whatever ended the wait.
+A tunnel that Sōzu ends itself, at a timeout or a stop, does not wait: `Pipe::close`
+queues the `close_notify` and offers the socket what rustls holds, once
+(`drain_tls_close_notify`, `crates/proto/src/protocol/mux/shared.rs`, bounded to 16 empty
+writes). A plaintext frontend has neither a `close_notify` nor records to flush, so
+`ws://` and TCP make no call for it.
 
 Measured on the same rig as §6.7, `curl` through a TCP listener to the same
 backend, one connection per request. The `c086b456` column is the closing
@@ -1309,11 +1404,32 @@ old socket's last close still comes before the next `epoll_wait`.
 A soft stop (`sozu shutdown`, a worker upgrade, or `SIGTERM` to the main
 process, [#1555](https://github.com/sozu-proxy/sozu/issues/1555)) stops the
 listeners from accepting — each proxy's `soft_stop` (`HttpProxy::soft_stop`
-and its siblings) deregisters and drops its listener sockets — then calls
+and its siblings) deregisters and drops its listener sockets, and keeps its
+listeners. A TCP connection that was accepted and still waits for its session
+gets none: `Worker::create_sessions` closes it. An HTTP or HTTPS one gets its
+session, since its client may have sent a request already. The worker then calls
 `Worker::shut_down_sessions` once per event-loop turn: each session's
 `ProxySession::soft_stop_drain` says whether it may close now. For every session
 but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
+A session whose connection is still opening is not asked yet.
 
+- **A connection that is opening.** No other worker can serve an HTTP or HTTPS
+  client that connected before the stop and has asked for nothing since
+  (`ProxySession::awaits_first_request`): its PROXY header, its TLS handshake,
+  its first request head or its HTTP/2 preface is under way, or nothing came
+  behind them. Closing it would cost the client its request, so it goes on for
+  `FIRST_REQUEST_GRACE` (2 s) after the stop (`Worker::first_request_by`), as long
+  as the session had an event within the last two seconds: a client that went
+  quiet, as the spare connections of a browser are, does not hold the worker. A
+  client that has not sent a byte yet only has `FIRST_BYTES_GRACE` (50 ms) from
+  the start of its session, and nothing when the pool has no buffers to spare.
+  Both times run up to the date by which the worker has heard its peers
+  (`turn::Heard`), so that one that was held up reads what its clients sent
+  before it gives them up. A session that comes out of the accept queue while the
+  worker stops is heard once as well, even with no time left: its request may
+  have waited in its socket. Once the request is there, the session drains as the
+  others do: the client is answered, and told `Connection: close` or `GOAWAY`. A
+  connection that has carried a request is never an opening one.
 - **H2.** The first call sends the advisory `GOAWAY(NO_ERROR, 2^31-1)` at once
   and flushes it (`ConnectionH2::graceful_goaway`), even while a peer header
   block is still being reassembled
@@ -1343,9 +1459,11 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   connection, whose stream the keep-alive branch of `ConnectionH1::handle_write`
   returned to `StreamState::Idle`, closes on the next call
   (`Mux::shutting_down_inner` waits only for `Linked` and non-quiesced
-  `Unlinked` streams). The linked stream is marked `closing`, so its response
-  announces `Connection: close` only while the backend response headers are
-  not parsed yet (`HttpContext::on_response_headers`; once parsed they are
+  `Unlinked` streams). A soft stop makes that call for an idle connection only
+  once its time is over, see "Idle HTTP/1.1" below. The linked stream is marked
+  `closing`, so its response announces `Connection: close` only while the
+  backend response headers are not parsed yet
+  (`HttpContext::on_response_headers`; once parsed they are
   forwarded as received), and `ConnectionH1::handle_write` closes the
   frontend once that response is sent, with a linger when the client is still
   sending its request, as for any early response. A client that stops reading it does not
@@ -1383,54 +1501,91 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   then the pipe forwards both ways as usual and ends when a peer closes it
   (`Pipe::check_connections`). The timeout is read from the listener on every
   pass (`TcpListener::drain_timeout`, `HttpListener::drain_timeout`,
-  `HttpsListener::drain_timeout`), through the `Rc` the session holds once the
-  soft stop has taken the listener out of the proxy's map. Each pass sets
-  `server.drain.tcp_sessions` and `server.drain.websocket_sessions` to the
-  sessions still draining, counted afresh rather than decremented so they
-  cannot underflow, and logs at `info` once when the drain starts and on every
-  pass whose deadline closes sessions.
+  `HttpsListener::drain_timeout`), through the `Rc` the session holds, so a
+  patch of the listener counts for the sessions that drain. Each pass sets
+  `server.drain.tcp_sessions`, `server.drain.websocket_sessions` and
+  `server.drain.http1_sessions` to the sessions still draining, counted afresh
+  rather than decremented so they cannot underflow, and logs at `info` once when
+  the drain starts and on every pass whose deadline closes sessions.
+- **Idle HTTP/1.1.** A connection between two requests drains under the same option,
+  which means five seconds when it is absent (`HttpListener::idle_drain_timeout`,
+  `HttpsListener::idle_drain_timeout`). It had at least one request, and has none under
+  way, or the head of the next one in part. An opening connection is not one: it has
+  the time of `Worker::first_request_by` alone, and closes once that is over
+  (`ProxySession::awaits_first_request`). On every pass `HttpSession::soft_stop_drain`
+  and `HttpsSession::soft_stop_drain` ask the multiplexer what the client is doing
+  (`Mux::announce_last_exchange`), and give the answer to
+  `SoftStopDrain::for_http1`. Until the deadline of an idle connection nothing calls
+  `Mux::shutting_down`: the event loop serves the session as usual. The next response
+  to start announces `Connection: close` (`HttpContext::closing`), and the connection
+  ends behind it. Its request says so to the backend too, so an HTTP/1.1 connection that
+  it took at rest closes behind the answer
+  ([`mux/LIFECYCLE.md`](../crates/proto/src/protocol/mux/LIFECYCLE.md) §3.4). A response
+  whose head was read before the stop cannot say so. Its
+  connection goes back to `StreamState::Idle`, and
+  `ConnectionH1::closes_after_next` marks the request behind it. So does the connection
+  of a first request that is answered in the turn that brings it, before the next pass.
+  At the deadline `Mux::shutting_down` decides as it does without a drain, with one
+  exception: an idle connection whose socket has bytes is left one turn of the event
+  loop, once, so that a request whose end is there is served. `last_turn` holds the
+  instant of the pass that granted it. A response that began before the stop and is
+  still under way at the deadline ends its connection: the deadline bounds the stop. A
+  request that its client pipelined behind it gets no answer: the client sees the
+  connection close after the first response, and can safely send the second request
+  again if it is idempotent. All of this lasts while the worker has room for its other
+  clients (§3.3): once one lacked some, the worker closes the idle connections, and each
+  pass closes those that become idle.
 - **UDP.** The listener session is not a connection and answers `false`; the
   soft stop is `UdpProxy::notify`'s `SoftStop` arm, and it is active. It puts
   every flow manager in `Drain` (no new flow is admitted), then closes every
   existing flow at once through `UdpListenerSession::close_all_flows`, so
   `udp.active_flows` returns to zero and a reply still in flight may be lost,
-  then clears the listener sessions and deregisters the listener sockets.
+  then clears the listener sessions, and deregisters and closes the listener
+  sockets.
 
 When the last session is gone the worker answers the main process and leaves
 its event loop, flushing the log backends first so a `file://` access log keeps
 its buffered records ([#1554](https://github.com/sozu-proxy/sozu/pull/1554)).
 "The last session" is a slab length test: `Worker::shut_down_sessions` finishes
-once the slab holds no more entries than `Worker::base_sessions_count`, the
+once the slab, its backend connections at rest left out
+(`SessionManager::slots_besides_idle`), holds no more entries than
+`Worker::base_sessions_count`, the
 slots that are not client sessions: the channel, timer and metrics slots
 reserved when the worker is built, and one slot per added listener, which the
 drain never closes (`ListenSession` and `UdpListenerSession` both answer `false`
-to `shutting_down`).
-A soft stop empties each proxy's listener map but leaves those slots in the
-slab, so they stay counted until the worker exits. `RemoveListener`
-(`Worker::notify_proxys`) releases a listener's slot and lowers the count in the
-same step, and only when the proxy still holds the listener at that address. A
-`RemoveListener` for an address the proxy does not hold, such as a listener this
-worker refused to add or one a soft stop already dropped from the map, releases
-nothing and leaves the count alone; lowering it anyway would put the count under
-the slots still in the slab, and the worker would never answer the `SoftStop`.
+to `shutting_down`). A connection that waits for its session in the accept queue
+counts too.
+A soft stop keeps the listeners of each proxy, and their slots with them.
+`RemoveListener` (`Worker::notify_proxys`) releases a listener's slot and lowers
+the count in the same step, during a drain too, and only when the proxy still
+holds the listener at that address. A `RemoveListener` for an address the proxy
+does not hold, such as a listener this worker refused to add or one it removed
+already, releases nothing and leaves the count alone; lowering it anyway would
+put the count under the slots still in the slab, and the worker would never
+answer the `SoftStop`.
 
-A soft stop is terminal, so a draining worker takes no listener back. The main
-process scatters listener orders to a `Stopping` worker as it does to the others,
-and the emptied listener maps accept an `AddListener` for a new address. Its
+A draining worker applies the orders it gets as the others do, because its
+sessions still read their listener. A request that is not routed yet, such as an
+HTTP/2 one whose header block is still arriving, follows a frontend added,
+removed or replaced during the drain, and a patch of the listener counts for the
+sessions that are still open.
+
+A soft stop is terminal, so a draining worker takes no listener back. An
 `ActivateListener` is refused (`Worker::notify_activate_listener`, whatever the
 protocol, before any socket is bound or taken from the SCM table) with a failure
 naming the address: activating it would bind a fresh `SO_REUSEPORT` socket, the
 kernel would hand the worker a share of the address's new connections, and the
 same turn's `Worker::shut_down_sessions` would close each one before a byte is
-read. The refusal rolls the worker's own `ConfigState` back, so the listener stays
-inactive there, and the listener the worker added holds the slab slot
-`base_sessions_count` already counts, so the drain still ends. The main process
-counts the refusal as a failed worker of the order (`WorkerTask::on_finish`,
-`crates/bin/src/command/requests.rs`), as it counted the `NoListenerFound` a draining
-worker used to answer to the activation of a listener that existed before the
-stop, which this refusal replaces: the order answers a failure that lists each
-worker's answer, the draining one's included, and the address stays served by the
-workers that are not draining.
+read. For a listener that was inactive, the refusal rolls the worker's own
+`ConfigState` back, so it stays inactive there. A `DeactivateListener` is refused as well, for the listener is
+not active.
+
+Such a refusal would fail an order that the workers which go on serving have
+applied. The main process therefore asks a `Stopping` worker neither to activate
+nor to deactivate a listener when another worker takes the order
+(`Server::scatter_on`, `crates/bin/src/command/server.rs`). When every worker is
+`Stopping`, all of them are asked, and the client is told that the order failed.
+Every other order goes to a `Stopping` worker as it does to the others.
 
 A hard stop (`sozu shutdown --hard`, or a second `SIGTERM` during a soft stop)
 closes every session at once, a draining TCP or WebSocket session included: the
@@ -1508,15 +1663,19 @@ minimum set to read a session's life from a dashboard:
 - `accept_queue.backpressure`, `accept_queue.saturated_seconds` — binary
   backpressure and time-integrated saturation (`SessionManager::check_limits`,
   `SessionManager::decr`, the `ACCEPT_SATURATION_TICK` block of `Worker::turn`).
-- `backend.pool.size` — open backend connections (`+1` in
-  `Mux::attach_dialed`; `-1` in `Mux::close` for the backends still open at
-  session teardown, in `Connection::pre_close_client_bookkeeping` for a backend
+- `backend.pool.size` — open backend connections, those at rest included (`+1` in
+  `Mux::attach_dialed`; `-1` in `IdleBackends::close_idle` for one that closes at
+  rest, in `Mux::close` for the backends that the session still holds at
+  its teardown, in `Connection::pre_close_client_bookkeeping` for a backend
   closed through `Connection::close` — the dead-backend sweep of
   `Mux::ready_inner` included — in `Mux::attach_dialed`'s rollback when the
   mio registration of a new backend socket fails, in `Pipe::close` for the one
   connection a WebSocket upgrade moves into its pipe, and in
-  `Mux::release_backend_connections_except` for the other connections the
-  session still pools when it upgrades).
+  `Mux::release_backend_connections_except` for the other connections that the
+  session still holds when it upgrades and that cannot rest).
+- `backend.pool.idle`, `backend.pool.evicted.<reason>` — the connections at rest
+  (`IdleBackends::publish`, once per turn) and why they close
+  (`IdleBackends::close_idle`).
 - `requests`, `bytes_in`, `bytes_out`, `backend_response_time`,
   `backend_header_time` — per-cluster and per-backend counters and timings
   (`names::backend`, `crates/proto/src/metrics/names.rs`). A raw TCP session that a

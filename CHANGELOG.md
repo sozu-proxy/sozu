@@ -2,12 +2,132 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:shared-backend-connections -->
+
+### Changed
+
+- The HTTP clients of a worker share its connections to the backends ([#124](https://github.com/sozu-proxy/sozu/issues/124)). Once a backend has answered, its connection stays open, and the next request to this backend takes it, whichever client sends it. Until now each client opened its own. A client that connects for one request saves a TCP handshake with the backend, and a worker spends 11 % fewer instructions on it. For a client that keeps its HTTP/1.1 connection, a request costs 5 % more.
+  - It applies to HTTP and HTTPS frontends, with HTTP/1.1 and HTTP/2 backends. There is no key to turn it on or off. A TCP session still has a connection for itself.
+  - A connection serves one client at a time. It never goes to another client when it authenticates its own with NTLM or Negotiate, or when it carried a `GET`, a `HEAD` or a `DELETE` with a body. When an HTTP/2 backend left a request without an answer, it goes to no other client until this backend says something.
+  - A connection that nobody uses closes after `back_timeout`. It counts for `max_connections` of the backend, and closes when the worker needs its file descriptor for a client. It never makes a soft stop longer: the last clients of the worker still use it, and it closes with them.
+- The cluster chooses a backend for each request, where a client stayed on the first one as long as their connection was open. With two backends of weight 70 and 30, the 400 requests of one connection are now shared 280 and 120 under `ROUND_ROBIN`; one backend had them all. A new backend gets its share of the clients that are already connected.
+  - **An application that keeps the state of a client in the memory of one backend needs `sticky_session`**, or the policy `HRW` or `MAGLEV`. It could work by luck for the clients that keep their connection.
+  - With `sticky_session`, a client that ignores its cookie gets a new `Set-Cookie` with each response.
+- **Check your backends before you upgrade.** See "Shared backend connections" in `doc/configure.md`.
+  - A backend that answers a `POST` without reading its body, and keeps the connection, takes this body for the next request. That request could only be one of the same client. It can now be one of another client.
+  - A backend that closes its connections earlier than `back_timeout`, 30 seconds by default, may do so as a request leaves. Sōzu sends the request again when its method allows it, and answers `502` to a `POST`. Apache httpd closes after 5 seconds by default.
+- `backend.connections`, `connections_per_backend` and `backend.pool.size` count the connections that wait for a request too. The load balancing does not. `backend.pool.hit` counts the connections that another client left.
+- `CloseSessions` also closes the connections that wait for a request, and does not count them. A client between two requests counts for the cluster that answered its last one.
+- A backend at its `max_connections` still gets the requests that find one of its connections free.
+- **BREAKING (library API).** In `sozu-lib`, `network::MioNetwork` is made from a `mio::Registry` with `From`, and no longer from its field. `sozu_lib::http::HttpProxy` and `sozu_lib::https::HttpsProxy` have a method `share_backends`: without a call to it, a session closes its backend connections as it ends, as before. In `sozu-proto`, `Network::Named` has to be `'static`.
+
+### Added
+
+- The gauge `backend.pool.idle`: the backend connections that wait for a request. The counters `backend.pool.evicted` and `backend.pool.evicted.<reason>` tell why they close: `expired`, `pressure`, `over_cap`, `hung_up`, `unusable`, `removed`, `ordered` or `stopping`.
+
+<!-- changelog-slot:client-events -->
+
+### Added
+
+- `sozu-client` has the module `events`, which reads the events socket of Sōzu (`events_socket`): it waits for the socket, splits the frames, and says why a connection is over and how many events Sōzu dropped because the reader was too slow. It was a private part of `sozu exporter pulsar`, which now uses it, and whose behaviour and log lines are the same.
+<!-- changelog-slot:connector-issuer -->
+
+### Added
+
+- `sozu connector issuer` signs the tokens and the certificates that two connectors to come will accept, and revokes the tokens: one connector serves a protected HTTP API for a Sōzu, and the other keeps the configuration of a cluster of load balancers. Neither exists yet. An account or a client can be kept to some clusters of Sōzu (`--backend-cluster`). The command needs the Cargo feature `connector-http` or `connector-admin`, which are off by default: no published package has it. The new crate `sozu-connector-issuer` is Apache-2.0, and its binary of the same name runs the same commands. See [its README](crates/connectors/issuer/README.md).
+- `sozu connector token attenuate` makes, from the token of a client, one that does less: some of its instances, operations or backend clusters, or a shorter life. It needs neither a key nor the issuer. `sozu connector token show` says what a token allows, and checks its signature with the public root key. They come with the same Cargo features as `sozu connector issuer`.
+
+<!-- changelog-slot:connector-acme -->
+
+### Added
+
+- `sozu connector acme` obtains certificates from an ACME server such as Let's Encrypt, renews them when two thirds of their lifetime are over, and loads them into an HTTPS listener of a running Sōzu ([#926](https://github.com/sozu-proxy/sozu/issues/926)). It needs the Cargo feature `connector-acme`, which is off by default: no published package has the command. The new crate `sozu-acme-connector` runs it, and has a program of its own.
+  - It answers the DNS-01 challenge only, wildcards included, with dynamic updates signed with a TSIG key (RFC 2136 and RFC 8945): the primary name server of the zone has to take them, as BIND, Knot DNS and PowerDNS do.
+  - The keys and the certificates are in a directory that the account of the connector alone can read. A certificate that is still valid is loaded without a new order when the connector starts, and again when Sōzu restarts.
+  - A renewal that fails, or a new certificate that Sōzu refuses, leaves the former one in place, and the connector tries again later. See [its README](crates/connectors/acme/README.md).
+
 <!-- changelog-slot:config-check-left-out -->
 
 ### Fixed
 
 - `sozu config check` names each entry of the file that Sōzu leaves out when it starts, and fails (#2271). It answered `Configuration file is valid` for a frontend whose route another cluster already has, for two `tcp` or `udp` clusters on one address, for a hostname such as `.example.com`, and for a private key that does not go with its certificate. Sōzu starts without such an entry, with one line in its log: when the entry protects a path, the path is open. The check also finds two frontends whose hostnames differ by their case only, which the workers refuse. A frontend written twice with the same settings is named in a `warning:` line, and the file stays valid. A start and a reload do not change.
   - **A file that this command found valid may now fail.** The packaged systemd units ignore the result (`ExecStartPre=-`). A unit of your own that runs `sozu config check` without that `-` no longer starts Sōzu with such a file: run the command before you upgrade.
+<!-- changelog-slot:events-of-a-verdict -->
+
+### Fixed
+
+- A backend of a UDP cluster that its health check (`[clusters.<id>.udp.health]`) marks UP or DOWN is said on the events, as `HEALTH_CHECK_HEALTHY` or `HEALTH_CHECK_UNHEALTHY`, like the backends of the other clusters. `sozu events`, the events socket and `sozu exporter pulsar` heard nothing of it, unless the whole cluster went down.
+- An event about a backend leaves the worker at once. On a worker without traffic it waited for up to one second.
+
+<!-- changelog-slot:health-probe-reads-first -->
+
+### Fixed
+
+- A worker that was held up past the timeout of a health check no longer counts it as failed when the answer of the backend already waits in the socket. Healthy backends could be marked DOWN after a pause of the worker, with a low `unhealthy_threshold`. This also holds for the TCP and UDP probes of UDP clusters. A worker now wakes at the timeout of a probe, where it could look up to a second later.
+<!-- changelog-slot:say-why-a-worker-is-missing -->
+
+### Fixed
+
+- `sozu status` says when workers are missing: how many, why the last one did not start, and when Sōzu tries again. `sozu -j status` has their number as `missing`. When a worker ended and its replacement could not start, for instance because the system refused the port of a listener, the command answered `Success` with a list that was one worker short. The log of the main process gives the reason too, and so does `sozu upgrade`, where they said `rejected`. As before, Sōzu launches a worker again after one second, then two, up to every thirty seconds, and never gives up unless `worker_automatic_restart` is off.
+- The error of a listener that the system forbids names the protocol and the address, and what allows it: the capability `CAP_NET_BIND_SERVICE` under port 1024, and the command `semanage port` with SELinux.
+- The error for a malformed PEM in `client_ca_certificates` or `client_ca_crls` says what is wrong, and no longer prints the faulty line as a list of bytes.
+
+### Changed
+
+- **BREAKING (library API).** `sozu_command_lib::proto::command::WorkerInfos` has a field `missing`, and `sozu_lib::socket::ServerBindError` a variant `BindDenied`.
+<!-- changelog-slot:h2-streams-read-first -->
+
+### Added
+
+- `h2_stream_read_grace_seconds`, an option of the HTTP and HTTPS listeners: how long an HTTP/2 stream may stay past its deadline until what its peers already sent is read. The default is 1 second, and `0` resets the stream at once, as before. It is at most `h2_stream_idle_timeout_seconds`, or 30 when that is unset. `sozu listener http update` and `sozu listener https update` take `--h2-stream-read-grace-seconds`, for the next connections.
+
+### Fixed
+
+- An HTTP/2 stream is no longer reset with `CANCEL` when its client was in time and Sōzu had yet to read it. A worker that had no CPU for a while judged its streams before it read the socket, so an upload whose DATA had arrived, or a response whose window had been opened, was cut. The same went for a stream whose backend had answered. A stream for which nothing came is reset at the same moment as before; one whose client never stops sending, or whose reads are paused, lasts `h2_stream_read_grace_seconds` longer at most.
+<!-- changelog-slot:deadlines-after-the-sockets -->
+
+### Fixed
+
+- A worker that was held up for several seconds, on a machine short of CPU for instance, no longer cuts the peers whose bytes already wait in its sockets. It judged their deadlines first when the pause fell inside a turn of its loop, or when more than 1024 sockets were ready at once. Clients that had spoken in time were answered 408, 503 or 504, or closed without an answer; TCP tunnels were cut, and a backend whose connection was established was counted as failed. All the deadlines that a timer holds are concerned: `request_timeout`, `front_timeout`, `back_timeout`, `connect_timeout`, and those of the TLS handshake, of the PROXY protocol and of the h2c preface. The idle flows of a UDP listener are concerned too. A silent peer is still cut once its deadline has elapsed, by the first turn of the loop whose wait for events began after it. It is cut later while more than 1024 sockets are ready at every turn of the loop: once the worker has gone round all its sockets, less than a second and a half later, plus what two of these turns last beyond half a second. A silent UDP flow is cut later while its listener has more datagrams to read than one turn takes, with about the same limit.
+
+<!-- changelog-slot:stray-start-of-a-response -->
+
+### Fixed
+
+- A request that Sōzu sends to another backend no longer gets a part of what the first one said. When an HTTP/1.1 backend resets a connection that was kept open, behind the start of a response that nobody asked for, and the next request was about to leave on it, Sōzu sends that request elsewhere. It kept these bytes though, and read the new response behind them: the client got the status and the first headers of one with the rest of the other, or a `502` or a `507`.
+
+<!-- changelog-slot:first-request-at-a-stop -->
+
+### Fixed
+
+- Replacing a worker (`sozu upgrade`, or `sozu upgrade --worker`) no longer cuts the HTTP and HTTPS clients that have just connected. The worker that leaves closed every connection that had not asked for anything yet, in the middle of its TLS handshake too, and the client got an error: with 200 new HTTPS connections per second from clients 100 ms away, 19 of them for each worker replaced. It now gives them two seconds to send their first request, and answers it. A client that has been quiet for two seconds does not hold it, nor does one that never sent a byte. `sozu shutdown` and `SIGTERM` do the same, and `sozu shutdown --hard` still closes everything at once. A worker of 2.3.8 or earlier cuts them as before: the upgrade that leaves such a version does not gain this.
+
+<!-- changelog-slot:draining-worker-keeps-its-listeners -->
+
+### Fixed
+
+- An order about a listener no longer fails because a worker is leaving. After `sozu upgrade`, or `sozu upgrade --worker`, the worker that is replaced goes on with its open sessions, and answered `found no listener` to a change of a frontend, a certificate or a listener. The client was told that its order had failed, although the new workers had applied it. Such an order now also applies to the worker that is leaving: an HTTP/2 request whose headers are still arriving follows it. The main process no longer asks that worker to activate or deactivate a listener while another worker does it. A leaving worker of 2.3.8 or earlier still refuses the frontend, certificate and listener changes: the upgrade that leaves such a version does not gain this.
+- A change of `drain_timeout_seconds` also counts for the sessions that a leaving worker is already draining. The new deadline is counted from the start of the soft stop.
+
+<!-- changelog-slot:stop-during-a-worker-upgrade -->
+
+### Fixed
+
+- `sozu shutdown` or `SIGTERM` during `sozu upgrade --worker` no longer leaves listening sockets that nobody serves. A worker that is replaced sends its listening sockets to the main process. A stop that came before the main process had read them ended the upgrade, and left them open until the last session of the worker was over: a new client got a connection and then no answer, and a datagram got lost without an error. They are closed at once now, and a new client is refused, as after a shutdown alone. The same goes for the sockets of a worker that dies after its upgrade was given up, or during the stop.
+
+<!-- changelog-slot:idle-http1-connections-on-soft-stop -->
+
+### Changed
+
+- A soft stop (`sozu upgrade`, `sozu shutdown`, `SIGTERM`) no longer closes the HTTP/1.1 connections that are idle between two requests at once. It leaves them open for the `drain_timeout_seconds` of their HTTP or HTTPS listener, or 5 seconds when it is not set, and answers a request that comes meanwhile with `Connection: close`. A client that sent its next request as the worker stopped used to lose it. A client that has just connected has two seconds for its first request instead (see "Fixed"), whatever `drain_timeout_seconds` says. **A stop therefore lasts up to 5 seconds when a keep-alive connection is idle at the stop or becomes idle during it. When no other worker takes the listeners over, as with `sozu shutdown` and not with `sozu upgrade`, new connections are refused meanwhile**: set `drain_timeout_seconds = 0` to close them at once, as before, or use `sozu shutdown --hard`. That time holds while the worker has buffers to spare: the first request or connection that lacks one while some are idle closes them all at once, and the worker then stops as it did before. An idle connection that is left open no longer counts for `max_connections_per_ip` and `max_connections_per_subnet`. A worker has 1,000 buffers by default and each of these connections takes two, so 500 of them use them all. A listener that sets a value already for its WebSocket sessions now gives it to its idle connections too. An upgrade that hands its listeners over in several messages waits for the old worker during `worker_timeout` plus the longest `drain_timeout_seconds` of the listeners, so it can take that much longer to report a worker that does not stop. The TCP and WebSocket sessions keep their default of `0`. An upgrade from an earlier version gains nothing, since the old worker is the one that drains.
+- `sozu listener list` shows both times for an HTTP or HTTPS listener, also when `drain_timeout_seconds` is not set.
+- The answer pages of an operator announce `Connection: close` on a connection that a stop left open for one more request, as those of Sōzu do. They are sent as they are with `drain_timeout_seconds = 0`.
+- `sessions.evicted` also counts the idle HTTP/1.1 connections that a stopping worker closes for want of room.
+- Library API: `sozu_lib::DrainedSession` has a new variant, `Http1`.
+
+### Added
+
+- The gauge `server.drain.http1_sessions` counts the HTTP/1.1 connections between two requests that a soft-stopped worker leaves open.
 
 <!-- changelog-slot:weighted-clusters -->
 
@@ -30,6 +150,18 @@
 ### Fixed
 
 - A timeout that elapses while the worker ends a turn of its event loop is served at once. The worker left it out of its next wait, so an idle worker served it up to one second late.
+
+<!-- changelog-slot:wss-goodbye-waits-for-room -->
+
+### Fixed
+
+- The client of a WebSocket over TLS (`wss://`) is always told that the tunnel ends, once it has read what came before. When the last bytes filled its connection, Sōzu dropped the TLS `close_notify` behind them. The client had every byte, but it could not tell this end from a cut, and some libraries report an error (`UnexpectedEof`). The session now waits until the client has room for it, no longer than its timeouts allow. `ws://` and TCP are not concerned.
+
+<!-- changelog-slot:room-for-another-backend -->
+
+### Security
+
+- Connections that never send a byte could still have a request of a client that was already connected answered 503, which the entry "Connections that never send a byte can no longer lock a worker out" ([#1960](https://github.com/sozu-proxy/sozu/issues/1960)) set out to prevent. A request that opens an HTTP/2 connection to a backend takes a buffer of the worker's pool. When silent connections hold the last ones, Sōzu closes some to serve it, but it looked for that need in one case only: a client that is not connected to a backend yet. The client of several clusters was left out, on a connection that it keeps, with requests sent one behind the other, or with the streams of an HTTP/2 connection: the request that goes to a second backend, over HTTP/2, got a 503. It now waits for one turn of the event loop, while the worker makes room for it. That wait takes nothing from `max_connection_attempts`, and the answer is a 503, as before, when no silent connection holds a buffer.
 
 <!-- changelog-slot:core-and-runtime-crates -->
 
@@ -66,7 +198,7 @@
 
 ### Changed
 
-- **BREAKING (RPM).** Under SELinux, the service of the RPM runs in a domain of its own, `sozu_t`, and no longer in the one of systemd. It reaches a backend on any port, and listens on the ports of HTTP only (`http_port_t` and `http_cache_port_t`, such as 80, 443, 8080 and 8443). **If a listener uses another port, run `semanage port -a -t http_port_t -p tcp <port>` (`-p udp` for a UDP listener) before you install the new package**: without it, the port stays open through the hot upgrade, and is refused at the next restart of Sōzu or of a worker. The installation prints a warning that names the ports that it finds. The audit trail says `actor_comm=unknown` unless the boolean `sozu_read_user_processes` is on. The policy is in a package of its own, `sozu-selinux`, which `sozu` requires: install both. [Running Sōzu from the RPM with SELinux](doc/recipes.md#running-sōzu-from-the-rpm-with-selinux) has the settings for other ports and paths.
+- **BREAKING (RPM).** Under SELinux, the service of the RPM runs in a domain of its own, `sozu_t`, and no longer in the one of systemd. It reaches a backend on any port, and listens on the ports of HTTP only (`http_port_t`, and for TCP `http_cache_port_t`, such as 80, 443, 8080 and 8443). **If a listener uses another port, allow it before you install the new package**, once you have checked with `semanage port -l` that no other service has it: `semanage port -a -t http_port_t -p tcp <port>` (`-p udp` for a UDP listener) takes the port of another service without an error. Otherwise, the port stays open through the hot upgrade, and is refused at the next restart of Sōzu or of a worker. The installation prints a warning that names the ports that it finds. The audit trail says `actor_comm=unknown` unless the boolean `sozu_read_user_processes` is on, and still has the user, the UID, the GID and the PID of the client. The policy is in a package of its own, `sozu-selinux`, which `sozu` requires: install both. [Running Sōzu from the RPM with SELinux](doc/recipes.md#running-sōzu-from-the-rpm-with-selinux) has the settings for other ports and paths.
 
 ### Fixed
 
@@ -110,6 +242,18 @@
 ### Changed
 
 - **BREAKING (library API).** A `sozu_lib::metrics::MetricSocket` is made by `MetricSocket::connect_to`, and no longer from its two fields.
+
+<!-- changelog-slot:answers-beside-a-dropped-frame -->
+
+### Fixed
+
+- The answers of an HTTP/2 connection no longer wait for the end of a frame that Sōzu drops. Sōzu drops a request that it refuses, because the client already has `h2_max_concurrent_streams` open or the worker has no free buffer, and what still comes of a stream that is over. The client got the answers to its other requests once the last byte of that frame was there: late on a slow link, and never if it stopped there, until its timeout closed the connection without a `GOAWAY`. In the same way, new requests to an HTTP/2 backend waited behind what it still sent for a cancelled one.
+
+<!-- changelog-slot:backend-told-behind-a-timeout -->
+
+### Fixed
+
+- An HTTP/2 backend hears at once that a timeout ended a request. Behind the `504` of `back_timeout`, or the reset of a stream that was idle for `h2_stream_idle_timeout_seconds`, Sōzu kept its `RST_STREAM(CANCEL)` until the client sent something more or its connection closed. The backend worked on meanwhile for an answer that nobody waited for, and the request still counted against the streams it accepts at once. An HTTP/1.1 client was concerned with a `504` page of yours that keeps the connection open, since the default page closes it. HTTP/1.1 backends are not concerned.
 
 <!-- changelog-slot:settings-ack-unread-in-the-socket -->
 
@@ -173,6 +317,12 @@
 ### Fixed
 
 - A worker reads the orders that reach it together with a frame that it refuses, because its length is shorter than the length prefix or because it does not decode. It dropped the refused frame, then left the orders behind it in its buffer until the main process sent something else: they got no answer, and were applied late. Only the main process writes to a worker, and none of its versions is known to write such a frame. The orders behind a short length are affected since 2.0.0, those behind a frame that does not decode since 2.3.0.
+
+<!-- changelog-slot:frontend-of-a-removed-listener -->
+
+### Fixed
+
+- The frontends and the certificates of a listener that was removed can be removed, or replaced, while it is away. Sōzu keeps them, so that they serve again once the listener is back. But each worker refused their removal with `found no listener at <address>`, and the main process took it back: `sozu frontend list` kept a frontend that nothing could remove or move to another cluster, short of removing its cluster or adding the listener again. A frontend added at an address without a listener is still refused.
 
 <!-- changelog-slot:worker-starts-without-a-listener -->
 
@@ -307,6 +457,15 @@
 - A connection to an HTTP/2 backend that sent `GOAWAY` closes once its last response has come. When the backend waited for Sōzu to close it, the connection stayed open, without any use, for as long as its client.
 - An HTTP/2 connection that has used its 2^30 stream ids does the same, and its last requests leave the count of requests in flight of its backend. They stayed in it for ever, so a load balancing that reads this count gave that backend less than its share.
 
+<!-- changelog-slot:backend-accounting -->
+
+### Fixed
+
+- A backend that takes a connection, answers and closes it before the worker looks, as one that is too busy does with a `503`, no longer counts as one that refuses its connections. Its answer reached the client, but each one added a failure to the backend, which was then avoided and could be marked down. When it answered `101`, its count of connections and the gauges `backend.connections`, `backend.pool.size` and `connections_per_backend` kept one more for ever.
+- A request that ends while its HTTP/2 backend connection is being dropped after a protocol error leaves the count of requests in flight of that backend. It stayed there for ever, so a load balancing that reads this count gave that backend less than its share.
+- A request over HTTP/2 that its client cancels before the backend answers gives back the copy kept to send it again. The connection held that copy until its next request, and the 512 copies of a worker (`backend.retry.captures_armed`) are shared by all its connections.
+- The tags of a removed HTTP or HTTPS frontend are forgotten when a broader frontend in `PRE` or `POST` position, `*` for example, still serves its hostname. A worker kept them, for each hostname that came and went. The ones of a frontend in `PRE` or `POST` position whose hostname is a regex are no longer dropped while another of its paths is served. An HTTPS frontend that is refused no longer replaces the tags of the one in place.
+
 <!-- changelog-slot:log-filters -->
 
 ### Fixed
@@ -314,11 +473,25 @@
 - The filters of `log_level`, `RUST_LOG` and `sozu logging` obey the longest module name that matches a line, in whatever order they are written, as `doc/debugging_strategies.md` says. `sozu_lib=debug,error` kept only the errors, and `error,sozu_lib=debug` worked. A space around a filter no longer makes it useless.
 - Sōzu warns, at startup and in `sozu config check`, of a `log_level` that it cannot read. One that is not a level, such as `warning`, logs every line, and `sozu config check` said that the file was valid.
 
+<!-- changelog-slot:log-collector-outage -->
+
+### Fixed
+
+- A `tcp://` collector of logs that stops reading no longer stops Sōzu. With `log_target` or `access_logs_target` on such a target, a worker waited without limit for room on its connection once the buffers of the kernel were full, and served nobody meanwhile; with a real collector that held its connection open, a worker froze after 864 requests. The same wait followed a connection lost while the collector's machine did not answer. A record now waits 200 ms at most. Past that, Sōzu drops its records, says so on its standard output and connects again without waiting for the answer: at once, then every ten seconds. `unsent-access-logs` counts the access logs dropped. See `doc/debugging_strategies.md`.
+- The log of a `tcp://` `log_target` comes back when its collector restarts. Only the access logs did, and the other lines were lost until Sōzu restarted.
+- `sozu logging` refuses a filter that holds a NUL character, which stopped the main process, and one of more than 64 KiB, with which no new worker could start: Linux refuses a variable of the environment of 128 KiB.
+
 <!-- changelog-slot:keys-without-effect -->
 
 ### Fixed
 
 - A configuration file that loads says which of its keys do nothing. A frontend with a `certificate` and no `key` loaded without a word, then no worker served it: its hostname answered 404. `required_auth = true` on a TCP frontend protected nothing, and nothing said so. `sozu start`, `sozu reload` and `sozu config check` now warn, in one line per cluster or frontend, of a certificate without its key and of a key without its certificate, of the keys about HTTP requests on a TCP cluster and its frontends, of `hostname` and `alpn` on a UDP frontend, of a `udp` table without a UDP frontend, and of `send_proxy` on an HTTP or a UDP cluster. They also name each top-level key that Sōzu does not know, `worker_cout = 4` for instance, or `[answers]` for `[listeners.answers]`, a table that takes the keys written after it away from the listener, `client_auth` included. A file that loaded still does. The error of a TCP cluster on the address of an HTTPS listener names HTTPS, and no longer HTTP.
+
+<!-- changelog-slot:keys-without-effect-refused-later -->
+
+### Deprecated
+
+- A configuration file with a key that does nothing still loads, and the next major version of Sōzu will refuse it. The warning about such a key now ends with that announcement: an unknown key at the top level, a `certificate` without its `key` or the reverse, a key of another protocol, such as `required_auth` on a TCP frontend, `cipher_suites` on a listener, `tls_versions` on a frontend, `expect_proxy = true` on a UDP listener. Run `sozu config check`, then remove each key that it names, or write it where Sōzu reads it.
 
 <!-- changelog-slot:readable-lists -->
 
@@ -331,6 +504,12 @@
 ### Fixed
 
 - A `sozu` command whose answer is longer than `max_command_buffer_size` (2 MB by default) says so. The main process closed the connection, and the command said `could not read message on a blocking channel: no byte left to read on the channel`: only the log of the main process told why. A large configuration meets it with `sozu frontend list`. `sozu metrics get` tells why a worker is missing from its totals: the same limit, for example.
+
+<!-- changelog-slot:client-behind-a-failed-accept -->
+
+### Fixed
+
+- A client of the command socket or of the events socket that comes while the main process has no file descriptor left is served once there is one. The kernel announces a client once, and the main process did not try again after a failed `accept(2)`: that client waited until another one came, or until its own timeout. The main process now tries again at each turn, every second at least, and the log says why it could not, once.
 
 <!-- changelog-slot:ctl-command-timeout-default -->
 
@@ -357,6 +536,18 @@
 ### Fixed
 
 - An HTTP/1.1 client that is slow to take a long interim head, such as a `103 Early Hints`, gets the response that its HTTP/2 backend sends right behind it, whatever its length. The two had to fit in one buffer together (`buffer_size`, 16,393 octets by default). When they did not, the client lost the response: its connection closed behind the interim head, or it got a 502.
+
+<!-- changelog-slot:udp-flows-and-accept-gate -->
+
+### Security
+
+- The flows of the UDP listeners no longer keep a worker from accepting HTTP, HTTPS and TCP connections. Each flow took one of the places that the worker keeps for connections, `10 + 2 * max_connections`, and once they were all taken it refused every new connection until flows ended. A flow takes one datagram, whose source address can be forged. Three UDP listeners with the default `max_flows` were enough, and so was one with a `max_flows` larger than that number, or fewer flows on a worker that already served connections. A flow now takes none of these places.
+
+  Releases 2.1.0 to 2.3.8 are affected. Without the upgrade, set `max_flows` on every UDP listener, so that their sum stays well below `2 * max_connections`.
+
+### Changed
+
+- `slab.usage_percent` and `slab.accept_threshold_percent` leave out the UDP flows, as they do the listeners. An alert on them no longer says that a worker is short of room because of its flows: read `udp.active_flows`, against the sum of `max_flows`. Flows and connections still share the file descriptors: [A full UDP flow table](doc/configure.md#a-full-udp-flow-table) says how many a worker needs.
 
 <!-- changelog-slot:served-client-that-leaves -->
 
@@ -448,6 +639,12 @@
 
 - `sozu metrics get` answers with what its filters name. `--backends` showed every backend of the cluster of the one it names, looked at the first cluster only when several have a backend of this id, and was ignored beside `--clusters`. A `--clusters` list with one cluster that a worker had no metric for made that worker answer nothing, about the others either. And `--names` did not hold for the metrics of the main process.
 - The answer to `sozu metrics get` says what it misses: the clusters and the backends that no worker has a metric for, and the workers that did not give theirs. It was a plain success in both cases.
+
+<!-- changelog-slot:quiet-gauge-in-statsd -->
+
+### Fixed
+
+- A gauge of a cluster or of a backend stays right in statsd however long it keeps its value. Sōzu forgets the statsd metrics of a cluster that did not change for ten minutes, and forgot such a gauge with the connections that it counted: with three connections to a backend for more than ten minutes, a fourth one sent `connections_per_backend` at 1 instead of 4, and their ends then logged errors about a gauge below zero. `sozu metrics get`, `sozu top` and the Prometheus connector were not concerned. A gauge that is not zero is now kept.
 
 <!-- changelog-slot:ids-in-statsd-lines -->
 
@@ -592,6 +789,18 @@
 - `sozu-client`, and the connectors, no longer repeat the text of a configuration of Sōzu that they cannot read. The error of a syntax error quoted its line, and the one of a wrong type or an unknown word the value, which can be a credential, as a header of a health check. The connectors printed that error on their standard error, which the journal of systemd keeps, and the PKI connector, `sozu-pki-connector` as well as `sozu connector pki`, wrote it to its log too, and to Sentry when it is configured. The error now gives the file, the key, the expected type, and the line and the column of a syntax error. If a journal or a log has such a line, change the credential that it holds.
 - The same holds for the file of each connector and of the exporters, with the `token` of Pulsar and the `dsn` of Sentry: `sozu-pki-connector`, `sozu-prometheus-connector`, `sozu-pulsar-connector` and the commands of `sozu` that run them printed the line, or the value, that they could not read on their standard error.
 
+<!-- changelog-slot:connectors-after-a-restart -->
+
+### Fixed
+
+- `sozu-pulsar-connector` with `deduplicate = true` sends again what a restarted Sōzu has lost, and every order that it cannot judge. It keeps a state of what it sent and left out each order that this state refused. That state outlived a restart of Sōzu, so a frontend or a listener sent again by the topic never reached the new Sōzu. It starts empty with the connector, so after a restart of the connector the removal of a frontend, or the addition of a backend to a cluster of before, was refused there and left out too, without a line in the log. Only the addition of a frontend or a listener that this Sōzu already received from the connector is left out now.
+- `sozu-pulsar-connector` removes a batch file once Sōzu has loaded it. It kept every one until it stopped, private keys included, in a temporary directory that only its user can read, so that the directory grew for as long as the connector ran.
+- `sozu-pki-connector` adds a renewed certificate when Sōzu refuses to replace the old one, as it does once another client of the command socket removed the last certificate of the listener. It sent the same replacement at each check, refused each time, and the listener had no certificate until the connector or Sōzu restarted.
+
+### Changed
+
+- `sozu-client` has the module `lifeline`: `Lifeline`, an idle connection to the command socket that tells when Sōzu restarted. It was a private part of the PKI connector, and the Pulsar connector uses it too.
+
 <!-- changelog-slot:pulsar-connector-acknowledgement -->
 
 ### Fixed
@@ -697,6 +906,13 @@
 ### Fixed
 
 - After `sozu upgrade`, the main process no longer keeps a core busy while the replaced workers exit. It shut the command channel of such a worker down each time the poll reported the end of that channel, and each shutdown made one more report. While one worker took a second to exit, the main process went 30,000 times around its event loop; it now looks ten times a second.
+
+<!-- changelog-slot:top-after-upgrade -->
+
+### Fixed
+
+- `sozu top` keeps showing the events of the backends after `sozu upgrade`. With `events_socket` set, it read them on that socket only, which a new main process closes, and showed none until it was started again. It now connects to the socket again, and takes them from the command socket in between. `sozu top` also goes on after a restart of Sōzu: its panes, its events and its metric detail come back by themselves, where each poll failed until the end.
+- After an upgrade, the main process no longer leaves its `events_socket` to the workers that it starts.
 
 <!-- changelog-slot:order-nobody-answers -->
 
@@ -1894,8 +2110,8 @@
   (`command/src/config.rs`), `test_a_worker_built_from_the_state_keeps_protecting_admin`,
   `test_an_http_listener_added_back_keeps_protecting_admin`,
   `test_an_https_listener_added_back_keeps_protecting_admin`,
-  `test_a_refused_http_removal_keeps_protecting_admin` and
-  `test_a_refused_https_removal_keeps_protecting_admin`
+  `test_an_http_rule_replaced_without_its_listener_keeps_protecting_admin` and
+  `test_an_https_rule_replaced_without_its_listener_keeps_protecting_admin`
   (`e2e/src/tests/state_replay_rule_order_tests.rs`).
 <!-- changelog-slot:ephemeral-default-certificate -->
 
@@ -2065,6 +2281,12 @@
 
   An honest backend may see its clients open a new connection behind a 205 with `Transfer-Encoding: chunked`, even an empty one (Node.js writes it for `res.writeHead(205); res.end()`), behind a `206` sent in chunks, and behind an error page with `Content-Range: bytes */1234`. A 205 with `Content-Length: 0`, and a range as long as the `Content-Length`, keep the connection.
 
+<!-- changelog-slot:h1-close-behind-every-unframed-response -->
+
+### Changed
+
+- Every HTTP/1.1 response with neither `Content-Length` nor `Transfer-Encoding: chunked` now reaches an HTTP/1.x client with `Connection: close`. Only the close ends such a response, and Sōzu closes the client connection behind it, as before. It announced that close for some of them only, such as an error page or a compressed one, which some clients end early, and forwarded the others as the backend sent them. RFC 9112 §9.6 asks a sender that intends to close a connection to say so, and a client that would end another of these responses early now knows that it cannot send its next request there. The status, the body and every other field are unchanged, HTTP/2 clients are not affected, and a response to `HEAD`, a 204 or a 304 keeps its connection.
+
 <!-- changelog-slot:h1-ascii-field-names -->
 
 ### Security
@@ -2151,6 +2373,15 @@
 
 - A client that speaks HTTP/1.0 no longer waits for `front_timeout` (60 seconds by default) behind a response. Such a client waits for the connection to close unless it sends `Connection: keep-alive`: `ab` without `-k` is one. Sōzu closed it only when the backend closed its own connection, so never with an HTTP/2 backend, nor with an HTTP/1.1 one that does not look at the version of the request, and the client then read a `408` page behind the response. Sōzu now closes the connection behind the response, which says so. A client that asked for `keep-alive` keeps it when the response has a length or no content, and the response says that too.
 - Such a client is no longer sent what HTTP/1.0 does not have: interim responses, `103 Early Hints` for one, which it took for the response, and the chunks that Sōzu makes of an HTTP/2 response without a length, whose sizes it took for content.
+
+<!-- changelog-slot:limits-and-removed-frontends -->
+
+### Fixed
+
+- `sozu connection-limit set 0` and `sozu subnet-connection-limit set 0` no longer make a cluster with a limit of its own forget its open connections. A client that was at that limit could open as many again, and more each time the order was sent.
+- A UDP flow keeps working both ways when its frontend is removed, until it ends. The datagrams of the client were dropped as `udp.datagrams.dropped.no_backend` while those of the backend still reached it, each one keeping the flow open. New flows are refused, as before.
+- A worker refuses a listener, an HTTP or HTTPS frontend, or a TCP or UDP frontend on an address that another cluster holds, when its own configuration refuses it. It answered ok and held a second listener on the same address, or routed to another cluster than its configuration said. The main process refuses such an order before it reaches a worker, so this took a worker that no longer agreed with it.
+- A TCP or UDP listener removed before its frontends no longer leaves an entry for each of them in the memory of the worker.
 
 <!-- changelog-slot:response-cut-behind-interim -->
 

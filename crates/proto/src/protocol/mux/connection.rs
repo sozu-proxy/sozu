@@ -27,7 +27,7 @@ use sozu_command::{logging::ansi_palette, ready::Ready, state::ClusterId};
 
 use super::{
     BackendChange, BackendId, BackendStatus, Context, Endpoint, GlobalStreamId, MuxResult,
-    Position, Router,
+    Position, Router, SessionLink, Tie,
     h1::{H1Shell, UnsolicitedInput},
     h2::{self, H2Shell, H2StreamId},
     h2_flood_detector, memoized_rtt,
@@ -49,11 +49,16 @@ macro_rules! log_module_context {
     }};
 }
 
+/// A backend connection moves from a session to the pool of its worker and back at each
+/// request ([`super::idle_backends`]). That of HTTP/2 is six times larger, so it stays
+/// where it was made, and every session of HTTP/1.1 is smaller for it. That of HTTP/1.1
+/// is inline: the first connection of a session to a backend allocates nothing
+/// ([`super::router::BackendConnections`]).
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum Connection<Front: transport::Transport> {
     H1(H1Shell<Front>),
-    H2(H2Shell<Front>),
+    H2(Box<H2Shell<Front>>),
 }
 
 // Dispatches a method call or field access to the inner H1/H2 connection.
@@ -81,6 +86,20 @@ macro_rules! forward {
             Connection::H2(c) => &mut c.core.$field,
         }
     };
+}
+
+/// Take back from the gauges what the open of a connection to `backend` added to them
+/// (`Mux::attach_dialed`, `crates/proto/src/protocol/mux/mod.rs`), under the same labels.
+pub(super) fn uncount_backend_connection(cluster_id: &ClusterId, backend: &BackendId) {
+    gauge_add!(names::backend::CONNECTIONS, -1);
+    gauge_add!(names::backend::POOL_SIZE, -1);
+    gauge_add!(
+        names::backend::CONNECTIONS_PER_BACKEND,
+        -1,
+        Some(cluster_id),
+        Some(&backend.backend_id),
+        backend.metric_incarnation()
+    );
 }
 
 impl<Front: transport::Transport> Connection<Front> {
@@ -127,7 +146,7 @@ impl<Front: transport::Transport> Connection<Front> {
         stream_idle_timeout: std::time::Duration,
         graceful_shutdown_deadline: Option<std::time::Duration>,
     ) -> Option<Connection<Front>> {
-        Some(Connection::H2(H2Shell::new(
+        let shell = H2Shell::new(
             session_ulid,
             front_stream,
             Position::Server,
@@ -140,7 +159,8 @@ impl<Front: transport::Transport> Connection<Front> {
             Some((H2StreamId::Zero, h2::CLIENT_PREFACE_SIZE)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
             clock::now(),
-        )?))
+        )?;
+        Some(Connection::H2(Box::new(shell)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -167,7 +187,7 @@ impl<Front: transport::Transport> Connection<Front> {
             return None;
         }
         let now = clock::now();
-        Some(Connection::H2(H2Shell::new(
+        let shell = H2Shell::new(
             session_ulid,
             front_stream,
             Position::Client(cluster_id, backend, BackendStatus::Connecting(now)),
@@ -180,7 +200,8 @@ impl<Front: transport::Transport> Connection<Front> {
             None,
             Ready::WRITABLE | Ready::HUP | Ready::ERROR,
             now,
-        )?))
+        )?;
+        Some(Connection::H2(Box::new(shell)))
     }
 
     pub fn readiness(&self) -> &Readiness {
@@ -188,6 +209,30 @@ impl<Front: transport::Transport> Connection<Front> {
     }
     pub fn readiness_mut(&mut self) -> &mut Readiness {
         forward!(&mut self, readiness)
+    }
+    /// See [`h2::ConnectionH2::late_streams`]. HTTP/1.1 has no such deadline.
+    pub(super) fn late_streams(&mut self) -> Option<h2::LateStreams> {
+        match self {
+            Connection::H1(_) => None,
+            Connection::H2(c) => c.core.late_streams(),
+        }
+    }
+    /// Read this connection without waiting for an event, which may be on its way. Nothing
+    /// to do for one whose reads are paused, or that is not established.
+    ///
+    /// The socket may hold nothing, so its timer goes on until bytes come. The read itself
+    /// has to find out: a `peek` would take the error of a reset, which the kernel tells
+    /// once, and a response that the reset cut would look whole.
+    pub(super) fn ask_for_a_read(&mut self) {
+        let is_connecting = matches!(
+            self.position(),
+            Position::Client(_, _, BackendStatus::Connecting(_))
+        );
+        if !is_connecting && self.readiness().interest.is_readable() {
+            self.socket_handler_mut().forget_empty_socket();
+            self.readiness_mut().event.insert(Ready::READABLE);
+            *forward!(&mut self, reads_without_event) = true;
+        }
     }
     pub fn position(&self) -> &Position {
         forward!(&self, position)
@@ -273,6 +318,16 @@ impl<Front: transport::Transport> Connection<Front> {
         match self {
             Connection::H1(c) => c.core.poll_timeout(),
             Connection::H2(c) => c.core.poll_timeout(),
+        }
+    }
+
+    /// When an idle peer has had its time, or `None` for no such moment.
+    /// [`Self::poll_timeout`] answers another deadline of an HTTP/2 connection when it comes
+    /// first, and that one can go away before it passes.
+    pub(super) fn idle_deadline(&self) -> Option<Instant> {
+        match self {
+            Connection::H1(c) => c.core.timeout_deadline,
+            Connection::H2(c) => c.core.timeout_deadline,
         }
     }
 
@@ -525,6 +580,69 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
+    /// The session that holds this connection, or that held it last when it is at rest.
+    pub(super) fn session_ulid(&self) -> Ulid {
+        match self {
+            Connection::H1(c) => c.core.session_ulid,
+            Connection::H2(c) => c.core.session_ulid,
+        }
+    }
+
+    /// Whether nothing of a session is left on this backend connection, so that another
+    /// session may have it ([`Self::rebind`]): it carries no request, it is between two
+    /// messages in both directions, everything it announced was dealt with, no close
+    /// has begun, and nothing ties it to the session (`Tie`). `false` for the connection
+    /// of a client.
+    ///
+    /// Asks the socket nothing.
+    pub fn is_at_rest(&self) -> bool {
+        let is_tied =
+            matches!(self.position(), Position::Client(_, backend, _) if backend.tie != Tie::None);
+        !is_tied && forward!(self, is_at_rest())
+    }
+
+    /// Whether this is a connection to an HTTP/2 backend where no stream is open, which
+    /// whoever asks next may have once its backend is heard out
+    /// ([`super::idle_backends::hear_out`]). Nobody may once that backend hung up, and it
+    /// gets no answer: [`Self::drop_output`] may have dropped the rest of a frame.
+    pub(super) fn serves_nobody(&self) -> bool {
+        match (self, self.position()) {
+            (Connection::H2(c), Position::Client(_, backend, BackendStatus::Connected)) => {
+                let event = c.core.readiness.event;
+                let has_hung_up = event.is_hup() || event.is_error();
+                backend.tie == Tie::None && c.core.stream_count() == 0 && !has_hung_up
+            }
+            _ => false,
+        }
+    }
+
+    /// Have this backend connection, at rest ([`Self::is_at_rest`]), serve the session of
+    /// `link`: its log lines, its charges on the backend, its timeouts and its limits are
+    /// those of that session. What the backend knows of the connection does not change.
+    /// An HTTP/2 connection holds its buffer again first ([`Self::hold_buffer`]).
+    pub fn rebind(&mut self, link: &SessionLink) {
+        forward!(self, rebind(link))
+    }
+
+    /// Give back the buffer that this connection, at rest, reads into. HTTP/1.1 has none
+    /// of its own: it reads into that of its stream.
+    pub fn release_buffer(&mut self) {
+        match self {
+            Connection::H1(_) => {}
+            Connection::H2(c) => c.release_buffer(),
+        }
+    }
+
+    /// Hold a buffer to read into, taken from `buffers` when it was given back
+    /// ([`Self::release_buffer`]), and answer whether the connection can be read. A
+    /// refusal changes nothing.
+    pub fn hold_buffer(&mut self, buffers: &mut dyn super::buffer_source::BufferSource) -> bool {
+        match self {
+            Connection::H1(_) => true,
+            Connection::H2(c) => c.hold_buffer(buffers),
+        }
+    }
+
     /// Drop this connection: its status becomes `Disconnecting` and its
     /// readiness carries `HUP`, which `Mux::ready_inner`'s dead-backend
     /// sweep closes on its next pass.
@@ -577,12 +695,12 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
-    /// True while an HTTP/2 connection drops the rest of a frame as it comes. Its
-    /// write pass sends no stream frame and no GOAWAY before the next one.
+    /// True while an HTTP/2 connection drops a frame whose rest is still to come. H1 has
+    /// no such state. See [`h2::ConnectionH2::is_discarding`].
     pub(super) fn is_discarding(&self) -> bool {
         match self {
             Connection::H1(_) => false,
-            Connection::H2(c) => matches!(c.core.state, h2::H2State::Discard),
+            Connection::H2(c) => c.core.is_discarding(),
         }
     }
 
@@ -746,28 +864,33 @@ impl<Front: transport::Transport> Connection<Front> {
             // it and holds the "decreased by one, unless already at zero"
             // relation — see `BackendRegistry::apply`.
             context.record_backend_delta(backend, BackendChange::ConnectionClosed);
-            gauge_add!(names::backend::CONNECTIONS, -1);
-            // Pair with the `+1` at `router.rs::connect` (new-dial path).
             // This is the graceful-close decrement, used both by the dead
             // backend path in `mod.rs::back_readable` (which routes through
             // `client.close()`) and by any explicit Connection::close.
-            gauge_add!(names::backend::POOL_SIZE, -1);
-            gauge_add!(
-                names::backend::CONNECTIONS_PER_BACKEND,
-                -1,
-                Some(cluster_id),
-                Some(&backend.backend_id),
-                backend.metric_incarnation()
-            );
+            uncount_backend_connection(cluster_id, backend);
             trace!("{} connection close: {:?}", log_module_context!(), backend);
         }
     }
 
-    fn pre_end_stream_client_bookkeeping<L>(&self, context: &mut Context<L>)
+    /// Release what [`Self::start_stream`] charged for `stream`, which ends.
+    ///
+    /// A connection that is being dropped still owes the charge of each stream
+    /// that it carries. The dead-backend sweep of `Mux::ready_inner`
+    /// (`crates/proto/src/protocol/mux/mod.rs`) pays for those that are linked to
+    /// it when it runs, and this one is no more.
+    fn pre_end_stream_client_bookkeeping<L>(&self, stream: GlobalStreamId, context: &mut Context<L>)
     where
         L: ListenerHandler + L7ListenerHandler,
     {
-        if let Position::Client(_, backend, BackendStatus::Connected) = self.position() {
+        let Position::Client(_, backend, status) = self.position() else {
+            return;
+        };
+        let charged = match status {
+            BackendStatus::Connected => true,
+            BackendStatus::Disconnecting => self.carries(stream),
+            BackendStatus::Connecting(_) | BackendStatus::KeepAlive => false,
+        };
+        if charged {
             // Pairs with the `StreamsStarted(1)` in
             // `post_start_stream_client_bookkeeping`.
             context.record_backend_delta(backend, BackendChange::StreamsEnded(1));
@@ -776,6 +899,14 @@ impl<Front: transport::Transport> Connection<Front> {
                 log_module_context!(),
                 backend
             );
+        }
+    }
+
+    /// Whether `stream` is one of those of this connection.
+    fn carries(&self, stream: GlobalStreamId) -> bool {
+        match self {
+            Connection::H1(c) => c.core.stream == Some(stream),
+            Connection::H2(c) => c.core.carries(stream),
         }
     }
 
@@ -807,7 +938,7 @@ impl<Front: transport::Transport> Connection<Front> {
     where
         L: ListenerHandler + L7ListenerHandler,
     {
-        self.pre_end_stream_client_bookkeeping(context);
+        self.pre_end_stream_client_bookkeeping(stream, context);
         forward!(self, end_stream(stream, context))
     }
 
@@ -820,11 +951,14 @@ impl<Front: transport::Transport> Connection<Front> {
     /// guard as the charge, so the pair holds whatever status the connection
     /// is in: a freshly-dialled one is `BackendStatus::Connecting` and was
     /// never charged, so this correctly emits nothing for it.
-    pub(super) fn release_start_stream_charge<L>(&self, context: &mut Context<L>)
-    where
+    pub(super) fn release_start_stream_charge<L>(
+        &self,
+        stream: GlobalStreamId,
+        context: &mut Context<L>,
+    ) where
         L: ListenerHandler + L7ListenerHandler,
     {
-        self.pre_end_stream_client_bookkeeping(context);
+        self.pre_end_stream_client_bookkeeping(stream, context);
     }
 
     pub(super) fn start_stream<L>(

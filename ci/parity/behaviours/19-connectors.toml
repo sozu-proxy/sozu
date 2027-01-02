@@ -9,6 +9,7 @@ tests = [
   "sozu_prometheus_connector::svc::http::server::handler::tests::a_scrape_*",
   "sozu_prometheus_connector::svc::http::server::handler::tests::includes_workers_*",
 ]
+core = true
 
 [[behaviour]]
 name = "Prometheus: a burst of scrapes is one query to Sōzu, kept for its time to live"
@@ -17,10 +18,12 @@ tests = [
   "sozu_prometheus_connector::svc::http::server::handler::tests::*one_query*",
   "sozu_prometheus_connector::svc::config::tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "A client of the HTTP server cannot add a metric series, in any connector"
 tests = ["sozu_*_connector::svc::http::server::layer::tests::*"]
+core = true
 
 [[behaviour]]
 name = "Pulsar: a message is one request, and orders for running workers are left out of a batch"
@@ -28,6 +31,7 @@ tests = [
   "sozu_pulsar_connector::svc::messaging::message::tests::*",
   "sozu_pulsar_connector::svc::messaging::connector::tests::an_order_on_running_workers_*",
 ]
+core = true
 
 [[behaviour]]
 name = "Pulsar: the broker is verified, authenticated to, and retried within a cap"
@@ -36,16 +40,20 @@ tests = [
   "sozu_pulsar_connector::svc::config::tests::*",
   "magnetar_handshake::*",
 ]
+core = true
 
 [[behaviour]]
 name = "Pulsar exporter: backend events are read frame by frame, and a gap is told from a restart"
 tests = ["sozu_pulsar_connector::exporter::tests::*"]
+core = true
 
 [[behaviour]]
 name = "Errors reach Sentry when it is configured"
 tests = ["doc:sozu_pulsar_connector::*"]
+core = true
 
 [[behaviour]]
 name = "PKI: a certificate written to the watched directory is loaded"
 tests = []
 gap = "No test of the initial state, where only the HTTP layer of the connector had tests. `a_broken_chain_stops_no_other_certificate` and the tests beside it, which run the watcher against a stand-in of Sōzu that keeps a real `ConfigState`, prove it since."
+core = true

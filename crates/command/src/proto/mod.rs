@@ -844,6 +844,10 @@ impl std::fmt::Debug for command::HttpsListenerConfig {
                 "h2_stream_idle_timeout_seconds",
                 &self.h2_stream_idle_timeout_seconds,
             )
+            .field(
+                "h2_stream_read_grace_seconds",
+                &self.h2_stream_read_grace_seconds,
+            )
             .field("h2_max_header_table_size", &self.h2_max_header_table_size)
             .field(
                 "h2_graceful_shutdown_deadline_seconds",

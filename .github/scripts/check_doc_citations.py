@@ -1462,6 +1462,13 @@ LINE_COMMENT = re.compile(r"//.*$", re.MULTILINE)
 # change leaves a trace. The checker holds the forwarding pointer live: the
 # value must itself name a `fn`, or the citation is reported.
 RENAMED_TESTS = {
+    # sozu#124 has each request choose its backend before it takes an open
+    # connection: the second key no longer reaches the backend of the first.
+    # The sozu#524 CHANGELOG entry cites the names they shipped with.
+    "test_h1_keep_alive_connection_keeps_its_backend_whatever_the_key":
+        "test_h1_keep_alive_connection_follows_the_key_of_each_request",
+    "test_h2_connection_keeps_its_backend_whatever_the_key":
+        "test_h2_connection_follows_the_key_of_each_request",
     # sozu#1779 retargeted the sozu#1774 test from which reader drains the
     # client's last bytes to the socket holding none of them at the close;
     # the sozu#1774 CHANGELOG entry cites the name it shipped with.

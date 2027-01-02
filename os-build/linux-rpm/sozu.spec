@@ -159,9 +159,10 @@ fi
 %preun
 # A removal stops the units. An upgrade of the package does not: it is `sozu upgrade`
 # that replaces the running processes without a cut.
-%systemd_preun %{name}.service %{name}@.service
-if [ $1 -eq 0 ] && [ -d /run/systemd/system ]; then
-  systemctl stop '%{name}@*.service' || :
+%systemd_preun %{name}.service
+if [ $1 -eq 0 ]; then
+  systemctl --no-reload disable '%{name}@.service' || :
+  [ ! -d /run/systemd/system ] || systemctl stop '%{name}@*.service' || :
 fi
 
 %pre selinux

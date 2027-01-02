@@ -78,9 +78,9 @@ explicitly accepted controlled restart procedure for that deployment.
 
 CI compiles the SELinux policy and checks its rules, and runs no Sōzu under it: that takes a
 kernel with SELinux. Do it by hand for each release that changes `os-build/selinux`,
-`os-build/systemd` or what Sōzu opens, on a virtual machine of each system that
-[the README of the RPM](os-build/linux-rpm/README.md) names, SELinux enforcing and
-`semodule -DB` run first, so that no refusal is silent:
+`os-build/systemd` or what Sōzu opens, on a virtual machine of each system on which the
+table of [the README of the RPM](os-build/linux-rpm/README.md) says that Sōzu ran, SELinux
+enforcing and `semodule -DB` run first, so that no refusal is silent:
 
 - install the previous RPM, start it with a listener of each protocol, install the new
   one, then run `sozu upgrade` twice;
@@ -91,25 +91,35 @@ kernel with SELinux. Do it by hand for each release that changes `os-build/selin
   the package changes nothing, and that `ausearch -m avc` shows no refusal for Sōzu,
   but those of `/proc/<pid>` when a command connects.
 
+### A new major version
+
+Only a major version may refuse a configuration file that the one before loads.
+Since 2.4.0, Sōzu announces that the next one will refuse a file with a key that
+does nothing. Each warning that says so goes through `warn_before_refusal`
+(`crates/command/src/config.rs`): return an error in its place, with the same
+words, then update `doc/configure.md` and say it in the upgrade notes of
+`CHANGELOG.md`.
+
 ### Update the changelog
 
 Move the contents of `## [Unreleased]` into a new `## X.Y.Z - DATE` release section and reset the unreleased block. Do this **before** pushing the tag — the release workflow's `awk` extractor at `.github/workflows/release.yml` keys off the `## <version>` heading (the `## X.Y.Z - DATE` form used by every released section; a bracketed `## [X.Y.Z]` is also accepted) and reads until the next `## ` heading or an exact `<!-- release-notes:end -->` line. For a long changelog, put a concise release summary and a link to the complete tagged changelog before that boundary, and preserve the detailed entries below it. Do the same move in `crates/client/CHANGELOG.md` and `crates/connectors/prometheus/CHANGELOG.md`, which have an unreleased section of their own. GitHub release bodies are limited to 125000 characters; the workflow fails explicitly above that limit. If the section is missing, the draft release body falls back to a placeholder and the workflow emits a `::warning::`.
 
 ## Publish the new version
 
-Update `version` in each per-crate `[package]` table, keeping all sixteen in lockstep — the fifteen workspace members plus the out-of-workspace `crates/testing/fuzz/` crate:
+Update `version` in each per-crate `[package]` table, keeping all nineteen in lockstep — the eighteen workspace members plus the out-of-workspace `crates/testing/fuzz/` crate:
 
 - `crates/bin/Cargo.toml`, `crates/lib/Cargo.toml`, `crates/proto/Cargo.toml`, `crates/runtime-mio/Cargo.toml`, `crates/command/Cargo.toml`, `crates/testing/e2e/Cargo.toml`
 - `crates/testing/sim/Cargo.toml`, `crates/testing/differential/Cargo.toml` and `crates/runtime-moonpool/Cargo.toml` (workspace members) and `crates/testing/fuzz/Cargo.toml` (excluded from the workspace by its own `[workspace]` table, but version-locked to the release)
 - the crates that had their own repository, whose version histories were abandoned when they moved into this one: `crates/kawa/Cargo.toml` (Apache-2.0, was 0.7.3), `crates/poule/Cargo.toml` (MIT, was 0.3.2), `crates/client/Cargo.toml` (was 0.7.2), and the three connectors `crates/connectors/prometheus/Cargo.toml` (was 0.5.4), `crates/connectors/pulsar/Cargo.toml` (was 0.3.0), `crates/connectors/pki/Cargo.toml` (was 0.3.0)
+- `crates/connectors/acme/Cargo.toml` (Apache-2.0), the connector written in this repository, `crates/connectors/contract/Cargo.toml` (Apache-2.0), what the `http` and `admin` connectors will share, and `crates/connectors/issuer/Cargo.toml` (Apache-2.0), the issuer of their tokens
 
-The release workflow's preflight job (`.github/workflows/release.yml`) validates that all sixteen match the pushed tag and aborts the release if any drift remains. It covered only the first four until 2.2.0, which is why 2.1.1 shipped and then needed a follow-up commit to align `crates/testing/fuzz/`.
+The release workflow's preflight job (`.github/workflows/release.yml`) validates that all nineteen match the pushed tag and aborts the release if any drift remains. It covered only the first four until 2.2.0, which is why 2.1.1 shipped and then needed a follow-up commit to align `crates/testing/fuzz/`.
 
 Also bump `Version:` in `os-build/linux-rpm/sozu.spec` — its `Source0` resolves `…/archive/%{version}.tar.gz`, so a stale value fetches the wrong source tarball. (`os-build/archlinux/PKGBUILD` needs no bump: `pkgname` is `sozu-git` and its `pkgver()` derives the real version from `git describe --tags`.)
 
 Bump the `[workspace.dependencies]` requirements of the crates of this repository in the root `Cargo.toml` as well — `kawa` among them — since those reqs are what get baked into the published manifests.
 
-Bump the version that the READMEs of the companion crates name: `crates/client/README.md` (the requirements to copy; drop the paragraph on the `git` dependency once the crate is published) and `crates/connectors/{prometheus,pulsar,pki}/README.md` (the Sōzu they target).
+Bump the version that the READMEs of the companion crates name: `crates/client/README.md` (the requirements to copy; drop the paragraph on the `git` dependency once the crate is published) and `crates/connectors/{prometheus,pulsar,pki,acme}/README.md` (the Sōzu they target).
 
 The crates published from this repository, in mandatory dependency order, are:
 
@@ -125,7 +135,15 @@ The crates published from this repository, in mandatory dependency order, are:
 
 `crates/testing/e2e/` (`sozu-e2e`), `crates/testing/sim/` (`sozu-sim`), `crates/runtime-moonpool/` (`sozu-runtime-moonpool`), `crates/testing/differential/` (`sozu-differential`) and `crates/testing/fuzz/` (`sozu-fuzz`) all carry `publish = false` and are never published.
 
-> **Before the next release:** the account that publishes must own every crate of this list, or be in a team that does: `cargo owner --list <crate>` tells. On 2026-12-28, `sozu-pki-connector`, `sozu-prometheus-connector` and `sozu-pulsar-connector` each had one owner on crates.io, a person, not the same for the three, and none of the teams that own `sozu`. `sozu` depends on the three, so it cannot be published when step 5 fails for one of them. The owner of each one has to add the releaser: `cargo owner --add <login> <crate>`.
+`crates/connectors/acme/` (`sozu-acme-connector`) carries `publish = false` too, and stays out of crates.io: `connector-acme` is a feature of the `sozu` binary, off by default, for who builds from this tree. The maintainers decided so on 2027-01-01. `crates/connectors/issuer/` (`sozu-connector-issuer`) and `crates/connectors/contract/` (`sozu-connector-contract`), on which the first depends, carry `publish = false` as well: no connector uses yet what the first one signs. Whether they go to crates.io has to be decided once the `http` or the `admin` connector is there. Until then, `connector-http` and `connector-admin` are left out as `connector-acme` is.
+
+> **Step 9 publishes `sozu` without `connector-acme`, `connector-admin` and `connector-http`.** These features of `sozu` have an optional dependency on `sozu-acme-connector` and on `sozu-connector-issuer`, which are not on crates.io, so `cargo publish -p sozu` stops with `no matching package named `sozu-acme-connector` found`. In `crates/bin/Cargo.toml`, remove the lines of these two dependencies, the three features and the `[[test]]` table of `connector_acme_log_target`, then use `cargo publish --allow-dirty -p sozu`. Do not commit this change.
+>
+> The package on crates.io has therefore neither `sozu connector acme`, nor `sozu connector issuer`, nor `sozu connector token`. Who wants these commands builds from the tree: `cargo build -p sozu --release --locked --features connector-acme,connector-http`.
+>
+> The archives, the Docker image, the RPM and the Arch package are not concerned: they are built from the tree, without these features.
+
+> **Before the next release:** the account that publishes must own every crate of this list, or be in a team that does: `cargo owner --list <crate>` tells. On 2027-01-01, `poule` and `sozu-prometheus-connector` each had one owner on crates.io, a person, not the same for the two, and no team. `sozu-command-lib` and `sozu-proto` depend on `poule`, so nothing from step 3 on can be published when step 1 fails; `sozu` depends on the connector, so it cannot be published when step 5 fails. The owner of each one has to add the releaser, or a team that owns `sozu`: `cargo owner --add <login> <crate>`. The other crates of the list that are on crates.io had the releaser or one of their teams among their owners on that day.
 >
 > `sozu-proto` and `sozu-runtime-mio` were never published. Whoever publishes a crate first owns it alone: add the teams that own `sozu` right after (`cargo owner --add github:sozu-proxy:<team> <crate>`). A name on crates.io is for ever, so have these two confirmed before that.
 
@@ -162,6 +180,7 @@ Verify that the [Docker container](https://hub.docker.com/r/clevercloud/sozu/) w
 Update related projects to use the latest version of `sozu-command-lib`:
 
 - [clever-operator](https://github.com/CleverCloud/clever-operator)
-- [sozu-acme](https://github.com/sozu-proxy/sozu-acme)
 - [sozu-demo](https://github.com/sozu-proxy/sozu-demo)
 - the `sozu-*-discovery` repositories under `CleverCloud`
+
+[`crates/connectors/acme/`](crates/connectors/acme/) replaces the archived repository `sozu-proxy/sozu-acme`: there is nothing to update there.

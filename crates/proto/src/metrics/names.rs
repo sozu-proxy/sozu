@@ -49,6 +49,29 @@ pub mod backend {
     pub const POOL_HIT: &str = "backend.pool.hit";
     pub const POOL_MISS: &str = "backend.pool.miss";
     pub const POOL_SIZE: &str = "backend.pool.size";
+    /// Gauge: the connections that no session holds, which wait for a request. They are
+    /// open, so [`CONNECTIONS`] and [`POOL_SIZE`] count them too.
+    pub const POOL_IDLE: &str = "backend.pool.idle";
+    /// The connections that the worker closed while no session held them. Each one is also
+    /// counted under the reason of its close, in one of the constants that follow.
+    pub const POOL_EVICTED: &str = "backend.pool.evicted";
+    /// No request came for it within the `back_timeout` of its listener.
+    pub const POOL_EVICTED_EXPIRED: &str = "backend.pool.evicted.expired";
+    /// Its backend had more connections than `max_connections` allows.
+    pub const POOL_EVICTED_OVER_CAP: &str = "backend.pool.evicted.over_cap";
+    /// A client, or a new connection to a backend, needed its descriptor.
+    pub const POOL_EVICTED_PRESSURE: &str = "backend.pool.evicted.pressure";
+    /// Its backend was removed.
+    pub const POOL_EVICTED_REMOVED: &str = "backend.pool.evicted.removed";
+    /// A `CloseSessions` order named its backend or its cluster.
+    pub const POOL_EVICTED_ORDERED: &str = "backend.pool.evicted.ordered";
+    /// The backend closed it.
+    pub const POOL_EVICTED_HUNG_UP: &str = "backend.pool.evicted.hung_up";
+    /// It could not serve another request: the backend spoke out of turn or said that it
+    /// takes no more requests, or its configuration changed since the connection opened.
+    pub const POOL_EVICTED_UNUSABLE: &str = "backend.pool.evicted.unusable";
+    /// The worker stopped.
+    pub const POOL_EVICTED_STOPPING: &str = "backend.pool.evicted.stopping";
     /// An H1 backend connection closed because its backend sent bytes that
     /// no request asked for: past the end of a response, or while the
     /// connection was idle in the keep-alive pool. RFC 9112 §9.2 forbids
@@ -677,6 +700,9 @@ pub mod server {
     /// WebSocket sessions (`ws://` and `wss://`) a soft stop keeps forwarding
     /// under their listener's `drain_timeout_seconds`, counted the same way.
     pub const DRAIN_WEBSOCKET_SESSIONS: &str = "server.drain.websocket_sessions";
+    /// HTTP/1.1 connections between two requests that a soft stop leaves open
+    /// under their listener's `drain_timeout_seconds`, counted the same way.
+    pub const DRAIN_HTTP1_SESSIONS: &str = "server.drain.http1_sessions";
 }
 
 /// Generic session-level counters.

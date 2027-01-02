@@ -9,16 +9,18 @@ use std::{
 
 use moonpool_walk::{Rng, sometimes};
 use sozu_command_lib::{
-    config::Config,
+    config::{Config, ListenerBuilder},
     proto::command::{
         ActivateListener, AddBackend, Cluster, DeactivateListener, HttpListenerConfig,
-        ListenerType, PathRule, RemoveBackend, RemoveListener, ReplaceHttpFrontend, Request,
-        RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, RulePosition, SocketAddress,
-        TcpListenerConfig, UdpListenerConfig, UpdateHttpListenerConfig, UpdateTcpListenerConfig,
+        HttpsListenerConfig, ListenerType, PathRule, RemoveBackend, RemoveCertificate,
+        RemoveListener, ReplaceHttpFrontend, Request, RequestHttpFrontend, RequestTcpFrontend,
+        RequestUdpFrontend, RulePosition, SocketAddress, TcpListenerConfig, UdpListenerConfig,
+        UpdateHttpListenerConfig, UpdateHttpsListenerConfig, UpdateTcpListenerConfig,
         UpdateUdpListenerConfig, WorkerRequest, request::RequestType,
     },
     state::ConfigState,
 };
+use sozu_sim::certificates::{LEAVES, Offer, fingerprint};
 
 use crate::{HELD_FOR_A_SKIP, RELOADED, machine::Machine, objects::object, trail::TRAIL};
 
@@ -27,29 +29,56 @@ use crate::{HELD_FOR_A_SKIP, RELOADED, machine::Machine, objects::object, trail:
 pub const CONFIGURATION: &str = "config.toml";
 /// Another one, that a client names in a reload.
 pub const RELOAD: &str = "reload.toml";
+/// Where the main process tells what becomes of the servers, if its configuration says so.
+const EVENTS: &str = "events.sock";
 /// The state that it starts with, and that a client has it save.
 pub const SAVED_STATE: &str = "state.json";
 /// Another one, that a client has it load.
 pub const OTHER_STATE: &str = "other.json";
 
 const CLUSTERS: [&str; 3] = ["blue", "green", "red"];
-const HOSTNAMES: [&str; 2] = ["a.io", "b.io"];
+/// Those that visitors ask for. Several certificates have either.
+pub const HOSTNAMES: [&str; 2] = ["www.example.test", "api.example.test"];
 const BACKENDS: [&str; 2] = ["b0", "b1"];
 /// The listeners, each on a loopback address of its own, and on a port that the kernel
 /// draws: two simulations never want the same one.
-const LISTENERS: [(ListenerType, u8); 4] = [
+const LISTENERS: [(ListenerType, u8); 5] = [
     (ListenerType::Http, 1),
     (ListenerType::Http, 2),
     (ListenerType::Tcp, 3),
     (ListenerType::Udp, 4),
+    (ListenerType::Https, 5),
 ];
+
+/// Those where visitors come.
+pub const DOORS: [SocketAddr; 4] = [address(1), address(2), TUNNELS, SECURED];
+/// The TCP listener. A worker brings what its visitors say to a server, and reads none of it.
+pub const TUNNELS: SocketAddr = address(3);
+/// How many seconds a listener leaves to those who are there once the worker was told to
+/// leave: to the sessions of the TCP one, and to who has nothing under way at another.
+const DRAINS: [Option<u32>; 4] = [None, Some(0), Some(2), Some(10)];
+
+/// The UDP listener, where letters come.
+pub const LETTERS: SocketAddr = address(4);
+/// The HTTPS listener.
+pub const SECURED: SocketAddr = address(5);
 
 /// The network interface of the listeners of a crowd ([`Machine::crowd`]). No name is
 /// longer, nor is any address: each of them takes 65 bytes of a message that holds 4,096.
 const INTERFACE: &str = "sozu-simulation";
 
-fn address(number: u8) -> SocketAddr {
-    SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, number), 0).into()
+const fn address(number: u8) -> SocketAddr {
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, number), 0))
+}
+
+/// The server that is the `backend` of `cluster`, and of no other one.
+fn server(cluster: &str, backend: &str) -> SocketAddr {
+    let place = |name: &str, among: &[&str]| {
+        let place = among.iter().position(|other| *other == name);
+        u8::try_from(place.expect("one of them")).expect("a few")
+    };
+    let host = Ipv4Addr::new(10, 0, place(cluster, &CLUSTERS), place(backend, &BACKENDS));
+    SocketAddrV4::new(host, 80).into()
 }
 
 fn address_in_crowd(number: u64) -> SocketAddr {
@@ -81,6 +110,15 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
         rng.chance(3, 4),
     );
     if rng.chance(1, 2) {
+        let path = machine.path(EVENTS);
+        let most = 1 + rng.index(crate::LISTENERS).expect("not empty");
+        writeln!(
+            text,
+            "events_socket = {path:?}\nevents_socket_max_readers = {most}"
+        )
+        .expect("a string takes all");
+    }
+    if rng.chance(1, 2) {
         let path = machine.path(SAVED_STATE);
         let follows = rng.chance(1, 2);
         writeln!(
@@ -99,6 +137,10 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
             "[[listeners]]\nprotocol = {protocol:?}\naddress = \"{address}\""
         )
         .expect("a string takes all");
+        let has_visitors = *kind != ListenerType::Udp;
+        if let (true, Some(&Some(drain))) = (has_visitors, rng.pick(&DRAINS)) {
+            writeln!(text, "drain_timeout_seconds = {drain}").expect("a string takes all");
+        }
     }
     let is_crowded = rng.chance(3, 4);
     for number in (0..machine.crowd).filter(|_| is_crowded) {
@@ -110,12 +152,12 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
         .expect("a string takes all");
     }
     for cluster in CLUSTERS {
-        let Some((kind, number)) = rng.pick(&listeners).copied().filter(|_| rng.chance(1, 2))
+        let Some((kind, number)) = rng.pick(&listeners).copied().filter(|_| rng.chance(3, 4))
         else {
             continue;
         };
         let (protocol, route) = match kind {
-            ListenerType::Http => {
+            ListenerType::Http | ListenerType::Https => {
                 let hostname = rng.pick(&HOSTNAMES).expect("not empty");
                 let path = r#"path = "/", path_type = "PREFIX""#;
                 let position = if rng.chance(1, 3) { "POST" } else { "PRE" };
@@ -128,18 +170,24 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
                     let priority = rng.pick(&[-1, 1, 2]).expect("not empty");
                     write!(route, ", priority = {priority}").expect("a string takes all");
                 }
+                if kind == ListenerType::Https {
+                    let [certificate, key] = rng.pick(&LEAVES).expect("not empty").paths();
+                    write!(route, ", certificate = {certificate:?}, key = {key:?}")
+                        .expect("a string takes all");
+                }
                 ("http", route)
             }
             _ => ("tcp", String::new()),
         };
         let backend = rng.pick(&BACKENDS).expect("not empty");
+        let server = server(cluster, backend);
         let address = address(number);
         writeln!(
             text,
             "[clusters.{cluster}]\n\
              protocol = {protocol:?}\n\
              frontends = [{{ address = \"{address}\"{route} }}]\n\
-             backends = [{{ address = \"10.0.0.1:80\", backend_id = {backend:?} }}]"
+             backends = [{{ address = \"{server}\", backend_id = {backend:?} }}]"
         )
         .expect("a string takes all");
     }
@@ -167,18 +215,31 @@ pub fn reloaded(state: &ConfigState, orders: Vec<Request>) -> Vec<(usize, Reques
     let mut declared = BTreeSet::new();
     let mut is_one_skipped = false;
     for (place, order) in orders.into_iter().enumerate() {
-        let (Some(RequestType::AddHttpFrontend(front))
-        | Some(RequestType::AddHttpFrontendWithPriority(front))) = &order.request_type
-        else {
-            kept.push((place, order));
-            continue;
+        let (front, is_secured) = match &order.request_type {
+            Some(
+                RequestType::AddHttpFrontend(front)
+                | RequestType::AddHttpFrontendWithPriority(front),
+            ) => (front, false),
+            Some(
+                RequestType::AddHttpsFrontend(front)
+                | RequestType::AddHttpsFrontendWithPriority(front),
+            ) => (front, true),
+            _ => {
+                kept.push((place, order));
+                continue;
+            }
         };
         let key = front.to_string();
-        let Some(held) = state.http_fronts.get(&key) else {
+        let fronts = if is_secured {
+            &state.https_fronts
+        } else {
+            &state.http_fronts
+        };
+        let Some(held) = fronts.get(&key) else {
             kept.push((place, order));
             continue;
         };
-        if !declared.insert(key) {
+        if !declared.insert((is_secured, key)) {
             continue;
         }
         if front.position != i32::from(held.position) {
@@ -205,10 +266,15 @@ pub fn reloaded(state: &ConfigState, orders: Vec<Request>) -> Vec<(usize, Reques
         if old == new {
             continue;
         }
-        let replace = RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
+        let replace = ReplaceHttpFrontend {
             frontend: front.to_owned(),
             current_cluster_id: old.0,
-        });
+        };
+        let replace = if is_secured {
+            RequestType::ReplaceHttpsFrontend(replace)
+        } else {
+            RequestType::ReplaceHttpFrontend(replace)
+        };
         let (was_protected, is_protected, climbs) = (old.1, new.1, new.2 - old.2);
         let turn = match (was_protected, is_protected) {
             (true, true) if climbs < 0 => &mut risky,
@@ -268,9 +334,10 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
         (proxy, address(number), None)
     };
     let listener = SocketAddress::from(listener);
+    let is_secured = rng.chance(1, 2);
     let http_front = RequestHttpFrontend {
         cluster_id: Some(cluster.to_owned()),
-        address: address(1).into(),
+        address: if is_secured { SECURED } else { address(1) }.into(),
         hostname: (*rng.pick(&HOSTNAMES).expect("not empty")).to_owned(),
         path: PathRule::prefix("/".to_owned()),
         // The order of the frontends matters: the first `PRE` rule that matches answers.
@@ -284,14 +351,17 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
     };
     let udp_front = RequestUdpFrontend {
         cluster_id: cluster.to_owned(),
-        address: address(4).into(),
+        address: LETTERS.into(),
         ..Default::default()
     };
     let backend_id = (*rng.pick(&BACKENDS).expect("not empty")).to_owned();
-    let backend_address = SocketAddress::new_v4(10, 0, 0, 1, 80);
+    let backend_address = SocketAddress::from(server(&cluster, &backend_id));
     // A patch does not say on which interface its listener is.
-    let patches = if interface.is_some() { 0 } else { 3 };
-    match rng.weighted(&[4, 2, 4, 2, 6, 6, 3, 3, 3, 3, 6, 3, 6, 3, 6, patches]) {
+    let patches = if interface.is_some() { 0 } else { 6 };
+    let leaf = rng.index(LEAVES.len()).expect("not empty");
+    match rng.weighted(&[
+        4, 2, 4, 2, 6, 6, 3, 3, 3, 3, 6, 3, 6, 3, 6, patches, 4, 2, 3,
+    ]) {
         Some(0) => RequestType::AddCluster(Cluster {
             cluster_id: cluster,
             sticky_session: rng.chance(1, 2),
@@ -310,7 +380,9 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
             backend_id,
             address: backend_address,
         }),
+        Some(4) if is_secured => RequestType::AddHttpsFrontend(http_front),
         Some(4) => RequestType::AddHttpFrontend(http_front),
+        Some(5) if is_secured => RequestType::RemoveHttpsFrontend(http_front),
         Some(5) => RequestType::RemoveHttpFrontend(http_front),
         Some(6) => RequestType::AddTcpFrontend(tcp_front),
         Some(7) => RequestType::RemoveTcpFrontend(tcp_front),
@@ -319,6 +391,7 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
         Some(10) => match proxy {
             ListenerType::Tcp => RequestType::AddTcpListener(TcpListenerConfig {
                 address: listener,
+                drain_timeout_seconds: *rng.pick(&DRAINS).expect("not empty"),
                 ..Default::default()
             }),
             ListenerType::Udp => RequestType::AddUdpListener(UdpListenerConfig {
@@ -326,9 +399,17 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
                 interface,
                 ..Default::default()
             }),
-            _ => RequestType::AddHttpListener(HttpListenerConfig {
+            ListenerType::Https => {
+                let listener = ListenerBuilder::new_https(listener).to_tls(None);
+                RequestType::AddHttpsListener(HttpsListenerConfig {
+                    drain_timeout_seconds: *rng.pick(&DRAINS).expect("not empty"),
+                    ..listener.expect("a listener")
+                })
+            }
+            ListenerType::Http => RequestType::AddHttpListener(HttpListenerConfig {
                 address: listener,
                 sticky_name: "SOZUBALANCEID".to_owned(),
+                drain_timeout_seconds: *rng.pick(&DRAINS).expect("not empty"),
                 ..Default::default()
             }),
         },
@@ -350,30 +431,61 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
             ..Default::default()
         }),
         // The order may name a cluster that the route is not in.
-        Some(14) => RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
-            frontend: RequestHttpFrontend {
-                required_auth: rng.chance(1, 2).then_some(true),
-                priority: rng.chance(1, 4).then_some(1),
-                ..http_front
-            },
-            current_cluster_id: rng.pick(&CLUSTERS).map(|cluster| (*cluster).to_owned()),
+        Some(14) => {
+            let replace = ReplaceHttpFrontend {
+                frontend: RequestHttpFrontend {
+                    required_auth: rng.chance(1, 2).then_some(true),
+                    priority: rng.chance(1, 4).then_some(1),
+                    ..http_front
+                },
+                current_cluster_id: rng.pick(&CLUSTERS).map(|cluster| (*cluster).to_owned()),
+            };
+            if is_secured {
+                RequestType::ReplaceHttpsFrontend(replace)
+            } else {
+                RequestType::ReplaceHttpFrontend(replace)
+            }
+        }
+        Some(16) => RequestType::AddCertificate(Offer::draw(rng).add(SECURED.into())),
+        // It may name a certificate that is not there.
+        Some(17) => RequestType::RemoveCertificate(RemoveCertificate {
+            address: SECURED.into(),
+            fingerprint: fingerprint(leaf),
         }),
+        Some(18) => RequestType::ReplaceCertificate(Offer::draw(rng).replace(SECURED.into(), leaf)),
         _ => {
             let front_timeout = rng.pick(&[20, 40, 80]).copied();
+            // The one of UDP says how long the next flows last.
+            let (proxy, listener) = if rng.chance(1, 2) {
+                (ListenerType::Udp, LETTERS.into())
+            } else {
+                (proxy, listener)
+            };
             match proxy {
                 ListenerType::Tcp => RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
                     address: listener,
                     front_timeout,
+                    drain_timeout_seconds: *rng.pick(&DRAINS).expect("not empty"),
                     ..Default::default()
                 }),
                 ListenerType::Udp => RequestType::UpdateUdpListener(UpdateUdpListenerConfig {
                     address: listener,
                     front_timeout,
+                    back_timeout: *rng.pick(&[None, Some(10), Some(60)]).expect("not empty"),
                     ..Default::default()
                 }),
-                _ => RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                ListenerType::Https => {
+                    RequestType::UpdateHttpsListener(UpdateHttpsListenerConfig {
+                        address: listener,
+                        front_timeout,
+                        drain_timeout_seconds: *rng.pick(&DRAINS).expect("not empty"),
+                        ..Default::default()
+                    })
+                }
+                ListenerType::Http => RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
                     address: listener,
                     front_timeout,
+                    drain_timeout_seconds: *rng.pick(&DRAINS).expect("not empty"),
                     ..Default::default()
                 }),
             }

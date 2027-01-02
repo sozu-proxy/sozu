@@ -4,8 +4,8 @@ listening-address = "0.0.0.0:3000"
 [sozu]
 # Path to Sōzu's configuration file
 configuration = "path/to/sozu/config.toml"
-# Leave out the requests that change nothing, such as a cluster that the
-# connector has already received. Required.
+# Leave out the requests that change nothing, such as a frontend that the
+# connector has already sent to this Sōzu. Required.
 deduplicate = false
 
 [sozu.batch]

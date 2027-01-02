@@ -134,7 +134,7 @@ macro_rules! log_module_context {
 }
 
 use self::h1::UnsolicitedInput;
-use self::h2::MetricEvent;
+use self::h2::{LateStreams, MetricEvent};
 
 pub mod answers;
 pub mod auth;
@@ -154,6 +154,8 @@ mod h2_scheduler;
 mod h2_stream_table;
 mod h2_write_pass;
 mod hpack_state;
+pub mod idle_backends;
+pub mod idle_pool;
 pub mod parser;
 mod pkawa;
 pub mod router;
@@ -162,9 +164,9 @@ pub mod stream;
 
 use crate::metrics::names;
 use crate::{
-    BackendConnectionError, FrontendFromRequestError, Interest, L7ListenerHandler, L7Proxy,
-    ListenerHandler, Protocol, ProxySession, Readiness, RetrieveClusterError, SessionIsToBeClosed,
-    SessionMetrics, SessionResult, StateResult, Token,
+    BackendConnectionError, FrontendFromRequestError, Http1Exchange, Interest, L7ListenerHandler,
+    L7Proxy, ListenerHandler, Protocol, ProxySession, Readiness, RetrieveClusterError,
+    SessionIsToBeClosed, SessionMetrics, SessionResult, StateResult, Token,
     backends::{
         Backend, BackendError, BackendMap, PassiveError, PassiveOutcome, PassiveTransition,
         publish_passive_outcome,
@@ -185,7 +187,9 @@ pub(crate) use crate::protocol::mux::answers::{
     forcefully_terminate_answer, set_default_answer, set_default_answer_after,
     set_default_answer_with_retry_after,
 };
+use crate::protocol::mux::buffer_source::OneBuffer;
 use crate::protocol::mux::connection::{EndpointClient, EndpointServer};
+use crate::protocol::mux::idle_backends::IdleBackends;
 pub(crate) use crate::protocol::mux::shared::drain_tls_close_notify;
 pub use crate::protocol::mux::{
     answers::terminate_default_answer,
@@ -428,6 +432,31 @@ pub struct BackendId {
     /// passive layer-4/7 detection pays nothing per response. A change of
     /// `observe` reaches the connections dialled after it.
     observe: ObserveMode,
+    /// `Backend::dial_generation` when this connection was dialled. Once the backend is
+    /// dialled another way, no other session may have the connection
+    /// ([`idle_backends::IdleConnection`]).
+    dial_generation: u64,
+    /// What ties this connection to the session that holds it.
+    tie: Tie,
+}
+
+/// What keeps a connection to a backend out of the pool of the worker. The strongest one
+/// stays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Tie {
+    /// Nothing: once it is at rest, whoever asks next may have it.
+    #[default]
+    None,
+    /// The backend received a request that ended without an answer, and said nothing since:
+    /// it may be gone without a word ([`Position::keep_unanswered`]). The session still uses
+    /// the connection when its next request goes to this backend, which is selected first as
+    /// for any request. The next byte of the backend unties it
+    /// ([`Position::hear_backend`]).
+    Unheard,
+    /// The backend knows the client of this session there
+    /// ([`Position::keep_for_client`]). The requests of that client go there before any
+    /// selection, and those of no other one ever do.
+    Client,
 }
 
 impl BackendId {
@@ -447,6 +476,8 @@ impl BackendId {
             address,
             metric_incarnation: Default::default(),
             observe: ObserveMode::Connect,
+            dial_generation: 0,
+            tie: Tie::None,
         }
     }
 
@@ -487,10 +518,89 @@ impl BackendId {
         self.metric_incarnation = incarnation;
     }
 
+    /// Name the same backend as the registry of another session does: `minted` is what
+    /// that registry answers for it. The slot is the one to charge from now on, and
+    /// `observe` that of the selection which chose the connection.
+    ///
+    /// The metrics lifetime stays the one that the connection was opened in: its close
+    /// takes back what its open added to the gauges, and both have to name the same one.
+    fn rebind(&mut self, minted: &BackendId) {
+        debug_assert_eq!(
+            (&self.backend_id, self.address),
+            (&minted.backend_id, minted.address),
+            "a connection never changes backend"
+        );
+        debug_assert_eq!(
+            self.dial_generation, minted.dial_generation,
+            "a session takes a connection that leads where a new one would"
+        );
+        debug_assert_eq!(
+            self.tie,
+            Tie::None,
+            "a connection tied to its session never leaves it"
+        );
+        let opened_in = self.metric_incarnation;
+        self.slot = minted.slot;
+        self.observe = minted.observe;
+        debug_assert_eq!(
+            self.metric_incarnation, opened_in,
+            "the close of the connection is counted where its open was"
+        );
+    }
+
     /// The slot this id names. Module-private on purpose — see [`Mux::backend`]
     /// for the crate-visible resolution path.
     fn slot(&self) -> BackendSlot {
         self.slot
+    }
+}
+
+/// What a backend connection takes from the session that it serves next
+/// ([`Connection::rebind`]).
+///
+/// The rest of the connection belongs to its backend and stays: the bytes counted, the
+/// HTTP/2 settings announced to it, its HPACK tables, its stream ids, its windows.
+#[derive(Clone, Debug)]
+pub struct SessionLink {
+    /// The session that the log lines name, those of the socket included.
+    pub session_ulid: Ulid,
+    /// The backend of the connection, as the registry of the new session names it.
+    pub backend: BackendId,
+    /// How long the backend may stay silent: the `back_timeout` of the listener.
+    pub timeout_duration: Duration,
+    /// The clock of the pass that hands the connection over. The deadline of
+    /// `timeout_duration` counts from it, as after a connect.
+    pub now: Instant,
+    /// HTTP/2: how long a stream may stay silent.
+    pub stream_idle_timeout: Duration,
+    /// HTTP/2: how long a silent stream may stay until what its peer sent is read.
+    pub stream_read_grace: Duration,
+    /// HTTP/2: the limits of the listener on what a peer may send. What was counted on
+    /// the connection so far still counts.
+    pub flood_config: H2FloodConfig,
+    /// HTTP/2: how long a soft stop waits for the streams of the connection.
+    pub graceful_shutdown_deadline: Option<Duration>,
+}
+
+impl SessionLink {
+    /// What the session of `router` and `context` gives to a connection to `backend`, as
+    /// its registry names it.
+    fn new<Back, L>(router: &Router<Back>, context: &Context<L>, backend: BackendId) -> Self
+    where
+        Back: transport::Transport + Debug,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let listener = context.listener.borrow();
+        SessionLink {
+            session_ulid: context.session_ulid,
+            backend,
+            timeout_duration: router.configured_backend_timeout,
+            now: context.now,
+            stream_idle_timeout: listener.get_h2_stream_idle_timeout(),
+            stream_read_grace: listener.get_h2_stream_read_grace(),
+            flood_config: listener.get_h2_flood_config(),
+            graceful_shutdown_deadline: listener.get_h2_graceful_shutdown_deadline(),
+        }
     }
 }
 
@@ -571,10 +681,29 @@ pub enum Observation {
 /// are. Nothing hands a `&Rc<RefCell<Backend>>` out of here except
 /// [`Mux::backend`], whose one caller is the WebSocket upgrade.
 #[derive(Debug, Default)]
-pub(crate) struct BackendRegistry(Vec<RegistryEntry>);
+pub(crate) struct BackendRegistry {
+    entries: Vec<RegistryEntry>,
+    /// How many of `entries` keep their backend ([`RegistryEntry::kept`]).
+    kept: usize,
+    /// The backend of the last connection that this session gave to the pool of the
+    /// worker. A client at rest holds no connection, and a `CloseSessions` order finds
+    /// it by this one (`Mux::targets`), also once the backend is gone.
+    last_rested: Option<BackendSlot>,
+    /// Whether this session keeps its connections until it closes, instead of giving them
+    /// to the pool. It was ordered to end (`Mux::shutting_down`): whoever drains a
+    /// backend, or stops the worker, wants to see them gone. Or its proxy has no pool,
+    /// which only a test without a worker makes.
+    keeps_connections: bool,
+}
 
 /// One slot of the [`BackendRegistry`]: the handle, plus the [`BackendId`]
 /// identity fields read from it once, when it was interned.
+///
+/// The session keeps the backend as long as it has a connection to it, and no longer
+/// ([`BackendRegistry::release_unused`]). Each request chooses a backend, so a client that
+/// stays has been to all of them, and a backend that is removed ends with its last
+/// connection: its `Drop` says `RemovedBackendHasNoConnections`. The slot of a backend
+/// that is gone names the next one ([`BackendRegistry::intern`]).
 ///
 /// The cached `backend_id` is what keeps `BackendRegistry::id_for`
 /// allocation-free on every dial after a backend's first (#1564). It cannot go
@@ -583,19 +712,24 @@ pub(crate) struct BackendRegistry(Vec<RegistryEntry>);
 /// which takes a new slot with its own entry.
 #[derive(Debug)]
 struct RegistryEntry {
-    handle: Rc<RefCell<Backend>>,
+    /// The backend, if anybody keeps it.
+    handle: Weak<RefCell<Backend>>,
+    /// The same one, when this session keeps it.
+    kept: Option<Rc<RefCell<Backend>>>,
     backend_id: Rc<str>,
     address: SocketAddr,
     /// The cluster the backend belongs to, which labels what the drain
     /// publishes for it ([`BackendChange::DialFailed`],
     /// [`BackendChange::Observed`]). Bound by [`BackendRegistry::bind_cluster`]
-    /// on the dial; a backend belongs to one cluster for the life of its
-    /// `Rc`, so it never changes once set.
+    /// once the backend is selected, before a request goes on any connection to it; a
+    /// backend belongs to one cluster for the life of its `Rc`, so it never changes once
+    /// set.
     cluster_id: Option<ClusterId>,
 }
 
 impl BackendRegistry {
-    /// Name `backend` with a slot, reusing the one it already has.
+    /// Name `backend` with a slot, reusing the one it already has, and keep it until
+    /// [`Self::release_unused`] finds no connection to it.
     ///
     /// Identity is `Rc::ptr_eq`, not the backend's id or address: two dials
     /// separated by a reload that replaced the registry entry are two
@@ -608,32 +742,92 @@ impl BackendRegistry {
     /// session and backend; that copy and the table's own growth are the only
     /// allocations this path makes.
     fn intern(&mut self, backend: &Rc<RefCell<Backend>>) -> BackendSlot {
-        match self
-            .0
-            .iter()
-            .position(|known| Rc::ptr_eq(&known.handle, backend))
-        {
-            Some(slot) => BackendSlot(slot),
-            None => {
-                let (backend_id, address) = {
-                    let borrow = backend.borrow();
-                    (Rc::from(borrow.backend_id.as_str()), borrow.address)
-                };
-                // A session almost always dials one backend: its first entry
-                // sizes the table for exactly one instead of four (#1610),
-                // and a second distinct backend grows it as usual.
-                if self.0.capacity() == 0 {
-                    self.0.reserve_exact(1);
-                }
-                self.0.push(RegistryEntry {
-                    handle: backend.clone(),
-                    backend_id,
-                    address,
-                    cluster_id: None,
-                });
-                BackendSlot(self.0.len() - 1)
+        let slot = self.slot_of(backend).unwrap_or_else(|| self.name(backend));
+        let entry = &mut self.entries[slot.0];
+        if entry.kept.is_none() {
+            entry.kept = Some(Rc::clone(backend));
+            self.kept += 1;
+        }
+        debug_assert!(
+            entry
+                .kept
+                .as_ref()
+                .is_some_and(|it| Rc::ptr_eq(it, backend)),
+            "a slot names one backend as long as it is there"
+        );
+        slot
+    }
+
+    /// Give `backend`, which has no slot, that of a backend that is gone, or a new one.
+    ///
+    /// Nothing names the former one any more: the session has no connection to it, and a
+    /// charge is applied before the next selection. But `last_rested` keeps its own.
+    fn name(&mut self, backend: &Rc<RefCell<Backend>>) -> BackendSlot {
+        let (backend_id, address) = {
+            let borrow = backend.borrow();
+            (Rc::from(borrow.backend_id.as_str()), borrow.address)
+        };
+        let entry = RegistryEntry {
+            handle: Rc::downgrade(backend),
+            kept: None,
+            backend_id,
+            address,
+            cluster_id: None,
+        };
+        let is_free = |(slot, known): (usize, &RegistryEntry)| {
+            known.handle.strong_count() == 0 && self.last_rested != Some(BackendSlot(slot))
+        };
+        if let Some(slot) = self.entries.iter().enumerate().position(is_free) {
+            debug_assert!(self.entries[slot].kept.is_none(), "a kept backend is there");
+            self.entries[slot] = entry;
+            return BackendSlot(slot);
+        }
+        // A session almost always dials one backend: its first entry
+        // sizes the table for exactly one instead of four (#1610),
+        // and a second distinct backend grows it as usual.
+        if self.entries.capacity() == 0 {
+            self.entries.reserve_exact(1);
+        }
+        self.entries.push(entry);
+        BackendSlot(self.entries.len() - 1)
+    }
+
+    /// The slot of `backend`, `None` when this session never chose it.
+    fn slot_of(&self, backend: &Rc<RefCell<Backend>>) -> Option<BackendSlot> {
+        let mut entries = self.entries.iter();
+        entries
+            .position(|known| std::ptr::eq(known.handle.as_ptr(), Rc::as_ptr(backend)))
+            .map(BackendSlot)
+    }
+
+    /// Keep the backends that one of `connections` leads to, and no other. Every charge was
+    /// applied ([`Self::apply_all`]), and no selection is under way.
+    fn release_unused<Back: transport::Transport + Debug>(
+        &mut self,
+        connections: &router::BackendConnections<Back>,
+    ) {
+        if self.kept == 0 {
+            return;
+        }
+        for (slot, entry) in self.entries.iter_mut().enumerate() {
+            let leads_there = |connection: &Connection<Back>| {
+                matches!(connection.position(), Position::Client(_, backend, _)
+                    if backend.slot() == BackendSlot(slot))
+            };
+            if entry.kept.is_some() && !connections.iter().any(|(_, it)| leads_there(it)) {
+                entry.kept = None;
+                self.kept -= 1;
             }
         }
+        debug_assert_eq!(
+            self.kept,
+            self.entries.iter().filter(|it| it.kept.is_some()).count(),
+            "the count is that of the table"
+        );
+        debug_assert!(
+            self.kept <= connections.len(),
+            "a session keeps a backend for a connection to it"
+        );
     }
 
     /// Build the core's view of a backend it is about to be handed.
@@ -642,27 +836,29 @@ impl BackendRegistry {
     /// session it clones the id cached in its slot and allocates nothing.
     fn id_for(&mut self, backend: &Rc<RefCell<Backend>>) -> BackendId {
         let slot = self.intern(backend);
-        let entry = &self.0[slot.0];
+        let entry = &self.entries[slot.0];
         BackendId {
             slot,
             backend_id: entry.backend_id.clone(),
             address: entry.address,
             metric_incarnation: Default::default(),
             observe: ObserveMode::Connect,
+            dial_generation: backend.borrow().dial_generation,
+            tie: Tie::None,
         }
     }
 
     /// Record that `backend` belongs to `cluster_id`, for the labels of what
     /// the drain publishes about it. A reference-count increment, once per
-    /// dial; the first one sets it and the others find it set.
+    /// selection; the first one sets it and the others find it set.
     fn bind_cluster(&mut self, backend: &BackendId, cluster_id: &ClusterId) {
-        if let Some(entry) = self.0.get_mut(backend.slot().0)
+        if let Some(entry) = self.entries.get_mut(backend.slot().0)
             && entry.cluster_id.is_none()
         {
             entry.cluster_id = Some(cluster_id.clone());
         }
         debug_assert!(
-            self.0
+            self.entries
                 .get(backend.slot().0)
                 .is_none_or(|entry| entry.cluster_id.as_deref() == Some(&**cluster_id)),
             "a backend belongs to one cluster for the life of its registry entry"
@@ -670,7 +866,7 @@ impl BackendRegistry {
     }
 
     fn get(&self, slot: BackendSlot) -> Option<&Rc<RefCell<Backend>>> {
-        self.0.get(slot.0).map(|entry| &entry.handle)
+        self.entries.get(slot.0)?.kept.as_ref()
     }
 
     /// Resolve one of the core's opaque [`BackendId`]s to the registry handle
@@ -686,23 +882,45 @@ impl BackendRegistry {
     /// moved `Mux::frontend` out by the time it needs it; a field access
     /// borrows disjointly where a `&self` method on `Mux` could not.
     ///
-    /// `None` cannot happen for an id this session minted — the table never
-    /// shrinks — so a caller treats it as the desync it would be.
+    /// `None` cannot happen for the id of a connection that this session has, which
+    /// keeps its backend ([`Self::release_unused`]), so a caller treats it as the desync
+    /// it would be.
     pub(crate) fn handle(&self, backend: &BackendId) -> Option<&Rc<RefCell<Backend>>> {
         self.get(backend.slot())
     }
 
-    /// Whether the backend `backend` names has left the configuration.
+    /// Whether the backend `backend` names has left the configuration, or is dialled
+    /// another way since ([`Backend::dial_generation`]).
     ///
     /// `BackendList::remove_backend` and `BackendMap::remove_cluster`
     /// (`crates/proto/src/backends.rs`) mark a backend `Closing` as they drop it, and
-    /// the registry still holds that very `Rc`. A backend added again later,
-    /// even at the same address, is a new `Rc` in a new slot, so a
-    /// connection dialled to the old one stays retired. Reads one `RefCell`
+    /// the registry still holds that very `Rc`, as `backend` is the one of a connection. A
+    /// backend added again later, even at the same address, is a new `Rc` in another slot,
+    /// so a connection dialled to the old one stays retired. Reads one `RefCell`
     /// borrow and allocates nothing.
     pub(crate) fn is_retired(&self, backend: &BackendId) -> bool {
-        self.get(backend.slot())
-            .is_some_and(|handle| handle.borrow().status != crate::backends::BackendStatus::Normal)
+        let Some(entry) = self.entries.get(backend.slot().0) else {
+            return false;
+        };
+        debug_assert!(
+            entry.kept.is_some(),
+            "{backend:?} has a connection, so it is kept"
+        );
+        entry.kept.as_ref().is_none_or(|handle| {
+            let handle = handle.borrow();
+            handle.status != crate::backends::BackendStatus::Normal
+                || handle.dial_generation != backend.dial_generation
+        })
+    }
+
+    /// Whether `target` selects the connection that this session gave back last.
+    fn last_rested_matches(&self, target: &crate::SessionTarget) -> bool {
+        let last = self.last_rested.and_then(|slot| self.entries.get(slot.0));
+        last.is_some_and(|entry| {
+            entry.cluster_id.as_ref().is_some_and(|cluster_id| {
+                target.matches(cluster_id, Some(&entry.backend_id), Some(entry.address))
+            })
+        })
     }
 
     /// Perform every accounting change in `deltas`, in the order they were
@@ -731,18 +949,21 @@ impl BackendRegistry {
     /// site live here now: this is where both halves are observable, and one
     /// copy covers every emitter instead of each carrying its own.
     fn apply(&self, delta: BackendDelta, backends: &RefCell<BackendMap>) {
-        let Some(entry) = self.0.get(delta.slot.0) else {
-            // Unreachable while the vector only grows, which it does. Report
+        let entry = self.entries.get(delta.slot.0);
+        let Some((entry, handle)) = entry.and_then(|entry| Some((entry, entry.kept.as_ref()?)))
+        else {
+            // Unreachable: a session keeps the backend until each charge is applied
+            // (`BackendRegistry::release_unused`). Report
             // rather than panic: losing one charge is a drifting gauge, and
             // dropping a session over it would be worse.
             error!(
-                "{} backend accounting delta {:?} names a slot this session never minted",
+                "{} backend accounting delta {:?} names a backend this session does not keep",
                 log_module_context!(),
                 delta
             );
             return;
         };
-        let mut backend = entry.handle.borrow_mut();
+        let mut backend = handle.borrow_mut();
         match delta.change {
             BackendChange::StreamsStarted(count) => {
                 let before = backend.active_requests;
@@ -843,7 +1064,7 @@ impl BackendRegistry {
             return;
         }
         let cluster_id = entry.cluster_id.as_deref();
-        // Unbound only before the backend's first dial: `-` then.
+        // Unbound only before the first request that goes to the backend: `-` then.
         let cluster_label = cluster_id.unwrap_or("-");
         match outcome.transition.describe() {
             None => {}
@@ -887,6 +1108,68 @@ impl Debug for Position {
 }
 
 impl Position {
+    /// Keep this connection to a backend for the client that `exchange` is with, when what
+    /// goes over it ties it to that client
+    /// ([`HttpContext::makes_connection_private`]). `request` is about to be written to
+    /// the backend, or was, and its answer came: either of them can tie it. Nothing unties
+    /// it. Nothing to do on the connection of a client.
+    fn keep_for_client<T: kawa::AsBuffer>(
+        &mut self,
+        exchange: &HttpContext,
+        request: &kawa::Kawa<T>,
+    ) {
+        if let Position::Client(_, backend, _) = self {
+            if exchange.makes_connection_private(request) {
+                backend.tie = Tie::Client;
+            }
+            debug_assert!(
+                backend.tie == Tie::Client || !exchange.authenticates_connection,
+                "no other client may use the identity of this one"
+            );
+        }
+    }
+
+    /// Keep this connection to a backend out of the pool when `exchange`, whose request the
+    /// backend received, ends and nothing of the response came, until the backend says
+    /// something ([`Self::hear_backend`]). It may be gone without a word (a machine that lost
+    /// its power, a path that drops packets), and only a new connection tells. Shared, this
+    /// one would be handed to every next client, and each of them would wait until the same
+    /// deadline. A response in error says nothing either, unless it came whole: Sōzu marks
+    /// one so when it gives the request up, whatever came (`forcefully_terminate_answer`).
+    /// Nothing to do on the connection of a client, nor over HTTP/1.1, where such a
+    /// connection is closed.
+    fn keep_unanswered(&mut self, exchange: &Stream) {
+        if let Position::Client(_, backend, _) = self {
+            let response = &exchange.back;
+            let is_unanswered = !exchange.back_received_end_of_stream
+                && (response.is_initial() || response.is_error());
+            let before = backend.tie;
+            if is_unanswered {
+                backend.tie = before.max(Tie::Unheard);
+            }
+            debug_assert!(
+                backend.tie != Tie::None || !is_unanswered,
+                "no other client may wait for a backend that says nothing"
+            );
+            debug_assert!(backend.tie >= before, "a request that ends unties nothing");
+        }
+    }
+
+    /// The backend of this connection said something: it is there, which is all that a
+    /// request without an answer made doubtful ([`Self::keep_unanswered`]). Nothing to do
+    /// on the connection of a client.
+    fn hear_backend(&mut self) {
+        if let Position::Client(_, backend, _) = self
+            && backend.tie == Tie::Unheard
+        {
+            backend.tie = Tie::None;
+        }
+        debug_assert!(
+            !matches!(self, Position::Client(_, backend, _) if backend.tie == Tie::Unheard),
+            "a backend that speaks is there"
+        );
+    }
+
     fn is_server(&self) -> bool {
         match self {
             Position::Client(..) => false,
@@ -1393,6 +1676,19 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     /// of the event loop: no socket edge would come back for work the loop
     /// left unread.
     pub(super) loop_budget_yielded: bool,
+    /// Set when the last `Mux::ready_inner` call stopped at a request that needs a
+    /// new HTTP/2 connection to its backend, for want of a buffer in the pool. That
+    /// request stays at the head of [`Self::pending_links`]. The session yields
+    /// (`Mux::yielded`) and asks for the buffer (`ProxySession::buffers_to_serve`),
+    /// so on its next turn `Worker::serve` closes silent sessions for it and runs
+    /// `ready` again. That call takes this, and a request which still finds no
+    /// buffer is answered 503.
+    pub(super) dial_lacks_buffer: bool,
+    /// Set when an HTTP/2 client opened a stream that found no buffers, while the worker
+    /// has connections to close for it (`BufferSource::can_be_refilled`). Its frontend
+    /// reads no further, and the session yields. The worker closes them and runs
+    /// `ready` again, which reads the HEADERS of that stream anew.
+    pub(super) stream_lacks_buffers: bool,
 }
 
 impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
@@ -1434,6 +1730,8 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
             stream_bytes_out: 0,
             data_bytes_in: 0,
             loop_budget_yielded: false,
+            dial_lacks_buffer: false,
+            stream_lacks_buffers: false,
         }
     }
 
@@ -1534,6 +1832,15 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
         } else {
             None
         }
+    }
+
+    /// Whether [`Self::create_stream`] would find no buffers that the worker can still
+    /// make room for. The caller waits then ([`Self::stream_lacks_buffers`]).
+    pub(super) fn stream_waits_for_buffers(&mut self) -> bool {
+        let recycles = |stream: &Stream| stream.state == StreamState::Recycle;
+        self.stream_lacks_buffers =
+            self.buffers.can_be_refilled() && !self.streams.iter().any(recycles);
+        self.stream_lacks_buffers
     }
 
     /// Open (or recycle) the stream slot for a request that has just arrived,
@@ -1950,8 +2257,8 @@ impl Debug for LinkedStreams {
 pub struct MuxTimeouts {
     pub frontend: TimeoutContainer,
     pub backends: InlineTokenMap<TimeoutContainer>,
-    /// The frontend deadline `Mux::reschedule` last saw, and what the kernel
-    /// had taken for the client by then ([`SocketHandler::bytes_sent`]). They
+    /// The idle deadline of the frontend that `Mux::reschedule` last saw, and what the
+    /// kernel had taken for the client by then ([`SocketHandler::bytes_sent`]). They
     /// move together, so once that deadline has passed the count tells
     /// whether the client took anything while it ran
     /// (`Mux::client_stopped_reading`).
@@ -1959,6 +2266,9 @@ pub struct MuxTimeouts {
     /// A deadline closed the session, which stays open only until its last bytes
     /// are out (`Mux::delay_close_for_frontend_flush`).
     is_over: bool,
+    /// The timer of the client ended the time that its late streams had, and a pass has
+    /// yet to write what that left (`ConnectionH2::judge_streams`).
+    judged_streams: bool,
 }
 
 impl MuxTimeouts {
@@ -1968,6 +2278,7 @@ impl MuxTimeouts {
             backends: InlineTokenMap::new(),
             frontend_mark: (None, None),
             is_over: false,
+            judged_streams: false,
         }
     }
 }
@@ -2108,6 +2419,36 @@ fn connect_outcome<S: transport::Transport>(socket: &S) -> ConnectOutcome {
     }
 }
 
+/// Whether the first event of a dial carries an answer and its end: the backend
+/// took the connection, sent some bytes and closed it before Sōzu saw it open,
+/// as one that refuses work at once does.
+///
+/// Nothing is written to a connection that its peer closed, so the WRITABLE
+/// edge that marks a dial established does not count then. The bytes prove as
+/// much: a dial that failed holds none. Without any, the close is a failed dial,
+/// and the request goes to another backend.
+fn answered_and_closed_while_connecting<S: transport::Transport + std::fmt::Debug>(
+    client: &mut Connection<S>,
+) -> bool {
+    let event = client.readiness().event;
+    if !matches!(
+        client.position(),
+        Position::Client(_, _, BackendStatus::Connecting(_))
+    ) || !event.is_hup()
+        || event.is_error()
+        || !event.is_readable()
+    {
+        return false;
+    }
+    let socket = client.socket_handler_mut();
+    loop {
+        match socket.peek(&mut [0; 1]) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            peeked => return peeked.is_ok_and(|size| size > 0),
+        }
+    }
+}
+
 pub(super) fn remove_backend_stream(
     index: &mut InlineTokenMap<LinkedStreams>,
     token: Token,
@@ -2232,6 +2573,7 @@ impl<L: ListenerHandler + L7ListenerHandler> MuxSetup<L> {
             // With the deadline itself: both are those of the listener when the
             // connection begins, and a patch is for the next ones.
             h2.core.idle_covers_dials = listener.h2_stream_idle_timeout_is_default();
+            h2.core.stream_read_grace = listener.get_h2_stream_read_grace();
         }
         Some(self.build(frontend))
     }
@@ -2327,9 +2669,18 @@ impl<
     Back: transport::Transport,
 > Mux<Front, L, Back>
 {
+    /// Whether the last `ready` pass stopped with work left that no event will
+    /// announce: it spent its budget ([`Self::take_loop_budget_yield`]), or a request
+    /// waits for a buffer (`Context::dial_lacks_buffer`, `Context::stream_lacks_buffers`).
+    /// The session answers `ProxySession::yielded` with this.
+    pub fn yielded(&mut self) -> bool {
+        self.take_loop_budget_yield()
+            || self.context.dial_lacks_buffer
+            || self.context.stream_lacks_buffers
+    }
+
     /// Take the flag the last `ready` pass set when it yielded at
     /// `MAX_LOOP_ITERATIONS` with work left (`Context::loop_budget_yielded`).
-    /// The session answers `ProxySession::yielded` with it.
     pub fn take_loop_budget_yield(&mut self) -> bool {
         std::mem::take(&mut self.context.loop_budget_yielded)
     }
@@ -2434,7 +2785,7 @@ impl<
 impl<
     Front: transport::Transport + std::fmt::Debug,
     L: ListenerHandler + L7ListenerHandler,
-    Back: transport::Transport + std::fmt::Debug,
+    Back: transport::Transport + std::fmt::Debug + 'static,
 > Mux<Front, L, Back>
 {
     /// Consume the wheel entry that delivered a timeout and say whether it was
@@ -2513,8 +2864,10 @@ impl<
     fn reschedule(&mut self) {
         // Compared with the mark's own deadline rather than with the wheel
         // handle's, which `consume_timer_entry` clears on an early delivery:
-        // the deadline has not moved then, and neither must the count.
-        let deadline = self.frontend.poll_timeout();
+        // the deadline has not moved then, and neither must the count. Nor does it
+        // move when the deadline of a SETTINGS acknowledgement, which came first, is
+        // there no more: what the client took meanwhile still counts.
+        let deadline = self.frontend.idle_deadline();
         if self.timeouts.frontend_mark.0 != deadline {
             self.timeouts.frontend_mark = (deadline, self.frontend.bytes_sent());
         }
@@ -2675,20 +3028,46 @@ impl<
     }
 
     /// Whether the last `Mux::timeout` left work that only `Mux::ready` can do and
-    /// that no socket event will announce: a dial that failed, a request the
-    /// timeout answered, whose frames still hold the frontend back, a linger that
-    /// it started behind a GOAWAY, a read that decides whether an HTTP/2 client
-    /// acknowledged the SETTINGS in time, or a session to close, whose time is over or
-    /// whose client ended its stream and waits for nothing more. The session answers
-    /// `ProxySession::needs_ready_pass` with this, and `Worker::timeout` then runs the
-    /// pass.
+    /// that no socket event will announce: a backend connection to give back, a dial
+    /// that failed, a request the timeout answered, whose frames still hold the
+    /// frontend back, the RST_STREAM that tells an HTTP/2 backend that its request is
+    /// over, a linger that it started behind a GOAWAY, a read that decides whether an
+    /// HTTP/2 client acknowledged the SETTINGS in time, or a session to close, whose
+    /// time is over or whose client ended its stream and waits for nothing more. The
+    /// session answers `ProxySession::needs_ready_pass` with this, and
+    /// `Worker::timeout` then runs the pass.
     pub fn needs_ready_pass(&self) -> bool {
         self.has_pending_backend_failure()
+            || self.backend_at_rest().is_some()
             || self.abandoned_request().is_some()
+            || self.has_backend_to_write()
             || self.timeouts.is_over
+            || self.timeouts.judged_streams
             || self.has_unread_h2_linger()
             || matches!(&self.frontend, Connection::H2(h2) if h2.core.owes_settings_ack_read())
             || (self.frontend.readiness().event.is_hup() && !self.frontend_exchange_in_flight())
+    }
+
+    /// Whether the client of this connection has sent no request yet: none whose head
+    /// is whole over HTTP/1.1, no stream over HTTP/2. One that made a mistake instead,
+    /// or that said that it leaves, is not waited for.
+    pub fn awaits_first_request(&self) -> bool {
+        match &self.frontend {
+            Connection::H1(h1) => {
+                let is_idle = |stream: &Stream| stream.state == StreamState::Idle;
+                h1.core.requests == 0 && self.context.streams.iter().all(is_idle)
+            }
+            Connection::H2(h2) => h2.core.awaits_first_stream(),
+        }
+    }
+
+    /// Whether something waits to be written to a backend whose socket has room. A
+    /// pass writes until no backend is in that case, so a timeout left it: the
+    /// RST_STREAM of a request that `ConnectionH2::end_stream` ended
+    /// (`crates/proto/src/protocol/mux/h2.rs`).
+    fn has_backend_to_write(&self) -> bool {
+        let mut backends = self.router.backends.iter();
+        backends.any(|(_, backend)| backend.readiness().filter_interest().is_writable())
     }
 
     /// Whether an HTTP/2 frontend lingers and has yet to look for what its client
@@ -2962,7 +3341,7 @@ impl<
 impl<
     Front: transport::Transport + std::fmt::Debug,
     L: ListenerHandler + L7ListenerHandler,
-    Back: transport::Transport + std::fmt::Debug,
+    Back: transport::Transport + std::fmt::Debug + 'static,
 > SessionState<Back> for Mux<Front, L, Back>
 {
     /// Thin wrapper over `Mux::ready_inner` whose only job is to run
@@ -2975,11 +3354,13 @@ impl<
         proxy: Rc<RefCell<dyn L7Proxy<Back>>>,
         metrics: &mut SessionMetrics,
     ) -> SessionResult {
-        let result = self.ready_inner(session, proxy, metrics);
+        let result = self.ready_inner(session, Rc::clone(&proxy), metrics);
         self.apply_backend_deltas();
         if result == SessionResult::Continue {
             self.bound_client_that_holds_output();
+            self.rest_backends(&proxy);
         }
+        self.backend_registry.release_unused(&self.router.backends);
         self.reschedule();
         // The pass is over: slots it recycled give their buffers back now,
         // not when this connection next opens a stream, which may be never.
@@ -3002,6 +3383,7 @@ impl<
     fn timeout(&mut self, token: Token, metrics: &mut SessionMetrics) -> StateResult {
         let result = self.timeout_inner(token, metrics);
         self.apply_backend_deltas();
+        self.backend_registry.release_unused(&self.router.backends);
         self.reschedule();
         // A timeout recycles streams too (the stream idle deadline, the
         // frontend timeout): same release as on the way out of `Mux::ready`.
@@ -3111,6 +3493,17 @@ impl<
         self.timeouts.frontend = TimeoutContainer::new_empty(self.timeouts.frontend.duration());
         self.timeouts.backends.clear();
 
+        // The others can serve the next client. Over HTTP/2, the pass that read the end of an
+        // answer may be the one that closes this session, and did not see that nothing
+        // comes behind.
+        if !self.backend_registry.keeps_connections {
+            for connection in self.router.backends.values_mut() {
+                if connection.serves_nobody() {
+                    idle_backends::hear_out(connection, &mut self.context);
+                }
+            }
+        }
+        self.rest_backends(&proxy);
         self.close_backend_connections(&proxy, None);
 
         // The session is going away, so this is the last chance to settle the
@@ -3123,29 +3516,35 @@ impl<
     /// and can change a core deadline, so it owes the wheel a reschedule on
     /// every exit.
     fn shutting_down(&mut self) -> SessionIsToBeClosed {
+        self.backend_registry.keeps_connections = true;
         let result = self.shutting_down_inner();
         // The session closes now: nothing reads its client after this.
         if let (true, Connection::H1(h1)) = (result, &mut self.frontend) {
             h1.discard_unread_input();
         }
         self.apply_backend_deltas();
+        self.backend_registry.release_unused(&self.router.backends);
         self.reschedule();
         result
     }
 
     /// A mux session is targeted when one of its backend connections,
     /// connecting or connected, is: an H2 frontend multiplexing several
-    /// clusters is targeted by each of them.
+    /// clusters is targeted by each of them. So is one that holds none any more, by the
+    /// backend whose connection it gave back last: that one answered its last request.
     fn targets(&self, target: &crate::SessionTarget) -> bool {
-        self.router
-            .backends
-            .iter()
-            .any(|(_, connection)| match connection.position() {
-                Position::Client(cluster_id, backend, _) => {
-                    target.matches(cluster_id, Some(&backend.backend_id), Some(backend.address))
-                }
-                Position::Server => false,
-            })
+        let holds_one =
+            self.router
+                .backends
+                .iter()
+                .any(|(_, connection)| match connection.position() {
+                    Position::Client(cluster_id, backend, _) => {
+                        target.matches(cluster_id, Some(&backend.backend_id), Some(backend.address))
+                    }
+                    Position::Server => false,
+                });
+        holds_one
+            || self.router.backends.is_empty() && self.backend_registry.last_rested_matches(target)
     }
 
     /// Two buffers per stream slot, recycled ones included, and the one each
@@ -3165,15 +3564,18 @@ impl<
 
     /// The two buffers of a new stream slot, unless the connection is HTTP/1,
     /// which keeps its only one, or has one to recycle; and the one of an
-    /// HTTP/2 backend connection, unless the session is connected to a backend
-    /// already, which the next request most often goes to as well.
+    /// HTTP/2 backend connection, unless the session had a connection to a backend
+    /// before, which the next request most often goes to as well, over HTTP/1.1 for
+    /// instance. One that goes elsewhere, or over HTTP/2, asks for its buffer when it
+    /// finds none (`Context::dial_lacks_buffer`).
     ///
     /// None once the client is read to the end: only a request takes a buffer.
     /// A frontend that stops reading, for want of room in a stream or in its
     /// output, keeps its READABLE event.
     fn buffers_to_serve(&self, http2_backends: bool) -> usize {
+        let dial_waits = self.context.dial_lacks_buffer;
         if !self.frontend.readiness().event.is_readable() {
-            return 0;
+            return usize::from(dial_waits);
         }
         let new_slot = matches!(self.frontend, Connection::H2(_))
             && !self
@@ -3181,7 +3583,8 @@ impl<
                 .streams
                 .iter()
                 .any(|stream| stream.state == StreamState::Recycle);
-        2 * usize::from(new_slot) + usize::from(http2_backends && self.router.backends.is_empty())
+        let new_backend = dial_waits || http2_backends && !self.had_backend();
+        2 * usize::from(new_slot) + usize::from(new_backend)
     }
 }
 
@@ -3192,7 +3595,7 @@ impl<
 impl<
     Front: transport::Transport + std::fmt::Debug,
     L: ListenerHandler + L7ListenerHandler,
-    Back: transport::Transport + std::fmt::Debug,
+    Back: transport::Transport + std::fmt::Debug + 'static,
 > Mux<Front, L, Back>
 {
     /// Hand back the slots, and their pool buffers, that the pass just ended
@@ -3302,7 +3705,7 @@ impl<
                 {
                     crate::protocol::mux::h2::record_metric(event);
                 }
-                stream.state = StreamState::Recycle;
+                stream.recycle();
             }
         }
     }
@@ -3363,11 +3766,7 @@ impl<
                     // Going through the ledger rather than mutating here is
                     // what lets the invariant-14 balance be read off one
                     // stream of deltas — see `Mux::apply_backend_deltas`.
-                    let (slot, backend_id, metric_incarnation) = (
-                        backend.slot(),
-                        backend.backend_id.clone(),
-                        backend.metric_incarnation(),
-                    );
+                    let slot = backend.slot();
                     // A dial that has not completed charged nothing to
                     // `active_requests`: its streams are charged at the
                     // connect edge in `Mux::ready_inner`, so releasing them
@@ -3390,24 +3789,7 @@ impl<
                         slot,
                         change: BackendChange::ConnectionClosed,
                     });
-                    gauge_add!(names::backend::CONNECTIONS, -1);
-                    // Second `-1` site for `backend.pool.size` (the first is
-                    // in `connection.rs::pre_close_client_bookkeeping`). This
-                    // path runs during session teardown when the frontend
-                    // session iterates the backends map directly without
-                    // routing through `Connection::close`. Both `-1` sites
-                    // mirror the single `+1` in router.rs::connect and the
-                    // matching `backend.connections, -1` calls already
-                    // present here, so symmetry follows from
-                    // `backend.connections` correctness.
-                    gauge_add!(names::backend::POOL_SIZE, -1);
-                    gauge_add!(
-                        names::backend::CONNECTIONS_PER_BACKEND,
-                        -1,
-                        Some(cluster_id),
-                        Some(&backend_id),
-                        metric_incarnation
-                    );
+                    connection::uncount_backend_connection(cluster_id, backend);
                     trace!(
                         "{} connection (session) closed: {:?}",
                         log_context_lite!(self),
@@ -3445,8 +3827,83 @@ impl<
         kept: Option<Token>,
         proxy: &Rc<RefCell<dyn L7Proxy<Back>>>,
     ) {
+        self.rest_backends(proxy);
         self.close_backend_connections(proxy, kept);
         self.apply_backend_deltas();
+    }
+
+    /// Whether this session has a connection to a backend, or gave one to the pool.
+    fn had_backend(&self) -> bool {
+        !self.router.backends.is_empty() || self.backend_registry.last_rested.is_some()
+    }
+
+    /// A backend connection of this session that waits for a request, which may be that
+    /// of any other session: the next pass gives it back ([`Self::rest_backends`]).
+    fn backend_at_rest(&self) -> Option<Token> {
+        if self.backend_registry.keeps_connections {
+            return None;
+        }
+        let mut backends = self.router.backends.iter();
+        let at_rest = backends.find(|(_, backend)| backend.is_at_rest());
+        at_rest.map(|(token, _)| *token)
+    }
+
+    /// Give the backend connections that this session is done with to the pool of the
+    /// worker, where the next request to their backend finds them
+    /// ([`IdleBackends::check_in`]). Those in use, and those that are tied to the client
+    /// ([`Connection::is_at_rest`]), stay. A session that was ordered to end keeps them
+    /// all: they close with it.
+    ///
+    /// A connection leaves with nothing of this session: neither a stream, nor a timer,
+    /// nor a charge on its backend that is still to be applied.
+    fn rest_backends(&mut self, proxy: &Rc<RefCell<dyn L7Proxy<Back>>>) {
+        let mut next = self.backend_at_rest();
+        if next.is_none() {
+            return;
+        }
+        let Some(idle_backends) = proxy.borrow().idle_backends() else {
+            self.backend_registry.keeps_connections = true;
+            return;
+        };
+        self.apply_backend_deltas();
+        while let Some(token) = next {
+            debug_assert!(
+                (self.context.backend_streams.get(&token)).is_none_or(|ids| ids.is_empty()),
+                "{token:?} leaves a session that still has a stream on it"
+            );
+            self.context.backend_streams.remove(&token);
+            // Dropping the handle cancels its entry in the wheel.
+            drop(self.timeouts.backends.remove(&token));
+            let position = self.router.backends.get(&token).map(Connection::position);
+            let known = match position {
+                Some(Position::Client(cluster_id, backend, _)) => {
+                    let handle = self.backend_registry.handle(backend);
+                    handle.map(|handle| (cluster_id, backend.slot(), Rc::clone(handle)))
+                }
+                Some(Position::Server) | None => None,
+            };
+            let Some((cluster_id, slot, handle)) = known else {
+                debug_assert!(false, "{token:?} leads to a backend that nobody chose");
+                self.router.backends.remove(&token);
+                next = self.backend_at_rest();
+                continue;
+            };
+            // A limit is one connection at least: the only one is never above it.
+            let limit = match handle.borrow().active_connections {
+                0 | 1 => None,
+                _ => (self.backends.borrow()).connection_limit(cluster_id, &handle.borrow()),
+            };
+            self.backend_registry.last_rested = Some(slot);
+            if let Some(connection) = self.router.backends.remove(&token) {
+                let expires = self.context.now + self.router.configured_backend_timeout;
+                IdleBackends::check_in(&idle_backends, &handle, limit, token, expires, connection);
+            }
+            next = self.backend_at_rest();
+        }
+        debug_assert!(
+            self.backend_at_rest().is_none(),
+            "each of them went to the pool"
+        );
     }
 
     /// Release the streams and backends of an H2 frontend that lingers after
@@ -3533,29 +3990,32 @@ impl<
         );
     }
 
-    /// Fulfil a [`router::ConnectPlan::Dial`]: select a backend, dial it,
-    /// build the connection, register it, and hand it to
-    /// `Router::commit_dialed`.
+    /// Fulfil a [`router::ConnectPlan::Dial`]: select a backend, then put the request of
+    /// `stream_id` on the first of these that there is:
     ///
-    /// This is the embedder half of Question 6's split
-    /// ([#1340](https://github.com/sozu-proxy/sozu/issues/1340)). Every step
-    /// here reaches something the core has no business holding — the
-    /// `BackendMap`, a `connect(2)`, `setsockopt`, the session slab, the mio
-    /// registry — and the order is the one `Router::plan_connect` used, unchanged.
+    /// 1. a connection that this session holds to that backend, and that takes one more
+    ///    request (`own_connection`);
+    /// 2. one at rest in the worker ([`IdleBackends::check_out`]);
+    /// 3. a new one ([`Self::dial_backend`]), which alone raises what the backend has
+    ///    open.
     ///
-    /// The one side-effect taken before the dial is the reservation selection
-    /// raises on the backend (`active_connections += 1`,
-    /// `BackendMap::reserve_backend`), and this function releases it on
-    /// every exit that returns `Err`: a failed `connect(2)` through
-    /// `BackendChange::DialFailed`, which also records the backend's
-    /// failure, and every later exit — all of [`Self::attach_dialed`]'s —
-    /// through one `BackendChange::ConnectionClosed`, which records none,
-    /// because there the backend did not fail (#1713).
+    /// A connection at rest may be dead, and the next one just as much, so a request that
+    /// was lost on one goes on a new one: the second step is for its first attempt only,
+    /// and the first one too over HTTP/1.1 ([`Stream::wants_new_connection`]), unless
+    /// the backend may have no more.
+    ///
+    /// The backend comes first, so it is the one that the client's cookie names or that
+    /// the policy of the cluster picks, whatever is open to the others. At its
+    /// `max_connections`, a backend is picked as long as one of the two first steps can
+    /// serve ([`BackendMap::select_for_request`]).
+    ///
+    /// `Context::dial_lacks_buffer` is set when an HTTP/2 connection needs a buffer to
+    /// read into and there is none. Nothing was taken then, and the request can wait.
     ///
     /// Taken as free functions over `&mut` fields rather than `&mut self` so
     /// the caller can keep its `&mut self.context` binding across the call.
     #[allow(clippy::too_many_arguments)]
-    fn dial_backend(
+    fn connect_to_backend(
         router: &mut Router<Back>,
         backend_registry: &mut BackendRegistry,
         backends: &RefCell<BackendMap>,
@@ -3570,15 +4030,16 @@ impl<
         frontend_should_stick: bool,
     ) -> Result<(), BackendConnectionError> {
         // One `borrow_mut` of the worker's `BackendMap` for exactly the
-        // selection and its reservation, and no longer: nothing else on this
-        // path borrows the map, and the `RefMut` drops before the dial and
-        // before `add_session` and `register_socket` borrow the proxy below.
-        let mut backend = {
+        // selection, and no longer: nobody may hold it while a connection of
+        // the pool moves.
+        let selected = {
             let mut backends = backends.borrow_mut();
             let stream = &mut context.streams[stream_id];
             let mut selector = RegistrySelector {
                 backends: &mut backends,
                 registry: backend_registry,
+                router,
+                h2,
                 now: context.now,
                 exclude: &stream.tried_backends,
             };
@@ -3587,7 +4048,15 @@ impl<
                 frontend_should_stick,
                 &mut stream.context,
                 &mut selector,
-            )?
+            )
+        };
+        let mut backend = match selected {
+            Ok(backend) => backend,
+            Err(error) => {
+                // No connection was there for it: see `backend.pool.miss` below.
+                incr!(names::backend::POOL_MISS);
+                return Err(error);
+            }
         };
         backend.set_metric_incarnation(
             context.streams[stream_id]
@@ -3595,27 +4064,135 @@ impl<
                 .cluster_metrics_incarnation(),
         );
         backend_registry.bind_cluster(&backend, &cluster_id);
+        let Some(handle) = backend_registry.handle(&backend).cloned() else {
+            error!(
+                "{} selected backend names a slot this session never minted: {:?}",
+                log_module_context!(context.http_context(stream_id)),
+                backend
+            );
+            return Err(BackendConnectionError::MaxSessionsMemory);
+        };
 
-        // Selection reserved a connection on `backend`; the dial is ours
-        // (#1684). A `connect(2)` that fails releases that reservation and
-        // records the failure through the ledger, which the drain before the
-        // next selection applies — the backend is then exactly where a failed
-        // `Backend::try_connect` used to leave it.
+        let own = own_connection(router, backend_registry, h2, &handle);
+        let wants_new = context.streams[stream_id].wants_new_connection(h2);
+        if let Some(token) = own.filter(|_| !wants_new) {
+            return router.attach(stream_id, context, token);
+        }
+
+        // Taken before anything else: a connection without a buffer would be closed as
+        // soon as it is read.
+        let mut buffer = OneBuffer::default();
+        if h2 {
+            buffer.0 = context.buffers.checkout();
+        }
+        if h2 && buffer.0.is_none() {
+            // The request may go elsewhere, once there is a buffer.
+            let http_context = &mut context.streams[stream_id].context;
+            http_context.backend_id = None;
+            http_context.backend_address = None;
+            context.dial_lacks_buffer = true;
+            return Err(BackendConnectionError::MaxBuffers);
+        }
+
+        let idle_backends = proxy.borrow().idle_backends();
+        let has_idle = handle.borrow().idle_connections > 0;
+        if let Some(idle_backends) = idle_backends.filter(|_| has_idle) {
+            if context.streams[stream_id].attempts == 1 {
+                let link = SessionLink::new(router, context, backend.clone());
+                let taken =
+                    idle_backends
+                        .borrow_mut()
+                        .check_out(&handle, session, h2, &link, &mut buffer);
+                if let Some((token, connection)) = taken {
+                    router.backends.insert(token, connection);
+                    return router.attach(stream_id, context, token);
+                }
+            }
+            // A backend at its cap was picked for what it has at rest, and the request
+            // takes none of that: one of them closes in favor of the new connection.
+            let limit = backends
+                .borrow()
+                .connection_limit(&cluster_id, &handle.borrow());
+            let room_for_one = limit.map(|limit| limit.saturating_sub(1));
+            idle_backends.borrow_mut().settle(&handle, room_for_one);
+        }
+        // It may have no more, and was picked for the one that this session holds.
+        if let Some(token) = own
+            && !backends
+                .borrow()
+                .has_connection_room(&cluster_id, &handle.borrow())
+        {
+            return router.attach(stream_id, context, token);
+        }
+        // It was the last one, maybe, and the new connection asks for its own.
+        drop(buffer);
+
+        // No open connection serves this request. `backend.pool.hit`, its
+        // counterpart (`Router::attach`), and this one give together the ratio of
+        // the requests that saved a dial. Counted here rather than behind the
+        // dial, so it includes those whose dial fails: `backend.pool.size` is never
+        // bumped then.
+        incr!(names::backend::POOL_MISS);
+        backends
+            .borrow()
+            .reserve_chosen(&cluster_id, &handle)
+            .map_err(BackendConnectionError::Backend)?;
+        Self::dial_backend(
+            router,
+            backend_registry,
+            stream_id,
+            context,
+            session,
+            proxy,
+            cluster_id,
+            h2,
+            backend,
+        )
+    }
+
+    /// Dial `backend`, on which [`Self::connect_to_backend`] has just reserved a
+    /// connection, build the connection, register it, and hand it to
+    /// `Router::commit_dialed`.
+    ///
+    /// This is the embedder half of Question 6's split
+    /// ([#1340](https://github.com/sozu-proxy/sozu/issues/1340)). Every step
+    /// here reaches something the core has no business holding — a `connect(2)`,
+    /// `setsockopt`, the session slab, the mio registry — and the order is the one
+    /// `Router::plan_connect` used, unchanged.
+    ///
+    /// The one side-effect taken before the dial is that reservation
+    /// (`active_connections += 1`, `BackendMap::reserve_chosen`), and this
+    /// function releases it on every exit that returns `Err`: a failed `connect(2)`
+    /// through `BackendChange::DialFailed`, which also records the backend's
+    /// failure, and every later exit — all of [`Self::attach_dialed`]'s —
+    /// through one `BackendChange::ConnectionClosed`, which records none,
+    /// because there the backend did not fail (#1713).
+    #[allow(clippy::too_many_arguments)]
+    fn dial_backend(
+        router: &mut Router<Back>,
+        backend_registry: &BackendRegistry,
+        stream_id: GlobalStreamId,
+        context: &mut Context<L>,
+        session: &Rc<RefCell<dyn ProxySession>>,
+        proxy: &Rc<RefCell<dyn L7Proxy<Back>>>,
+        cluster_id: sozu_command::state::ClusterId,
+        h2: bool,
+        backend: BackendId,
+    ) -> Result<(), BackendConnectionError> {
+        // The reservation is taken; the dial is ours (#1684). A `connect(2)`
+        // that fails releases that reservation and records the failure through
+        // the ledger, which the drain before the next selection applies — the
+        // backend is then exactly where a failed `Backend::try_connect` used to
+        // leave it.
         // A backend with a `unix_path` is dialed over that UNIX socket, and
         // TCP_NODELAY means nothing there. An id without a registry handle
-        // (an embedder's own selector) names a TCP backend.
-        let (dialed, nodelay) = {
-            let handle = backend_registry
-                .handle(&backend)
-                .map(|handle| handle.borrow());
-            let unix_path = handle
-                .as_ref()
-                .and_then(|handle| handle.unix_path.as_deref());
-            let dialed = proxy
-                .borrow()
-                .dial(context.session_ulid, backend.address, unix_path);
-            (dialed, unix_path.is_none())
-        };
+        // (an embedder's own selector) names a TCP backend. Nobody holds a backend while
+        // it dials (`Network::make_room_with`, `crates/proto/src/transport.rs`).
+        let unix_path = (backend_registry.handle(&backend))
+            .and_then(|handle| handle.borrow().unix_path.clone());
+        let nodelay = unix_path.is_none();
+        let dialed =
+            (proxy.borrow()).dial(context.session_ulid, backend.address, unix_path.as_deref());
         let socket = match dialed {
             Ok(socket) => socket,
             Err(io_error) => {
@@ -3717,6 +4294,7 @@ impl<
         let flood_config = context.listener.borrow().get_h2_flood_config();
         let connection_config = context.listener.borrow().get_h2_connection_config();
         let stream_idle_timeout = context.listener.borrow().get_h2_stream_idle_timeout();
+        let stream_read_grace = context.listener.borrow().get_h2_stream_read_grace();
         let graceful_shutdown_deadline = context
             .listener
             .borrow()
@@ -3736,7 +4314,12 @@ impl<
                 stream_idle_timeout,
                 graceful_shutdown_deadline,
             ) {
-                Some(connection) => connection,
+                Some(mut connection) => {
+                    if let Connection::H2(h2) = &mut connection {
+                        h2.core.stream_read_grace = stream_read_grace;
+                    }
+                    connection
+                }
                 // Pool exhaustion: the socket was already dropped by
                 // `new_h2_client` and no side-effect has been committed.
                 None => return Err(BackendConnectionError::MaxBuffers),
@@ -3771,11 +4354,11 @@ impl<
         stream.metrics.backend_id = stream.context.backend_id.clone();
         gauge_add!(names::backend::CONNECTIONS, 1);
         // `backend.pool.size` mirrors `backend.connections` exactly: one entry
-        // per `Router::backends` token. The `-1` partners live in
-        // `connection.rs::pre_close_client_bookkeeping` (graceful close), in
-        // `Mux::close` (session teardown) and, for the one connection a
-        // WebSocket upgrade moves out of the map, in `Pipe::close`
-        // (`crates/proto/src/protocol/pipe.rs`). Symmetric pairing with every
+        // per `Router::backends` token. The `-1` partner is
+        // `connection::uncount_backend_connection`, for the graceful close, the
+        // session teardown and a connection at rest, and `Pipe::close`
+        // (`crates/proto/src/protocol/pipe.rs`) for the one connection a
+        // WebSocket upgrade moves out of the map. Symmetric pairing with every
         // decrement site is the only defence against the gauge underflow
         // class of bug fixed by ff401b54 / aadb3fa4.
         gauge_add!(names::backend::POOL_SIZE, 1);
@@ -3831,7 +4414,7 @@ impl<
                 // nothing to release. Emitting the release explicitly, under
                 // the same guard the charge uses, makes the pair hold however
                 // the status is reached rather than by accident.
-                connection.release_start_stream_charge(context);
+                connection.release_start_stream_charge(stream_id, context);
                 proxy.borrow().remove_session(token);
                 return Err(BackendConnectionError::MaxSessionsMemory);
             }
@@ -3839,6 +4422,47 @@ impl<
 
         router.commit_dialed(stream_id, context, token, connection);
         Ok(())
+    }
+
+    /// Judge the HTTP/2 streams past their deadline, once the session has nothing to
+    /// read or write (`ConnectionH2::judge_streams`), and answer whether that gave it work.
+    ///
+    /// A stream may be late for what a peer on the other side of the proxy sent in time,
+    /// and the event of that socket may be later in the batch that woke this pass, or in
+    /// the next one. So every connection that carries a stream is asked for a read first.
+    fn judge_late_streams(&mut self) -> bool {
+        let backends = self.router.backends.iter_mut();
+        let late = std::iter::once(self.frontend.late_streams())
+            .chain(backends.map(|(_, backend)| backend.late_streams()));
+        match late.flatten().min() {
+            None => return false,
+            Some(LateStreams::AskTheOthers) => {
+                self.frontend.ask_for_a_read();
+                for (token, backend) in self.router.backends.iter_mut() {
+                    let streams = self.context.backend_streams.get(token);
+                    if streams.is_some_and(|streams| !streams.is_empty()) {
+                        backend.ask_for_a_read();
+                    }
+                }
+            }
+            Some(LateStreams::Judge) => {
+                if let Connection::H2(h2) = &mut self.frontend {
+                    h2.cancel_late_streams(
+                        &mut self.context,
+                        &mut EndpointClient(&mut self.router),
+                    );
+                }
+                for (_, backend) in self.router.backends.iter_mut() {
+                    if let Connection::H2(h2) = backend {
+                        h2.cancel_late_streams(
+                            &mut self.context,
+                            &mut EndpointServer(&mut self.frontend),
+                        );
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn ready_inner(
@@ -3853,6 +4477,14 @@ impl<
         // yields to the event loop instead of closing (sozu-proxy/sozu#1906).
         let bytes_moved_at_entry = self.context.stream_bytes_moved();
         self.context.loop_budget_yielded = false;
+        self.timeouts.judged_streams = false;
+        // Whether the worker made what room it could before this pass: for the
+        // request that waited for a buffer, or for the first one of an HTTP/1.1
+        // client (`Self::buffers_to_serve`). A request does not wait after that.
+        let mut room_was_made = std::mem::take(&mut self.context.dial_lacks_buffer)
+            || matches!(self.frontend, Connection::H1(_))
+                && self.frontend.readiness().event.is_readable()
+                && !self.had_backend();
 
         // A linger decided outside this function (a timeout, a soft stop)
         // releases at the next pass; see the call after the frontend write.
@@ -3906,8 +4538,8 @@ impl<
         trace!("{} {:?}", log_context!(self), start);
         // Set once the inner loop has spent its budget and waits for the
         // client. The outer loop then re-enters the inner one at most once
-        // more, for a stream this sweep just linked (an attached pooled
-        // backend is armed by a synthetic event no epoll edge repeats), and
+        // more, for a stream this sweep just linked (an open connection
+        // is armed by a synthetic event no epoll edge repeats), and
         // that iteration stops at the spent budget without counting or
         // logging the same limit again.
         let mut budget_spent = false;
@@ -4005,8 +4637,12 @@ impl<
                     // the borrow below; `Connection::unsolicited_input`
                     // answers `Nothing`, with no system call, for every
                     // connection that has no input edge recorded and for
-                    // every connection that is not idle in the pool.
+                    // every connection that carries a request. The pool of the
+                    // worker asks the same of the connections that it holds
+                    // (`IdleBackends::begin_turn`,
+                    // `crates/proto/src/protocol/mux/idle_backends.rs`).
                     let unsolicited = client.unsolicited_input();
+                    let answered_and_closed = answered_and_closed_while_connecting(client);
                     let readiness = client.readiness_mut();
                     if unsolicited == UnsolicitedInput::Closed {
                         // The probe read the EOF itself; record it the way a
@@ -4035,7 +4671,8 @@ impl<
                         client.drop_output();
                     }
 
-                    if client.readiness().filter_interest().is_writable() {
+                    let writable = client.readiness().filter_interest().is_writable();
+                    if writable || answered_and_closed {
                         let position = client.position_mut();
                         match position {
                             Position::Client(
@@ -4132,6 +4769,8 @@ impl<
                                 );
                             }
                         }
+                    }
+                    if writable {
                         let res = {
                             let context = &mut self.context;
                             let res = client.writable(context, EndpointServer(&mut self.frontend));
@@ -4440,10 +5079,10 @@ impl<
                     }
                 }
 
-                // A pooled connection whose backend left the configuration
-                // is never reused (`Router::decide_after_gate`); once it
-                // carries no stream it has nothing left to do, so drop it
-                // rather than leave it idle until the session ends. The HUP
+                // A connection whose backend left the configuration is never
+                // reused (`Router::decide_after_gate`), nor given to the pool;
+                // once it carries no stream it has nothing left to do, so drop
+                // it rather than leave it idle until the session ends. The HUP
                 // `force_disconnect` raises sends it through the dead-backend
                 // sweep above on the next iteration, which releases its
                 // connection on the backend and lets a `Closing` backend
@@ -4511,11 +5150,17 @@ impl<
                     return SessionResult::Close;
                 }
                 self.make_room_in_abandoned_request();
+                // Streams that ended since may have left it their buffers.
+                if self.context.stream_lacks_buffers && !self.context.stream_waits_for_buffers() {
+                    let readiness = self.frontend.readiness_mut();
+                    readiness.interest.insert(Ready::READABLE);
+                }
                 let frontend_work = self.frontend.readiness().filter_interest();
                 if !frontend_work.is_readable()
                     && !frontend_work.is_writable()
                     && !frontend_work.is_error()
                     && all_backends_readiness_are_empty
+                    && !self.judge_late_streams()
                 {
                     break;
                 }
@@ -4558,9 +5203,16 @@ impl<
                 }
             }
 
+            // The next request of a client can take the connection of the one before.
+            if !self.context.pending_links.is_empty() {
+                self.rest_backends(&proxy);
+            }
             let context = &mut self.context;
             let mut dirty = false;
-            while let Some(stream_id) = context.pending_links.pop_front() {
+            // The requests behind one that waits for a buffer wait with it.
+            while !context.dial_lacks_buffer
+                && let Some(stream_id) = context.pending_links.pop_front()
+            {
                 let Some(stream) = context.streams.get(stream_id) else {
                     continue;
                 };
@@ -4615,7 +5267,7 @@ impl<
                     .with_backend_retired(&retired)
                     .with_draw(&draw_below)
                     .with_max_connection_attempts(max_connection_attempts);
-                match self
+                let linked = self
                     .router
                     .plan_connect(stream_id, context, &view)
                     .and_then(|step| match step {
@@ -4655,7 +5307,7 @@ impl<
                             cluster_id,
                             h2,
                             frontend_should_stick,
-                        } => Self::dial_backend(
+                        } => Self::connect_to_backend(
                             &mut self.router,
                             &mut self.backend_registry,
                             &self.backends,
@@ -4667,8 +5319,12 @@ impl<
                             h2,
                             frontend_should_stick,
                         ),
-                    }) {
+                    });
+                let lacks_buffer = std::mem::take(&mut context.dial_lacks_buffer);
+                match linked {
                     Ok(_) => {
+                        // The next request may wait for its own buffer.
+                        room_was_made = false;
                         if let Connection::H2(h2) = &mut self.frontend
                             && h2.core.idle_covers_dials
                         {
@@ -4690,6 +5346,22 @@ impl<
                         }
                         let state = context.streams[stream_id].state;
                         context.debug.push(DebugEvent::CC(stream_id, state));
+                    }
+                    // The sessions of silent clients may hold the buffer that this
+                    // request needs, and only the worker can close them: go back to
+                    // it, once. No backend was dialled, so the attempt does not count.
+                    Err(error) if lacks_buffer && !room_was_made => {
+                        let stream = &mut context.streams[stream_id];
+                        debug!(
+                            "{} no buffer for a connection to the backend, waiting for the worker to make room",
+                            log_module_context!(stream.context)
+                        );
+                        debug_assert_eq!(stream.state, StreamState::Link);
+                        debug_assert!(stream.attempts > 0, "it was planned without an attempt");
+                        stream.attempts -= 1;
+                        context.pending_links.push_front(stream_id);
+                        context.dial_lacks_buffer = true;
+                        context.debug.push(DebugEvent::CCF(stream_id, error));
                     }
                     Err(error) => {
                         trace!("{} Connection error: {}", log_module_context!(), error);
@@ -4907,7 +5579,7 @@ impl<
                 // Every routing error arm sets a default answer, or for a
                 // silent close an errored empty one, moving the stream out of
                 // Link state, except a failed `connect(2)`, which re-queues it
-                // above for another backend.
+                // above for another backend, and a missing buffer, the first time.
             }
             if !dirty || budget_extra_pass {
                 break;
@@ -4990,6 +5662,17 @@ impl<
             && h2.read_before_settings_ack_timeout(self.context.now)
         {
             self.timeouts.frontend.triggered();
+            return StateResult::Continue;
+        }
+        // The read that the late streams of a client waited for did not end: they have had
+        // their time, and the connection keeps its own deadline.
+        if token == self.frontend_token
+            && let Connection::H2(h2) = &mut self.frontend
+            && h2.core.is_due_for_late_streams_only(self.context.now)
+        {
+            self.timeouts.frontend.triggered();
+            h2.cancel_timed_out_streams(&mut self.context, &mut EndpointClient(&mut self.router));
+            self.timeouts.judged_streams = true;
             return StateResult::Continue;
         }
         // Consume the wheel entry and re-validate it BEFORE the per-token
@@ -5310,9 +5993,10 @@ impl<
             }
             // A backend's timer bounds the inactivity of the streams linked to
             // it, and the loop below is its whole handling: it answers or
-            // reaps each of them. A pooled H2 connection whose last stream has
-            // ended keeps the deadline that stream's last byte armed
-            // (`ConnectionH1` clears its own when the response terminates;
+            // reaps each of them. An H2 connection that this session keeps for
+            // its client (`Position::keep_for_client`) has, once its last
+            // stream ended, the deadline that the last byte of that stream
+            // armed (`ConnectionH1` clears its own when the response terminates;
             // an H2 connection carries many streams and has no such edge), so
             // the deadline elapses with nothing linked. There is then nothing
             // to answer or reap, and the shared tail below, which closes the
@@ -5322,7 +6006,7 @@ impl<
             //
             // `consume_timer_entry` has already cleared the elapsed deadline,
             // and `Mux::reschedule` cancels its wheel entry on the way out.
-            // The idle connection stays pooled without a timer, as an H1
+            // The idle connection stays without a timer, as an H1
             // keep-alive connection does, and the first write that moves a
             // stream's bytes on it arms the deadline again
             // (`ConnectionH2::handle_write` in `crates/proto/src/protocol/mux/h2.rs`).
@@ -5385,11 +6069,11 @@ impl<
                 // End the backend's stream while `Stream::back` still holds
                 // what the backend sent, before an arm below replaces it with
                 // an answer. `ConnectionH1::end_stream`
-                // (`crates/proto/src/protocol/mux/h1.rs`) pools the connection when
+                // (`crates/proto/src/protocol/mux/h1.rs`) keeps the connection when
                 // the response is terminated. Called after the 504 was
                 // installed, it read the 504 as the backend's own whole
-                // response and pooled a connection whose request the backend
-                // had not answered: the session's next request was written
+                // response and kept a connection whose request the backend
+                // had not answered: the next request, of any client, was written
                 // behind it and read its late answer.
                 #[cfg(debug_assertions)]
                 debug_assert_h1_owns_stream(backend, stream_id);
@@ -5401,7 +6085,7 @@ impl<
                             Position::Client(_, _, BackendStatus::KeepAlive)
                         ),
                     "backend {token:?} still owes stream {stream_id} an answer and was \
-                     pooled for the session's next request"
+                     kept for the next request"
                 );
                 if settled {
                     trace!(
@@ -5491,16 +6175,16 @@ impl<
             //
             // Work attached to this backend AFTERWARDS does not depend on
             // this site either, and since the adapter landed it no longer even
-            // depends on the connection doing I/O: a pooled backend stays in
+            // depends on the connection doing I/O: a kept backend stays in
             // `router.backends`, so `Mux::reschedule` keeps its handle armed at
             // whatever deadline the core holds, every pass. (`arm_timeout()` at
             // the top of `ConnectionH1::{readable,writable}` and in
             // `ConnectionH2::{handle_write,handle_headers_frame}` pushes that
             // deadline out on the first pass that moves a stream's bytes — not
             // on every pass, LIFECYCLE §9 invariant 9 — but nothing hangs on
-            // it.) That is what covers the pool-reuse branch of
-            // `Router::plan_connect` never arming a timeout, unlike the fresh-dial
-            // branch. The early return above drops an idle pooled H2
+            // it.) That is what covers `Router::attach`
+            // never arming a timeout, unlike the fresh-dial
+            // branch. The early return above drops an idle H2
             // connection's elapsed deadline without re-arming it, so a stream
             // linked to that connection afterwards has no backend timer until
             // the first pass that moves its bytes arms one.
@@ -5632,6 +6316,71 @@ impl<
         }
     }
 
+    /// What a soft stop finds an HTTP/1.1 client doing. The next response that
+    /// starts is the last one of the connection, and announces it with
+    /// `Connection: close` (`HttpContext::closing`). A response whose head was
+    /// read already cannot say so: the connection outlives it, for one more.
+    ///
+    /// It moves no byte and no deadline: the event loop serves the session as
+    /// before. An HTTP/2 client has its GOAWAY instead.
+    pub(crate) fn announce_last_exchange(&mut self) -> Http1Exchange {
+        let Connection::H1(h1) = &mut self.frontend else {
+            return Http1Exchange::Other;
+        };
+        let stream = h1
+            .core
+            .stream
+            .and_then(|id| self.context.streams.get_mut(id));
+        let Some(stream) = stream.filter(|_| !h1.core.is_lingering()) else {
+            return Http1Exchange::Other;
+        };
+        h1.core.closes_after_next = true;
+        let exchange = match stream.state {
+            StreamState::Idle => {
+                stream.context.close_after_grace();
+                Http1Exchange::Awaited
+            }
+            StreamState::Unlinked if stream.is_quiesced() => Http1Exchange::Other,
+            StreamState::Link | StreamState::Linked(_) | StreamState::Unlinked => {
+                Http1Exchange::UnderWay
+            }
+            StreamState::Recycle => Http1Exchange::Other,
+        };
+        let awaits_response = matches!(stream.state, StreamState::Link | StreamState::Linked(_));
+        let head_is_to_come = matches!(
+            stream.back.parsing_phase,
+            kawa::ParsingPhase::StatusLine
+                | kawa::ParsingPhase::Headers
+                | kawa::ParsingPhase::Cookies { .. }
+        );
+        if awaits_response && head_is_to_come {
+            stream.context.close_after_grace();
+        }
+        // POST: the client of a stream that waits for a request will be told,
+        // and it alone is said to have none.
+        debug_assert!(
+            stream.context.closing || stream.state != StreamState::Idle,
+            "the next answer must announce the close"
+        );
+        debug_assert_eq!(
+            stream.state == StreamState::Idle,
+            exchange == Http1Exchange::Awaited
+        );
+        exchange
+    }
+
+    /// Whether [`Self::announce_last_exchange`] found or left the client of this
+    /// connection between two requests, and it still is.
+    pub(crate) fn is_kept_idle(&self) -> bool {
+        let Connection::H1(h1) = &self.frontend else {
+            return false;
+        };
+        let stream = h1.core.stream.and_then(|id| self.context.streams.get(id));
+        h1.core.closes_after_next
+            && !h1.core.is_lingering()
+            && stream.is_some_and(|stream| stream.state == StreamState::Idle)
+    }
+
     fn shutting_down_inner(&mut self) -> SessionIsToBeClosed {
         // `shut_down_sessions()` drives this outside `ready()`, so it is its
         // own sampling point, and it is load-bearing rather than belt-and-braces.
@@ -5737,12 +6486,14 @@ impl<
         // invited, and skips the final GOAWAY `ConnectionH2::finalize_write`
         // sends once the stream is done (sozu-proxy/sozu#1647). So does closing
         // in the middle of a frame that is dropped: that GOAWAY comes behind it.
+        // Over HTTP/1.1, a request in `StreamState::Link` waits for a buffer
+        // (`Context::dial_lacks_buffer`), and has its answer on the next turn.
         let front_is_h2 = matches!(self.frontend, Connection::H2(_));
         let mut can_stop =
             !self.frontend.peer_header_block_in_progress() && !self.frontend.is_discarding();
         for stream in &mut self.context.streams {
             match stream.state {
-                StreamState::Linked(_) => {
+                StreamState::Link | StreamState::Linked(_) => {
                     // An HTTP/1.1 response still to come announces the close
                     // (`Connection: close`, in `HttpContext::on_response_headers`
                     // of `crates/proto/src/protocol/kawa_h1/editor.rs`), and the
@@ -5751,9 +6502,6 @@ impl<
                     if !front_is_h2 {
                         stream.context.closing = true;
                     }
-                    can_stop = false;
-                }
-                StreamState::Link if front_is_h2 => {
                     can_stop = false;
                 }
                 StreamState::Unlinked => {
@@ -5813,13 +6561,17 @@ impl<
 /// this session's registry, lent together for one selection.
 ///
 /// It is the one place a registry handle becomes an opaque [`BackendId`]: the
-/// backend is chosen and reserved by the `BackendMap`, named by the session's
-/// table, and the `Rc` goes no further. Everything past
-/// [`router::BackendSelector::select`] — the dial in `Mux::dial_backend`, and
-/// every `Position::Client` built from it — holds the id, never the handle.
-struct RegistrySelector<'a> {
+/// backend is chosen by the `BackendMap`, named by the session's table, and the core
+/// never sees the `Rc`. Every `Position::Client` built from it holds the id, never the
+/// handle.
+struct RegistrySelector<'a, Back: transport::Transport> {
     backends: &'a mut BackendMap,
     registry: &'a mut BackendRegistry,
+    /// The connections of this session: a backend at its `max_connections` can still
+    /// take a request on one of them.
+    router: &'a Router<Back>,
+    /// Whether the cluster speaks HTTP/2.
+    h2: bool,
     /// The pass's clock sample, [`Context::now`]: selection judges backoff
     /// windows and connection-time decay against it rather than reading a
     /// clock (#1684).
@@ -5830,27 +6582,46 @@ struct RegistrySelector<'a> {
     exclude: &'a [std::net::SocketAddr],
 }
 
-impl router::BackendSelector for RegistrySelector<'_> {
+/// The connection that this session holds to `backend`, and that takes one more request
+/// now ([`Router::open_connection`]). Not one that was dialled before `backend` moved.
+fn own_connection<Back: transport::Transport + Debug>(
+    router: &Router<Back>,
+    registry: &BackendRegistry,
+    h2: bool,
+    backend: &Rc<RefCell<Backend>>,
+) -> Option<Token> {
+    if router.backends.is_empty() {
+        return None;
+    }
+    let slot = registry.slot_of(backend)?;
+    router.open_connection(h2, |_, held| {
+        held.slot() == slot && !registry.is_retired(held)
+    })
+}
+
+impl<Back: transport::Transport + Debug> router::BackendSelector for RegistrySelector<'_, Back> {
     fn select(
         &mut self,
         cluster_id: &str,
         affinity: router::Affinity<'_>,
         key: Option<u64>,
     ) -> Result<router::SelectedBackend, BackendError> {
-        let handle = match affinity {
-            router::Affinity::Sticky(Some(cookie)) => {
-                self.backends.reserve_sticky_backend_excluding(
-                    cluster_id,
-                    cookie,
-                    key,
-                    self.now,
-                    self.exclude,
-                )?
-            }
-            router::Affinity::Sticky(None) | router::Affinity::Unpinned => self
-                .backends
-                .reserve_backend_excluding(cluster_id, key, self.now, self.exclude)?,
+        let cookie = match affinity {
+            router::Affinity::Sticky(cookie) => cookie,
+            router::Affinity::Unpinned => None,
         };
+        let registry = &*self.registry;
+        let has_stream_room = |backend: &Rc<RefCell<Backend>>| {
+            own_connection(self.router, registry, self.h2, backend).is_some()
+        };
+        let handle = self.backends.select_for_request(
+            cluster_id,
+            cookie,
+            key,
+            self.now,
+            self.exclude,
+            &has_stream_room,
+        )?;
         let sticky_session = match affinity {
             router::Affinity::Sticky(_) => Some(handle.borrow().sticky_cookie().to_owned()),
             router::Affinity::Unpinned => None,
@@ -5859,12 +6630,12 @@ impl router::BackendSelector for RegistrySelector<'_> {
         // The cluster's `observe`, as the backend applies it now: what the
         // core records on this connection for passive detection.
         backend.observe = handle.borrow().passive_detection().observe;
-        // The id names the handle the map just reserved, not a copy of it.
+        // The id names the handle the map just chose, not a copy of it.
         debug_assert!(
             self.registry
                 .get(backend.slot())
                 .is_some_and(|known| Rc::ptr_eq(known, &handle)),
-            "the minted id must resolve to the very backend that was reserved"
+            "the minted id must resolve to the very backend that was chosen"
         );
         Ok(router::SelectedBackend {
             backend,
@@ -6195,7 +6966,7 @@ mod tests {
             .expect("the client may still send after the GOAWAY");
         std::thread::sleep(Duration::from_millis(20));
 
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
         let mut context = test_context(&pool);
         let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
         context.now = Instant::now();
@@ -6296,7 +7067,7 @@ mod tests {
             "the GOAWAY is queued"
         );
 
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
         let mut context = test_context(&pool);
         let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
         let before = Instant::now();
@@ -6448,7 +7219,7 @@ mod tests {
         let mut mux = Mux {
             configured_frontend_timeout: Duration::from_secs(10),
             frontend_token: Token(0),
-            frontend: Connection::H2(h2),
+            frontend: Connection::H2(Box::new(h2)),
             router: Router::new(Duration::from_secs(30), Duration::from_secs(30)),
             context,
             session_ulid: Ulid::generate(),
@@ -6652,6 +7423,36 @@ mod tests {
         }
     }
 
+    /// The session of an upgrade whose backend connection cannot carry a tunnel
+    /// ends without a pipe, and that connection is given back as the others are.
+    ///
+    /// TO SEE THIS RED: in `Pipe::from_mux`
+    /// (`crates/proto/src/protocol/pipe.rs`), keep the linked connection whatever
+    /// its status.
+    #[test]
+    fn an_upgrade_that_gets_no_pipe_gives_its_backend_back() {
+        use crate::protocol::pipe::{Pipe, UpgradeError};
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 4096)));
+        let (mut mux, _client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+        // `Connecting`, as a dial starts.
+        let (connection, _peer) = test_backend_connection(&mut mux, Duration::from_secs(30));
+        let Position::Client(_, backend_id, _) = connection.position() else {
+            unreachable!("new_h1_client builds a client connection")
+        };
+        let backend = mux.backend_registry.handle(backend_id).cloned();
+        let backend = backend.expect("test_backend_connection mints its id");
+        assert_eq!(backend.borrow_mut().inc_connections(), Some(1));
+        mux.router.backends.insert(Token(1), connection);
+        mux.context.link_stream(0, Token(1));
+
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
+        let pipe = Pipe::<_, _, MioStream>::from_mux(mux, Protocol::HTTP, &proxy);
+        assert!(matches!(pipe, Err(UpgradeError::BackendGone)));
+        assert_eq!(backend.borrow().active_connections, 0);
+    }
+
     /// A TLS frontend whose final GOAWAY carries an error code and leaves a
     /// stream open sends that GOAWAY without `close_notify` behind it
     /// (`ConnectionH2::output_flush_closes_connection` wants an empty stream
@@ -6714,7 +7515,7 @@ mod tests {
         let mut mux = Mux {
             configured_frontend_timeout: Duration::from_secs(10),
             frontend_token: Token(0),
-            frontend: Connection::H2(h2),
+            frontend: Connection::H2(Box::new(h2)),
             router: Router::new(Duration::from_secs(30), Duration::from_secs(30)),
             context,
             session_ulid: Ulid::generate(),
@@ -6791,7 +7592,7 @@ mod tests {
             deadline: linger_started + Duration::from_secs(60),
             remaining: shared::LINGER_MAX_BYTES,
         };
-        let frontend = Connection::H2(h2);
+        let frontend = Connection::H2(Box::new(h2));
         assert!(frontend.is_lingering(), "premise: the session lingers");
 
         let mut mux = Mux {
@@ -6875,7 +7676,7 @@ mod tests {
         let armed_at = Instant::now();
         h2.core.state = H2State::Header;
         h2.core.drain.__test_arm_draining(armed_at);
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
 
         let mut context = test_context(&pool);
         context.now = armed_at;
@@ -6931,10 +7732,9 @@ mod tests {
     /// drops the field block through `H2State::Discard`. Only the 9-byte
     /// frame header has arrived; the block follows in a later segment. The
     /// pass flushes the RST_STREAM and finds nothing more to read, so it must
-    /// stop and wait for the next readable event. The `(H2State::Discard, _)`
-    /// arm of `ConnectionH2::dispatch_writable_state` leaves the WRITABLE
-    /// interest and event armed, so every inner iteration calls the same
-    /// no-op `writable()` until the loop limit, and the session is then
+    /// stop and wait for the next readable event. It used to leave the WRITABLE
+    /// interest and event armed: every inner iteration called the same
+    /// no-op `writable()` until the loop limit, and the session was then
     /// closed, with every other stream on the connection and without a
     /// GOAWAY.
     ///
@@ -7477,7 +8277,7 @@ mod tests {
         let armed_at = Instant::now() - Duration::from_secs(60);
         h2.core.state = H2State::Header;
         h2.core.drain.__test_arm_draining(armed_at);
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
 
         let mut context = test_context(&pool);
         // Freeze the snapshot at the instant the budget was armed, as a
@@ -7554,7 +8354,7 @@ mod tests {
         // can keep the session open.
         h2.core.state = H2State::Header;
         h2.core.drain.__test_arm_draining(Instant::now());
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
 
         let mut context = test_context(&pool);
         let stream_id = context
@@ -8995,7 +9795,7 @@ mod tests {
         )
         .expect("a pool with free buffers must yield an H2 connection");
 
-        let mut frontend = Connection::H2(h2);
+        let mut frontend = Connection::H2(Box::new(h2));
         let Connection::H2(h2) = &mut frontend else {
             unreachable!("frontend was built as H2")
         };
@@ -9183,7 +9983,7 @@ mod tests {
     /// assertion carries no size literal.
     ///
     /// TO SEE THIS RED: drop the `reserve_exact(1)` in
-    /// `BackendRegistry::intern`. The first entry then allocates four
+    /// `BackendRegistry::name`. The first entry then allocates four
     /// `RegistryEntry` slots.
     #[test]
     fn the_first_interned_backend_sizes_the_registry_for_one() {
@@ -9212,6 +10012,56 @@ mod tests {
             "the first interned backend must size the registry for one entry"
         );
         assert_eq!(&*id.backend_id, "interned-first");
+    }
+
+    /// The configuration adds and removes a backend 1,000 times while one client stays, and
+    /// each of them serves it once. The session keeps none of them, and its table does not
+    /// grow. What the last one was called stays known, for a `CloseSessions` order.
+    ///
+    /// TO SEE THIS RED: in `BackendRegistry::name`, never take the slot of a backend that is
+    /// gone. The table ends with 1,000 entries.
+    #[test]
+    fn a_registry_keeps_no_backend_that_is_gone() {
+        let no_connection =
+            router::BackendConnections::<crate::transport::MemoryTransport>::default();
+        let mut registry = BackendRegistry::default();
+        for round in 0..1000 {
+            let backend = Rc::new(RefCell::new(Backend::new(
+                &format!("round-{round}"),
+                SocketAddr::from(([127, 0, 0, 1], 7005)),
+                None,
+                None,
+                None,
+            )));
+            let id = registry.id_for(&backend);
+            registry.bind_cluster(&id, &ClusterId::from("reloaded"));
+            assert!(
+                registry
+                    .handle(&id)
+                    .is_some_and(|it| Rc::ptr_eq(it, &backend))
+            );
+            registry.last_rested = Some(id.slot());
+            registry.release_unused(&no_connection);
+            assert_eq!(
+                Rc::strong_count(&backend),
+                1,
+                "it is that of the configuration"
+            );
+            drop(backend);
+            let name = |backend_id: &str| crate::SessionTarget {
+                cluster_id: "reloaded".to_owned(),
+                backend_id: Some(backend_id.to_owned()),
+                address: None,
+            };
+            assert!(registry.last_rested_matches(&name(&format!("round-{round}"))));
+            assert!(!registry.last_rested_matches(&name("round-none")));
+        }
+        assert_eq!(registry.kept, 0);
+        assert!(
+            registry.entries.len() <= 2,
+            "{} entries",
+            registry.entries.len()
+        );
     }
 
     /// #1985: what the core observes on a backend connection reaches the
@@ -9903,22 +10753,31 @@ mod tests {
         let connection = if http2 {
             connected_h2_backend(mux, pool, address, socket)
         } else {
-            let backend = Backend::new("test-backend", address, None, None, None);
-            let backend = mux.backend_registry.id_for(&Rc::new(RefCell::new(backend)));
-            let mut connection = Connection::new_h1_client(
-                mux.session_ulid,
-                socket,
-                "test-cluster".into(),
-                backend,
-                STAGED_BACK_TIMEOUT,
-            );
-            let Connection::H1(h1) = &mut connection else {
-                unreachable!("new_h1_client builds an H1 connection")
-            };
-            mark_connected(h1);
-            connection
+            memory_h1_backend(mux, address, socket)
         };
         memory_send(mux, connection, token)
+    }
+
+    /// A connection to an HTTP/1.1 backend at `address`, over `socket`.
+    fn memory_h1_backend(
+        mux: &mut MemoryMux,
+        address: SocketAddr,
+        socket: crate::transport::MemoryTransport,
+    ) -> Connection<crate::transport::MemoryTransport> {
+        let backend = Backend::new("test-backend", address, None, None, None);
+        let backend = mux.backend_registry.id_for(&Rc::new(RefCell::new(backend)));
+        let mut connection = Connection::new_h1_client(
+            mux.session_ulid,
+            socket,
+            "test-cluster".into(),
+            backend,
+            STAGED_BACK_TIMEOUT,
+        );
+        let Connection::H1(h1) = &mut connection else {
+            unreachable!("new_h1_client builds an H1 connection")
+        };
+        mark_connected(h1);
+        connection
     }
 
     /// Send the next request that waits, whose slot is answered, over `connection`.
@@ -10001,6 +10860,46 @@ mod tests {
             ("chunked", chunked),
             ("until close", until_close),
         ]
+    }
+
+    /// A client awaits its first request until all of its head is there, and never again:
+    /// not while the answer comes, nor behind it. Nor does one that made a mistake, or
+    /// that said that it leaves.
+    ///
+    /// TO SEE THIS RED: in `Mux::awaits_first_request`, leave out the requests that were
+    /// served, or the state of the streams. In `ConnectionH2::awaits_first_stream`
+    /// (`crates/proto/src/protocol/mux/h2.rs`), leave out the drain.
+    #[test]
+    fn a_client_awaits_its_first_request_until_it_has_sent_it() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        for http2 in [false, true] {
+            let awaits = |bytes: &[u8]| memory_client(&pool, http2, bytes).awaits_first_request();
+            let request = memory_request(http2, 1);
+            // A stream begins behind the nine bytes of the header of its first frame.
+            let begun = if http2 { 9 } else { request.len() };
+            assert!(awaits(b""), "http2={http2}");
+            assert!(awaits(&request[..begun - 1]), "http2={http2}");
+            assert!(!awaits(&request[..begun]), "http2={http2}");
+
+            let (mut mux, _) = memory_exchange(&pool, http2, false);
+            assert!(!mux.awaits_first_request(), "in flight, http2={http2}");
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            memory_backend(&mut mux).socket_handler_mut().arrived = answer.to_vec();
+            memory_pass(&mut mux, usize::MAX);
+            let streams = &mux.context.streams;
+            let is_over =
+                |stream: &Stream| matches!(stream.state, StreamState::Idle | StreamState::Recycle);
+            assert!(
+                streams.iter().all(is_over),
+                "premise: answered, http2={http2}"
+            );
+            assert!(!mux.awaits_first_request(), "answered, http2={http2}");
+        }
+
+        let no_host = b"GET / HTTP/1.1\r\n\r\n";
+        assert!(!memory_client(&pool, false, no_host).awaits_first_request());
+        let goaway = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(!memory_client(&pool, true, &goaway).awaits_first_request());
     }
 
     /// A client sends SETTINGS while its socket has no room for its response, whose
@@ -10333,6 +11232,62 @@ mod tests {
             } else {
                 assert_eq!(sent.iter().filter(|byte| **byte == b'*').count(), FRAMES);
                 assert!(sent.ends_with(b"0\r\n\r\n"), "the response is whole");
+            }
+        }
+    }
+
+    /// A backend that hung up can have the beginning of a frame: the rest was dropped with all
+    /// that waited for it, and it would take whatever came behind for that rest. So it gets
+    /// nothing more, not even from a session that closes on the end of its response, and
+    /// hears out the backends that serve nobody any more.
+    ///
+    /// TO SEE THIS RED: in `Connection::serves_nobody`, leave the hang-up out. The backend
+    /// gets a WINDOW_UPDATE in the middle of the one that was cut.
+    #[test]
+    fn a_backend_that_hung_up_gets_nothing_behind_a_cut_frame() {
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let block = encoder.encode([(&b":status"[..], &b"200"[..])]);
+        let mut begins = (block.len() as u32).to_be_bytes()[1..].to_vec();
+        begins.extend([1, parser::FLAG_END_HEADERS, 0, 0, 0, 1]);
+        begins.extend_from_slice(&block);
+        let data = |flags| [0, 0, 1, 0, flags, 0, 0, 0, 1, b'*'];
+        begins.extend(data(0));
+        let ends = [data(0), data(parser::FLAG_END_STREAM)].concat();
+
+        for hangs_up in [false, true] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, 16384)));
+            let (mut mux, _) = memory_exchange(&pool, true, true);
+            let backend = memory_backend(&mut mux).socket_handler_mut();
+            let before = backend.sent.len();
+            backend.arrived = begins.clone();
+            backend.room = 5;
+            memory_pass(&mut mux, usize::MAX);
+            let backend = memory_backend(&mut mux);
+            let socket = backend.socket_handler_mut();
+            assert_eq!(socket.sent.len() - before, 5, "premise: a frame is cut");
+
+            // The backend reads again. Its client will ask for nothing more.
+            socket.room = usize::MAX;
+            socket.arrived = ends.clone();
+            socket.ended = hangs_up;
+            if hangs_up {
+                backend.readiness_mut().event.insert(Ready::HUP);
+            }
+            mux.frontend.socket_handler_mut().ended = true;
+            mux.update_readiness(Token(0), Ready::HUP);
+            assert_eq!(memory_turn(&mut mux), SessionResult::Close);
+            let proxy = Rc::new(RefCell::new(RemoveOnlyProxy));
+            mux.close(proxy, &mut SessionMetrics::new(None));
+
+            let client = &mux.frontend.socket_handler_mut().sent;
+            assert!(h2_stream_ended(client, 1), "premise: the response is over");
+            let sent = &memory_backend(&mut mux).socket_handler_mut().sent[before..];
+            if hangs_up {
+                assert_eq!(sent.len(), 5, "nothing comes behind: {sent:?}");
+            } else {
+                let frames = h2_frames(sent);
+                let whole: usize = frames.iter().map(|frame| 9 + frame.3.len()).sum();
+                assert_eq!(whole, sent.len(), "it has whole frames: {sent:?}");
             }
         }
     }
@@ -10674,6 +11629,92 @@ mod tests {
         }
     }
 
+    /// A connection that its backend had kept open is reset before the next request leaves,
+    /// behind what answers nobody: the start of a head, a head that fills its buffer, or no
+    /// HTTP. Another backend takes the request, and the client gets its response alone.
+    ///
+    /// TO SEE THIS RED: in `Stream::relink` (`crates/proto/src/protocol/mux/stream.rs`),
+    /// leave `Stream::back` as it is, then its storage only; or do without `Stream::relink`
+    /// in `ConnectionH1::end_stream`, or in `ConnectionH2::end_stream`. The client gets the
+    /// two heads in one, a 507 or a 502.
+    #[test]
+    fn a_request_sent_elsewhere_gets_nothing_of_the_first_backend() {
+        const RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        const START: &str = "HTTP/1.1 200 OK\r\nX-Stray: ";
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, 16384)));
+        let strays = [
+            START.to_owned(),
+            START.to_owned() + &"x".repeat(16384),
+            "no HTTP\r\n\r\n".to_owned(),
+        ];
+        for (http2, stray) in [false, true]
+            .into_iter()
+            .flat_map(|http2| strays.each_ref().map(|stray| (http2, stray)))
+        {
+            let (mut mux, _) = memory_exchange(&pool, http2, false);
+            memory_backend(&mut mux).socket_handler_mut().arrived = RESPONSE.into();
+            memory_io(&mut mux);
+            let next = memory_request(http2, 3);
+            mux.frontend.socket_handler_mut().arrived.extend(next);
+            memory_io(&mut mux);
+            let slot = mux.context.pending_links.pop_front();
+            let slot = slot.expect("premise: the next request was read");
+
+            let kept = mux.router.backends.remove(&MEMORY_BACKEND);
+            let mut kept = kept.expect("premise: the backend keeps its connection");
+            let socket = kept.socket_handler_mut();
+            (socket.arrived, socket.reset) = (stray.as_bytes().to_vec(), true);
+            socket.error.set(Some(ErrorKind::ConnectionReset));
+            assert!(
+                kept.start_stream(slot, &mut mux.context),
+                "premise: nothing tells yet that the connection is over"
+            );
+            attach_backend(&mut mux, slot, MEMORY_BACKEND, kept);
+            memory_io(&mut mux);
+            // What `Mux::ready` does with a connection that its backend closed.
+            let closed = mux.router.backends.remove(&MEMORY_BACKEND);
+            let mut closed = closed.expect("premise: the request is on that connection");
+            closed.close(&mut mux.context, EndpointServer(&mut mux.frontend));
+            assert_eq!(mux.context.pending_links, [slot], "another one takes it");
+
+            memory_dial(&mut mux, &pool, false, MEMORY_BACKEND);
+            memory_backend(&mut mux).socket_handler_mut().arrived = RESPONSE.into();
+            memory_io(&mut mux);
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            let mut responses = Vec::new();
+            if http2 {
+                let mut decoder = hpack::Decoder::new();
+                for (kind, _, _, payload) in h2_frames(sent) {
+                    if kind == 0 {
+                        responses.push(payload.to_vec());
+                    } else if kind == 1 {
+                        let decoded = decoder.decode_with_cb(payload, |name, value| {
+                            if &*name != b"sozu-id" {
+                                responses.push([&*name, b" ", &*value].concat());
+                            }
+                        });
+                        decoded.expect("the client reads every field block");
+                    }
+                }
+            } else {
+                let lines = sent.split_inclusive(|byte| *byte == b'\n');
+                let lines = lines.filter(|line| !line.starts_with(b"Sozu-Id: "));
+                responses.push(lines.flatten().copied().collect());
+            }
+            let expected: Vec<&[u8]> = if http2 {
+                [&b":status 200"[..], b"content-length 2", b"ok"].repeat(2)
+            } else {
+                vec![RESPONSE.as_bytes(), RESPONSE.as_bytes()]
+            };
+            assert_eq!(
+                String::from_utf8_lossy(&responses.concat()),
+                String::from_utf8_lossy(&expected.concat()),
+                "over HTTP/2: {http2}, behind {:?}",
+                &stray[..stray.len().min(40)]
+            );
+        }
+    }
+
     /// A transfer that stops at the work limit of a pass, to go on in the next one,
     /// counts once in `http.mux.loop_budget_yield` for each such pass.
     ///
@@ -10994,7 +12035,7 @@ mod tests {
         mux: &mut super::Mux<Front, test_support::TestListener, Back>,
     ) where
         Front: transport::Transport + std::fmt::Debug,
-        Back: transport::Transport + std::fmt::Debug,
+        Back: transport::Transport + std::fmt::Debug + 'static,
     {
         let deadline = Some(Instant::now() - Duration::from_millis(1));
         match &mut mux.frontend {
@@ -11500,7 +12541,7 @@ mod tests {
         )
         .expect("a pool with free buffers must yield an H2 connection");
         h2.core.state = H2State::Header;
-        mux_over(pool, Connection::H2(h2))
+        mux_over(pool, Connection::H2(Box::new(h2)))
     }
 
     /// The same bound on an HTTP/2 connection, for the records TLS holds and,
@@ -11535,6 +12576,44 @@ mod tests {
                 !survives_its_front_timeout(&mut mux),
                 "kept a client that takes nothing any more, tls: {tls}"
             );
+        }
+    }
+
+    /// What an HTTP/2 client takes counts for the whole of its time, its SETTINGS
+    /// acknowledged or not. Their deadline comes before the one of an idle client, and is
+    /// gone once the acknowledgement is there.
+    ///
+    /// TO SEE THIS RED: in `Mux::reschedule`, take the mark from `Connection::poll_timeout`:
+    /// it starts again with the acknowledgement, and forgets what left before.
+    #[test]
+    fn what_a_client_took_before_it_acknowledged_the_settings_counts() {
+        let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16_384)));
+        let mut mux = memory_client(&pool, true, b"");
+        let client = mux.frontend.socket_handler_mut();
+        (client.counts, client.room) = (true, 0);
+        // Any frame does: this one needs no stream.
+        let queued = mux.frontend.graceful_goaway(clock::now());
+        assert!(matches!(queued, MuxResult::Continue), "{queued:?}");
+        mux.frontend.arm_timeout(clock::now());
+        mux.reschedule();
+        let end = mux.frontend.idle_deadline().expect("the client has a time");
+        assert!(
+            mux.frontend.poll_timeout() < Some(end),
+            "premise: the SETTINGS come first"
+        );
+
+        clock.advance(Duration::from_secs(1));
+        memory_pass(&mut mux, 1);
+        mux.frontend.socket_handler_mut().arrived = SETTINGS_ACK.to_vec();
+        memory_pass(&mut mux, 0);
+        assert_eq!(mux.frontend.poll_timeout(), Some(end), "premise: no other");
+
+        for goes_on in [true, false] {
+            let end = mux.frontend.idle_deadline().expect("the client has a time");
+            clock.advance(end.duration_since(clock::now()));
+            let result = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+            assert_eq!(result == StateResult::Continue, goes_on, "{result:?}");
         }
     }
 
@@ -11600,6 +12679,308 @@ mod tests {
             && (!mux.needs_ready_pass() || quiet_pass(mux) != SessionResult::Close);
         let sent = &mux.frontend.socket_handler_mut().sent[already_sent..];
         (goes_on, h2_goaways(sent))
+    }
+
+    /// Past the idle timeout of a stream, and not that of its connection.
+    const TOO_LATE: Duration = Duration::from_secs(31);
+    const CANCEL: u32 = 8;
+    const PAGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage";
+    /// The SETTINGS of a client that has no room for a response.
+    const NO_WINDOW: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+    /// A byte of stream 1.
+    const DATA: &[u8] = &[0, 0, 1, 0, 0, 0, 0, 0, 1, b'x'];
+
+    /// [`PAGE`] on stream 1, behind the SETTINGS of its server.
+    fn h2_page() -> Vec<u8> {
+        let mut page = vec![0, 0, 0, 4, 0, 0, 0, 0, 0];
+        // `:status: 200` is the entry 8 of the static table.
+        page.extend([0, 0, 1, 1, parser::FLAG_END_HEADERS, 0, 0, 0, 1, 0x88]);
+        page.extend([0, 0, 4, 0, parser::FLAG_END_STREAM, 0, 0, 0, 1]);
+        page.extend(b"page");
+        page
+    }
+
+    /// A session over HTTP/2 whose client sent `bytes` and a request on stream 1, which has
+    /// `ended` or not, and has a backend over HTTP/2 if `http2`. The clock is given.
+    fn memory_stream(bytes: &[u8], ended: bool, http2: bool) -> (MemoryMux, clock::GivenClock) {
+        let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16_384)));
+        let mut request = memory_request(true, 1);
+        if !ended {
+            request[4] &= !parser::FLAG_END_STREAM;
+        }
+        let mut mux = memory_client(&pool, true, &[&SETTINGS_ACK, bytes, &request].concat());
+        memory_dial(&mut mux, &pool, http2, MEMORY_BACKEND);
+        (mux, clock)
+    }
+
+    /// The bytes and the resets that the client got on stream 1.
+    fn on_stream_1(mux: &mut MemoryMux) -> (Vec<u8>, Vec<u32>) {
+        let sent = &mux.frontend.socket_handler_mut().sent;
+        (h2_stream_data(sent, 1), h2_reset_codes(sent, 1))
+    }
+
+    /// A worker that was held up reads what a client sent before it resets the streams of
+    /// that client: DATA puts the deadline of an upload off, and room for a response lets it
+    /// go. A client that sent nothing for its stream loses it in the same pass, and so does
+    /// one that gives room for a byte now and then.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::poll_read_target`, call `cancel_timed_out_streams`
+    /// in the place of `judge_streams`; or drop `judge_late_streams` from
+    /// `Mux::ready_inner`.
+    #[test]
+    fn a_client_is_read_before_its_streams_are_reset() {
+        const ROOM: &[u8] = &[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 1, 0, 0];
+        const ROOM_FOR_ONE: &[u8] = &[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 1];
+        let second = Duration::from_secs(1);
+
+        for (grace, sent, is_on_time) in [
+            (second, DATA, true),
+            (second, &PING, false),
+            (Duration::ZERO, DATA, false),
+        ] {
+            let (mut mux, clock) = memory_stream(b"", false, false);
+            let Connection::H2(h2) = &mut mux.frontend else {
+                unreachable!("the frontend speaks HTTP/2")
+            };
+            h2.core.stream_read_grace = grace;
+            clock.advance(TOO_LATE);
+            mux.frontend.socket_handler_mut().arrived = sent.to_vec();
+            memory_pass(&mut mux, usize::MAX);
+            let resets = if is_on_time { vec![] } else { vec![CANCEL] };
+            assert_eq!(on_stream_1(&mut mux).1, resets, "{sent:?} within {grace:?}");
+        }
+
+        for (sent, expected) in [
+            (ROOM, (b"page".to_vec(), vec![])),
+            (ROOM_FOR_ONE, (b"p".to_vec(), vec![CANCEL])),
+            (&PING, (vec![], vec![CANCEL])),
+        ] {
+            let (mut mux, clock) = memory_stream(NO_WINDOW, true, false);
+            memory_backend(&mut mux).socket_handler_mut().arrived = PAGE.to_vec();
+            memory_pass(&mut mux, usize::MAX);
+            assert_eq!(on_stream_1(&mut mux), (vec![], vec![]), "premise: no room");
+            clock.advance(TOO_LATE);
+            mux.frontend.socket_handler_mut().arrived = sent.to_vec();
+            memory_pass(&mut mux, usize::MAX);
+            assert_eq!(on_stream_1(&mut mux), expected, "{sent:?}");
+        }
+    }
+
+    /// What a client sent says nothing of a stream that waits for its backend, whose answer
+    /// may be unread too, and its event later in the batch. The backend is read in the pass
+    /// that finds the stream late: its answer goes, and the stream of a silent one is reset
+    /// then and there.
+    ///
+    /// TO SEE THIS RED: in `Mux::judge_late_streams`, judge where the others are to be
+    /// asked, or leave the backends out of that.
+    #[test]
+    fn a_backend_is_read_before_a_stream_that_waits_for_it_is_reset() {
+        for http2 in [false, true] {
+            for (answer, expected) in [
+                (true, (b"page".to_vec(), vec![])),
+                (false, (vec![], vec![CANCEL])),
+            ] {
+                let (mut mux, clock) = memory_stream(b"", true, http2);
+                clock.advance(TOO_LATE);
+                if answer {
+                    let page = if http2 { h2_page() } else { PAGE.to_vec() };
+                    memory_backend(&mut mux).socket_handler_mut().arrived = page;
+                }
+                mux.frontend.socket_handler_mut().arrived = PING.to_vec();
+                mux.update_readiness(Token(0), Ready::READABLE | Ready::WRITABLE);
+                assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+                assert_eq!(on_stream_1(&mut mux), expected, "over HTTP/2: {http2}");
+            }
+        }
+    }
+
+    /// To look for what a backend sent does not count as activity of that backend: when a
+    /// stream of the client is late, the `back_timeout` of the others goes on. Bytes count.
+    ///
+    /// TO SEE THIS RED: drop `reads_without_event` from `ConnectionH1::poll_read_target` and
+    /// from `ConnectionH2::poll_read_target`, or `arm_timeout` from their `handle_read`.
+    #[test]
+    fn a_silent_backend_keeps_its_timeout_when_it_is_asked_for_a_read() {
+        for http2 in [false, true] {
+            let (mut mux, clock) = memory_stream(b"", true, http2);
+            let page = if http2 { h2_page() } else { PAGE.to_vec() };
+            let (start, end) = page.split_at(page.len() - 2);
+            memory_backend(&mut mux).socket_handler_mut().arrived = start.to_vec();
+            memory_pass(&mut mux, usize::MAX);
+            let deadline = memory_backend(&mut mux).poll_timeout();
+
+            for (bytes, is_put_off) in [(&b""[..], false), (&end[..1], true)] {
+                clock.advance(Duration::from_secs(5));
+                let backend = memory_backend(&mut mux);
+                backend.socket_handler_mut().arrived = bytes.to_vec();
+                backend.ask_for_a_read();
+                assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+                let backend = memory_backend(&mut mux);
+                assert!(!backend.readiness().event.is_readable(), "it was read");
+                let now = backend.poll_timeout();
+                assert_eq!(now != deadline, is_put_off, "over HTTP/2: {http2}");
+            }
+        }
+    }
+
+    /// A backend that resets the connection cuts a response which only the end of the
+    /// connection ends. The kernel tells of the reset once, so the read that looks for the
+    /// answer of a late stream has to be the one that is told: the client gets what it gets
+    /// when an event announced the reset, and never a response that looks whole.
+    ///
+    /// TO SEE THIS RED: `peek` at the socket in `Connection::ask_for_a_read`.
+    #[test]
+    fn a_response_cut_by_a_reset_is_not_whole_when_its_stream_is_late() {
+        let [told_by_an_event, asked] = [true, false].map(|has_event| {
+            let (mut mux, clock) = memory_stream(b"", true, false);
+            memory_backend(&mut mux).socket_handler_mut().arrived =
+                b"HTTP/1.1 200 OK\r\n\r\npa".to_vec();
+            memory_pass(&mut mux, usize::MAX);
+            assert_eq!(on_stream_1(&mut mux), (b"pa".to_vec(), vec![]), "premise");
+
+            clock.advance(TOO_LATE);
+            let backend = memory_backend(&mut mux).socket_handler_mut();
+            (backend.reset, backend.ended) = (true, true);
+            backend.error.set(Some(ErrorKind::ConnectionReset));
+            if has_event {
+                let events = Ready::READABLE | Ready::HUP | Ready::ERROR;
+                mux.update_readiness(MEMORY_BACKEND, events);
+            } else {
+                mux.frontend.socket_handler_mut().arrived = PING.to_vec();
+                mux.update_readiness(Token(0), Ready::READABLE | Ready::WRITABLE);
+            }
+            assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            let ends = h2_frames(sent)
+                .iter()
+                .any(|&(_, flags, id, _)| id == 1 && flags & parser::FLAG_END_STREAM != 0);
+            assert!(
+                !ends,
+                "a cut response looks whole, with an event: {has_event}"
+            );
+            on_stream_1(&mut mux)
+        });
+        assert_eq!(
+            told_by_an_event.1.len(),
+            1,
+            "the client is told: {told_by_an_event:?}"
+        );
+        assert_eq!(asked, told_by_an_event);
+    }
+
+    /// An upload to a backend over HTTP/2 waits for its client: when the backend is read
+    /// first, the DATA of that client may be unread still. A silent client loses its stream
+    /// in the same pass.
+    ///
+    /// TO SEE THIS RED: in `Mux::judge_late_streams`, leave the frontend out of those that
+    /// are asked, or the backends out of those that are judged.
+    #[test]
+    fn a_client_is_read_before_its_upload_to_a_backend_is_reset() {
+        for (sent, resets) in [(DATA, vec![]), (b"", vec![CANCEL])] {
+            let (mut mux, clock) = memory_stream(b"", false, true);
+            let Connection::H2(h2) = memory_backend(&mut mux) else {
+                unreachable!("the backend speaks HTTP/2")
+            };
+            // The values of a listener, which `memory_dial` does not read.
+            h2.core.stream_idle_timeout = TOO_LATE - Duration::from_secs(1);
+            h2.core.stream_read_grace = Duration::from_secs(1);
+            clock.advance(TOO_LATE);
+            mux.frontend.socket_handler_mut().arrived = sent.to_vec();
+            memory_backend(&mut mux).socket_handler_mut().arrived = PING.to_vec();
+            mux.update_readiness(MEMORY_BACKEND, Ready::READABLE | Ready::WRITABLE);
+            assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+            let told = &memory_backend(&mut mux).socket_handler_mut().sent;
+            assert_eq!(h2_reset_codes(told, 1), resets, "{sent:?}");
+        }
+    }
+
+    /// A client that never stops sending, or whose reads are paused, does not keep its late
+    /// streams past the time of the read, which counts once from the first pass that finds
+    /// one late. The timer of the client ends it when no event does, and leaves the
+    /// connection its own deadline.
+    ///
+    /// TO SEE THIS RED: leave the time out of `ConnectionH2::judge_streams`, or begin the read
+    /// again at each pass; or drop `late_read_deadline` from `ConnectionH2::poll_timeout`,
+    /// `is_due_for_late_streams_only` from `Mux::timeout_inner`, or `judged_streams` from
+    /// `Mux::needs_ready_pass`.
+    #[test]
+    fn a_read_that_does_not_end_keeps_late_streams_for_a_second() {
+        // An upload, or a response that waits for its window and has no backend any more.
+        for (is_upload, has_events) in [(true, true), (true, false), (false, false)] {
+            let window = if is_upload { b"" } else { NO_WINDOW };
+            let (mut mux, clock) = memory_stream(window, !is_upload, false);
+            if !is_upload {
+                memory_backend(&mut mux).socket_handler_mut().arrived = PAGE.to_vec();
+                memory_pass(&mut mux, usize::MAX);
+                assert_eq!(on_stream_1(&mut mux), (vec![], vec![]), "premise: no room");
+            }
+            let connection_deadline = mux.frontend.poll_timeout();
+            clock.advance(TOO_LATE);
+            let end = clock::now() + Duration::from_secs(1);
+            // Its socket is never found empty.
+            let find_late = |mux: &mut MemoryMux| {
+                mux.context.now = clock::now();
+                let Connection::H2(h2) = &mut mux.frontend else {
+                    unreachable!("the frontend speaks HTTP/2")
+                };
+                h2.core
+                    .judge_streams(&mut mux.context, &mut EndpointClient(&mut mux.router));
+                mux.update_readiness(Token(0), Ready::WRITABLE);
+                assert_eq!(quiet_pass(mux), SessionResult::Continue);
+            };
+            find_late(&mut mux);
+            assert_eq!(mux.timeouts.frontend.deadline(), Some(end));
+            clock.advance(Duration::from_millis(999));
+            find_late(&mut mux);
+            assert_eq!(on_stream_1(&mut mux).1, [0; 0], "it has a millisecond left");
+
+            clock.advance(Duration::from_millis(1));
+            if has_events {
+                find_late(&mut mux);
+            } else {
+                let result = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+                assert_eq!(result, StateResult::Continue);
+                assert!(mux.needs_ready_pass(), "nobody writes the reset");
+                assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+            }
+            assert_eq!(on_stream_1(&mut mux).1, [CANCEL], "events: {has_events}");
+            assert!(!mux.needs_ready_pass());
+            assert_eq!(mux.frontend.poll_timeout(), connection_deadline);
+        }
+    }
+
+    /// A soft stop finds a stream late on a connection that ends on an error, whose client
+    /// has no room for the GOAWAY yet. The pass that writes that GOAWAY releases the stream,
+    /// and logs its request: judging the stream as well would log it a second time.
+    ///
+    /// TO SEE THIS RED: let `ConnectionH2::timed_out_streams` judge a connection that
+    /// lingers. The request is logged as `session close`, then as `H2::IdleTimeout`.
+    #[test]
+    fn a_late_stream_of_a_connection_in_error_is_logged_once() {
+        let output = crate::capture_test_logs(|| {
+            let (mut mux, clock) = memory_stream(b"", false, false);
+            mux.frontend.socket_handler_mut().room = 0;
+            let Connection::H2(h2) = &mut mux.frontend else {
+                unreachable!("the frontend speaks HTTP/2")
+            };
+            let queued = h2.core.goaway(H2Error::EnhanceYourCalm);
+            assert!(matches!(queued, MuxResult::Continue), "{queued:?}");
+            clock.advance(TOO_LATE);
+            assert!(!mux.shutting_down(), "premise: the GOAWAY waits for room");
+            memory_pass(&mut mux, usize::MAX);
+            assert!(mux.frontend.is_lingering(), "{:?}", mux.frontend);
+            let proxy = Rc::new(RefCell::new(RemoveOnlyProxy));
+            mux.close(proxy, &mut SessionMetrics::new(None));
+        });
+        let lines: Vec<&str> = output
+            .split('\n')
+            .filter(|line| line.contains("-ACCESS"))
+            .collect();
+        assert!(
+            matches!(*lines, [line] if line.contains("session close")),
+            "one line: {lines:#?}"
+        );
     }
 
     /// The pass of [`Mux::needs_ready_pass`]: no socket has an event.
@@ -11778,6 +13159,186 @@ mod tests {
         }
     }
 
+    /// Which timer of a session fires.
+    #[derive(Debug, Clone, Copy)]
+    enum Fires {
+        /// The backend was silent for `back_timeout`.
+        Backend,
+        /// The client was silent for `front_timeout`.
+        Client,
+        /// The same, and the stream was idle, or its window shut, for
+        /// `h2_stream_idle_timeout_seconds`.
+        IdleStream,
+    }
+
+    /// Make `which` the timer of `mux` that has just elapsed, and fire it.
+    fn fire(mux: &mut MemoryMux, which: Fires) {
+        if let (Fires::IdleStream, Connection::H2(h2)) = (which, &mut mux.frontend) {
+            h2.core.stream_idle_timeout = Duration::ZERO;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let token = if let Fires::Backend = which {
+            let deadline = Some(Instant::now() - Duration::from_millis(1));
+            match memory_backend(mux) {
+                Connection::H1(h1) => h1.timeout_deadline = deadline,
+                Connection::H2(h2) => h2.core.timeout_deadline = deadline,
+            }
+            mux.reschedule();
+            MEMORY_BACKEND
+        } else {
+            front_timeout_elapsed(mux);
+            Token(0)
+        };
+        let result = mux.timeout(token, &mut SessionMetrics::new(None));
+        assert_eq!(
+            result,
+            StateResult::Continue,
+            "premise: the session goes on"
+        );
+    }
+
+    /// The codes of the RST_STREAM frames that the backend of `mux` got on stream 1.
+    fn resets_of_the_backend(mux: &mut MemoryMux) -> Vec<u32> {
+        h2_reset_codes(&memory_backend(mux).socket_handler_mut().sent, 1)
+    }
+
+    /// The deadlines of the client and of the backend.
+    fn deadlines(mux: &MemoryMux) -> [Option<Instant>; 2] {
+        let backend = mux.router.backends.get(&MEMORY_BACKEND);
+        let backend = backend.expect("the session keeps its backend");
+        [mux.frontend.poll_timeout(), backend.poll_timeout()]
+    }
+
+    /// A timer that ends a request tells its HTTP/2 backend at once, with a
+    /// RST_STREAM(CANCEL), that nobody waits for the answer: no event of a socket
+    /// will come to have it written. The backend used to work on until the client
+    /// said something, or until its session ended. The pass that writes it moves no
+    /// deadline and closes nothing, and a timer that leaves nothing to write asks for
+    /// no pass.
+    ///
+    /// TO SEE THIS RED: drop `Mux::has_backend_to_write` from `Mux::needs_ready_pass`.
+    #[test]
+    fn a_timer_that_ends_a_request_tells_its_http2_backend_at_once() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 256, 16384)));
+        let [(_, whole), ..] = memory_responses(1000);
+        let [(_, long), ..] = memory_responses(100_000);
+        let half = &whole[..whole.len() - parser::FRAME_HEADER_SIZE];
+        let (none, whole) = (&[][..], &whole[..]);
+        // More than the client takes, or than its window lets through.
+        let long = &long[..];
+
+        // Whether the client speaks HTTP/2, whether it ended its request, what the
+        // backend answered so far, the timer, and whether the backend has to be told.
+        let (http1, http2) = (false, true);
+        let cases = [
+            ("no answer", http1, true, none, Fires::Backend, true),
+            ("no answer", http2, true, none, Fires::Backend, true),
+            ("no answer", http1, true, none, Fires::Client, true),
+            ("no answer", http2, true, none, Fires::Client, true),
+            ("no answer", http2, true, none, Fires::IdleStream, true),
+            ("half", http1, true, half, Fires::Backend, true),
+            ("half", http2, true, half, Fires::Backend, true),
+            ("half", http2, true, half, Fires::IdleStream, true),
+            ("upload", http2, false, whole, Fires::Backend, true),
+            ("upload", http2, false, whole, Fires::IdleStream, true),
+            ("not read", http1, true, long, Fires::Client, true),
+            ("not read", http2, true, long, Fires::Client, true),
+            ("not read", http2, true, long, Fires::IdleStream, true),
+            // The backend may still go on.
+            ("half", http1, true, half, Fires::Client, false),
+            ("half", http2, true, half, Fires::Client, false),
+            ("not read", http1, true, long, Fires::Backend, false),
+            ("not read", http2, true, long, Fires::Backend, false),
+            // It has nothing left to do.
+            ("whole", http1, true, whole, Fires::Backend, false),
+            ("whole", http2, true, whole, Fires::Backend, false),
+        ];
+        for (answer, http2, ended, response, timer, is_told) in cases {
+            let case = format!("{answer}, http2={http2}, ended={ended}, {timer:?}");
+            let mut request = memory_request(http2, 1);
+            if !ended {
+                request[4] &= !parser::FLAG_END_STREAM;
+            }
+            if http2 {
+                request.splice(0..0, SETTINGS_ACK);
+            }
+            let mut mux = memory_client(&pool, http2, &request);
+            memory_dial(&mut mux, &pool, true, MEMORY_BACKEND);
+            memory_backend(&mut mux).socket_handler_mut().arrived = response.to_vec();
+            for _ in 0..8 {
+                memory_pass(&mut mux, 8000);
+            }
+            assert!(resets_of_the_backend(&mut mux).is_empty(), "{case}");
+
+            fire(&mut mux, timer);
+            assert_eq!(mux.needs_ready_pass(), is_told, "{case}");
+            let before = deadlines(&mux);
+            assert_eq!(quiet_pass(&mut mux), SessionResult::Continue, "{case}");
+            let expected: &[u32] = if is_told {
+                &[H2Error::Cancel as u32]
+            } else {
+                &[]
+            };
+            assert_eq!(resets_of_the_backend(&mut mux), expected, "{case}");
+            assert_eq!(deadlines(&mux), before, "{case}: a deadline moved");
+            assert!(!mux.needs_ready_pass(), "{case}: nothing is left to do");
+        }
+    }
+
+    /// The pass that tells a backend that its request is over leaves the other
+    /// requests of the client alone: their backend keeps its deadline, and answers.
+    /// A backend whose socket has no room is told once it has some, and meanwhile the
+    /// session waits for that event.
+    ///
+    /// TO SEE THIS RED: drop `Mux::has_backend_to_write` from `Mux::needs_ready_pass`.
+    #[test]
+    fn a_request_that_a_timer_ends_leaves_the_others_alone() {
+        const OTHER: Token = Token(2);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+        for has_room in [true, false] {
+            let mut mux = memory_client(&pool, true, &memory_request(true, 1));
+            memory_dial(&mut mux, &pool, true, MEMORY_BACKEND);
+            mux.frontend.socket_handler_mut().arrived =
+                [&SETTINGS_ACK, &memory_request(true, 3)[..]].concat();
+            memory_io(&mut mux);
+            let other = memory_dial(&mut mux, &pool, true, OTHER);
+            if !has_room {
+                memory_backend(&mut mux).socket_handler_mut().room = 0;
+            }
+            let deadline = |mux: &MemoryMux| mux.router.backends.get(&OTHER)?.poll_timeout();
+            let before = deadline(&mux);
+            assert!(before.is_some(), "premise: the other one has a deadline");
+
+            fire(&mut mux, Fires::Backend);
+            assert!(mux.needs_ready_pass(), "has_room={has_room}");
+            assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+            assert!(!mux.needs_ready_pass(), "the next event is soon enough");
+            if !has_room {
+                assert!(resets_of_the_backend(&mut mux).is_empty(), "no room");
+                memory_backend(&mut mux).socket_handler_mut().room = usize::MAX;
+                mux.update_readiness(MEMORY_BACKEND, Ready::WRITABLE);
+                assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+            }
+            assert_eq!(resets_of_the_backend(&mut mux), [H2Error::Cancel as u32]);
+            assert_eq!(deadline(&mux), before, "has_room={has_room}");
+            assert_eq!(
+                mux.context.streams[other].state,
+                StreamState::Linked(OTHER),
+                "has_room={has_room}"
+            );
+
+            let [(_, response), ..] = memory_responses(1000);
+            let backend = mux.router.backends.get_mut(&OTHER);
+            let backend = backend.expect("the session keeps its backends");
+            backend.socket_handler_mut().arrived = response;
+            memory_pass(&mut mux, usize::MAX);
+            memory_pass(&mut mux, usize::MAX);
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            assert_eq!(h2_stream_data(sent, 3), [b'r'; 1000], "has_room={has_room}");
+        }
+    }
+
     /// The linger behind a GOAWAY(SETTINGS_TIMEOUT) starts with a timer as well, and
     /// lets go of the backends in the same way. That of an HTTP/1.1 client whose request
     /// came too late has nothing to let go of, and asks for no pass.
@@ -11908,6 +13469,39 @@ mod tests {
             // A GOAWAY ends that wait as well, and moves the state.
             let goes_on = matches!(h2.core.state, h2::H2State::Header);
             assert!(goes_on, "timer: {timer}, {:?}", h2.core.state);
+        }
+    }
+
+    /// The same goes for the client of a session whose backend has late streams: it is
+    /// asked for a read without an event.
+    ///
+    /// TO SEE THIS RED: drop `forget_empty_socket` from `Connection::ask_for_a_read`.
+    #[test]
+    fn a_tls_client_that_is_asked_for_a_read_is_read_without_an_event() {
+        use std::io::Write;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut wire, mut client) = mux_over_tls(&pool, true);
+        // The read of a PING finds the socket empty behind it, then the client goes on.
+        for (frame, event) in [
+            (&PING[..], Ready::READABLE | Ready::WRITABLE),
+            (&SETTINGS_ACK[..], Ready::EMPTY),
+        ] {
+            client.writer().write_all(frame).expect("room for a frame");
+            client.write_tls(&mut wire).expect("the record must leave");
+            test_support::wait_for_input(mux.frontend.socket());
+            if event.is_empty() {
+                mux.frontend.ask_for_a_read();
+            }
+            let read = pass(&mut mux, Token(0), event);
+            assert_eq!(read, SessionResult::Continue, "{frame:?}");
+            let Connection::H2(h2) = &mut mux.frontend else {
+                unreachable!("the frontend speaks HTTP/2")
+            };
+            if event.is_empty() {
+                assert_eq!(h2.core.settings_sent_at, None, "the SETTINGS ACK is unread");
+            }
+            h2.core.settings_sent_at = Some(Instant::now());
         }
     }
 
@@ -12159,7 +13753,7 @@ mod tests {
             Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
-        let mut mux = mux_over(&pool, Connection::H2(h2));
+        let mut mux = mux_over(&pool, Connection::H2(Box::new(h2)));
         let unread = |mux: &Mux<MeteredSocket, _>| {
             mux.frontend
                 .socket()
@@ -12603,6 +14197,53 @@ mod tests {
         }
     }
 
+    /// The head of a request can fill its buffer to the last byte. A drain that reads its
+    /// client finds no room then, and drops the event: nothing is unparsed and nothing is
+    /// readable, yet the next request may wait in the socket, where the close behind a page
+    /// would turn it into a reset.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::linger_behind`
+    /// (`crates/proto/src/protocol/mux/h1.rs`), leave `parked_on_buffer_pressure` out of
+    /// `pipelining`: the session closes, with the next request unread.
+    #[test]
+    fn a_close_lingers_behind_a_head_that_filled_its_buffer() {
+        const SIZE: usize = 16384;
+        const NEXT: &[u8] = b"GET /next HTTP/1.1\r\n";
+
+        let mut head = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Filler: \r\n\r\n".to_vec();
+        let filler = vec![b'x'; SIZE - head.len()];
+        head.splice(head.len() - 4..head.len() - 4, filler);
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, SIZE)));
+        let mut mux = memory_client(&pool, false, &[&head, NEXT].concat());
+        // The backend takes the beginning of the request.
+        let socket = crate::transport::MemoryTransport {
+            room: 200,
+            ..Default::default()
+        };
+        let address = "192.0.2.1:80".parse().expect("a valid address");
+        let backend = memory_h1_backend(&mut mux, address, socket);
+        memory_send(&mut mux, backend, MEMORY_BACKEND);
+        assert!(!mux.shutting_down(), "premise: a request is in flight");
+        let client = mux.frontend.socket_handler_mut();
+        assert_eq!(client.arrived, NEXT, "premise: there is no room for it");
+
+        memory_backend(&mut mux).socket_handler_mut().ended = true;
+        mux.update_readiness(MEMORY_BACKEND, Ready::READABLE | Ready::HUP);
+        let result = mux.ready(
+            Rc::new(RefCell::new(NoDialSession)),
+            Rc::new(RefCell::new(RemoveOnlyProxy)),
+            &mut SessionMetrics::new(None),
+        );
+        assert_eq!(result, SessionResult::Continue, "{:?}", mux.frontend);
+        assert!(mux.frontend.is_lingering(), "{:?}", mux.frontend);
+        let client = mux.frontend.socket_handler_mut();
+        assert!(
+            client.sent.starts_with(b"HTTP/1.1 502 "),
+            "the client is told"
+        );
+        assert!(client.arrived.is_empty(), "what it sent is read");
+    }
+
     /// A session that lingers behind a response has logged its request. What the
     /// client sends meanwhile is dropped, and is no request to log.
     ///
@@ -12807,6 +14448,62 @@ mod tests {
             assert_eq!(mux.context.streams[0].state, StreamState::Idle);
             assert!(mux.context.pending_links.is_empty(), "nor is one linked");
         }
+    }
+
+    /// A soft stop keeps a request that waits for its connection to a backend, even past
+    /// the time that it leaves the idle clients. What bounds it is the deadline of the
+    /// client, as before the stop: the request is answered 503 then, and the session ends.
+    /// The page of an operator does not have to say that the connection closes. The worker
+    /// adds it, or its client would send a request to a connection that ends.
+    ///
+    /// TO SEE THIS RED: in `Mux::shutting_down_inner`, let a request in `StreamState::Link`
+    /// hold an HTTP/2 session only. Or, in
+    /// `set_default_answer_with` (`crates/proto/src/protocol/mux/answers.rs`), do not call
+    /// `merge_connection_options_into_close`.
+    #[test]
+    fn a_soft_stop_ends_a_request_without_a_backend_at_the_deadline_of_its_client() {
+        use crate::{SoftStopDrain, protocol::http::answers::HttpAnswers};
+
+        const PAGE: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy";
+
+        let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let mut mux = memory_client(&pool, false, &memory_request(false, 1));
+        assert_eq!(mux.context.streams[0].state, StreamState::Link, "premise");
+        let page = std::collections::BTreeMap::from([("503".to_owned(), PAGE.to_owned())]);
+        let page = HttpAnswers::new(&page).expect("the page must build");
+        mux.context.streams[0].answers = Rc::new(RefCell::new(page));
+
+        // `Mux::ready_inner` arms it for the first connection that it tries. The next
+        // ones do not move it.
+        let stop = clock::now();
+        mux.frontend
+            .set_timeout_duration(STAGED_FRONT_TIMEOUT, stop);
+        for after in [0, 5, 60] {
+            let exchange = mux.announce_last_exchange();
+            assert_eq!(exchange, Http1Exchange::UnderWay);
+            let grace = Some(Duration::from_secs(5));
+            let now = stop + Duration::from_secs(after);
+            let verdict = SoftStopDrain::for_http1(exchange, grace, stop, now, &mut None, || false);
+            let is_kept = !verdict.closes() || !mux.shutting_down();
+            assert!(is_kept, "{after} seconds: {verdict:?}");
+        }
+        let deadline = mux.frontend.poll_timeout();
+        let deadline = deadline.expect("the client has a deadline");
+        assert_eq!(
+            deadline,
+            stop + STAGED_FRONT_TIMEOUT,
+            "the stop moves nothing"
+        );
+
+        clock.advance(deadline.duration_since(stop));
+        mux.timeout(Token(0), &mut SessionMetrics::new(None));
+        let sent = mux.frontend.socket_handler_mut().sent.clone();
+        let sent = String::from_utf8(sent).expect("a page is text");
+        assert!(sent.starts_with("HTTP/1.1 503 "), "{sent}");
+        assert!(sent.contains("\r\nConnection: close\r\n"), "{sent}");
+        assert!(sent.ends_with("\r\n\r\nbusy"), "{sent}");
+        assert!(mux.shutting_down(), "nothing holds the worker any more");
     }
 
     /// The same for a session that writes the end of its response in the call that closes
@@ -13150,7 +14847,7 @@ mod tests {
         let mux = Mux {
             configured_frontend_timeout: STAGED_FRONT_TIMEOUT,
             frontend_token: Token(0),
-            frontend: Connection::H2(h2),
+            frontend: Connection::H2(Box::new(h2)),
             router: Router::new(STAGED_BACK_TIMEOUT, Duration::from_secs(3)),
             context: test_context(pool),
             session_ulid: Ulid::generate(),
@@ -13297,7 +14994,7 @@ mod tests {
         )
         .expect("a pool with free buffers must yield an H2 connection");
         h2.core.state = H2State::Header;
-        Connection::H2(h2)
+        Connection::H2(Box::new(h2))
     }
 
     /// The H1 backend connections of `mux` that still name a stream slot.
@@ -16009,6 +17706,86 @@ mod tests {
         );
     }
 
+    /// A backend that refuses work takes the connection, sends its answer and
+    /// closes, all before the worker looks: the first event of the dial carries
+    /// the three. It was connected, and it answered: the client gets the answer,
+    /// and the counters of the backend say so. It used to count as a failed dial,
+    /// and the backend was avoided as one that does not listen. A backend that
+    /// closes without a byte still fails its dial, and so does one that resets.
+    ///
+    /// TO SEE THIS RED: have `answered_and_closed_while_connecting` answer `false`,
+    /// and the first case is a failed dial; or not look at the bytes, and the
+    /// second is a success; or at the error, and the third is.
+    #[test]
+    fn a_backend_that_answers_and_closes_in_its_first_event_was_connected() {
+        use std::io::Write;
+
+        use crate::transport::Transport;
+
+        const ANSWER: &[u8] = b"HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy";
+        const BACKEND: Token = Token(1);
+
+        for (answer, error, connected) in [
+            (ANSWER, Ready::EMPTY, true),
+            (b"".as_slice(), Ready::EMPTY, false),
+            (ANSWER, Ready::ERROR, false),
+        ] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+            let (mut connection, mut peer) =
+                test_backend_connection(&mut mux, Duration::from_secs(30));
+            let Position::Client(_, backend_id, _) = connection.position() else {
+                unreachable!("new_h1_client builds a client connection")
+            };
+            let backend = mux.backend_registry.handle(backend_id).cloned();
+            let backend = backend.expect("test_backend_connection mints its id");
+            assert_eq!(backend.borrow_mut().inc_connections(), Some(1));
+            assert!(connection.start_stream(0, &mut mux.context));
+            peer.write_all(answer).expect("the backend answers");
+            drop(peer);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while connection.socket_handler_mut().peek(&mut [0; 1]).is_err() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the end of the backend must come"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            connection.readiness_mut().event =
+                Ready::READABLE | Ready::WRITABLE | Ready::HUP | error;
+            mux.router.backends.insert(BACKEND, connection);
+            mux.context.link_stream(0, BACKEND);
+            mux.context.streams[0].front.parsing_phase = kawa::ParsingPhase::Terminated;
+            // This test has no router to give the request of a failed dial to.
+            mux.context.streams[0].front.consumed = !connected;
+            mux.context.streams[0].metrics.mark_request_start();
+            mux.frontend.readiness_mut().event = Ready::EMPTY;
+
+            let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+                Rc::new(RefCell::new(RemoveOnlyProxy));
+            mux.ready(
+                Rc::new(RefCell::new(NoDialSession)),
+                proxy.clone(),
+                &mut SessionMetrics::new(None),
+            );
+            let case = format!("{answer:?} {error:?}");
+            assert_eq!(backend.borrow().failures == 0, connected, "{case}");
+            if connected {
+                let (received, _) = drain_peer(&mut client, b"busy");
+                assert!(received.ends_with(b"busy"), "{case}: {received:?}");
+            }
+            mux.close(proxy, &mut SessionMetrics::new(None));
+            assert_eq!(
+                (
+                    backend.borrow().active_connections,
+                    backend.borrow().active_requests
+                ),
+                (0, 0),
+                "{case}"
+            );
+        }
+    }
+
     /// A request whose head does not fit in the buffer is answered as soon as
     /// the buffer is full, on a new connection as on one that has served a
     /// request. Its end could never be read, so it waited for its timeout and
@@ -18239,6 +20016,184 @@ mod tests {
         }
     }
 
+    /// The frames of a client that Sōzu drops as they come.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Dropped {
+        /// One more request than the client may have open.
+        RefusedRequest,
+        /// DATA behind the end of a request (RFC 9113 §5.1).
+        DataOfAnEndedRequest,
+        /// DATA of an upload whose backend dies, in the middle of its answer, before the
+        /// end of that frame.
+        DataOfAResetUpload,
+    }
+
+    const DROPPED: [Dropped; 3] = [
+        Dropped::RefusedRequest,
+        Dropped::DataOfAnEndedRequest,
+        Dropped::DataOfAResetUpload,
+    ];
+
+    /// The backend of the request that waits while a frame is dropped.
+    const SLOW_BACKEND: Token = Token(2);
+
+    fn slow_backend_answers(mux: &mut MemoryMux) {
+        let backend = mux.router.backends.get_mut(&SLOW_BACKEND);
+        let backend = backend.expect("the request waits for its backend");
+        backend.socket_handler_mut().arrived =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nslow".to_vec();
+    }
+
+    /// A client that waits for the answer to its request on stream 3, which
+    /// [`SLOW_BACKEND`] has, and that sent on stream 5 the header and ten octets of a
+    /// frame that is dropped. The ninety octets to come are answered with the session.
+    fn client_inside_a_dropped_frame(
+        pool: &Rc<RefCell<Pool>>,
+        dropped: Dropped,
+    ) -> (MemoryMux, Vec<u8>) {
+        const OTHER_BACKEND: Token = Token(3);
+
+        let mut mux = answered_memory_client(pool, true);
+        mux.frontend.socket_handler_mut().arrived = memory_request(true, 3);
+        memory_io(&mut mux);
+        memory_dial(&mut mux, pool, false, SLOW_BACKEND);
+
+        let mut frame = vec![0, 0, 100];
+        if dropped == Dropped::RefusedRequest {
+            let Connection::H2(h2) = &mut mux.frontend else {
+                unreachable!("the client speaks HTTP/2")
+            };
+            h2.core.local_settings.settings_max_concurrent_streams = 1;
+            let flags = parser::FLAG_END_HEADERS | parser::FLAG_END_STREAM;
+            frame.extend([1, flags, 0, 0, 0, 5]);
+            // `:method: GET`, from the static table.
+            frame.resize(9 + 100, 0x82);
+        } else {
+            let mut request = memory_request(true, 5);
+            if dropped == Dropped::DataOfAResetUpload {
+                request[4] &= !parser::FLAG_END_STREAM;
+            }
+            mux.frontend.socket_handler_mut().arrived = request;
+            memory_io(&mut mux);
+            memory_dial(&mut mux, pool, false, OTHER_BACKEND);
+            frame.extend([0, 0, 0, 0, 0, 5]);
+            frame.resize(9 + 100, b'd');
+        }
+        let rest = frame.split_off(9 + 10);
+        mux.frontend.socket_handler_mut().arrived = frame;
+        memory_pass(&mut mux, usize::MAX);
+        if dropped == Dropped::DataOfAResetUpload {
+            let backend = mux.router.backends.get_mut(&OTHER_BACKEND);
+            let backend = backend.expect("the upload has its backend");
+            let socket = backend.socket_handler_mut();
+            socket.arrived = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ncut".to_vec();
+            socket.ended = true;
+            mux.update_readiness(OTHER_BACKEND, Ready::HUP);
+            memory_pass(&mut mux, usize::MAX);
+        }
+        assert!(
+            mux.frontend.is_discarding(),
+            "premise: the frame is dropped, {dropped:?}"
+        );
+        (mux, rest)
+    }
+
+    /// A frame that is dropped takes as long to come as its client wants, and the
+    /// other requests of that client are answered meanwhile, whether or not its socket
+    /// takes the whole answer at once. They used to wait for the end of the frame: a
+    /// client that sent a part of one and waited for its answers got none of them.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::dispatch_writable_state`
+    /// (`crates/proto/src/protocol/mux/h2.rs`), end the pass in `H2State::Discard`.
+    #[test]
+    fn an_answer_does_not_wait_for_the_end_of_a_dropped_frame() {
+        for dropped in DROPPED {
+            for room in [usize::MAX, 5] {
+                let case = format!("{dropped:?}, room for {room} octets");
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+                let (mut mux, rest) = client_inside_a_dropped_frame(&pool, dropped);
+                slow_backend_answers(&mut mux);
+                memory_pass(&mut mux, room);
+                memory_pass(&mut mux, usize::MAX);
+                assert!(mux.frontend.is_discarding(), "the rest is to come, {case}");
+                let sent = &mux.frontend.socket_handler_mut().sent;
+                assert_eq!(h2_stream_data(sent, 3), b"slow", "{case}");
+                assert!(h2_stream_ended(sent, 3), "{case}");
+
+                // The frame ends where its header said, and the next one is read.
+                mux.frontend.socket_handler_mut().arrived =
+                    [rest, memory_request(true, 7)].concat();
+                memory_io(&mut mux);
+                assert!(!mux.frontend.is_discarding(), "{case}");
+                assert_eq!(mux.context.pending_links.len(), 1, "{case}");
+            }
+        }
+    }
+
+    /// A client that says nothing more in the middle of a frame that is dropped has its
+    /// answer, then the GOAWAY(NO_ERROR) of its idle timeout, like any other client. That
+    /// answer waited for the end of the frame, and two timeouts later the session closed
+    /// without a word, as that of a client that does not read.
+    ///
+    /// TO SEE THIS RED: as for `an_answer_does_not_wait_for_the_end_of_a_dropped_frame`.
+    #[test]
+    fn a_client_silent_inside_a_dropped_frame_is_told_goodbye() {
+        for dropped in DROPPED {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+            let (mut mux, _) = client_inside_a_dropped_frame(&pool, dropped);
+            slow_backend_answers(&mut mux);
+            memory_pass(&mut mux, usize::MAX);
+            assert_eq!(
+                fire_front_timer(&mut mux),
+                (true, vec![(5, 0)]),
+                "it has a second to read it, {dropped:?}"
+            );
+            assert!(mux.frontend.is_lingering(), "{dropped:?}");
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            assert_eq!(h2_stream_data(sent, 3), b"slow", "{dropped:?}");
+        }
+    }
+
+    /// The same for a backend: what it sends of a request that its client cancelled is
+    /// dropped, and the next request goes to it meanwhile.
+    ///
+    /// TO SEE THIS RED: as for `an_answer_does_not_wait_for_the_end_of_a_dropped_frame`.
+    #[test]
+    fn a_request_does_not_wait_for_a_frame_that_its_backend_sends_for_nobody() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+        let (mut mux, _) = memory_exchange(&pool, true, true);
+        mux.frontend.socket_handler_mut().arrived = h2_cancel_frame(1);
+        memory_pass(&mut mux, usize::MAX);
+        assert_eq!(
+            resets_of_the_backend(&mut mux),
+            [H2Error::Cancel as u32],
+            "premise: the backend is told"
+        );
+        // DATA that crossed the reset: a hundred octets, of which ten arrive.
+        let mut late = vec![0, 0, 100, 0, 0, 0, 0, 0, 1];
+        late.resize(9 + 10, b'd');
+        memory_backend(&mut mux).socket_handler_mut().arrived = late;
+        memory_pass(&mut mux, usize::MAX);
+        assert!(
+            memory_backend(&mut mux).is_discarding(),
+            "premise: the frame is dropped"
+        );
+
+        mux.frontend.socket_handler_mut().arrived = memory_request(true, 3);
+        memory_io(&mut mux);
+        let kept = mux.router.backends.remove(&MEMORY_BACKEND);
+        let kept = kept.expect("premise: the backend keeps its connection");
+        memory_send(&mut mux, kept, MEMORY_BACKEND);
+        let backend = memory_backend(&mut mux);
+        assert!(backend.is_discarding(), "the rest is still to come");
+        let requests: Vec<u32> = h2_frames(&backend.socket_handler_mut().sent)
+            .iter()
+            .filter(|&&(kind, ..)| kind == 1)
+            .map(|&(_, _, stream_id, _)| stream_id)
+            .collect();
+        assert_eq!(requests, [1, 3]);
+    }
+
     /// The final GOAWAY of a drain is sent between two frames of the client. A
     /// frame that is dropped, here the DATA of a request that was already over,
     /// is waited for like any other. The session used to close in the middle of
@@ -18283,14 +20238,85 @@ mod tests {
         assert_eq!(h2_goaways(&received), drained_after(1));
     }
 
-    /// A client can end its connection in the middle of a frame that is dropped.
-    /// The rest of that frame never comes, and the other requests are answered
-    /// without waiting for it. The session used to keep the answers until a
-    /// timeout closed it, and so did that of a client that had left: nothing was
-    /// written to it, so nothing told that it was gone.
+    /// The answers of a client leave while a frame is dropped, and the last GOAWAY of a
+    /// drain, behind which nothing more is read, does not: it leaves with the last octet
+    /// of that frame, though no socket says that it can be written.
     ///
-    /// TO SEE THIS RED: in `ConnectionH2::handle_read`, drop the call to
-    /// `ConnectionH2::end_discard` for a client whose stream ended.
+    /// TO SEE THIS RED: in `ConnectionH2::finalize_write`
+    /// (`crates/proto/src/protocol/mux/h2.rs`), drop `!self.is_discarding()`. Or delete
+    /// the `if` block of `ConnectionH2::write_behind_discard`.
+    #[test]
+    fn the_last_goaway_of_a_drain_comes_behind_a_dropped_frame() {
+        for dropped in DROPPED {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+            let (mut mux, rest) = client_inside_a_dropped_frame(&pool, dropped);
+            assert!(!mux.shutting_down(), "an answer is due, {dropped:?}");
+            slow_backend_answers(&mut mux);
+            memory_pass(&mut mux, usize::MAX);
+            assert!(!mux.shutting_down(), "the rest is to come, {dropped:?}");
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            assert_eq!(h2_stream_data(sent, 3), b"slow", "{dropped:?}");
+            assert_eq!(h2_goaways(sent), drained_after(5)[..1], "{dropped:?}");
+
+            mux.frontend.socket_handler_mut().arrived = rest;
+            mux.update_readiness(Token(0), Ready::READABLE);
+            quiet_pass(&mut mux);
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            assert_eq!(h2_goaways(sent), drained_after(5), "{dropped:?}");
+        }
+    }
+
+    /// The rest of that frame never comes once the client has ended its side, and the
+    /// drain does not wait for it either: the session ends behind the last answer and the
+    /// last GOAWAY, whichever of the end and the answer comes first, and even if the
+    /// client makes room for them later.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::is_discarding`
+    /// (`crates/proto/src/protocol/mux/h2.rs`), drop `!self.input_ended`: the session
+    /// waits for its deadline. Or drop the call of `ConnectionH2::write_behind_discard`
+    /// in `ConnectionH2::end_input`: the client that ends behind its answer has no last
+    /// GOAWAY.
+    #[test]
+    fn a_drain_does_not_wait_for_a_dropped_frame_that_its_client_cut() {
+        for dropped in DROPPED {
+            for ends_first in [true, false] {
+                for room in [usize::MAX, 5, 0] {
+                    let case = format!("{dropped:?}, {ends_first}, room for {room} octets");
+                    let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+                    let (mut mux, _) = client_inside_a_dropped_frame(&pool, dropped);
+                    assert!(!mux.shutting_down(), "an answer is due, {case}");
+                    if ends_first {
+                        mux.frontend.socket_handler_mut().ended = true;
+                        memory_pass(&mut mux, usize::MAX);
+                        assert!(!mux.shutting_down(), "an answer is due, {case}");
+                        slow_backend_answers(&mut mux);
+                    } else {
+                        slow_backend_answers(&mut mux);
+                        memory_pass(&mut mux, room);
+                        assert!(!mux.shutting_down(), "the rest is to come, {case}");
+                        mux.frontend.socket_handler_mut().ended = true;
+                    }
+                    if room != usize::MAX {
+                        memory_pass(&mut mux, room);
+                        assert!(!mux.shutting_down(), "it has not read it all, {case}");
+                    }
+                    mux.frontend.socket_handler_mut().room = usize::MAX;
+                    assert_eq!(memory_turn(&mut mux), SessionResult::Close, "{case}");
+                    let sent = &mux.frontend.socket_handler_mut().sent;
+                    assert_eq!(h2_stream_data(sent, 3), b"slow", "{case}");
+                    assert_eq!(h2_goaways(sent), drained_after(5), "{case}");
+                }
+            }
+        }
+    }
+
+    /// A client can end its connection in the middle of a frame that is dropped.
+    /// The rest of that frame never comes, and the session ends once the other
+    /// requests are answered. It used to keep the answers until a timeout closed it,
+    /// and so did that of a client that had left: nothing was written to it, so
+    /// nothing told that it was gone.
+    ///
+    /// TO SEE THIS RED: as for `an_answer_does_not_wait_for_the_end_of_a_dropped_frame`.
     #[test]
     fn a_client_that_ends_inside_a_dropped_frame_has_its_other_answers() {
         use std::io::Write;
@@ -18316,7 +20342,7 @@ mod tests {
             ready_pass(&mut mux);
         }
 
-        // The answer is there before the end of the client, and waits.
+        // The answer is there before the end of the client.
         answer_with_a_page(&mut mux, slots[1]);
         ready_pass(&mut mux);
         half_close(&mut mux, &client);
@@ -18341,8 +20367,7 @@ mod tests {
     /// backend dies in the middle of its answer. The rest of the frame is then
     /// dropped, and no read is left to find that it never comes.
     ///
-    /// TO SEE THIS RED: in `ConnectionH2::skip_orphaned_data_payload`, drop the call
-    /// to `ConnectionH2::end_discard`.
+    /// TO SEE THIS RED: as for `an_answer_does_not_wait_for_the_end_of_a_dropped_frame`.
     #[test]
     fn a_frame_that_is_dropped_behind_the_end_of_its_client_is_over() {
         const BACKEND: Token = Token(1);
@@ -18411,8 +20436,7 @@ mod tests {
     /// client together with its `close_notify`. Those octets were taken for a
     /// frame under way, whose rest was waited for.
     ///
-    /// TO SEE THIS RED: in `ConnectionH2::handle_read`, have `cut_short` ask for
-    /// `size == 0`.
+    /// TO SEE THIS RED: as for `an_answer_does_not_wait_for_the_end_of_a_dropped_frame`.
     #[test]
     fn a_dropped_frame_ends_with_the_last_octets_of_a_tls_client() {
         use std::io::Write;
@@ -18466,6 +20490,81 @@ mod tests {
             }
         }
         assert!(!h2_stream_data(&received, 3).is_empty(), "the whole page");
+    }
+
+    /// The same end over TLS behind the last answer of a worker that stops. The read of
+    /// those last octets is the only one that tells of it, and the last GOAWAY waited for
+    /// nothing else.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_read`
+    /// (`crates/proto/src/protocol/mux/h2.rs`), call `ConnectionH2::end_input` for a read
+    /// without an octet alone.
+    #[test]
+    fn a_drain_ends_with_the_last_octets_of_a_tls_client() {
+        use std::io::Write;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (socket, mut wire, mut client) = h2::tests::handshaken_front_rustls();
+        let mut mux = h2_mux_past_its_preface_over(&pool, socket);
+        let mut say =
+            |mux: &mut Mux<crate::over_mio::FrontRustls, _>, octets: &[u8], over: bool| {
+                client.writer().write_all(octets).expect("room for it");
+                if over {
+                    client.send_close_notify();
+                }
+                // One segment, whatever the number of records.
+                let mut segment = Vec::new();
+                while client.wants_write() {
+                    client.write_tls(&mut segment).expect("a vector takes it");
+                }
+                wire.write_all(&segment).expect("the client must send");
+                test_support::wait_for_input(mux.frontend.socket());
+                let socket = mux.frontend.socket_handler_mut();
+                socket.readiness_delivered(Ready::READABLE);
+            };
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut requests = h2_get_frame(&mut encoder, 1, b"/over");
+        requests.extend(h2_get_frame(&mut encoder, 3, b"/page"));
+        say(&mut mux, &requests, false);
+        let slots = read_h2_requests(&mut mux, &mut std::io::sink(), &[], 2);
+
+        // Ten of the hundred octets of DATA behind the end of a request.
+        let mut late = vec![0, 0, 100, 0, 0, 0, 0, 0, 1];
+        late.resize(9 + 10, b'd');
+        say(&mut mux, &late, false);
+        let events = Ready::READABLE | Ready::WRITABLE;
+        assert_eq!(pass(&mut mux, Token(0), events), SessionResult::Continue);
+        assert!(mux.frontend.is_discarding(), "premise: it is dropped");
+        assert!(!mux.shutting_down(), "one answer is due");
+        answer_with_a_page(&mut mux, slots[1]);
+        let result = pass(&mut mux, Token(0), Ready::WRITABLE);
+        assert_eq!(result, SessionResult::Continue, "the rest is to come");
+        assert!(!mux.shutting_down(), "the rest is to come");
+
+        say(&mut mux, &[b'd'; 10], true);
+        let result = pass(&mut mux, Token(0), Ready::READABLE);
+        assert_eq!(result, SessionResult::Close, "nothing is due any more");
+
+        wire.set_nonblocking(false)
+            .and_then(|()| wire.set_read_timeout(Some(Duration::from_secs(5))))
+            .expect("the client waits for what was said, and not for ever");
+        let mut received = Vec::new();
+        while !is_drained(&received) {
+            let size = client.read_tls(&mut wire).expect("the end must come");
+            assert_ne!(
+                size,
+                0,
+                "the last GOAWAY, behind {:?}",
+                h2_goaways(&received)
+            );
+            client.process_new_packets().expect("whole records");
+            let mut chunk = [0u8; 4096];
+            while let Ok(size @ 1..) = std::io::Read::read(&mut client.reader(), &mut chunk) {
+                received.extend_from_slice(&chunk[..size]);
+            }
+        }
+        assert!(h2_stream_ended(&received, 3), "the whole page");
+        assert_eq!(h2_goaways(&received), drained_after(3));
     }
 
     /// The rest of an upload that is already answered is read and dropped: it

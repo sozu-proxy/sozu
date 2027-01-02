@@ -20,7 +20,8 @@ sozu -c /etc/config.toml state save -f "sozu-state-$(date -Iseconds).txt"
 
 There are three configuration options related to logging:
 
-* `log_level`: sets logging verbosity
+* `log_level`: sets logging verbosity. `sozu logging <filter>` changes it while Sōzu runs; a filter takes
+  64 KiB at most and holds no NUL character, since the workers get it in their environment
 * `log_target`: where logs are sent. It can have the following formats:
   * `stdout`
   * `udp://127.0.0.1:9876`
@@ -39,7 +40,24 @@ record is one `log_access` call, but not one syscall:
 | `file://`  | **fewer than one** | wrapped in a `MultiLineWriter`, which fills a 4096-byte buffer and flushes only whole lines, so one `write(2)` carries every record that fits. Measured at 0.10 writes per record with ~360-byte records. |
 | `stdout`   | one                | the record is rendered into a reused buffer and written at once, however long it is. |
 | `unix://`, `udp://` | one        | same reused buffer, sent as a single datagram, which is also what keeps a datagram framed. |
-| `tcp://`   | one                | same reused buffer, written with `write_all` because a stream may accept fewer bytes than offered. |
+| `tcp://`   | one                | same reused buffer, written with `write_all` because a stream may accept fewer bytes than offered. The wait has a limit, see below. |
+
+#### When a `tcp://` collector is slow or away
+
+Sōzu serves its clients before it logs. A record waits 200 ms at most for the collector to make some
+room, once the buffers of the kernel are full: megabytes of records. Past that, or when the connection
+is lost, Sōzu closes the connection and drops the records until the collector takes another one:
+
+- it connects again at once, then every ten seconds, and never waits for the answer;
+- each process says on its standard output that it drops records, then that it is connected again and
+  how many it dropped. A dropped access log also counts in `unsent-access-logs`;
+- the log of `log_target` comes back as the access logs do.
+
+A target that names its host asks the resolver at each of these connections, and the worker waits for
+that answer: give an IP address if the resolver may be slow. When Sōzu starts, it waits five seconds at
+most for each address of the collector.
+
+#### Lines and records stay whole
 
 Every process of a Sōzu writes to the same file or the same standard output, and a client chooses how
 long some values of a line are. A write to either one therefore never ends in the middle of a line,
@@ -233,11 +251,16 @@ To track connections, follow these gauges:
 
 * `sozu.client.connections` for frontend connections
 * `sozu.backend.connections` for backend connections
+* `sozu.backend.pool.idle` for those of them that wait for a request and serve nobody
 * `sozu.http.active_requests` for currently active connections (a keep alive connection that's waiting
 for the next request is marked as not active)
 
-Client connections should always be higher than backend connections, and backend connections should be higher than
-active requests (an inactive session can keep a backend connection around).
+With HTTP/1.1 and TCP clients, client connections should be higher than backend connections in use
+(`sozu.backend.connections` minus `sozu.backend.pool.idle`), since a client that keeps its connection and asks for nothing
+holds none. An HTTP/2 client can use several at once. Connections at rest outlive their clients, for `back_timeout` at
+most, so the total can be higher than the number of clients behind a burst. Why connections at rest close is in `sozu.backend.pool.evicted.<reason>`: many `hung_up` say that the
+backends close their connections earlier than `back_timeout`, and many `pressure` that the worker lacks descriptors
+(`max_connections`).
 
 These metrics are closely linked to resource usage, which is tracked by the following:
 
@@ -246,9 +269,10 @@ one for the connection to the main process, one for the metrics socket, then one
 one per backend connection. So the number of connections should always be close to (but lower than) the slab count.
 A listener holds its slot for its whole lifetime — from `add-listener` to `remove-listener`, whether it is currently
 activated or not — so a deactivated listener still counts for one, and `remove-listener` is what gives the slot back.
-`sozu.slab.listener_entries` counts those listener slots. They are not charged to the accept gate nor to the room
-sized for connections, so subtract them from `sozu.slab.entries` before comparing it with the connections: a worker
-holding thousands of listeners and no connection is idle, not full.
+`sozu.slab.listener_entries` counts those listener slots. A UDP flow holds a slot too, until it ends
+(`sozu.udp.active_flows`), and so does a backend connection at rest (`sozu.backend.pool.idle`). None of them is charged
+to the accept gate nor to the room sized for connections, so subtract the three from `sozu.slab.entries` before comparing
+it with the connections in use: a worker holding thousands of listeners and no connection is idle, not full.
 * `sozu.buffer.in_use` (renamed from `sozu.buffer.number`): number of buffers used in the buffer pool. Inactive sessions and requests for which we send
 a default answer (400, 404, 413, 503 HTTP errors) do not use buffers. Active HTTP sessions use one buffer (except
 in pipelining mode), WebSocket sessions use two buffers. So the number of buffers should always be lower than the

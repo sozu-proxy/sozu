@@ -73,8 +73,10 @@ catching.
 | Category | Where it lives | Needs | Gating | Per-PR? |
 |---|---|---|---|---|
 | **Unit** | `#[cfg(test)] mod tests` beside each module in `crates/proto/src/**`, `crates/command/src/**` | nothing beyond `protoc`, a C compiler + toolchain | run by `cargo test -p sozu-proto` | yes |
-| **Vendored crates** | `#[cfg(test)] mod tests` in `crates/client/src/**` and the three connectors' `src/**`, their `tests/`, plus the unit tests in `crates/poule/src/`, the integration tests `crates/poule/test/{test,buffer,refused_growth}.rs` and `crates/kawa/{src,tests,examples}/**` | `protoc`, and a C compiler for `aws-lc-sys` (every connector reaches it) | `vendored-crates` CI job: `cargo clippy --all-targets -- -D warnings` and `cargo test`, over `sozu-client`, the three connectors, `poule` and `kawa`, in a default cell and an `--all-features` one. The job also lints `sozu` without the features `connector-pki`, `connector-pulsar`, `exporter-prometheus` and `exporter-pulsar`, which are on by default, then with each alone and with the four together, and runs its unit tests and `documented_commands` with `connector-pki,exporter-prometheus`, then with the four, `connector_pki_log_target` and `exporter_prometheus_log_target` beside them: no other job builds some of these commands without the others. `default-members` leaves the first four out of a bare `cargo test`, so reach them with `-p` locally; reach `kawa` in a command of its own, with `cargo test -p kawa --release`, and with `cargo test -p kawa --lib` for the unit tests that need the debug assertions. `kawa` is also tested without `simd`, and in the `kawa-aarch64` job, on an ARM machine, for its NEON scan. Both jobs set `KAWA_REQUIRE_SIMD` where `simd` is on: the tests that compare the vector scan with the scalar one then fail on a processor that has no vector one, instead of comparing the scalar scan with itself | yes |
+| **Vendored crates** | `#[cfg(test)] mod tests` in `crates/client/src/**` and the connectors' `src/**`, their `tests/`, plus the unit tests in `crates/poule/src/`, the integration tests `crates/poule/test/{test,buffer,refused_growth}.rs` and `crates/kawa/{src,tests,examples}/**` | `protoc`, and a C compiler for `aws-lc-sys` (every connector reaches it) | `vendored-crates` CI job: `cargo clippy --all-targets -- -D warnings` and `cargo test`, over `sozu-client`, the connectors, `poule` and `kawa`, in a default cell and an `--all-features` one. `sozu-connector-contract` is in the same cells, and has its own row below. The job also lints `sozu` without the features `connector-pki`, `connector-pulsar`, `exporter-prometheus` and `exporter-pulsar`, which are on by default, and `connector-acme`, `connector-admin` and `connector-http`, which are not, then with each alone and with the seven together, and runs its unit tests and `documented_commands` with `connector-pki,exporter-prometheus`, `documented_commands` and `connector_issuer` with `connector-http`, then with `connector-admin`, and all of these with the seven, `connector_acme_log_target`, `connector_pki_log_target` and `exporter_prometheus_log_target` beside them: no other job builds some of these commands without the others. `default-members` leaves the first five out of a bare `cargo test`, so reach them with `-p` locally; reach `kawa` in a command of its own, with `cargo test -p kawa --release`, and with `cargo test -p kawa --lib` for the unit tests that need the debug assertions. `kawa` is also tested without `simd`, and in the `kawa-aarch64` job, on an ARM machine, for its NEON scan. Both jobs set `KAWA_REQUIRE_SIMD` where `simd` is on: the tests that compare the vector scan with the scalar one then fail on a processor that has no vector one, instead of comparing the scalar scan with itself | yes |
 | **Unit (connector)** | `#[cfg(test)] mod tests` in `crates/connectors/prometheus/src/**`; the route-level ones of `svc/http/server/handler.rs` run `/metrics` against a stand-in for Sōzu on a unix socket; and its `tests/`, on where its log goes | nothing beyond `protoc`, a C compiler + toolchain; the crate is outside `default-members`, so name it with `-p` | `connectors` CI job (`cargo test -p sozu-prometheus-connector`) | yes |
+| **Contract (connectors)** | `crates/connectors/contract/tests/`: `cases` plays the accepted and refused requests of `fixtures/cases.json`, then removes each statement of the policies, each branch and each term, and wants a case to turn red; `official_samples` reads the tokens that every implementation of Biscuit shares; `routes` and `types` compare the code with the two OpenAPI documents; `sans_io` reads the sources | nothing beyond the toolchain; the crate is outside `default-members`, so name it with `-p`. The mutations take 35 s on four cores without optimisation | `vendored-crates` CI job (`cargo test -p sozu-connector-contract`) | yes |
+| **Issuer (connectors)** | `crates/connectors/issuer/tests/`: what the issuer signs is given to the policies of the contract, as an instance will do; `issuer_refusals` and `issuer_restore` hold the limits that no policy has, and an older copy of the journal; `command_line` and `secrets` run the binary; `certificates` opens TLS connections in memory | nothing beyond a C compiler for `aws-lc-sys`; the crate is outside `default-members`, so name it with `-p` | `vendored-crates` CI job (`cargo test -p sozu-connector-issuer`) | yes |
 | **Integration / e2e** | `crates/testing/e2e/src/tests/*` (registered in `crates/testing/e2e/src/tests/mod.rs`), mocks in `crates/testing/e2e/src/mock/*` | spawns real workers + mock clients/backends; `h2spec` for one conformance test | `cargo test -p sozu-e2e` | yes |
 | **Real gRPC e2e** | `crates/testing/e2e/src/tests/grpc_tests.rs` + `crates/testing/e2e/proto/lifecycle_grpc.proto` | Tonic client/server; HTTPS frontend negotiates ALPN `h2` to an h2c cluster, or raw TCP carries h2c unchanged; real Tonic deadline and cancellation release their stream resources | dedicated `gRPC E2E` workflow; `grpc-e2e` feature | yes |
 | **Fuzz** | `crates/testing/fuzz/fuzz_targets/*` (out-of-workspace `sozu-fuzz` crate) | nightly toolchain + `cargo-fuzz` | `fuzz` CI job (nightly toolchain, 300 s/target in every full run, see §3); `#[ignore]`-style runtime skip when prereqs absent | no: in the merge queue (300 s/target); daily 900 s sweep in `simulation-sweep.yml` |
@@ -326,6 +328,10 @@ without an image on Docker Hub, and `docker build .` reproduces it.
 `Parity (tests)` holds a pull request to the jobs it has. They repeat all the tests of the initial state but sixteen,
 which need ring, OpenSSL or FIPS, so a move that is not declared shows on the pull request.
 
+The simulations run side by side, half as many programs at a time as the machine has processors
+(`.github/scripts/test_side_by_side.py`). Those of `crates/runtime-moonpool` and of `crates/testing/differential` wait
+in real time, and a busy machine makes them late, so only one of these runs at a time.
+
 The benchmarks (Criterion, bombardier, the logger) are in `.github/workflows/benchmarks.yml` and run on `main` after a
 merge, and on a tag. No number they print is compared with a threshold, and no merge waits for them. On `main` one run
 goes at a time and the next one measures the latest commit, so when several merges land within the 40 minutes of a run,
@@ -556,6 +562,7 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `command_channel_walk` | `COMMAND_CHANNEL` | the command channel, `Channel`: the sessions of the main process with a worker, a client, the command line or a reader of events, through hot upgrades | 256 × 1500 |
 | `pool_walk` | `POOL` | the buffer pool, `poule::Pool`, and its bookkeeping alone, `poule::slots::Slots` | 256 × 400 |
 | `checkout_walk` | `CHECKOUT` | the buffers of a worker, `Checkout`, and the pool that lends them, `sozu_proto::pool::Pool` | 256 × 400 |
+| `idle_pool_walk` | `IDLE_POOL` | the backend connections of a worker that no session holds, `IdlePool`: which one serves a request, which one closes and when, [#124](https://github.com/sozu-proxy/sozu/issues/124) | 256 × 600 |
 | `kawa_h1_walk` | `KAWA_H1` | the HTTP/1.1 of `kawa`: its parser, its converter, the buffer they share and the fields of a connection, against a reader of whole messages | 1024 × 600 |
 | `kawa_hpack_walk` | `KAWA_HPACK` | the field blocks of HTTP/2 in `kawa`, `Encoder` and `Decoder`, against a codec written from RFC 7541: changes of the table size, blocks that are lost and blocks that are damaged | 1024 × 200 |
 | `kawa_h2_walk` | `KAWA_H2` | the HTTP/2 of `kawa`: its frames, and the messages that a proxy takes from HTTP/2 or HTTP/1.1 and gives to either, or to a client of HTTP/1.0, against a reader of whole connections | 1024 × 400 |
@@ -566,22 +573,23 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `admission_walk` | `ADMISSION` | which connections a worker serves, keeps waiting or refuses, and which sessions it closes for them, `Admission` and `SessionManager` | 256 × 600 |
 | `websocket_pipe_walk` | `WEBSOCKET_PIPE` | WebSocket sessions, in the clear and behind TLS: `Mux`, which lets an upgrade pass, `Pipe`, which takes its connections over, and `FrontRustls` | 1000 × 400 |
 | `session_start_walk` | `SESSION_START` | the beginning of HTTP and HTTPS sessions, from the accept to the first answer, and the proxies that hold them, `HttpProxy` and `HttpsProxy`: the PROXY header, the handshake of TLS, a TLS connection that breaks, the bytes that tell HTTP/2 from HTTP/1.1, and `request_timeout` | 1000 × 300 |
-| `main_process_simulation` | `MAIN_PROCESS` | the whole main process, `CommandHub`, between its clients and simulated workers: orders, saved states, upgrades, stops and restarts, and what the audit trail says of them | 256 × 400 |
+| `main_process_simulation` | `MAIN_PROCESS` | the whole main process, `CommandHub`, between its clients and its workers, which are those of production and serve clients over HTTP, HTTPS, TCP and UDP: orders, saved states, upgrades, stops and restarts, what the audit trail says of them, and whether everyone is served meanwhile | 256 × 400 |
 | `http_session_sim` | `HTTP_SESSION` | whole HTTP sessions, `Mux`: clients and backends that speak HTTP/1.1 or HTTP/2, whose requests, answers, windows, resets, silences and departures may cross at any byte, and whose heads may be longer than a buffer, on a whole worker that may be full | 256 × 400 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
 variables of §3, the swarm draw, the registry of known seeds, the verdict, a pair
 of Unix sockets held in memory, `Socket`, which its tests compare with a real
 pair, the simulated network, the event loop of a worker over it, an HTTP listener on
-that loop, the peers that speak HTTP/1.1 or HTTP/2 to it, and the TLS of a client. A
+that loop, the peers that speak HTTP/1.1 or HTTP/2 to it, the TLS of a client, and the
+certificates that a listener may show. A
 campaign fails when a seed fails, and also when no seed reached a state that the
 harness marks as one it must build.
 
 `mutable_commands_simulation` instantiates no worker, socket or TLS provider. It
 does not prove main-to-worker fan-out, mixed worker acknowledgements or an
-unknown transport outcome: `main_process_simulation` does, with workers that hold a
-`ConfigState` and no traffic. What a real worker makes of an order requires the
-process-level e2e suites.
+unknown transport outcome: `main_process_simulation` does. Its workers are those of
+production, and serve clients over HTTP/1.1, HTTP/2, TCP and UDP, with certificates that
+the orders change.
 
 `kawa_h1_walk` and `kawa_h2_walk`, whose messages may come on HTTP/1.1, run several
 times, in the PR job and every night, because the HTTP/1.1 parser is chosen in part
@@ -650,6 +658,13 @@ accepts its clients itself. `SimNetwork::connect` puts a client in its queue, an
 `crates/testing/sim/src/linux/listener.rs` compares it with a listening socket of
 Linux in the same way.
 
+Several workers can run on that network, each a process of the same machine.
+`SimNetwork::another_process` gives the next one an epoll of its own, and
+`SimNetwork::share` gives it a listening socket that another one has, as when the main
+process replaces a worker. The clients in the queue stay there until one of the two
+accepts them, and they are reset if both close the socket first. The comparison with
+Linux plays that too, with two epolls.
+
 The world also moves in the middle of a pass: `SimNetwork::meanwhile` runs a step of
 the harness before each call of the proxy.
 
@@ -681,8 +696,9 @@ worker of production: `Worker` (`crates/testing/sim/src/worker.rs`) holds a
 the clusters and the backends as orders on the command channel and checks each answer.
 The worker accepts its clients itself, so some wait at the door of a full worker, some are
 let go, and others lose their session to make room. The harness reads in the counters how
-many were, and accepts no more than that. Take this worker for a new harness, unless it
-has to see a session between two calls.
+many were, and accepts no more than that. Several of these workers can share a thread, each
+with its own clock, timers, metrics and logger. Take this worker for a new harness, unless
+it has to see a session between two calls.
 
 ### A worker on Moonpool
 
@@ -728,26 +744,84 @@ the traits of `moonpool-core`, and run on tokio in the first case. Then it compa
 
 - what each client and each backend received, message by message, and how each connection
   ended;
-- every counter and every gauge of the worker, but those of the process and of the buffers.
+- each line of the access log, without its times, and without a number of bytes that depends
+  on who is faster;
+- every counter and every gauge of the worker, but those of the process, of the buffers and
+  of the seconds that go by.
 
-No model says what a worker has to answer, so a bug that both runs show alike passes, unless
-a peer waits for nothing, receives a wrong byte, the answer to another request, or no HTTP
-at all: each of these fails a run by itself. The harnesses of `sozu-sim` are for the rest.
+But for `orders_on_both`, `health_on_both` and the two harnesses of datagrams, no model says
+what a worker has to answer, so a bug that both runs show alike passes, unless a peer waits
+for nothing, receives a wrong byte, the answer to another request, or no HTTP at all: each of
+these fails a run by itself. So does a request that has no line in the access log, or two, or
+another id (`Sozu-Id`) there than its backend and its client heard, and a gauge of requests or
+of draining sessions that is not 0 once nobody is left. The harnesses of `sozu-sim` are for the
+rest.
 
 **A scenario leaves nothing to chance.** Two right workers can differ when who is faster
 decides, and such a difference would teach us to look away. `Scenario` lists the cases, and
 draws none of them. When a seed differs, ask first whether the scenario allowed it.
 
 A run on mio waits for real deadlines, so a sweep plays six scenarios at a time. Its
-scenarios bear a machine with four times as much to do as it has processors.
+scenarios bear a machine with four times as much to do as it has processors. The ones of
+`health_on_both` mostly wait for the next probe, so it plays a hundred.
 
 `https1_on_both` is the traffic of `http1_on_both` over TLS, up to who says goodbye
 (`close_notify`) and when. Its clients are `rustls`, as the ones of `sozu_sim::tls`, and
 their record says which version, key exchange, protocol and certificate the worker chose.
 
-`http1_on_both` and `https1_on_both` also check that a seed tells one story: another process
-plays the same seeds on Moonpool, and each worker gets the same events at the same times.
-The keys of TLS are drawn from the system, and nothing that the worker sees depends on them.
+`http2_on_both` has HTTP/2 on one side of the worker or on both, with small windows, frames cut
+in pieces, trailers and requests that one side gives up on. Its peers write and read frames
+with the endpoint of `sozu_sim::peer::http2`, which shares nothing with `kawa` but its HPACK
+coder. The number of DATA and WINDOW_UPDATE frames depends on who is faster, so it is not
+compared: the messages are, and the bytes that each side wrote and read.
+
+`tcp_on_both` relays bytes for two peers that speak at the same time and end in every way. A
+PROXY header comes from the client, goes to the backend, or both: handed over, or replaced by
+another one that has to name the same client. Two times in three the listener chooses the
+cluster by the name in a ClientHello. The peers then have a session of TLS, of which the
+worker opens nothing, or the client goes on behind that message without a wait. In the three
+comparisons of HTTP, one time in four the clients come through a proxy that sends such a
+header.
+
+`orders_on_both` changes the worker while it serves. A seed draws up to a hundred acts, and
+each is over before the next one starts: an order of the main process, or what one of six
+clients does over HTTP/1 or TCP. Listeners, clusters, frontends and backends come, change and
+go, sources have limits, sessions are closed, and the worker stops in the end, with clients or
+without. In half of the seeds it has less room than there are clients, of connections or of
+buffers, so it closes who rests, refuses who comes, or leaves who waits outside. Here a model
+does say what has to come of each act (`crates/testing/differential/src/changes/model.rs`),
+and the comparison is with it as much as between the two runs. After each order the worker
+has to hold the state that its main process holds, by the hash of each cluster.
+
+`health_on_both` is the traffic of `orders_on_both` with health checks. Clusters get a check,
+another one, or none, and the backends answer probes with a right or a wrong status, half an
+answer, nothing, a close or a reset, or listen no more. The model says which backends the
+worker has to take out and which it has to bring back, within how long, and that it says
+nothing else. A client is never served by a backend that is out, unless they all are and the
+cluster still serves then. On Moonpool the time of each probe is checked as well: none leaves
+before its interval is over, or ends after its deadline, and none comes once its check is gone.
+
+`udp_on_both` sends datagrams. Clients that share an address or a network open flows, their
+backends answer, stop and come back, and orders of every kind come meanwhile. A crowd of 80
+comes at once now and then, which is more than the worker reads from a socket before it looks
+at the others, and somebody is served over HTTP beside it. A model
+(`crates/testing/differential/src/flows/model.rs`) says where each datagram goes, with or
+without a PROXY header, which flows end, and what the worker counts, one datagram at a time.
+
+`moonpool-core` 0.9 has no datagram, so `DatagramNetwork` (`crates/runtime-moonpool/src/datagrams.rs`)
+carries them between the sockets of the worker and those of its peers, in the virtual time of
+Moonpool. It can lose some, double others, let them cross or bring many at once, which nobody
+could observe on real sockets. So `udp_with_losses` plays on Moonpool alone, and compares the
+worker with what the network says that it carried: the worker makes no datagram and keeps none,
+mixes no two flows, ends none without a reason, and counts each datagram that it does not send.
+Once the network is well again, every client is served.
+
+Each of the eight also checks that a seed tells one story: another process plays the same
+seeds on Moonpool, from the last to the first, and each worker gets the same events at the same
+times. The keys of TLS are drawn from the system, and nothing that the worker sees depends on
+them. A harness that waits for two things at once does so with `select_biased!`:
+`futures::select!` looks first at a branch that depends on the other threads of the process, so
+clippy refuses it (`clippy.toml`).
 
 ```bash
 cargo test -p sozu-differential
@@ -772,14 +846,31 @@ http(
 )
 ```
 
-`https(name, steps)` is the same behind TLS, and a client goes through a handshake before its
-first step, unless this step is about the handshake (`greets`, `greets_in_vain`, `connects`).
+`https(name, steps)` is the same behind TLS, `http2` and `https2` have clients that speak
+HTTP/2, and `served_in_http2` gives them such backends: a step is then about a stream,
+`client(0).on(3)`. A client goes through a handshake before its first step, unless this step
+is about the handshake (`greets`, `greets_in_vain`, `connects`).
 
-A step starts once the one before is over, and a peer that hears something else than its
-step says fails the run, on either runtime. `backend(1)` is the second connection that the
-worker opens, so a conversation also says which connection carries a request. Each is played
-once on mio, and over three networks on Moonpool. The [parity matrix](parity-matrix.md) names
-them: [the column of the second runtime](#parity-with-the-initial-state) says how.
+The main process takes a step too: an order that the worker follows (`order`), answers with
+something (`order_that_tells`) or refuses (`order_in_vain`), a look at what the worker counts
+by then (`counts`), or a stop. The limits of the worker, which no order gives, are in
+`where_the_worker_has`. `beside` gives the host `served` more backends, and
+`backend_is_removed` takes the first one away.
+
+Behind its steps a conversation can say what the access log has (`is_logged`, a part of each
+of its lines, and no line more) and what the worker counted (`ends_with_counts`). The id of
+the first request that somebody hears of is written `ID-0`, the next one `ID-1`.
+
+A step starts once the one before is over, and a peer that hears something else than its step
+says fails the run, on either runtime. On Moonpool a step also has to follow within 200
+milliseconds of virtual time, and the time of its bytes: a worker that missed an event wakes
+within a second for another reason, and nobody would notice. A conversation where a deadline
+has to pass says so (`within`, `where_zombies_last`, `waits_for_a_deadline`).
+
+`backend(1)` is the second connection that the worker opens, so a conversation also says which
+connection carries a request. Each is played once on mio, and over three networks on Moonpool.
+The [parity matrix](parity-matrix.md) names them: [the column of the second
+runtime](#parity-with-the-initial-state) says how.
 
 ```bash
 SOZU_CONVERSATION=tunnel cargo test -p sozu-differential \
@@ -932,6 +1023,12 @@ What drives a core, or measures what it did, has no caller to give it the time:
 per worker thread. In production it is the system's. A harness holds a
 `clock::GivenClock` for the length of a run and moves it with `advance`, so all of
 them see the same instant. `sans_io.rs` lists these files too.
+
+The clock is not the only thing that a worker has for its whole thread: its timers, its
+metrics and its logger are there too. A harness that runs several workers on one thread
+keeps each in a `GivenThread` (`crates/proto/src/thread.rs`), which puts the variables of
+this worker in place for the time of a turn. `sans_io.rs` also fails when a
+`thread_local!` is neither swapped there nor listed with what makes it harmless.
 
 ### Recipe: adding a simulator over another core
 
@@ -1562,18 +1659,22 @@ python3 .github/scripts/check_parity.py source --base main     # what `Parity (s
 ```
 
 **The column of the second runtime.** In tests a worker also runs on Moonpool, and must do there what it
-does on mio. A family says of each of its behaviours, or of none, whether it holds on both:
+does on mio. Every behaviour says whether it holds on both:
 
 ```toml
 runtimes = ["tunnel"]              # conversations of `sozu-differential` that show it on both
-core = true                        # the runtime has no part in it: the same code decides once the bytes are there
-one_runtime = "why"                # Moonpool cannot play it, or not yet
+simulations = ["a_walk"]           # simulations of `sozu-sim` that show it, with the main process and its workers on Moonpool
+core = true                        # the runtime has no part in it: the same code decides once the bytes are there, or no worker does it
+one_runtime = "why"                # Moonpool cannot play it
 ```
 
-When in doubt between the first two, write the conversation: what the runtime says matters as soon as the
-behaviour depends on how bytes are cut, on an end or a reset, on room in a socket, on a deadline, or on the
-order of two events. The check fails when a behaviour has no answer in a family that gives some, when a name
-is not one of a conversation, and when no behaviour names a conversation.
+A conversation is about one worker. What takes several of them, or the main process, is for a simulation:
+the tests that the behaviour names show it on mio.
+
+When in doubt between a conversation and `core`, write the conversation: what the runtime says matters as soon
+as the behaviour depends on how bytes are cut, on an end or a reset, on room in a socket, on a deadline, or on
+the order of two events. The check fails when a behaviour has no answer, when a name is not one of a
+conversation or of a simulation, and when no behaviour names a conversation.
 
 What it cannot see is listed in the header of the script. The main one: a test weakened outside its
 verdicts, by fewer iterations, a shorter payload or a longer timeout. Reviewing the diff of a test stays

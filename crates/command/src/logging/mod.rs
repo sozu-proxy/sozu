@@ -7,6 +7,7 @@ pub mod access_logs;
 pub mod display;
 #[macro_use]
 pub mod logs;
+mod outage;
 
 use std::net::AddrParseError;
 

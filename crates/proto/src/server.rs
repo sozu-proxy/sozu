@@ -1,7 +1,7 @@
 //! event loop management
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     io::Error as IoError,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -14,7 +14,8 @@ use std::{
 
 use slab::Slab;
 use sozu_command::{
-    channel::{Channel, ChannelError},
+    ObjectKind,
+    channel::{Channel, ChannelError, ChannelStream},
     config::MetricDetailLevel,
     listener_key::ListenerKey,
     logging,
@@ -41,8 +42,10 @@ use crate::metrics::names;
 use crate::{
     AcceptError, DrainedSession, Protocol, ProxyConfiguration, ProxySession, SessionIsToBeClosed,
     SessionTarget, SoftStopDrain, Token,
-    admission::{Admission, BUFFERS_PER_REQUEST, Connection, Evictions, Step, WorkerFacts},
-    backends::{Backend, BackendMap, PassiveDetection},
+    admission::{
+        Admission, BUFFERS_PER_REQUEST, Connection, Evictions, IdleGrace, Step, WorkerFacts,
+    },
+    backends::{Backend, BackendMap, BackendStatus, PassiveDetection},
     clock,
     features::FEATURES,
     health_check::HealthChecker,
@@ -51,10 +54,11 @@ use crate::{
     metrics::METRICS,
     pool::Pool,
     protected_health_check::ProtectedWorker,
+    protocol::mux::idle_backends::IdleBackends,
     runtime::{Handoff, Runtime, WorkerNetwork},
     system_roots, tcp,
     timer::Timer,
-    transport::Network,
+    transport::{Named, Network},
     turn::{self, AfterRun, AfterTurn, SessionQueue, SharedSession},
     udp::{self, UdpProbeNetwork},
 };
@@ -122,6 +126,17 @@ fn per_source_bucket(peer: &SocketAddr) -> &'static str {
 /// — the binary `accept_queue.backpressure` gauge collapses that duration.
 const ACCEPT_SATURATION_TICK: Duration = Duration::from_secs(1);
 
+/// How long a soft stop waits for the first request of the clients whose connection is
+/// opening (`Worker::first_request_by`), both since the order and since it last heard of
+/// them. This request comes one round trip behind the connection with TLS 1.3 and two
+/// with TLS 1.2, so the slowest of them have one second for each.
+const FIRST_REQUEST_GRACE: Duration = Duration::from_secs(2);
+
+/// How long a soft stop waits for the first bytes of a client, since its session began.
+/// They leave right behind its connection: one that is silent for longer, as the spare
+/// connection of a browser is, asks for nothing.
+const FIRST_BYTES_GRACE: Duration = Duration::from_millis(50);
+
 /// The channel of a worker to the main process, over the socket `S`.
 pub type WorkerChannel<S> = Channel<WorkerResponse, WorkerRequest, S>;
 
@@ -169,6 +184,40 @@ fn is_frontend_removal(request: &Request) -> bool {
                 | RequestType::RemoveUdpFrontend(_)
         )
     )
+}
+
+/// Whether an addition that the state refused with `error` must not reach the
+/// proxies. They would take it, answer ok, and hold something that the state
+/// does not: a second listener on the key of the first, of which an order then
+/// finds either one; a second rule for one route, or a listener that routes to
+/// another cluster, that the removal the state knows of leaves behind. A TCP or
+/// UDP frontend that is there already goes through: the proxies are left as
+/// they are, and ok is the right answer. For one of another cluster, TCP has
+/// its own refusal (`TcpListener::validate_new_tcp_front`,
+/// `crates/proto/src/tcp.rs`).
+fn is_refused_addition(request: &Request, error: &StateError) -> bool {
+    // Several orders add an HTTP or HTTPS frontend, by what it carries
+    // (`RequestType::add_http_frontend`). The error names the frontend for all of them.
+    if let StateError::Exists {
+        kind: ObjectKind::HttpFrontend | ObjectKind::HttpsFrontend,
+        ..
+    } = error
+    {
+        return true;
+    }
+    match request.request_type {
+        Some(
+            RequestType::AddHttpListener(_)
+            | RequestType::AddHttpsListener(_)
+            | RequestType::AddHttpsListenerWithClientAuth(_)
+            | RequestType::AddTcpListener(_)
+            | RequestType::AddUdpListener(_),
+        ) => true,
+        Some(RequestType::AddUdpFrontend(_)) => {
+            matches!(error, StateError::UdpFrontendAddressTaken { .. })
+        }
+        _ => false,
+    }
 }
 
 /// Build the `WorkerMetricDetailStatus` content payload returned in
@@ -278,6 +327,23 @@ pub enum ServerError {
     ReadInitialMessage(ChannelError),
     #[error("could not answer the initial message of the main process: {0}")]
     WriteInitialAnswer(ChannelError),
+}
+
+/// How long a worker that gives up waits for the first order of the main process, which
+/// comes right after the launch. It comes later only when the main process is still handing
+/// listening sockets over: past this wait, the worker leaves without a word.
+const REFUSAL_WAIT: Duration = Duration::from_secs(1);
+
+/// Answer the first order of the main process, on `channel`, with the reason for which
+/// this worker does not start. The worker exits next. The main process would only see
+/// its channel close: it logs the reason, and gives it to `sozu status`.
+pub fn refuse_to_start<S: ChannelStream>(
+    channel: &mut WorkerChannel<S>,
+    reason: &dyn std::error::Error,
+) -> Result<(), ChannelError> {
+    channel.blocking()?;
+    let order = channel.read_message_blocking_timeout(Some(REFUSAL_WAIT))?;
+    channel.write_message(&WorkerResponse::error(order.id, reason))
 }
 
 /// Where the blocking handshake before `Server::run` stands.
@@ -417,6 +483,8 @@ pub struct Worker<R: Runtime> {
     health_checker: HealthChecker<R::Network>,
     http: Rc<RefCell<http::HttpProxy<R::Network>>>,
     https: Rc<RefCell<https::HttpsProxy<R::Network>>>,
+    /// The backend connections that no session holds.
+    idle_backends: Rc<RefCell<IdleBackends<Named<R::Network>>>>,
     last_sessions_len: usize,
     last_shutting_down_message: Option<Instant>,
     last_zombie_check: Instant,
@@ -453,11 +521,16 @@ pub struct Worker<R: Runtime> {
     scm: R::Handoff,
     sessions: Rc<RefCell<SessionManager>>,
     should_poll_at: Option<Instant>,
+    /// Up to when it has heard its peers, which it judges their deadlines by.
+    heard: turn::Heard,
     shutting_down: Option<String>,
     /// When the worker received its `SoftStop`. Every drain deadline counts
     /// from it (`SoftStopDrain::for_pipe`, `crates/proto/src/lib.rs`), whichever pass
     /// first sees the session.
     soft_stop_at: Option<Instant>,
+    /// Whether the time of a client is over by the clock, and the worker has yet to hear
+    /// what it sent by then (`Worker::first_request_by`). The next wait only asks for that.
+    hears_before_it_leaves: bool,
     /// Whether `Worker::shut_down_sessions` logged the start of the TCP and
     /// WebSocket drain, which it does once, on the first pass that finds a
     /// session draining.
@@ -606,7 +679,7 @@ impl<R: Runtime> Worker<R> {
     /// they are not given.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        network: R::Network,
+        mut network: R::Network,
         channel: WorkerChannel<R::Channel>,
         scm: R::Handoff,
         sessions: Rc<RefCell<SessionManager>>,
@@ -624,6 +697,14 @@ impl<R: Runtime> Worker<R> {
         });
 
         let base_sessions_count = sessions.borrow().slab.len();
+        let idle_backends = IdleBackends::new(sessions.clone(), Rc::downgrade(&pool), clock::now());
+        let idle_backends = Rc::new(RefCell::new(idle_backends));
+        // Every proxy below gets a clone of this network. The pool does not outlive the
+        // worker for it: the sessions that it knows hold those proxies.
+        let pool_of_the_worker = Rc::downgrade(&idle_backends);
+        network.make_room_with(Rc::new(move || {
+            (pool_of_the_worker.upgrade()).is_some_and(|pool| IdleBackends::make_room(&pool))
+        }));
 
         let http = Rc::new(RefCell::new(match http {
             Some(http) => http,
@@ -644,6 +725,10 @@ impl<R: Runtime> Worker<R> {
                 backends.clone(),
             ),
         }));
+
+        // Also those that were made elsewhere.
+        http.borrow_mut().share_backends(Rc::clone(&idle_backends));
+        https.borrow_mut().share_backends(Rc::clone(&idle_backends));
 
         let tcp = Rc::new(RefCell::new(match tcp {
             Some(tcp) => tcp,
@@ -680,6 +765,7 @@ impl<R: Runtime> Worker<R> {
             health_checker: HealthChecker::new(clock::tls_time(), system_roots::shared()),
             http,
             https,
+            idle_backends,
             last_sessions_len: 0, // to be reset by `Worker::start`
             last_shutting_down_message: None,
             last_zombie_check: clock::now(), // to be reset by `Worker::start`
@@ -696,8 +782,10 @@ impl<R: Runtime> Worker<R> {
             scm,
             sessions,
             should_poll_at: None,
+            heard: turn::Heard::default(),
             shutting_down: None,
             soft_stop_at: None,
+            hears_before_it_leaves: false,
             drain_announced: false,
             closing_sessions: SessionQueue::default(),
             yielded_sessions: SessionQueue::default(),
@@ -714,6 +802,36 @@ impl<R: Runtime> Worker<R> {
             worker.prepare_default_certificates();
         }
 
+        let listener_scm_batches = server_config.listener_scm_batches();
+        let applied = worker.apply_initial_state(initial_state, listener_scm_batches);
+        if let Err(error) = applied {
+            if expects_initial_status
+                && let Err(untold) = refuse_to_start(&mut worker.channel, &error)
+            {
+                error!("the main process is not told that {}: {}", error, untold);
+            }
+            return Err(error);
+        }
+
+        if expects_initial_status {
+            // the main process sends a Status message, so we can notify it
+            // when the initial state is loaded; a protected health check
+            // bootstrap may come first, see `Worker::await_initial_status`
+            worker.block_channel();
+            worker.await_initial_status()?;
+            worker.unblock_channel();
+        }
+
+        Ok(worker)
+    }
+
+    /// Take the listening sockets that come with this worker, then the state that it
+    /// starts from.
+    fn apply_initial_state(
+        &mut self,
+        initial_state: Option<InitialState>,
+        listener_scm_batches: bool,
+    ) -> Result<(), ServerError> {
         // Take the retiring worker's listening sockets BEFORE applying the
         // initial state, because that state is what adopts them.
         //
@@ -735,53 +853,41 @@ impl<R: Runtime> Worker<R> {
         // one empty manifest and binds each configured listener during
         // activation.
         info!("will try to receive listeners");
-        worker
-            .scm
+        self.scm
             .set_blocking(true)
             .map_err(|scm_err| ServerError::ScmSocket {
                 msg: "Could not set the scm socket to blocking".to_string(),
                 scm_err,
             })?;
-        let received = if server_config.listener_scm_batches() {
-            worker.scm.receive_listener_batches()
+        let received = if listener_scm_batches {
+            self.scm.receive_listener_batches()
         } else {
-            worker.scm.receive_listeners()
+            self.scm.receive_listeners()
         };
         let listeners = received.map_err(|scm_err| ServerError::ScmSocket {
             msg: "could not receive listeners from the scm socket".to_string(),
             scm_err,
         })?;
-        worker
-            .scm
+        self.scm
             .set_blocking(false)
             .map_err(|scm_err| ServerError::ScmSocket {
                 msg: "Could not set the scm socket to unblocking".to_string(),
                 scm_err,
             })?;
         info!("received listeners: {:?}", listeners);
-        worker.scm_listeners = Some(listeners);
+        self.scm_listeners = Some(listeners);
 
         if let Some(state) = initial_state
-            && let Err(error) = worker.replay_initial_state(state)
+            && let Err(error) = self.replay_initial_state(state)
         {
-            if let Some(listeners) = worker.scm_listeners.take() {
-                worker.close_inherited_sockets(listeners);
+            if let Some(listeners) = self.scm_listeners.take() {
+                self.close_inherited_sockets(listeners);
             }
             return Err(error);
         }
 
-        worker.report_unclaimed_inherited_sockets();
-
-        if expects_initial_status {
-            // the main process sends a Status message, so we can notify it
-            // when the initial state is loaded; a protected health check
-            // bootstrap may come first, see `Worker::await_initial_status`
-            worker.block_channel();
-            worker.await_initial_status()?;
-            worker.unblock_channel();
-        }
-
-        Ok(worker)
+        self.report_unclaimed_inherited_sockets();
+        Ok(())
     }
 
     /// Have the health checks trust these authorities instead of the ones the system
@@ -789,6 +895,22 @@ impl<R: Runtime> Worker<R> {
     #[cfg(any(test, feature = "e2e-hooks"))]
     pub fn replace_system_roots(&mut self, roots: std::sync::Arc<rustls::RootCertStore>) {
         self.health_checker.replace_system_roots(roots);
+    }
+
+    /// The configuration that it applied, for who compares it with the one of the main
+    /// process.
+    pub fn config_state(&self) -> &ConfigState {
+        &self.config_state
+    }
+
+    /// The sessions of its clients and of its listeners, for who looks at them from outside.
+    pub fn sessions(&self) -> &Rc<RefCell<SessionManager>> {
+        &self.sessions
+    }
+
+    /// The backend connections that no session of this worker holds.
+    pub fn idle_backends(&self) -> &Rc<RefCell<IdleBackends<Named<R::Network>>>> {
+        &self.idle_backends
     }
 
     fn replay_initial_state(&mut self, state: InitialState) -> Result<(), ServerError> {
@@ -882,10 +1004,17 @@ impl<R: Runtime> Worker<R> {
     /// Start the clocks of the loop. To be called once, before the first
     /// [`Self::before_wait`].
     pub fn start(&mut self) {
-        self.last_sessions_len = self.sessions.borrow().slab.len();
+        self.last_sessions_len = self.sessions.borrow().slots_besides_idle();
 
         self.last_zombie_check = clock::now();
         self.loop_start = clock::now();
+    }
+
+    /// How many sockets can have an event, at most.
+    fn sockets(&self) -> usize {
+        self.sessions.borrow().slab.len()
+            + self.health_checker.in_flight_len()
+            + self.udp.borrow().health_in_flight_len()
     }
 
     /// Serve what happened during the wait, then do the rest of the work of one
@@ -894,8 +1023,25 @@ impl<R: Runtime> Worker<R> {
     ///
     /// `events` has what the sockets reported since the last turn, by the token of their
     /// registration. The runtime that waited makes it, and gives an empty one when the
-    /// wait only ran out.
-    pub fn turn(&mut self, events: impl IntoIterator<Item = (Token, Ready)>) -> AfterTurn {
+    /// wait only ran out. They are read twice: the backend connections at rest hear theirs
+    /// before any session takes one of them.
+    pub fn turn(
+        &mut self,
+        events: impl IntoIterator<Item = (Token, Ready), IntoIter: Clone>,
+    ) -> AfterTurn {
+        let after = self.take_turn(events);
+        if after == AfterTurn::Stop {
+            // However the worker stops, before its last metrics leave.
+            self.idle_backends.borrow_mut().close_all();
+        }
+        after
+    }
+
+    fn take_turn(
+        &mut self,
+        events: impl IntoIterator<Item = (Token, Ready), IntoIter: Clone>,
+    ) -> AfterTurn {
+        let events = events.into_iter();
         // Before anything can open a socket, see
         // `Worker::ready_if_same_socket`.
         self.sessions.borrow_mut().slab.begin_turn();
@@ -915,9 +1061,19 @@ impl<R: Runtime> Worker<R> {
         // Before `send_queue`, so an expiry event leaves on this turn.
         tick_metric_detail_leases(after_epoll);
 
+        // Nothing opened a socket in this turn yet, so each event is that of the socket
+        // which has its token. The walk below gives those of a connection that stays at
+        // rest again, and nothing is left to read then.
+        self.idle_backends
+            .borrow_mut()
+            .begin_turn(after_epoll, events.clone());
+
         self.send_queue();
 
+        let sockets = self.sockets();
+        let mut told = 0;
         for (token, ready) in events {
+            told += 1;
             match token {
                 // this is the command channel
                 Token(0) => {
@@ -991,16 +1147,20 @@ impl<R: Runtime> Worker<R> {
         self.run_starved_sessions();
         self.resume_yielded_sessions(yielded);
 
-        if let Some(t) = self.should_poll_at.as_ref()
-            && *t <= clock::now()
+        let heard_until = self.heard.serve(after_epoll, clock::now(), told, sockets);
+        if let Some(deadline) = self.should_poll_at
+            && let Some(heard_until) = heard_until
+            && deadline <= heard_until
         {
-            while let Some(t) = TIMER.with(|timer| timer.borrow_mut().poll()) {
+            while let Some(t) = TIMER.with(|timer| timer.borrow_mut().poll_at(heard_until)) {
                 //info!("polled for timeout: {:?}", t);
                 self.timeout(t);
             }
         }
         self.handle_remaining_readiness();
         self.create_sessions();
+        // Behind everything that opens a connection in this turn, but the probes.
+        self.tend_idle_backends();
 
         self.should_poll_at = TIMER.with(|timer| timer.borrow().next_poll_date());
 
@@ -1020,8 +1180,8 @@ impl<R: Runtime> Worker<R> {
         // follow the once-per-iteration batching contract this run loop
         // uses for `process.uptime_seconds` / `server.live`.
         //
-        // Both percentages chart the session slots, listener slots left
-        // out (`SessionManager::session_slots`): a listener is not a
+        // Both percentages chart the session slots, those of listeners and
+        // UDP flows left out (`SessionManager::session_slots`): neither is a
         // connection, so a worker holding thousands of listeners and no
         // connection reads close to 0. `slab.usage_percent` charts them
         // against the capacity sized for connections
@@ -1059,6 +1219,7 @@ impl<R: Runtime> Worker<R> {
                 gauge!(names::slab::ACCEPT_THRESHOLD_PERCENT, percent);
             }
         }
+        self.idle_backends.borrow_mut().publish();
         // Buffer pool gauges. `buffer.in_use` replaces the older
         // `buffer.number` (renamed in `crates/proto/src/pool.rs` for naming
         // consistency with the surrounding `buffer.*` keys).
@@ -1113,6 +1274,8 @@ impl<R: Runtime> Worker<R> {
         if !self.closing_sessions.is_empty() {
             self.drive_closing_sessions();
         }
+        // Behind all that makes events: the next turn may come only when the wait runs out.
+        self.send_queue();
         AfterTurn::Wait
     }
 
@@ -1130,12 +1293,21 @@ impl<R: Runtime> Worker<R> {
             (now - self.loop_start).as_millis()
         );
 
+        // A health probe is judged at its deadline, and has no timer to say so.
+        let probes = [
+            self.health_checker.next_deadline(),
+            self.udp.borrow().next_health_deadline(),
+        ];
+        let probes = probes.into_iter().flatten().min();
+        let probes = probes.map(|deadline| deadline.saturating_duration_since(now));
         let mut timeout = turn::wait(
             now,
             self.should_poll_at,
-            self.poll_timeout,
+            self.poll_timeout.into_iter().chain(probes).min(),
             self.shutting_down.is_some() || !self.closing_sessions.is_empty(),
-            !self.yielded_sessions.is_empty() || self.health_checker.has_launches_left(),
+            !self.yielded_sessions.is_empty()
+                || self.health_checker.has_launches_left()
+                || self.hears_before_it_leaves,
         );
         // A connection that waits for room may need the next turn sooner than
         // any event comes.
@@ -1148,6 +1320,7 @@ impl<R: Runtime> Worker<R> {
         }
 
         self.loop_start = now;
+        self.heard.ask(now);
         timeout
     }
 
@@ -1186,7 +1359,7 @@ impl<R: Runtime> Worker<R> {
                         // deadlines back: they count from the first one.
                         self.soft_stop_at.get_or_insert_with(clock::now);
                         self.shutting_down = Some(request.id.clone());
-                        self.last_sessions_len = self.sessions.borrow().slab.len();
+                        self.last_sessions_len = self.sessions.borrow().slots_besides_idle();
                         self.notify(request);
                     }
                     Some(RequestType::ListenerHandoff(ref handoff)) => {
@@ -1310,14 +1483,57 @@ impl<R: Runtime> Worker<R> {
         turn::close(&self.sessions, &tokens)
     }
 
+    /// By when the client of `session` has to send its first request, for a soft stop ordered
+    /// at `soft_stop_at` to wait for it. It connected before the order, and no other worker
+    /// can serve it: this one has its connection. `None` if it had one already, or if its
+    /// time is over.
+    ///
+    /// Its time is over once the worker has heard all that was sent by then
+    /// ([`turn::Heard`]), as for any other deadline: its bytes may have come while the
+    /// worker was held up. However little time a silent client has, the worker hears it once:
+    /// its session may have begun in this very turn, behind a wait in the accept queue, with
+    /// its request in its socket.
+    fn first_request_by(
+        &self,
+        session: &dyn ProxySession,
+        soft_stop_at: Instant,
+    ) -> Option<Instant> {
+        if !session.awaits_first_request() {
+            return None;
+        }
+        let free_buffers = self.pool.borrow().available();
+        let silent_since = session.silent_since();
+        let deadline = match silent_since {
+            // It does not keep the buffers that a request may wait for.
+            Some(since) if self.admission.buffers_to_lend(free_buffers) < BUFFERS_PER_REQUEST => {
+                since
+            }
+            Some(since) => since + FIRST_BYTES_GRACE,
+            None => session.last_event() + FIRST_REQUEST_GRACE,
+        };
+        let deadline = deadline.min(soft_stop_at + FIRST_REQUEST_GRACE);
+        let is_over = self.heard.until().is_some_and(|heard_until| {
+            let is_heard = silent_since.is_none_or(|since| since < heard_until);
+            is_heard && deadline <= heard_until
+        });
+        (!is_over).then_some(deadline)
+    }
+
     /// Order sessions to shut down, check that they are all down.
     ///
-    /// Each session answers `ProxySession::soft_stop_drain`: it closes now,
+    /// A session whose client is still opening its connection goes on as if
+    /// nothing had been ordered (`Worker::first_request_by`). Each other one answers
+    /// `ProxySession::soft_stop_drain`: it closes now,
     /// keeps finishing its HTTP work, or, for a TCP session or a WebSocket
     /// pipe whose listener sets `drain_timeout_seconds`, keeps forwarding
-    /// until that deadline. The pass sets the `server.drain.*_sessions`
-    /// gauges to the sessions still draining, logs the start of the drain
-    /// once, and logs every pass whose deadline closes sessions.
+    /// until that deadline. An HTTP/1.1 connection between two requests waits
+    /// for the next one as long, or five seconds when it is not set. The pass
+    /// sets the `server.drain.*_sessions` gauges to the sessions still
+    /// draining, logs the start of the drain once, and logs every pass whose
+    /// deadline closes sessions.
+    ///
+    /// The backend connections at rest wait for the sessions, which may still need
+    /// them, and the worker does not wait for them: they close with the last session.
     fn shut_down_sessions(&mut self) -> bool {
         // PRE: only a soft stop drains, and its request is what the last pass
         // answers.
@@ -1329,7 +1545,7 @@ impl<R: Runtime> Worker<R> {
         // Set when the `SoftStop` arrived; a pass driven without one (a unit
         // test) starts the clock here.
         let soft_stop_at = *self.soft_stop_at.get_or_insert(now);
-        let sessions_count = self.sessions.borrow().slab.len();
+        let sessions_count = self.sessions.borrow().slots_besides_idle();
         let mut sessions_to_shut_down = HashSet::new();
         // A session holds one slab entry per token and is asked once per
         // entry, as before the drain existed; it is counted once, under its
@@ -1337,11 +1553,24 @@ impl<R: Runtime> Worker<R> {
         let mut counted = HashSet::new();
         let mut draining = HashSet::new();
         let mut tally = DrainTally::default();
+        let mut idle = Vec::new();
+        let mut idle_buffers = 0;
+        let mut hears_first = false;
 
         for (_key, session) in self.sessions.borrow().slab.iter() {
             let mut session = session.borrow_mut();
             let token = session.frontend_token();
-            let verdict = session.soft_stop_drain(soft_stop_at, now);
+            if let Some(deadline) = self.first_request_by(&*session, soft_stop_at) {
+                hears_first |= deadline <= now;
+                continue;
+            }
+            let mut verdict = session.soft_stop_drain(soft_stop_at, now);
+            if session.is_kept_idle()
+                && self.admission.idle_grace() == IdleGrace::Over
+                && session.shutting_down()
+            {
+                verdict = SoftStopDrain::Close;
+            }
             if verdict.closes() {
                 debug!(
                     "Server killing session from shutting_down: token={:?}, protocol={:?}, verdict={:?}",
@@ -1353,11 +1582,24 @@ impl<R: Runtime> Worker<R> {
             }
             if counted.insert(token) {
                 tally.record(verdict);
+                if session.is_kept_idle() && !verdict.closes() {
+                    idle.push(token);
+                    idle_buffers += session.pool_buffers();
+                }
                 if matches!(verdict, SoftStopDrain::Draining { .. }) {
                     draining.insert(token);
                 }
             }
         }
+
+        self.hears_before_it_leaves = hears_first;
+        self.admission.left_idle(idle_buffers);
+        // They leave the limits of their addresses to others. A next request counts again.
+        for token in idle {
+            self.sessions.borrow_mut().untrack_all_cluster_ip(token);
+        }
+        self.pool.borrow_mut().can_be_refilled =
+            matches!(self.admission.idle_grace(), IdleGrace::Holds(_));
 
         // POST: a session whose deadline elapsed is closed on this pass, and
         // one still draining is not.
@@ -1373,19 +1615,21 @@ impl<R: Runtime> Worker<R> {
         if !self.drain_announced && tally.draining() > 0 {
             self.drain_announced = true;
             info!(
-                "soft stop: draining {} TCP and {} WebSocket sessions under their listener's \
-                 drain_timeout_seconds, the last deadline in {:.1}s",
+                "soft stop: draining {} TCP, {} WebSocket and {} idle HTTP/1.1 sessions under \
+                 their listener's drain_timeout_seconds, the last deadline in {:.1}s",
                 tally.draining_tcp,
                 tally.draining_websocket,
+                tally.draining_http1,
                 tally.longest_remaining.as_secs_f64()
             );
         }
         if tally.expired() > 0 {
             info!(
-                "soft stop: drain deadline elapsed, closing {} TCP and {} WebSocket sessions \
-                 still open ({} still draining)",
+                "soft stop: drain deadline elapsed, closing {} TCP, {} WebSocket and {} idle \
+                 HTTP/1.1 sessions still open ({} still draining)",
                 tally.expired_tcp,
                 tally.expired_websocket,
+                tally.expired_http1,
                 tally.draining()
             );
         }
@@ -1396,9 +1640,15 @@ impl<R: Runtime> Worker<R> {
             names::server::DRAIN_WEBSOCKET_SESSIONS,
             tally.draining_websocket
         );
+        gauge!(names::server::DRAIN_HTTP1_SESSIONS, tally.draining_http1);
+        let at_rest = self.idle_backends.borrow().len();
         let _ = self.shut_down_sessions_by_frontend_tokens(sessions_to_shut_down);
+        debug_assert!(
+            self.idle_backends.borrow().len() <= at_rest,
+            "a session that was ordered to end closes its connections to the backends"
+        );
 
-        let new_sessions_count = self.sessions.borrow().slab.len();
+        let new_sessions_count = self.sessions.borrow().slots_besides_idle();
 
         if new_sessions_count < sessions_count {
             let now = clock::now();
@@ -1415,8 +1665,10 @@ impl<R: Runtime> Worker<R> {
             self.last_shutting_down_message = Some(now);
         }
 
-        if new_sessions_count <= self.base_sessions_count {
+        // A connection that waits for its session gets it on a later turn.
+        if new_sessions_count <= self.base_sessions_count && self.admission.queued() == 0 {
             info!("last session stopped, shutting down!");
+            self.idle_backends.borrow_mut().close_all();
             // The run loop sends the metrics at the top of its next turn,
             // which this worker will not take: send the last values now, so
             // that `server.live` and the drain gauges do not stay at their
@@ -1465,7 +1717,7 @@ impl<R: Runtime> Worker<R> {
     fn close_sessions(&mut self, target: &SessionTarget) -> ClosedSessions {
         // One slab entry per token: a session appears under its frontend
         // token and under each backend token, so deduplicate by frontend.
-        let mut targeted: HashMap<Token, Rc<RefCell<dyn ProxySession>>> = HashMap::new();
+        let mut targeted: BTreeMap<Token, Rc<RefCell<dyn ProxySession>>> = BTreeMap::new();
         for (_key, session) in self.sessions.borrow().slab.iter() {
             let borrowed = session.borrow();
             if borrowed.targets(target) {
@@ -1486,7 +1738,14 @@ impl<R: Runtime> Worker<R> {
             }
         }
         let closed = to_close.len() as u64;
+        let at_rest = self.idle_backends.borrow().len();
         self.shut_down_sessions_by_frontend_tokens(to_close);
+        debug_assert!(
+            self.idle_backends.borrow().len() <= at_rest,
+            "a session that was ordered to end closes its connections to the backends"
+        );
+        // No client loses anything with these, so they are not in the count.
+        self.idle_backends.borrow_mut().close_targets(target);
 
         // Post: every session left draining is tracked for the next ticks.
         debug_assert!(
@@ -1668,6 +1927,7 @@ impl<R: Runtime> Worker<R> {
                             (*metrics.borrow_mut()).configure(&metrics_config);
                             push_queue(WorkerResponse::ok(message.id));
                         });
+                        self.idle_backends.borrow_mut().forget_published();
                     }
                     Err(e) => {
                         error!("Error configuring metrics: {}", e);
@@ -1990,13 +2250,9 @@ impl<R: Runtime> Worker<R> {
                 let mut sessions = self.sessions.borrow_mut();
                 let previous = sessions.max_connections_per_ip;
                 sessions.max_connections_per_ip = *limit;
-                // Disabling the feature on the fly should not leave
-                // stale `(cluster, ip)` entries behind: drain the
-                // bookkeeping so a re-enable starts from a clean slate
-                // and `cluster_ip_at_limit` does not consult dead state.
-                if *limit == 0 {
-                    sessions.clear_cluster_ip_tracking();
-                }
+                // The counters stay whatever the limit: a cluster with a limit of
+                // its own still reads them, and each session gives its slot back
+                // when it closes.
                 info!(
                     "{} updated global max_connections_per_ip from {} to {}",
                     message.id, previous, limit
@@ -2019,14 +2275,7 @@ impl<R: Runtime> Worker<R> {
                 let mut sessions = self.sessions.borrow_mut();
                 let previous = sessions.max_connections_per_subnet;
                 sessions.max_connections_per_subnet = *limit;
-                // Disabling the subnet limiter on the fly should not
-                // leave stale `(cluster, subnet)` entries behind: drain
-                // its bookkeeping so a re-enable starts from a clean
-                // slate. The per-IP buckets are deliberately untouched —
-                // the two limiters are independent.
-                if *limit == 0 {
-                    sessions.clear_cluster_subnet_tracking();
-                }
+                // The counters stay, for the same reasons as those of the per-IP limit.
                 info!(
                     "{} updated global max_connections_per_subnet from {} to {}",
                     message.id, previous, limit
@@ -2266,6 +2515,13 @@ impl<R: Runtime> Worker<R> {
                 ));
                 return Ok(());
             }
+            if is_refused_addition(&request.content, &e) {
+                push_queue(WorkerResponse::error(
+                    request.id,
+                    format!("Could not execute order on config state: {e}"),
+                ));
+                return Ok(());
+            }
             if matches!(
                 request.content.request_type,
                 Some(
@@ -2306,6 +2562,19 @@ impl<R: Runtime> Worker<R> {
             }
             error!("Could not execute order on config state: {}", e);
         } else {
+            // The frontends and the certificates of a listener that was removed are in the
+            // state only, until it comes back: the order is over. Sent to the proxies, it
+            // would fail on the listener they do not have, the main process would take it
+            // back, and nothing could remove them.
+            if let Some(request_type) = &request.content.request_type
+                && self
+                    .config_state
+                    .changes_what_waits_for_its_listener(request_type)
+            {
+                debug!("{} changes what waits for its listener", request.id);
+                push_queue(WorkerResponse::ok(request.id));
+                return Ok(());
+            }
             rollback = rollback_candidate;
         }
 
@@ -2503,20 +2772,14 @@ impl<R: Runtime> Worker<R> {
                 // `base_sessions_count` counts those reserved slots, so it is
                 // lowered only where a slot is released, below. An address the
                 // proxy does not hold has no slot to release: a listener this
-                // worker refused to add, or one a soft stop already dropped
-                // from the proxy's map, whose slot stays in the slab until the
-                // worker exits. Lowering the count for it would put the count
-                // under the slots still in the slab, and the soft-stop exit
-                // test (`slab.len() <= base_sessions_count`) could never hold
-                // again.
+                // worker refused to add, or one it removed already. Lowering
+                // the count for it would put the count under the slots still in
+                // the slab, and the soft-stop exit test
+                // (`slab.len() <= base_sessions_count`) could never hold again.
                 let address = remove.listener_key();
-                let listen_token = match listener_type {
-                    Ok(ListenerType::Http) => self.http.borrow().listener_token(&address),
-                    Ok(ListenerType::Https) => self.https.borrow().listener_token(&address),
-                    Ok(ListenerType::Tcp) => self.tcp.borrow().listener_token(&address),
-                    Ok(ListenerType::Udp) => self.udp.borrow().listener_token(&address),
-                    Err(_) => None,
-                };
+                let listen_token = listener_type
+                    .ok()
+                    .and_then(|proxy| self.listener_token(proxy, &address));
                 let response = match listener_type {
                     Ok(ListenerType::Http) => self.http.borrow_mut().notify(request),
                     Ok(ListenerType::Https) => self.https.borrow_mut().notify(request),
@@ -2634,6 +2897,8 @@ impl<R: Runtime> Worker<R> {
         );
         backends.set_health_check_config(&cluster.cluster_id, cluster.health_check.to_owned());
         backends.set_cluster_http2(&cluster.cluster_id, cluster.http2.unwrap_or(false));
+        drop(backends);
+        self.settle_idle_backends(&cluster.cluster_id, &[]);
     }
 
     fn add_backend(&mut self, req_id: &str, add_backend: &AddBackend) -> WorkerResponse {
@@ -2656,8 +2921,37 @@ impl<R: Runtime> Worker<R> {
         self.backends
             .borrow_mut()
             .add_backend(&add_backend.cluster_id, new_backend);
+        self.settle_idle_backends(&add_backend.cluster_id, &[]);
 
         WorkerResponse::ok(req_id)
+    }
+
+    /// Have the connections at rest follow an order that was applied to the `BackendMap`:
+    /// a backend of `cluster_id` may have fewer connections than before, or be dialed
+    /// another way, and those of `removed` may have none at rest
+    /// ([`IdleBackends::settle`]).
+    fn settle_idle_backends(&self, cluster_id: &str, removed: &[Rc<RefCell<Backend>>]) {
+        // The orders of a reload come by the thousand, to a pool that may be empty.
+        if self.idle_backends.borrow().is_empty() {
+            return;
+        }
+        let backends = self.backends.borrow();
+        let mut idle_backends = self.idle_backends.borrow_mut();
+        for backend in removed {
+            debug_assert!(
+                backend.borrow().status != BackendStatus::Normal,
+                "a removed backend takes no request"
+            );
+            idle_backends.settle(backend, None);
+        }
+        let Some(cluster) = backends.backends.get(cluster_id) else {
+            return;
+        };
+        let default = cluster.max_connections_per_backend();
+        for backend in &cluster.backends {
+            let limit = backend.borrow().connection_limit(default);
+            idle_backends.settle(backend, limit);
+        }
     }
 
     /// Remove from the proxies and the `BackendMap` the frontends and backends
@@ -2716,7 +3010,13 @@ impl<R: Runtime> Worker<R> {
                 );
             }
         }
+        // Those that the state did not have.
+        let left = match self.backends.borrow().backends.get(cluster_id) {
+            Some(cluster) => cluster.backends.to_owned(),
+            None => Vec::new(),
+        };
         self.backends.borrow_mut().remove_cluster(cluster_id);
+        self.settle_idle_backends(cluster_id, &left);
         debug_assert!(
             !self.backends.borrow().backends.contains_key(cluster_id),
             "a removed cluster must leave no backend list behind"
@@ -2760,11 +3060,17 @@ impl<R: Runtime> Worker<R> {
         // id: it is dropped only once no entry of that id remains at any
         // address, and is still tidied when the backend was already gone,
         // clearing any orphan row.
-        let id_still_live = {
+        let (removed, id_still_live) = {
             let mut backends = self.backends.borrow_mut();
+            let removed = backends.find_backend(&backend.cluster_id, &backend.backend_id, &address);
             backends.remove_backend(&backend.cluster_id, &backend.backend_id, &address);
-            backends.has_backend_id(&backend.cluster_id, &backend.backend_id)
+            let id_still_live = backends.has_backend_id(&backend.cluster_id, &backend.backend_id);
+            (removed, id_still_live)
         };
+        // Before its metrics go: the connections at rest are counted there until they
+        // close. The backend goes too, unless a session holds it, and says so.
+        self.settle_idle_backends(&backend.cluster_id, removed.as_slice());
+        drop(removed);
         if !id_still_live {
             METRICS.with(|metrics| {
                 (*metrics.borrow_mut()).remove_backend(&backend.cluster_id, &backend.backend_id);
@@ -3173,15 +3479,13 @@ impl<R: Runtime> Worker<R> {
         let address = activate.listener_key();
 
         // A soft stop is terminal: the worker leaves once its last session is
-        // gone. The main process scatters listener orders to a `Stopping`
-        // worker like to the others, and the soft stop emptied every proxy's
-        // listener map, so an `AddListener` for a new address is accepted here.
-        // Activating it would bind a fresh `SO_REUSEPORT` socket: the kernel
+        // gone. Until then it keeps its listeners and accepts new ones.
+        // Activating one would bind a fresh `SO_REUSEPORT` socket: the kernel
         // would hand this worker a share of the address's new connections and
         // the same turn's `shut_down_sessions` would close each one before a
         // byte is read. Refuse before anything is bound or taken from the SCM
         // table; the address stays served by the workers that are not draining.
-        // The listener the worker added stays inactive in its slab slot, which
+        // The listener stays inactive in its slab slot, which
         // `base_sessions_count` already counts, so the drain still ends.
         if self.shutting_down.is_some() {
             return worker_response_error(
@@ -3441,6 +3745,16 @@ impl<R: Runtime> Worker<R> {
             );
         }
         worker_response_error(req_id, reason)
+    }
+
+    /// The token of the listener that the proxy of `proxy` holds at `address`.
+    fn listener_token(&self, proxy: ListenerType, address: &ListenerKey) -> Option<Token> {
+        match proxy {
+            ListenerType::Http => self.http.borrow().listener_token(address),
+            ListenerType::Https => self.https.borrow().listener_token(address),
+            ListenerType::Tcp => self.tcp.borrow().listener_token(address),
+            ListenerType::Udp => self.udp.borrow().listener_token(address),
+        }
     }
 
     fn notify_deactivate_listener(
@@ -4038,6 +4352,24 @@ impl<R: Runtime> Worker<R> {
         gauge!(names::accept_queue::CONNECTIONS, self.admission.queued());
     }
 
+    /// Close the backend connections whose time at rest is over, and those whose descriptor
+    /// the worker needs for its sessions and for the accepted connections that wait for
+    /// one.
+    fn tend_idle_backends(&mut self) {
+        if self.sessions.borrow().idle_slots() == 0 {
+            debug_assert!(self.idle_backends.borrow().is_empty());
+            return;
+        }
+        let waiting = self.admission.queued();
+        self.idle_backends
+            .borrow_mut()
+            .tend(self.loop_start, waiting);
+        debug_assert!(
+            self.sessions.borrow().idle_slots_in_excess(waiting) == 0,
+            "a connection at rest takes the descriptor of a client"
+        );
+    }
+
     /// Give a session to each queued connection, as far as there is room.
     /// [`Admission::next_step`] says what to do, one connection after the other:
     /// the sockets and the sessions are here.
@@ -4058,6 +4390,14 @@ impl<R: Runtime> Worker<R> {
             } = match step {
                 // Dropping the socket closes the connection.
                 Step::Expire(_) | Step::Refuse(_) => continue,
+                // A stopping worker begins no TCP session, which could hold it open for
+                // as long as its listener drains.
+                Step::Create(connection)
+                    if self.shutting_down.is_some()
+                        && connection.protocol == Protocol::TCPListen =>
+                {
+                    continue;
+                }
                 Step::Evict(tokens) => {
                     self.shut_down_sessions_by_frontend_tokens(tokens);
                     continue;
@@ -4228,8 +4568,27 @@ impl<R: Runtime> Worker<R> {
                 return;
             }
             let after = turn::run(&session);
+            if self.stops_short_of_buffers(&session, after) {
+                self.starved_sessions.push(&session);
+                return;
+            }
             self.settle(session, after);
         }
+    }
+
+    /// Whether `session` stopped for want of buffers, where a stopping worker can make
+    /// room: at a request behind the first one that its client sent at once. The stop goes
+    /// on by the end of this turn, and then refuses what an HTTP/2 client opens.
+    fn stops_short_of_buffers(&self, session: &SharedSession, after: AfterRun) -> bool {
+        debug_assert!(
+            !self.pool.borrow().can_be_refilled
+                || self.shutting_down.is_some()
+                    && matches!(self.admission.idle_grace(), IdleGrace::Holds(_)),
+            "a request waits for buffers only where a stop keeps idle connections"
+        );
+        after == AfterRun::Resume
+            && self.shutting_down.is_some()
+            && self.may_lack_buffers(&*session.borrow())
     }
 
     /// Whether serving `session`'s client may take buffers that the pool lacks,
@@ -4277,7 +4636,11 @@ impl<R: Runtime> Worker<R> {
         if self.may_lack_buffers(&*session.borrow()) {
             self.make_room_to_serve(&session);
         }
-        let after = turn::run(&session);
+        let mut after = turn::run(&session);
+        if self.stops_short_of_buffers(&session, after) {
+            self.make_room_to_serve(&session);
+            after = turn::run(&session);
+        }
         self.settle(session, after);
     }
 
@@ -4298,6 +4661,8 @@ impl<R: Runtime> Worker<R> {
             self.shut_down_sessions_by_frontend_tokens(tokens);
             evictions += round;
         }
+        // A stopping worker has closed all it can (`IdleGrace`): nobody waits any more.
+        self.pool.borrow_mut().can_be_refilled = false;
         evictions.report("to make room for a request");
     }
 
@@ -4418,15 +4783,17 @@ fn worker_response_error<S: ToString, T: ToString>(request_id: S, error: T) -> W
 }
 
 /// What one pass of a soft stop's drain found (`Worker::shut_down_sessions`):
-/// the TCP and WebSocket sessions still draining under their listener's
-/// `drain_timeout_seconds`, and those whose deadline elapsed on this pass,
-/// each session counted once.
+/// the TCP, WebSocket and idle HTTP/1.1 sessions still draining under their
+/// listener's `drain_timeout_seconds`, and those whose deadline elapsed on
+/// this pass, each session counted once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DrainTally {
     draining_tcp: usize,
     draining_websocket: usize,
+    draining_http1: usize,
     expired_tcp: usize,
     expired_websocket: usize,
+    expired_http1: usize,
     /// Time left until the last deadline of the sessions still draining.
     longest_remaining: Duration,
 }
@@ -4441,11 +4808,13 @@ impl DrainTally {
                 match kind {
                     DrainedSession::Tcp => self.draining_tcp += 1,
                     DrainedSession::WebSocket => self.draining_websocket += 1,
+                    DrainedSession::Http1 => self.draining_http1 += 1,
                 }
                 self.longest_remaining = self.longest_remaining.max(remaining);
             }
             SoftStopDrain::Expired(DrainedSession::Tcp) => self.expired_tcp += 1,
             SoftStopDrain::Expired(DrainedSession::WebSocket) => self.expired_websocket += 1,
+            SoftStopDrain::Expired(DrainedSession::Http1) => self.expired_http1 += 1,
             SoftStopDrain::Close | SoftStopDrain::Busy => {}
         }
         // POST: a drain answer counts exactly one session, any other none.
@@ -4461,11 +4830,11 @@ impl DrainTally {
     }
 
     fn draining(&self) -> usize {
-        self.draining_tcp + self.draining_websocket
+        self.draining_tcp + self.draining_websocket + self.draining_http1
     }
 
     fn expired(&self) -> usize {
-        self.expired_tcp + self.expired_websocket
+        self.expired_tcp + self.expired_websocket + self.expired_http1
     }
 }
 
@@ -4673,11 +5042,14 @@ mod eviction_tests {
 /// the worker is.
 #[cfg(test)]
 mod unservable_connection_tests {
-    use std::{io::Read, net::TcpStream as StdTcpStream};
+    use std::{
+        io::{Read, Write},
+        net::TcpStream as StdTcpStream,
+    };
 
     use sozu_command::{
         config::ListenerBuilder,
-        proto::command::{ActivateListener, ListenerType, SocketAddress},
+        proto::command::{ActivateListener, ListenerType, SocketAddress, SoftStop},
     };
 
     use super::{accept_ready_tests::server_with_tcp_listener, *};
@@ -4711,6 +5083,106 @@ mod unservable_connection_tests {
 
     fn connect(address: impl Into<SocketAddr>) -> StdTcpStream {
         StdTcpStream::connect(address.into()).expect("the test client must connect")
+    }
+
+    /// One iteration of the loop of `Server::run`.
+    fn turn(server: &mut Server) -> AfterTurn {
+        let mut events = mio::Events::with_capacity(16);
+        let timeout = server.before_wait();
+        server.poll.poll(&mut events, timeout).expect("a wait");
+        let events = events.iter();
+        server.turn(events.map(|event| (Token(event.token().0), Ready::from(event))))
+    }
+
+    /// A worker is told to stop in the turn in which it accepts three clients, who sent
+    /// their request with their connection: they have their answer before it leaves. The
+    /// same for a worker that is told so as it starts, as when an upgrade is given up.
+    ///
+    /// To SEE THIS RED: in `Worker::create_sessions`, let the `shutting_down` arm take
+    /// every connection, or in `Worker::first_request_by`, answer `None` for a silent client.
+    #[test]
+    fn a_soft_stop_answers_the_requests_of_the_accept_queue() {
+        for has_started in [true, false] {
+            let (mut server, mut main) =
+                super::listener_lifecycle_tests::bare_server_with_command_channel(1000, 10000);
+            let (listener, address) = add_http_listener(&mut server);
+            if has_started {
+                server.start();
+                assert_eq!(turn(&mut server), AfterTurn::Wait);
+            }
+            let clients: Vec<StdTcpStream> = (0..3)
+                .map(|_| {
+                    let mut client = connect(address);
+                    let request = b"GET / HTTP/1.1\r\nHost: nowhere.example\r\n\r\n";
+                    client.write_all(request).expect("a request");
+                    client
+                })
+                .collect();
+            server.accept(listener, Protocol::HTTPListen);
+            assert_eq!(server.admission.queued(), clients.len(), "precondition");
+
+            main.write_message(&WorkerRequest {
+                id: "stop".to_owned(),
+                content: RequestType::SoftStop(SoftStop {}).into(),
+            })
+            .expect("the channel has room");
+            main.run().expect("the socket has room");
+            if !has_started {
+                server.start();
+            }
+            let leaves = (0..100).any(|_| turn(&mut server) == AfterTurn::Stop);
+            assert!(leaves, "nobody holds the worker any more");
+
+            for mut client in clients {
+                let patience = Some(Duration::from_secs(5));
+                client.set_read_timeout(patience).expect("a timeout");
+                let mut answer = String::new();
+                let read = client.read_to_string(&mut answer);
+                read.expect("the connection must end without a reset");
+                assert!(answer.starts_with("HTTP/1.1 404 "), "{answer:?}");
+            }
+        }
+    }
+
+    /// The same for a client that gets the last buffers of the worker with its session. It
+    /// waited for them in the accept queue, and its request waits in its socket.
+    ///
+    /// To SEE THIS RED: in `Worker::first_request_by`, answer `None` for a silent client when
+    /// the buffers are short. The session closes in the turn that made it, and the bytes
+    /// that nobody read reset the connection.
+    #[test]
+    fn a_soft_stop_answers_a_queued_request_with_the_last_buffers() {
+        let (mut server, mut main) =
+            super::listener_lifecycle_tests::bare_server_with_command_channel(1000, 10000);
+        let (listener, address) = add_http_listener(&mut server);
+        server.start();
+        assert_eq!(turn(&mut server), AfterTurn::Wait);
+        let pool = Rc::clone(&server.pool);
+        let free = pool.borrow().available();
+        let taken = (BUFFERS_PER_SESSION..free).map(|_| pool.borrow_mut().checkout());
+        let taken: Vec<_> = taken.collect();
+        assert!(taken.iter().all(Option::is_some), "premise: they were free");
+
+        let mut client = connect(address);
+        let request = b"GET / HTTP/1.1\r\nHost: nowhere.example\r\n\r\n";
+        client.write_all(request).expect("a request");
+        server.accept(listener, Protocol::HTTPListen);
+        assert_eq!(server.admission.queued(), 1, "precondition");
+        main.write_message(&WorkerRequest {
+            id: "stop".to_owned(),
+            content: RequestType::SoftStop(SoftStop {}).into(),
+        })
+        .expect("the channel has room");
+        main.run().expect("the socket has room");
+
+        let leaves = (0..100).any(|_| turn(&mut server) == AfterTurn::Stop);
+        assert!(leaves, "nobody holds the worker any more");
+        let patience = Some(Duration::from_secs(5));
+        client.set_read_timeout(patience).expect("a timeout");
+        let mut answer = String::new();
+        let read = client.read_to_string(&mut answer);
+        read.expect("the connection must end without a reset");
+        assert!(answer.starts_with("HTTP/1.1 404 "), "{answer:?}");
     }
 
     /// A TCP listener with no cluster closes every connection it accepts. The
@@ -5441,10 +5913,11 @@ mod accept_ready_tests {
     /// `at_capacity`) while no counted session exists must reopen once the
     /// slab has shrunk. `SessionManager::decr`, the only writer of
     /// `can_accept = true`, runs only when a counted session closes, and
-    /// with `nb_connections == 0` none ever will: uncounted slab entries
-    /// (UDP flows, which take a slot without consulting `at_capacity`) fill
-    /// the slab, a connection arrives and closes the gate, the flows idle
-    /// out, and every HTTP/HTTPS/TCP listener stays deaf for ever.
+    /// with `nb_connections == 0` none ever will: uncounted slab entries fill
+    /// the slab, a connection arrives and closes the gate, those entries go, and
+    /// every HTTP/HTTPS/TCP listener stays deaf for ever. UDP flows were such
+    /// entries until they stopped being charged to the gate
+    /// (`SessionManager::insert_flow_slot`).
     ///
     /// A "turn" is `handle_remaining_readiness`, the per-turn hook of
     /// `Worker::turn` that re-drives parked listeners, repeated until a
@@ -6156,6 +6629,1070 @@ mod closing_sessions_tests {
         assert!(server.closing_sessions.is_empty());
     }
 }
+/// The backend connections that no session holds, and what a worker does about them:
+/// [`IdleBackends`] has the tests of each close.
+#[cfg(test)]
+mod idle_backends_tests {
+    use std::{
+        cell::RefMut,
+        fs::File,
+        io::{ErrorKind, Read, Write},
+        net::{Shutdown, TcpListener as StdTcpListener, TcpStream as StdTcpStream, UdpSocket},
+        os::{fd::AsRawFd, unix::net::UnixListener},
+        process::Command,
+    };
+
+    use rusty_ulid::Ulid;
+    use sozu_command::{
+        config::ListenerBuilder,
+        proto::command::{
+            CloseSessions, EventKind, HealthCheckConfig, PathRule, QueryMetricsOptions,
+            RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, SetHealthCheck,
+            SocketAddress, SoftStop, response_content::ContentType,
+        },
+    };
+
+    use super::{
+        listener_lifecycle_tests::{bare_server, bare_server_with_command_channel},
+        silent_connection_tests::http_worker,
+        soft_stop_drain_tests::insert_pipe,
+        *,
+    };
+    use crate::{
+        network::MioNetwork,
+        protocol::mux::{
+            PoolBufferSource,
+            connection::Connection,
+            idle_backends::tests::{gauges, kept_alive, link_to},
+        },
+        testing::provide_port,
+        transport::HttpStream,
+        turn::EVENTS_PER_TURN,
+    };
+
+    const CLUSTER: &str = "idle-worker";
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    type Idle = IdleBackends<Named<MioNetwork>>;
+    type Open = Connection<Named<MioNetwork>>;
+
+    /// A worker, a cluster of it, and the server that its backend `a` is.
+    struct Fixture {
+        server: Server,
+        listener: StdTcpListener,
+    }
+
+    impl Fixture {
+        fn new(server: Server) -> Fixture {
+            METRICS.with(|metrics| {
+                let mut metrics = metrics.borrow_mut();
+                // Those of the thread, which may have had another worker.
+                metrics.clear_local();
+                metrics.set_up_detail(MetricDetailLevel::Backend);
+            });
+            let listener = StdTcpListener::bind("127.0.0.1:0").expect("a free port");
+            let mut fixture = Fixture { server, listener };
+            fixture.order(RequestType::AddCluster(Cluster {
+                cluster_id: CLUSTER.to_owned(),
+                ..Default::default()
+            }));
+            let backend = fixture.add_backend(None);
+            fixture.order(RequestType::AddBackend(backend));
+            fixture.server.start();
+            fixture
+        }
+
+        fn address(&self) -> SocketAddr {
+            self.listener.local_addr().expect("a bound socket")
+        }
+
+        fn add_backend(&self, max_connections: Option<u32>) -> AddBackend {
+            AddBackend {
+                cluster_id: CLUSTER.to_owned(),
+                backend_id: "a".to_owned(),
+                address: self.address().into(),
+                max_connections,
+                ..Default::default()
+            }
+        }
+
+        fn remove_backend(&self) -> RequestType {
+            RequestType::RemoveBackend(RemoveBackend {
+                cluster_id: CLUSTER.to_owned(),
+                backend_id: "a".to_owned(),
+                address: self.address().into(),
+            })
+        }
+
+        /// Give the worker `order`, which it accepts. Returns how often it said since the
+        /// last one that nobody uses a removed backend any more.
+        #[track_caller]
+        fn order(&mut self, order: RequestType) -> usize {
+            self.server.notify(WorkerRequest {
+                id: "order".to_owned(),
+                content: order.into(),
+            });
+            let answers = |answer: &&WorkerResponse| answer.id == "order";
+            QUEUE.with(|queue| {
+                let queue = queue.borrow();
+                let answers: Vec<_> = queue.iter().filter(answers).collect();
+                assert!(
+                    matches!(answers[..], [one] if one.status == ResponseStatus::Ok as i32),
+                    "one answer, and it is ok: {answers:?}"
+                );
+            });
+            self.backends_out_of_use()
+        }
+
+        /// How often the worker said, since the last look, that nobody uses a removed
+        /// backend any more.
+        fn backends_out_of_use(&self) -> usize {
+            let is_said = |response: &WorkerResponse| {
+                let content = response
+                    .content
+                    .as_ref()
+                    .and_then(|c| c.content_type.as_ref());
+                matches!(content, Some(ContentType::Event(event))
+                    if event.kind == EventKind::RemovedBackendHasNoConnections as i32)
+            };
+            QUEUE.with(|queue| queue.borrow_mut().drain(..).filter(is_said).count())
+        }
+
+        fn backend(&self) -> Rc<RefCell<Backend>> {
+            let backends = self.server.backends.borrow();
+            let backend = backends.find_backend(CLUSTER, "a", &self.address());
+            backend.expect("the cluster has its backend")
+        }
+
+        fn idle(&self) -> RefMut<'_, Idle> {
+            self.server.idle_backends.borrow_mut()
+        }
+
+        /// What the sockets report during a short wait.
+        fn wait(&mut self) -> Vec<(Token, Ready)> {
+            let mut events = mio::Events::with_capacity(16);
+            let wait = Some(Duration::from_millis(10));
+            self.server.poll.poll(&mut events, wait).expect("a wait");
+            let events = events.iter();
+            let events = events.map(|event| (Token(event.token().0), Ready::from(event)));
+            events.collect()
+        }
+
+        /// Enough turns for all that the peers did.
+        fn turns(&mut self) {
+            for _ in 0..10 {
+                let events = self.wait();
+                assert_eq!(self.server.turn(events), AfterTurn::Wait);
+            }
+        }
+
+        /// Open a connection of `session` to the backend, which has served a request.
+        /// Returns the end of the backend too.
+        fn open(&self, session: &SharedSession) -> (Token, Open, StdTcpStream) {
+            let address = self.address();
+            let socket = StdTcpStream::connect(address).expect("the backend listens");
+            socket
+                .set_nonblocking(true)
+                .expect("a socket that may not block");
+            let (peer, _) = self.listener.accept().expect("the worker connected");
+            let socket = crate::socket::MioStream::from_std(socket);
+            let socket = socket.named(Ulid::generate(), Some(address));
+            let sessions = self.server.sessions();
+            let (token, connection) =
+                kept_alive(sessions, session, &self.backend(), CLUSTER, socket);
+            (token, connection, peer)
+        }
+
+        /// Have a connection to the backend come to rest. Returns the end of the backend
+        /// too.
+        fn rest(&self) -> (Token, StdTcpStream) {
+            let last_session: SharedSession = Rc::new(RefCell::new(ListenSession {
+                protocol: Protocol::HTTP,
+            }));
+            let (token, connection, peer) = self.open(&last_session);
+            self.check_in(token, connection);
+            (token, peer)
+        }
+
+        fn check_in(&self, token: Token, connection: Open) {
+            let expires = Instant::now() + Duration::from_secs(3600);
+            let idle = self.server.idle_backends();
+            IdleBackends::check_in(idle, &self.backend(), None, token, expires, connection);
+        }
+
+        /// Have the worker listen to HTTP clients, for the cluster. An HTTP/2 client does not
+        /// have to ask for it.
+        fn listen_http(&mut self) -> SocketAddr {
+            let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+            let mut listener = ListenerBuilder::new_http(address);
+            listener.with_h2c_prior_knowledge(true);
+            for order in [
+                RequestType::AddHttpListener(listener.to_http(None).expect("a listener")),
+                RequestType::ActivateListener(ActivateListener {
+                    interface: None,
+                    address,
+                    proxy: ListenerType::Http as i32,
+                    from_scm: false,
+                }),
+                RequestType::AddHttpFrontend(RequestHttpFrontend {
+                    cluster_id: Some(CLUSTER.to_owned()),
+                    address,
+                    hostname: "localhost".to_owned(),
+                    path: PathRule::prefix("/"),
+                    ..Default::default()
+                }),
+            ] {
+                self.order(order);
+            }
+            self.listener.set_nonblocking(true).expect("a socket");
+            address.into()
+        }
+
+        /// A client of the worker, which never waits long for an answer.
+        fn connect(&mut self, address: SocketAddr) -> StdTcpStream {
+            let client = StdTcpStream::connect(address).expect("the worker listens");
+            let wait = Some(Duration::from_millis(20));
+            client.set_read_timeout(wait).expect("a read timeout");
+            self.turns();
+            client
+        }
+
+        /// The backend answers [`RESPONSE`] to `client` on a new connection, which is
+        /// returned. The client reads it, and may ask again.
+        #[track_caller]
+        fn serve(&mut self, client: &mut StdTcpStream) -> StdTcpStream {
+            let (mut peer, _) = self.listener.accept().expect("a new connection");
+            peer.set_nonblocking(false).expect("a socket");
+            let mut request = [0; 1024];
+            let read = peer.read(&mut request).expect("the request");
+            let request = String::from_utf8_lossy(&request[..read]);
+            let (_method, rest) = request.split_once(' ').expect("a request line");
+            assert!(rest.starts_with("/ HTTP/1.1\r\n"), "{request}");
+            peer.write_all(RESPONSE.as_bytes()).expect("it is sent");
+            self.turns();
+            let mut got = Vec::new();
+            let end = client.read_to_end(&mut got).map_err(|error| error.kind());
+            assert_eq!(end, Err(ErrorKind::WouldBlock), "the client may ask again");
+            let got = String::from_utf8(got).expect("text");
+            let lines = got.split_inclusive("\r\n");
+            let lines = lines.filter(|line| !line.starts_with("Sozu-Id: "));
+            assert_eq!(lines.collect::<String>(), RESPONSE);
+            peer
+        }
+
+        #[track_caller]
+        fn assert_nothing_is_left(&self) {
+            assert!(self.idle().is_empty());
+            assert_eq!(self.server.sessions().borrow().idle_slots(), 0);
+            assert_eq!(connections_counted(), [], "nothing is open");
+        }
+    }
+
+    /// The gauges that count the connections to backends, those that are zero left out.
+    fn connections_counted() -> Vec<(String, u64)> {
+        let counts = [
+            names::backend::CONNECTIONS,
+            names::backend::POOL_SIZE,
+            names::backend::POOL_IDLE,
+            names::backend::CONNECTIONS_PER_BACKEND,
+        ];
+        let is_one = |(name, _): &(String, u64)| counts.iter().any(|count| name.ends_with(count));
+        gauges().into_iter().filter(is_one).collect()
+    }
+
+    /// How many backends of the cluster have metrics.
+    fn backends_with_metrics() -> usize {
+        let query = QueryMetricsOptions::default();
+        let answer = METRICS.with(|metrics| metrics.borrow_mut().query(&query));
+        let answer = answer.expect("a worker answers with its metrics");
+        let Some(ContentType::WorkerMetrics(worker)) = answer.content_type else {
+            panic!("a worker answers with its metrics");
+        };
+        worker.clusters[CLUSTER].backends.len()
+    }
+
+    /// Whether the worker closed the connection that `peer` is the other end of.
+    fn is_closed(mut peer: &StdTcpStream) -> bool {
+        let wait = Some(Duration::from_millis(200));
+        peer.set_read_timeout(wait).expect("a read timeout");
+        match peer.read(&mut [0]) {
+            Ok(read) => read == 0,
+            Err(error) => !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        }
+    }
+
+    /// The connection that a session got from those at rest.
+    type Taken = Rc<RefCell<Option<(Token, Open)>>>;
+
+    /// A session that does one thing when it runs for the first time.
+    struct OnceSession {
+        frontend: Token,
+        work: Option<Box<dyn FnOnce(SharedSession)>>,
+        /// What it was told of.
+        heard: Vec<Token>,
+    }
+
+    impl OnceSession {
+        fn insert(fixture: &Fixture) -> (Token, Rc<RefCell<OnceSession>>) {
+            let session = Rc::new(RefCell::new(OnceSession {
+                frontend: Token(0),
+                work: None,
+                heard: Vec::new(),
+            }));
+            let shared: SharedSession = session.clone();
+            let mut sessions = fixture.server.sessions().borrow_mut();
+            let frontend = Token(sessions.slab.insert(shared));
+            sessions.incr();
+            session.borrow_mut().frontend = frontend;
+            (frontend, session)
+        }
+
+        /// One that asks for a connection at rest. What it gets is in the last result.
+        fn takes_one(fixture: &Fixture) -> (Token, Rc<RefCell<OnceSession>>, Taken) {
+            let (frontend, taker) = OnceSession::insert(fixture);
+            let idle = Rc::clone(fixture.server.idle_backends());
+            let backend = fixture.backend();
+            let taken = Taken::default();
+            let its = Rc::clone(&taken);
+            taker.borrow_mut().work = Some(Box::new(move |session| {
+                let link = link_to(&backend, Instant::now());
+                let mut buffers = PoolBufferSource::new(std::rc::Weak::new());
+                let mut idle = idle.borrow_mut();
+                *its.borrow_mut() = idle.check_out(&backend, &session, false, &link, &mut buffers);
+            }));
+            (frontend, taker, taken)
+        }
+    }
+
+    impl ProxySession for OnceSession {
+        fn protocol(&self) -> Protocol {
+            Protocol::HTTP
+        }
+        fn ready(&mut self, session: SharedSession) -> SessionIsToBeClosed {
+            if let Some(work) = self.work.take() {
+                work(session);
+            }
+            false
+        }
+        fn update_readiness(&mut self, token: Token, _events: Ready) {
+            self.heard.push(token);
+        }
+        fn shutting_down(&mut self) -> SessionIsToBeClosed {
+            true
+        }
+        fn close(&mut self) {}
+        fn timeout(&mut self, _token: Token) -> SessionIsToBeClosed {
+            false
+        }
+        fn last_event(&self) -> Instant {
+            Instant::now()
+        }
+        fn print_session(&self) {}
+        fn frontend_token(&self) -> Token {
+            self.frontend
+        }
+    }
+
+    /// In one result of the wait, the last event of a session and the close of its
+    /// backend: the first gives the connection back, and the second is for the pool,
+    /// which closes it. A turn later, a session takes a connection before its event
+    /// comes, and hears of it.
+    ///
+    /// To SEE THIS RED: have `SessionSlab::set_owner` (`crates/proto/src/session_slab.rs`)
+    /// call `SessionSlab::replace`. Nobody hears that the backend closed.
+    #[test]
+    fn an_event_of_the_turn_goes_to_the_new_owner_of_the_connection() {
+        let mut fixture = Fixture::new(bare_server());
+        let (frontend, giver) = OnceSession::insert(&fixture);
+        let shared: SharedSession = giver.clone();
+        let (given, connection, peer) = fixture.open(&shared);
+        let (idle, backend) = (Rc::clone(fixture.server.idle_backends()), fixture.backend());
+        let its_idle = Rc::clone(&idle);
+        giver.borrow_mut().work = Some(Box::new(move |_| {
+            let expires = Instant::now() + Duration::from_secs(3600);
+            IdleBackends::check_in(&its_idle, &backend, None, given, expires, connection);
+        }));
+        drop(peer);
+        let events = [
+            (frontend, Ready::READABLE),
+            (given, Ready::READABLE | Ready::HUP),
+        ];
+        assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+        assert_eq!(
+            giver.borrow().heard,
+            [frontend],
+            "it gave the other one back"
+        );
+        assert!(giver.borrow().work.is_none(), "premise: it ran");
+        fixture.assert_nothing_is_left();
+
+        let (rested, _peer) = fixture.rest();
+        let (frontend, taker, taken) = OnceSession::takes_one(&fixture);
+        let events = [(frontend, Ready::READABLE), (rested, Ready::READABLE)];
+        assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+        assert!(taken.borrow().is_some(), "premise: it got the connection");
+        assert_eq!(taker.borrow().heard, [frontend, rested]);
+    }
+
+    /// A request comes in the turn that says that a connection at rest ended. Its session
+    /// runs first, and does not get that connection: the worker heard of its end before it
+    /// ran anybody.
+    ///
+    /// To SEE THIS RED: drop the call of `IdleBackends::begin_turn` from `Worker::turn`.
+    #[test]
+    fn a_request_does_not_get_a_connection_that_ends_in_its_turn() {
+        for ends in [false, true] {
+            let mut fixture = Fixture::new(bare_server());
+            let (rested, peer) = fixture.rest();
+            let (frontend, taker, taken) = OnceSession::takes_one(&fixture);
+            let mut events = vec![(frontend, Ready::READABLE)];
+            if ends {
+                drop(peer);
+                events.push((rested, Ready::READABLE | Ready::HUP));
+            }
+            assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+            assert!(taker.borrow().work.is_none(), "premise: it ran");
+            assert_eq!(taken.borrow().is_some(), !ends, "the backend ends: {ends}");
+        }
+    }
+
+    /// A backend resets a connection at rest, behind the start of a response to nobody, once
+    /// the worker knows that somebody asks. The request cannot leave on that connection: it
+    /// goes on a new one, and its client reads one response, without a word of the first.
+    ///
+    /// To SEE THIS RED: in `Stream::relink` (`crates/proto/src/protocol/mux/stream.rs`),
+    /// leave `Stream::back` as it is. The client gets the two heads in one.
+    #[test]
+    fn a_request_that_a_connection_at_rest_loses_gets_nothing_of_it() {
+        let (server, _main) = bare_server_with_command_channel(1000, 10000);
+        let mut fixture = Fixture::new(server);
+        let address = fixture.listen_http();
+        let mut first = fixture.connect(address);
+        first.write_all(REQUEST).expect("it is sent");
+        fixture.turns();
+        let mut peer = fixture.serve(&mut first);
+        assert_eq!(fixture.idle().len(), 1, "premise: it is at rest");
+
+        let mut second = fixture.connect(address);
+        second.write_all(REQUEST).expect("it is sent");
+        let events = fixture.wait();
+        assert_eq!(
+            events.len(),
+            1,
+            "premise: only the client speaks: {events:?}"
+        );
+        peer.write_all(b"HTTP/1.1 200 OK\r\nX-Stray: ")
+            .expect("it is sent");
+        let peer = socket2::Socket::from(peer);
+        peer.set_linger(Some(Duration::ZERO)).expect("a reset");
+        drop(peer);
+        assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+        assert!(
+            fixture.idle().is_empty(),
+            "premise: it took the one at rest"
+        );
+        fixture.turns();
+        fixture.serve(&mut second);
+    }
+
+    /// A client over HTTP/2 makes room for an answer that its backend gave long ago, another
+    /// one asks, and the backend sends something for nobody: all in one result of the wait.
+    /// The session of the first client gives the connection back, and the second one wants
+    /// it, before its event comes. It gets a new one, and reads the answer to its request.
+    ///
+    /// To SEE THIS RED: in `IdleBackends::check_out`
+    /// (`crates/proto/src/protocol/mux/idle_backends.rs`), hear no connection of this turn.
+    /// The second client reads the answer to nobody.
+    #[test]
+    fn a_connection_given_and_taken_in_a_turn_brings_nothing_along() {
+        /// The preface, SETTINGS whose `INITIAL_WINDOW_SIZE` is 0, and a GET of `/` on
+        /// `localhost`.
+        const ASKS: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\
+            \x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\
+            \x00\x00\x0e\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x09localhost";
+        const MAKES_ROOM: &[u8] = b"\x00\x00\x04\x08\x00\x00\x00\x00\x01\x00\x00\xff\xff";
+        const FOR_NOBODY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nSTRAY!";
+        let (server, _main) = bare_server_with_command_channel(1000, 10000);
+        let mut fixture = Fixture::new(server);
+        let address = fixture.listen_http();
+        let mut slow = fixture.connect(address);
+        slow.write_all(ASKS).expect("it is sent");
+        fixture.turns();
+        let (mut peer, _) = fixture.listener.accept().expect("a new connection");
+        peer.set_nonblocking(false).expect("a socket");
+        assert!(peer.read(&mut [0; 1024]).expect("the request") > 0);
+        peer.write_all(RESPONSE.as_bytes()).expect("it is sent");
+        fixture.turns();
+        assert!(
+            fixture.idle().is_empty(),
+            "premise: an answer is on its way"
+        );
+
+        let mut second = fixture.connect(address);
+        slow.write_all(MAKES_ROOM).expect("it is sent");
+        second.write_all(REQUEST).expect("it is sent");
+        peer.write_all(FOR_NOBODY).expect("it is sent");
+        let mut events = fixture.wait();
+        events.sort_by_key(|(token, _)| token.0);
+        assert_eq!(events.len(), 3, "premise: all of them speak: {events:?}");
+        // The connection to the backend was opened between those of the two clients.
+        events.swap(1, 2);
+        assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+        fixture.turns();
+        fixture.serve(&mut second);
+        assert_eq!(fixture.idle().len(), 1, "only the new one is left");
+    }
+
+    /// A wait gives all the events that one can, and leaves that of a connection at rest for
+    /// the next. Its backend sent something for nobody, or closed it, before a client asks:
+    /// the request goes on a new connection, and its client reads the answer to it. When the
+    /// backend said nothing, the request goes on the connection at rest.
+    ///
+    /// To SEE THIS RED: in `IdleBackends::begin_turn`
+    /// (`crates/proto/src/protocol/mux/idle_backends.rs`), take no note of a full wait. The
+    /// first client reads the answer to nobody, and the second one gets a 502.
+    #[test]
+    fn a_connection_whose_event_waits_for_the_next_turn_is_heard_first() {
+        const FOR_NOBODY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nSTRAY!";
+        const POST: &[u8] = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi";
+        /// What the backend does with its connection at rest.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Does {
+            Speak,
+            Close,
+            Nothing,
+        }
+        for (does, request) in [
+            (Does::Speak, REQUEST),
+            (Does::Close, POST),
+            (Does::Nothing, REQUEST),
+        ] {
+            let (server, _main) = bare_server_with_command_channel(1000, 10000);
+            let mut fixture = Fixture::new(server);
+            let address = fixture.listen_http();
+            let mut first = fixture.connect(address);
+            first.write_all(REQUEST).expect("it is sent");
+            fixture.turns();
+            let mut peer = fixture.serve(&mut first);
+            assert_eq!(fixture.idle().len(), 1, "premise: it is at rest");
+            let mut second = fixture.connect(address);
+
+            second.write_all(request).expect("it is sent");
+            let asks = fixture.wait();
+            assert_eq!(asks.len(), 1, "premise: a client asks: {asks:?}");
+            // Its event stays with the kernel, as one that a full wait leaves does.
+            match does {
+                Does::Speak => peer.write_all(FOR_NOBODY).expect("it is sent"),
+                Does::Close => peer.shutdown(Shutdown::Both).expect("it is open"),
+                Does::Nothing => {}
+            }
+            let (others, _) = OnceSession::insert(&fixture);
+            let others = std::iter::repeat_n((others, Ready::READABLE), EVENTS_PER_TURN - 1);
+            let after = fixture.server.turn(others.chain(asks));
+            assert_eq!(after, AfterTurn::Wait, "{does:?}");
+            fixture.turns();
+            if does == Does::Nothing {
+                let mut got = [0; 1024];
+                let read = peer.read(&mut got).expect("the request");
+                assert!(got[..read].starts_with(b"GET / HTTP/1.1\r\n"));
+                let another = fixture.listener.accept().map_err(|error| error.kind());
+                assert_eq!(another.err(), Some(ErrorKind::WouldBlock), "a dial");
+                continue;
+            }
+            fixture.serve(&mut second);
+            assert_eq!(fixture.idle().len(), 1, "only the new one is left");
+        }
+    }
+
+    /// A client that stays does not keep the backends that served it. One that is removed
+    /// is out of use with its last connection, which was at rest: the worker says so at
+    /// once, and once.
+    ///
+    /// To SEE THIS RED: in `BackendRegistry::release_unused`
+    /// (`crates/proto/src/protocol/mux/mod.rs`), return at once. The worker says it when the
+    /// client leaves.
+    #[test]
+    fn a_client_that_stays_does_not_keep_a_removed_backend() {
+        let (server, _main) = bare_server_with_command_channel(1000, 10000);
+        let mut fixture = Fixture::new(server);
+        let address = fixture.listen_http();
+        let mut client = fixture.connect(address);
+        client.write_all(REQUEST).expect("it is sent");
+        fixture.turns();
+        let _peer = fixture.serve(&mut client);
+        assert_eq!(fixture.idle().len(), 1, "premise: it is at rest");
+        let backend = Rc::downgrade(&fixture.backend());
+        assert!(backend.strong_count() > 0, "premise: it is configured");
+
+        let removal = fixture.remove_backend();
+        assert_eq!(fixture.order(removal), 1, "nobody uses it any more");
+        assert_eq!(backend.strong_count(), 0, "neither does the client");
+
+        drop(client);
+        fixture.turns();
+        assert_eq!(fixture.backends_out_of_use(), 0, "it was said already");
+        fixture.assert_nothing_is_left();
+    }
+
+    /// No connection was at rest for longer than a session may be silent. The first one that
+    /// comes to rest then does not make a zombie of the pool.
+    ///
+    /// To SEE THIS RED: have neither `IdleBackends::begin_turn` nor `IdleBackends::tend`
+    /// note the time of the turn.
+    #[test]
+    fn a_pool_that_was_empty_for_long_is_no_zombie() {
+        const LONG: Duration = Duration::from_millis(50);
+        let mut fixture = Fixture::new(bare_server());
+        fixture.server.zombie_check_interval = LONG;
+        let (frontend, giver) = OnceSession::insert(&fixture);
+        let shared: SharedSession = giver.clone();
+        let (given, connection, _peer) = fixture.open(&shared);
+        let (idle, backend) = (Rc::clone(fixture.server.idle_backends()), fixture.backend());
+        giver.borrow_mut().work = Some(Box::new(move |_| {
+            let expires = Instant::now() + Duration::from_secs(3600);
+            IdleBackends::check_in(&idle, &backend, None, given, expires, connection);
+        }));
+        std::thread::sleep(2 * LONG);
+        let before = fixture.server.last_zombie_check;
+        let events = [(frontend, Ready::READABLE)];
+        assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+        assert!(fixture.server.last_zombie_check > before, "premise");
+        assert_eq!(fixture.idle().len(), 1, "premise: it is at rest");
+        assert!(fixture.server.sessions().borrow().slab.contains(given.0));
+    }
+
+    /// A soft stop waits for the sessions. Those that are left may still take a connection
+    /// at rest, so these stay open, and close with the last session: the worker waits for
+    /// none of them.
+    ///
+    /// To SEE THIS RED: in `Worker::shut_down_sessions`, compare the length of the slab
+    /// instead of `SessionManager::slots_besides_idle`. The stop never ends.
+    #[test]
+    fn a_soft_stop_ends_with_connections_at_rest() {
+        let mut fixture = Fixture::new(bare_server());
+        let (_, first) = fixture.rest();
+        let (_, second) = fixture.rest();
+        let long = Some(Duration::from_secs(3600));
+        let (client, _) = insert_pipe(&fixture.server, DrainedSession::Tcp, long);
+        fixture.server.shutting_down = Some("soft".to_owned());
+        fixture.server.notify_proxys(WorkerRequest {
+            id: "soft".to_owned(),
+            content: RequestType::SoftStop(SoftStop {}).into(),
+        });
+
+        assert_eq!(fixture.server.turn([]), AfterTurn::Wait, "a client is left");
+        assert_eq!(fixture.idle().len(), 2, "a session may need them");
+        let clients = HashSet::from([client]);
+        fixture
+            .server
+            .shut_down_sessions_by_frontend_tokens(clients);
+        assert_eq!(fixture.server.turn([]), AfterTurn::Stop);
+        assert!(is_closed(&first) && is_closed(&second));
+        fixture.assert_nothing_is_left();
+    }
+
+    /// A worker that leaves at once closes them too, before its last metrics leave.
+    #[test]
+    fn a_worker_that_leaves_closes_the_connections_at_rest() {
+        let (server, main) = bare_server_with_command_channel(1000, 10000);
+        let mut fixture = Fixture::new(server);
+        let (_, peer) = fixture.rest();
+        assert_eq!(fixture.server.turn([]), AfterTurn::Wait);
+        assert!(!is_closed(&peer), "premise: it is at rest");
+        let counted = gauges().remove(names::backend::POOL_IDLE);
+        assert_eq!(counted, Some(1), "the turn says so");
+
+        drop(main);
+        let gone = [(Token(0), Ready::HUP)];
+        assert_eq!(fixture.server.turn(gone), AfterTurn::Stop);
+        assert!(is_closed(&peer));
+        fixture.assert_nothing_is_left();
+    }
+
+    /// An order wipes the metrics while no connection moves. The gauge says again how many
+    /// are at rest from the next turn on.
+    ///
+    /// To SEE THIS RED: drop the call of `IdleBackends::forget_published`
+    /// (`crates/proto/src/protocol/mux/idle_backends.rs`) from `Worker::notify`.
+    #[test]
+    fn metrics_that_an_order_wipes_count_the_connections_at_rest_again() {
+        let mut fixture = Fixture::new(bare_server());
+        let counted = || gauges().remove(names::backend::POOL_IDLE);
+        let _rested = fixture.rest();
+        assert_eq!(fixture.server.turn([]), AfterTurn::Wait);
+        assert_eq!(counted(), Some(1), "premise: the turn says so");
+
+        let wipe = RequestType::ConfigureMetrics(MetricsConfiguration::Clear as i32);
+        fixture.order(wipe);
+        assert_eq!(counted(), None, "premise: the order wipes it");
+        assert_eq!(fixture.server.turn([]), AfterTurn::Wait);
+        assert_eq!(counted(), Some(1));
+    }
+
+    /// Removing a backend closes its connections at rest. The worker says once that nobody
+    /// uses it any more, at the order or as soon as the last session that uses it ends.
+    ///
+    /// To SEE THIS RED: drop the call of `Worker::settle_idle_backends` from
+    /// `Worker::remove_backend`. The connection at rest keeps the backend, and nothing is
+    /// said. Or make it once the metrics of the backend are gone: they come back.
+    #[test]
+    fn a_removed_backend_says_once_that_nobody_uses_it() {
+        for is_used in [false, true] {
+            let mut fixture = Fixture::new(bare_server());
+            let (_, at_rest) = fixture.rest();
+            assert_eq!(connections_counted().len(), 3, "premise: it is counted");
+            assert_eq!(backends_with_metrics(), 1, "premise: its backend has some");
+            let session: SharedSession = Rc::new(RefCell::new(ListenSession {
+                protocol: Protocol::HTTP,
+            }));
+            let used = is_used.then(|| (fixture.open(&session), fixture.backend()));
+
+            let said = fixture.order(fixture.remove_backend());
+            assert!(is_closed(&at_rest));
+            assert!(fixture.idle().is_empty());
+            assert_eq!(said, usize::from(!is_used), "a session uses it: {is_used}");
+            if let Some(((token, connection, _peer), backend)) = used {
+                assert_eq!(fixture.server.turn([]), AfterTurn::Wait);
+                assert_eq!(fixture.backends_out_of_use(), 0, "a session uses it");
+                assert_eq!(backend.borrow().active_connections, 1);
+                fixture.server.sessions().borrow_mut().slab.remove(token.0);
+                backend.borrow_mut().dec_connections();
+                drop((connection, backend));
+                assert_eq!(fixture.backends_out_of_use(), 1, "the last one ended");
+            } else {
+                fixture.assert_nothing_is_left();
+                assert_eq!(backends_with_metrics(), 0, "its metrics went with it");
+            }
+            assert_eq!(fixture.server.turn([]), AfterTurn::Wait);
+            assert_eq!(fixture.backends_out_of_use(), 0, "it says so once");
+        }
+    }
+
+    /// The other orders about a backend reach its connections at rest: a lower limit for
+    /// it or for its cluster, another way to it, the end of its cluster, and the order to
+    /// close its connections, which counts those of the clients alone.
+    ///
+    /// To SEE THIS RED: drop one of the calls of `Worker::settle_idle_backends`, or that of
+    /// `IdleBackends::close_targets` from `Worker::close_sessions`.
+    #[test]
+    fn an_order_reaches_the_connections_at_rest() {
+        type Order = fn(&Fixture) -> RequestType;
+        let cluster = |limit| {
+            RequestType::AddCluster(Cluster {
+                cluster_id: CLUSTER.to_owned(),
+                max_connections_per_backend: limit,
+                ..Default::default()
+            })
+        };
+        let orders: [(&str, Order, usize); 6] = [
+            (
+                "the same backend again",
+                |fixture| RequestType::AddBackend(fixture.add_backend(None)),
+                2,
+            ),
+            (
+                "one connection for the backend",
+                |fixture| RequestType::AddBackend(fixture.add_backend(Some(1))),
+                1,
+            ),
+            (
+                "another way to the backend",
+                |fixture| {
+                    RequestType::AddBackend(AddBackend {
+                        unix_path: Some("/tmp/no-such-backend.sock".to_owned()),
+                        ..fixture.add_backend(None)
+                    })
+                },
+                0,
+            ),
+            (
+                "the end of the cluster",
+                |_| RequestType::RemoveCluster(CLUSTER.to_owned()),
+                0,
+            ),
+            (
+                "to close the connections of the backend",
+                |_| {
+                    RequestType::CloseSessions(CloseSessions {
+                        cluster_id: CLUSTER.to_owned(),
+                        backend_id: Some("a".to_owned()),
+                        address: None,
+                    })
+                },
+                0,
+            ),
+            (
+                "to close those of another backend",
+                |_| {
+                    RequestType::CloseSessions(CloseSessions {
+                        cluster_id: CLUSTER.to_owned(),
+                        backend_id: Some("b".to_owned()),
+                        address: None,
+                    })
+                },
+                2,
+            ),
+        ];
+        for (what, order, left) in orders {
+            let mut fixture = Fixture::new(bare_server());
+            let (_, first) = fixture.rest();
+            let (_, second) = fixture.rest();
+            fixture.order(order(&fixture));
+            assert_eq!(fixture.idle().len(), left, "{what}");
+            assert_eq!(is_closed(&first), left < 2, "{what}: the first one");
+            assert_eq!(is_closed(&second), left < 1, "{what}: the second one");
+            if left == 0 {
+                fixture.assert_nothing_is_left();
+            }
+        }
+
+        let mut fixture = Fixture::new(bare_server());
+        let (_, first) = fixture.rest();
+        let (_, second) = fixture.rest();
+        fixture.order(cluster(Some(1)));
+        assert!(is_closed(&first), "one connection for each backend");
+        assert!(!is_closed(&second), "it may have one");
+    }
+
+    /// The worker has as many connections at rest as fit, and one session left. Two clients
+    /// come: one gets it in the same turn, and the other waits with its connection open.
+    /// The two connections that came back first make room for them.
+    ///
+    /// To SEE THIS RED: drop the call of `Worker::tend_idle_backends` from
+    /// `Worker::take_turn`, or have it tell the pool that nobody waits.
+    #[test]
+    fn a_client_never_waits_for_a_connection_at_rest() {
+        const MOST_CLIENTS: usize = 6;
+        let (server, listener, address) = http_worker(100, MOST_CLIENTS, false);
+        let mut fixture = Fixture::new(server);
+        let room = 2 * MOST_CLIENTS - fixture.server.sessions().borrow().slab.len();
+        let mut rested: Vec<StdTcpStream> = (0..room).map(|_| fixture.rest().1).collect();
+        assert_eq!(fixture.server.turn([]), AfterTurn::Wait);
+        assert_eq!(fixture.idle().len(), room, "premise: they all fit");
+
+        fixture.server.sessions().borrow_mut().nb_connections = MOST_CLIENTS - 1;
+        let connect = || StdTcpStream::connect(address).expect("the worker listens");
+        let _clients = [connect(), connect()];
+        let events = [(Token(listener.0), Ready::READABLE)];
+        assert_eq!(fixture.server.turn(events), AfterTurn::Wait);
+        let served = fixture.server.sessions().borrow().nb_connections;
+        assert_eq!(served, MOST_CLIENTS, "one has its session");
+        assert_eq!(fixture.server.admission.queued(), 1, "the other waits");
+        assert_eq!(fixture.idle().len(), room - 2);
+        assert!(rested.drain(..2).all(|peer| is_closed(&peer)));
+        assert!(!rested.iter().any(is_closed), "no other one closes");
+    }
+
+    /// Run the calling test, `name`, in a process of its own, where this answers `true`:
+    /// what it does to the limits of its process reaches no other test.
+    fn is_alone(name: &str) -> bool {
+        const ALONE: &str = "SOZU_TEST_IS_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let tests = std::env::current_exe().expect("the binary of the tests");
+        let alone = Command::new(tests)
+            .args([name, "--exact", "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .expect("it runs once more");
+        let said = String::from_utf8_lossy(&alone.stdout);
+        assert!(
+            alone.status.success() && said.contains("1 passed"),
+            "{said}\n{}",
+            String::from_utf8_lossy(&alone.stderr)
+        );
+        false
+    }
+
+    /// Change how many descriptors this process may have. Returns how many it could.
+    fn limit_descriptors(limit: libc::rlim_t) -> libc::rlim_t {
+        let mut limits = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limits` is an `rlimit` that lives through both calls. The first one only
+        // writes it, and the second one only reads it.
+        let (before, answers) = unsafe {
+            let read = libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits);
+            let before = std::mem::replace(&mut limits.rlim_cur, limit);
+            (
+                before,
+                [read, libc::setrlimit(libc::RLIMIT_NOFILE, &limits)],
+            )
+        };
+        assert_eq!(answers, [0, 0], "a limit under the one of the system");
+        before
+    }
+
+    /// Take every descriptor that this process may still have.
+    fn take_every_descriptor(taken: &mut Vec<File>) {
+        let refused = loop {
+            match File::open("/dev/null") {
+                Ok(file) => taken.push(file),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(refused.raw_os_error(), Some(libc::EMFILE));
+    }
+
+    /// The process has no descriptor left, and the connections at rest hold some. Whoever
+    /// needs one gets it from them, one each: a client of each protocol, the backend that
+    /// serves it, a probe, and a backend behind a Unix socket. Without any connection at
+    /// rest, the next dial fails as it always did.
+    ///
+    /// `accept(2)` looks for a descriptor before it looks for a client. So the call that
+    /// finds no client any more closes a connection at rest too: whoever comes next gets
+    /// the descriptor.
+    ///
+    /// To SEE THIS RED: drop the call of `Network::make_room_with` from `Worker::new`. Or
+    /// hold the backend while it is dialed, in `BackendMap::backend_from_cluster_id`
+    /// (`crates/proto/src/backends.rs`) or in `HealthChecker::begin_probe`
+    /// (`crates/proto/src/health_check.rs`): the connections at rest here are its own.
+    #[test]
+    fn whoever_lacks_a_descriptor_gets_one_from_the_connections_at_rest() {
+        if !is_alone(
+            "server::idle_backends_tests::\
+             whoever_lacks_a_descriptor_gets_one_from_the_connections_at_rest",
+        ) {
+            return;
+        }
+        const SERVED: &str = "served";
+        let (server, _main) = bare_server_with_command_channel(1000, 10000);
+        // The turn closes none of them: this worker may have many more descriptors.
+        server.sessions().borrow_mut().max_connections = 1_000;
+        let mut fixture = Fixture::new(server);
+        let on_a_free_port = || SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let (http, tcp, udp) = (on_a_free_port(), on_a_free_port(), on_a_free_port());
+        let http_listener = ListenerBuilder::new_http(http).to_http(None);
+        let tcp_listener = ListenerBuilder::new_tcp(tcp).to_tcp(None);
+        let udp_listener = ListenerBuilder::new_udp(udp).to_udp(None);
+        let activate = |address, proxy: ListenerType| {
+            RequestType::ActivateListener(ActivateListener {
+                interface: None,
+                address,
+                proxy: proxy as i32,
+                from_scm: false,
+            })
+        };
+        // TCP and UDP do not share their ports.
+        let (backend, udp_backend) = (0..100)
+            .find_map(|_| {
+                let backend = StdTcpListener::bind("127.0.0.1:0").ok()?;
+                let udp_backend = UdpSocket::bind(backend.local_addr().ok()?).ok()?;
+                Some((backend, udp_backend))
+            })
+            .expect("a port that is free for both");
+        let backend_address = backend.local_addr().expect("a bound socket");
+        let orders = [
+            RequestType::AddHttpListener(http_listener.expect("a listener")),
+            RequestType::AddTcpListener(tcp_listener.expect("a listener")),
+            RequestType::AddUdpListener(udp_listener.expect("a listener")),
+            activate(http, ListenerType::Http),
+            activate(tcp, ListenerType::Tcp),
+            activate(udp, ListenerType::Udp),
+            RequestType::AddCluster(Cluster {
+                cluster_id: SERVED.to_owned(),
+                ..Default::default()
+            }),
+            RequestType::AddBackend(AddBackend {
+                cluster_id: SERVED.to_owned(),
+                backend_id: "b".to_owned(),
+                address: backend_address.into(),
+                ..Default::default()
+            }),
+            RequestType::AddHttpFrontend(RequestHttpFrontend {
+                cluster_id: Some(SERVED.to_owned()),
+                address: http,
+                hostname: "served.test".to_owned(),
+                path: PathRule::prefix("/"),
+                ..Default::default()
+            }),
+            RequestType::AddTcpFrontend(RequestTcpFrontend {
+                cluster_id: CLUSTER.to_owned(),
+                address: tcp,
+                ..Default::default()
+            }),
+            RequestType::AddUdpFrontend(RequestUdpFrontend {
+                cluster_id: SERVED.to_owned(),
+                address: udp,
+                ..Default::default()
+            }),
+            RequestType::SetHealthCheck(SetHealthCheck {
+                cluster_id: CLUSTER.to_owned(),
+                config: HealthCheckConfig {
+                    uri: "/health".to_owned(),
+                    interval: 3600,
+                    timeout: 3600,
+                    healthy_threshold: 1,
+                    unhealthy_threshold: 1,
+                    ..Default::default()
+                },
+            }),
+        ];
+        for order in orders {
+            fixture.order(order);
+        }
+        let unix_name = format!("sozu-idle-{}.sock", std::process::id());
+        let unix_path = std::env::temp_dir().join(unix_name);
+        let _unix = UnixListener::bind(&unix_path).expect("a free name");
+
+        // Everything that the test opens is open before the last descriptor goes.
+        let rested: Vec<StdTcpStream> = (0..12).map(|_| fixture.rest().1).collect();
+        let mut http_client = StdTcpStream::connect(SocketAddr::from(http)).expect("it listens");
+        let request = b"GET / HTTP/1.1\r\nHost: served.test\r\n\r\n";
+        http_client.write_all(request).expect("it is sent");
+        let tcp_client = StdTcpStream::connect(SocketAddr::from(tcp)).expect("it listens");
+        let udp_client = UdpSocket::bind("127.0.0.1:0").expect("a free port");
+        let mut taken: Vec<File> = (0..64)
+            .map(|_| File::open("/dev/null").expect("there are many more"))
+            .collect();
+        let highest = taken.last().map(File::as_raw_fd).expect("the last one");
+        let limit = libc::rlim_t::try_from(highest + 1).expect("a descriptor is positive");
+        let limit = limit_descriptors(limit);
+        take_every_descriptor(&mut taken);
+
+        let work = |fixture: &mut Fixture| {
+            (0..3).for_each(|_| fixture.turns());
+            fixture.idle().len()
+        };
+        // Two accepts, two dials and a probe, and each accept that finds nobody.
+        let left = work(&mut fixture);
+        assert!((4..=7).contains(&left), "{left} are at rest");
+        take_every_descriptor(&mut taken);
+        let sent = udp_client.send_to(b"ping", SocketAddr::from(udp));
+        assert!(matches!(sent, Ok(4)), "{sent:?}");
+        assert_eq!(work(&mut fixture), left - 1, "its flow took one");
+        let network = &fixture.server.network;
+        let over_unix = network.dial(backend_address, unix_path.to_str());
+        assert!(over_unix.is_ok(), "{over_unix:?}");
+        assert_eq!(fixture.idle().len(), left - 2, "this dial took one");
+        fixture.idle().close_all();
+        take_every_descriptor(&mut taken);
+        let refused = network.dial(backend_address, None).expect_err("none left");
+        assert_eq!(refused.raw_os_error(), Some(libc::EMFILE));
+
+        drop(taken);
+        limit_descriptors(limit);
+        std::fs::remove_file(&unix_path).expect("the name is there");
+        assert!(rested.iter().all(is_closed));
+        assert!(!is_closed(&http_client) && !is_closed(&tcp_client));
+        let reached = |backend: &StdTcpListener| {
+            backend.set_nonblocking(true).expect("a listening socket");
+            std::iter::from_fn(|| backend.accept().ok()).count()
+        };
+        assert_eq!(reached(&backend), 1, "the HTTP client");
+        assert_eq!(
+            reached(&fixture.listener),
+            2,
+            "the TCP client and the probe"
+        );
+        udp_backend.set_nonblocking(true).expect("a socket");
+        let got = udp_backend.recv(&mut [0; 16]);
+        assert!(matches!(got, Ok(4)), "the UDP client: {got:?}");
+    }
+}
+
 /// A soft stop keeps a TCP session or a WebSocket pipe forwarding until its
 /// listener's `drain_timeout_seconds` has elapsed from the `SoftStop`, then
 /// closes it; without a drain it closes it on the first pass, as before
@@ -6181,7 +7718,7 @@ mod soft_stop_drain_tests {
         fn protocol(&self) -> Protocol {
             match self.kind {
                 DrainedSession::Tcp => Protocol::TCP,
-                DrainedSession::WebSocket => Protocol::HTTP,
+                DrainedSession::WebSocket | DrainedSession::Http1 => Protocol::HTTP,
             }
         }
         fn ready(&mut self, _session: Rc<RefCell<dyn ProxySession>>) -> SessionIsToBeClosed {
@@ -6212,7 +7749,7 @@ mod soft_stop_drain_tests {
         }
     }
 
-    fn insert_pipe(
+    pub(super) fn insert_pipe(
         server: &Server,
         kind: DrainedSession,
         drain_timeout: Option<Duration>,
@@ -6230,6 +7767,237 @@ mod soft_stop_drain_tests {
         entry.insert(session);
         sessions.incr();
         (token, closed)
+    }
+
+    /// A session with an HTTP client, which closes as soon as a soft stop asks it to.
+    struct HttpClient {
+        frontend: Token,
+        /// It has asked for nothing since it connected.
+        is_opening: bool,
+        silent_since: Option<Instant>,
+        last_event: Rc<Cell<Instant>>,
+        closed: Rc<Cell<bool>>,
+    }
+
+    impl ProxySession for HttpClient {
+        fn protocol(&self) -> Protocol {
+            Protocol::HTTP
+        }
+        fn ready(&mut self, _session: Rc<RefCell<dyn ProxySession>>) -> SessionIsToBeClosed {
+            false
+        }
+        fn shutting_down(&mut self) -> SessionIsToBeClosed {
+            true
+        }
+        fn awaits_first_request(&self) -> bool {
+            self.is_opening
+        }
+        fn silent_since(&self) -> Option<Instant> {
+            self.silent_since
+        }
+        fn update_readiness(&mut self, _token: Token, _events: Ready) {}
+        fn close(&mut self) {
+            self.closed.set(true);
+        }
+        fn timeout(&mut self, _token: Token) -> SessionIsToBeClosed {
+            false
+        }
+        fn last_event(&self) -> Instant {
+            self.last_event.get()
+        }
+        fn print_session(&self) {}
+        fn frontend_token(&self) -> Token {
+            self.frontend
+        }
+    }
+
+    /// What a test sees of an [`HttpClient`], and changes.
+    struct Seen {
+        last_event: Rc<Cell<Instant>>,
+        closed: Rc<Cell<bool>>,
+    }
+
+    /// Give `server` a client that asked for nothing yet, if `is_opening`. Its session began
+    /// at `began_at`, and had no event since.
+    fn insert_client(
+        server: &Server,
+        is_opening: bool,
+        is_silent: bool,
+        began_at: Instant,
+    ) -> Seen {
+        let seen = Seen {
+            last_event: Rc::new(Cell::new(began_at)),
+            closed: Rc::default(),
+        };
+        let mut sessions = server.sessions.borrow_mut();
+        let entry = sessions.slab.vacant_entry();
+        let client = HttpClient {
+            frontend: Token(entry.key()),
+            is_opening,
+            silent_since: is_silent.then_some(began_at),
+            last_event: Rc::clone(&seen.last_event),
+            closed: Rc::clone(&seen.closed),
+        };
+        entry.insert(Rc::new(RefCell::new(client)));
+        sessions.incr();
+        seen
+    }
+
+    /// A worker that receives its `SoftStop` at the time that `clock` shows, which is the
+    /// one of this thread from then on.
+    fn server_that_stops_now() -> (Server, clock::GivenClock) {
+        let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+        let mut server = soft_stopped_server(Duration::ZERO);
+        server.soft_stop_at = Some(clock::now());
+        (server, clock)
+    }
+
+    const PASS: Duration = Duration::from_millis(100);
+
+    /// Whether `server` leaves, once it has heard its clients up to now.
+    fn leaves(server: &mut Server) -> bool {
+        server.heard = turn::Heard::as_of(clock::now());
+        server.shut_down_sessions()
+    }
+
+    /// The worker waits for the first request of a client that goes on opening its
+    /// connection, for two seconds. It waits for nobody who has had one before.
+    ///
+    /// To SEE THIS RED: in `Worker::shut_down_sessions`, leave `Worker::first_request_by`
+    /// out, or in this one, `soft_stop_at` or the test about `awaits_first_request`.
+    #[test]
+    fn a_soft_stop_waits_two_seconds_for_a_first_request() {
+        let (mut server, clock) = server_that_stops_now();
+        let opening = insert_client(&server, true, false, clock::now());
+        let served = insert_client(&server, false, false, clock::now());
+
+        assert!(!leaves(&mut server), "a client is opening");
+        assert!(served.closed.get(), "a client that had its answer is not");
+        for _ in 1..20 {
+            clock.advance(PASS);
+            opening.last_event.set(clock::now());
+            assert!(!leaves(&mut server), "it goes on");
+            assert!(!opening.closed.get());
+        }
+        clock.advance(PASS);
+        opening.last_event.set(clock::now());
+        assert!(leaves(&mut server), "two seconds have passed");
+        assert!(opening.closed.get());
+    }
+
+    /// Nor for a client that stopped there: a browser opens connections in advance, and
+    /// keeps them for later.
+    ///
+    /// To SEE THIS RED: in `Worker::first_request_by`, leave `ProxySession::last_event` out.
+    #[test]
+    fn a_soft_stop_does_not_wait_for_a_client_that_went_quiet() {
+        let (mut server, clock) = server_that_stops_now();
+        let quiet_for = |time: Duration| clock::now().checked_sub(time).expect("a later clock");
+        let moment = Duration::from_millis(1);
+        let quiet = insert_client(&server, true, false, quiet_for(FIRST_REQUEST_GRACE));
+        let recent = quiet_for(FIRST_REQUEST_GRACE - moment);
+        let recent = insert_client(&server, true, false, recent);
+
+        assert!(!leaves(&mut server));
+        assert!(quiet.closed.get(), "quiet for two seconds");
+        assert!(!recent.closed.get(), "for less than that");
+        clock.advance(moment);
+        assert!(leaves(&mut server));
+        assert!(recent.closed.get());
+    }
+
+    /// The first bytes of a client come right behind its connection. The worker waits for
+    /// them too, and for a moment only: most silent clients have nothing to ask.
+    ///
+    /// To SEE THIS RED: in `Worker::first_request_by`, answer `None` for a silent client, or
+    /// give it the two seconds.
+    #[test]
+    fn a_soft_stop_waits_a_moment_for_the_first_bytes_of_a_client() {
+        let (mut server, clock) = server_that_stops_now();
+        let silent = insert_client(&server, true, true, clock::now());
+
+        assert!(!leaves(&mut server));
+        let moment = Duration::from_millis(1);
+        clock.advance(FIRST_BYTES_GRACE - moment);
+        assert!(!leaves(&mut server));
+        assert!(!silent.closed.get(), "they may still be on their way");
+        clock.advance(moment);
+        assert!(leaves(&mut server));
+        assert!(silent.closed.get());
+    }
+
+    /// What they sent in time may have come while the worker was held up, in its wait or
+    /// in its turn. It hears them first, in a turn that comes at once, then gives them up.
+    ///
+    /// To SEE THIS RED: in `Worker::first_request_by`, compare with `clock::now()`. Or
+    /// leave `Worker::hears_before_it_leaves` out of `Worker::before_wait`.
+    #[test]
+    fn a_worker_that_was_held_up_hears_its_clients_before_it_leaves() {
+        for (is_silent, time) in [(true, FIRST_BYTES_GRACE), (false, FIRST_REQUEST_GRACE)] {
+            let (mut server, clock) = server_that_stops_now();
+            let client = insert_client(&server, true, is_silent, clock::now());
+            assert_eq!(server.turn([]), AfterTurn::Wait);
+            assert_eq!(server.before_wait(), Some(PASS), "its time is not over");
+
+            clock.advance(time);
+            assert_eq!(server.turn([]), AfterTurn::Wait);
+            assert!(!client.closed.get(), "it may have spoken meanwhile");
+            assert_eq!(server.before_wait(), Some(Duration::ZERO));
+
+            assert_eq!(server.turn([]), AfterTurn::Stop);
+            assert!(client.closed.get());
+        }
+    }
+
+    /// Unless the pool has no buffers to spare: those of a silent client may be the ones
+    /// that a request waits for. A client that is talking keeps its own.
+    ///
+    /// To SEE THIS RED: in `Worker::first_request_by`, do not ask how many buffers are left.
+    #[test]
+    fn a_silent_client_of_a_soft_stop_leaves_its_buffers_to_a_request() {
+        let (mut server, clock) = server_that_stops_now();
+        let silent = insert_client(&server, true, true, clock::now());
+        let talking = insert_client(&server, true, false, clock::now());
+        clock.advance(Duration::from_millis(1));
+        let pool = Rc::clone(&server.pool);
+        let taken: Vec<_> = std::iter::from_fn(|| pool.borrow_mut().checkout()).collect();
+        assert!(!taken.is_empty(), "premise: the pool had buffers");
+
+        assert!(!leaves(&mut server));
+        assert!(silent.closed.get());
+        assert!(!talking.closed.get());
+    }
+
+    /// A client that waited in the accept queue can get its session in the very turn that
+    /// judges it, with its request in its socket. It is heard once, in a turn that comes at
+    /// once: also when the pool has no buffers to spare, and when the two seconds are over.
+    ///
+    /// To SEE THIS RED: in `Worker::first_request_by`, judge a client by its deadline alone.
+    /// Or take it for heard when its session began at the very date of the last wait.
+    #[test]
+    fn a_soft_stop_hears_a_client_once_whatever_time_it_has() {
+        for (is_short, time) in [
+            (true, Duration::ZERO),
+            (false, FIRST_REQUEST_GRACE),
+            (true, FIRST_REQUEST_GRACE),
+        ] {
+            let case = format!("short of buffers: {is_short}, {time:?} after the stop");
+            let (mut server, clock) = server_that_stops_now();
+            let pool = Rc::clone(&server.pool);
+            let taken = std::iter::from_fn(|| pool.borrow_mut().checkout().filter(|_| is_short));
+            let _taken: Vec<_> = taken.collect();
+            let _ = server.before_wait();
+
+            clock.advance(time);
+            let client = insert_client(&server, true, true, clock::now());
+            assert_eq!(server.turn([]), AfterTurn::Wait, "{case}");
+            assert!(!client.closed.get(), "{case}: it may have spoken before");
+            clock.advance(Duration::from_millis(1));
+            assert_eq!(server.before_wait(), Some(Duration::ZERO), "{case}");
+
+            assert_eq!(server.turn([]), AfterTurn::Stop, "{case}: it said nothing");
+            assert!(client.closed.get(), "{case}");
+        }
     }
 
     /// A worker in its soft stop, the `SoftStop` received `ago` before now.
@@ -6329,6 +8097,36 @@ mod soft_stop_drain_tests {
             drain_gauge(names::server::DRAIN_WEBSOCKET_SESSIONS),
             Some(0)
         );
+    }
+
+    /// The idle HTTP/1.1 connections are counted apart, and hold the worker until their
+    /// deadline. All of them have the same: the stop takes one drain, not one for each.
+    ///
+    /// To SEE THIS RED: in `DrainTally::record`, count a `DrainedSession::Http1` as a
+    /// WebSocket.
+    #[test]
+    fn the_idle_http1_connections_are_counted_and_close_together() {
+        let mut server = soft_stopped_server(Duration::ZERO);
+        let grace = Some(Duration::from_secs(60));
+        let clients = [(); 3].map(|()| insert_pipe(&server, DrainedSession::Http1, grace).1);
+        let gauges = || {
+            [
+                names::server::DRAIN_HTTP1_SESSIONS,
+                names::server::DRAIN_WEBSOCKET_SESSIONS,
+                names::server::DRAIN_TCP_SESSIONS,
+            ]
+            .map(drain_gauge)
+        };
+
+        assert!(!server.shut_down_sessions(), "the worker waits for them");
+        assert!(clients.iter().all(|closed| !closed.get()));
+        assert!(server.drain_announced, "the start of the drain is logged");
+        assert_eq!(gauges(), [Some(3), Some(0), Some(0)]);
+
+        server.soft_stop_at = Instant::now().checked_sub(Duration::from_secs(60));
+        assert!(server.shut_down_sessions(), "the worker is done");
+        assert!(clients.iter().all(|closed| closed.get()));
+        assert_eq!(gauges(), [Some(0); 3]);
     }
 
     /// A pass that runs before the `SoftStop` was recorded (as a test that
@@ -7550,8 +9348,8 @@ mod listener_lifecycle_tests {
     /// `base_sessions_count` counts the slab slots that are not client
     /// sessions, so it may only fall when a slot is actually released. A
     /// `RemoveListener` for an address the proxy does not know (a listener the
-    /// worker refused to add, or one a soft stop already dropped from the
-    /// proxy's map) releases no slot, and must leave the count where it was.
+    /// worker refused to add, or one it removed already) releases no slot, and
+    /// must leave the count where it was.
     ///
     /// To SEE THIS RED: in the `RemoveListener` arm of `Worker::notify_proxys`,
     /// move `self.base_sessions_count -= 1;` out of the
@@ -7588,20 +9386,16 @@ mod listener_lifecycle_tests {
     }
 
     /// The soft-stop exit test is `slab.len() <= base_sessions_count`. A soft
-    /// stop empties every proxy's listener map but leaves the listener slots in
-    /// the slab, and `ListenSession::shutting_down` never closes them, so the
-    /// worker leaves the drain only through that count. A `RemoveListener` that
-    /// reaches the draining worker after the stop (an untargeted scatter does)
-    /// finds no listener to release, and must not lower the count under the
-    /// slots that are still there: the worker would then never answer the
-    /// `SoftStop` it was given.
+    /// stop leaves the listeners and their slots, and
+    /// `ListenSession::shutting_down` never closes them, so the worker leaves
+    /// the drain only through that count. A `RemoveListener` that reaches the
+    /// draining worker after the stop (an untargeted scatter does) must not
+    /// lower the count under the slots that are still there: the worker would
+    /// then never answer the `SoftStop` it was given.
     ///
     /// To SEE THIS RED: in the `RemoveListener` arm of `Worker::notify_proxys`,
-    /// move `self.base_sessions_count -= 1;` out of the
-    /// `if let Some(token) = listen_token` block to just before
-    /// `let address = remove.listener_key();`, as it was before the fix. The
-    /// assertion then fails with "a draining worker holding no client session
-    /// must finish its soft stop".
+    /// delete the call of `remove_listener_slot`. The assertion then fails with
+    /// "a draining worker holding no client session must finish its soft stop".
     #[test]
     fn a_remove_listener_after_a_soft_stop_does_not_stall_the_drain() {
         let mut server = bare_server();
@@ -7637,12 +9431,11 @@ mod listener_lifecycle_tests {
 
     /// A soft stop is terminal: the worker stops accepting and leaves once the
     /// last session is gone (`doc/lifetime_of_a_session.md`, soft stop). The
-    /// main process scatters `AddListener` / `ActivateListener` to `Stopping`
-    /// workers too, and the soft stop emptied the proxy's listener map, so a
-    /// listener added for a NEW address during the drain is accepted and
-    /// activated: it binds a fresh `SO_REUSEPORT` socket and registers it, the
-    /// kernel hands the draining worker a share of the new connections, and
-    /// the same turn's `shut_down_sessions` closes each one before a byte is
+    /// main process scatters `AddListener` to `Stopping` workers too, and
+    /// `ActivateListener` when they all stop. Activating a listener added for a
+    /// NEW address during the drain would bind a fresh `SO_REUSEPORT` socket: the
+    /// kernel would hand the draining worker a share of the new connections, and
+    /// the same turn's `shut_down_sessions` would close each one before a byte is
     /// read. A draining worker must refuse to bring a listener back, so the
     /// address must not be reachable afterwards.
     ///
@@ -8539,6 +10332,702 @@ mod listener_lifecycle_tests {
     }
 }
 
+/// The main process keeps sending configuration orders to a worker that is
+/// draining. The soft stop closes the listening sockets of that worker and
+/// keeps its listeners, so an order about one is applied and answered like on
+/// any other worker, and no order gives the worker a socket again.
+#[cfg(test)]
+mod draining_listener_tests {
+    use std::io::{ErrorKind, Read};
+
+    use sozu_command::{
+        config::ListenerBuilder,
+        proto::command::{
+            ActivateListener, AddCertificate, CertificateAndKey, CloseSessions, DeactivateListener,
+            HealthCheckConfig, ListenerType, PathRule, RemoveCertificate, RemoveListener,
+            ReplaceCertificate, ReplaceHttpFrontend, RequestHttpFrontend, RequestTcpFrontend,
+            RequestUdpFrontend, RulePosition, SetHealthCheck, SetMetricDetail, SocketAddress,
+            SoftStop,
+        },
+    };
+
+    use super::{listener_lifecycle_tests::bare_server, soft_stop_drain_tests::insert_pipe, *};
+    use crate::{L7ListenerHandler, protocol::http::parser::Method, testing::provide_port};
+
+    const PROTOCOLS: [ListenerType; 4] = [
+        ListenerType::Http,
+        ListenerType::Https,
+        ListenerType::Tcp,
+        ListenerType::Udp,
+    ];
+
+    /// Give `order` to the worker as the main process does, and return its answer.
+    #[track_caller]
+    fn ask(server: &mut Server, order: RequestType) -> WorkerResponse {
+        server.notify(WorkerRequest {
+            id: "test-order".to_owned(),
+            content: order.into(),
+        });
+        let mut answers: Vec<WorkerResponse> = QUEUE.with(|queue| {
+            queue
+                .borrow_mut()
+                .drain(..)
+                .filter(|answer| answer.id == "test-order")
+                .collect()
+        });
+        assert_eq!(answers.len(), 1, "one answer per order: {answers:?}");
+        answers.remove(0)
+    }
+
+    #[track_caller]
+    fn accepted(server: &mut Server, order: RequestType) {
+        let answer = ask(server, order.to_owned());
+        assert_eq!(
+            answer.status,
+            ResponseStatus::Ok as i32,
+            "{order:?} must be answered ok: {answer:?}"
+        );
+    }
+
+    fn add_listener_order(proxy: ListenerType, address: SocketAddress) -> RequestType {
+        match proxy {
+            ListenerType::Http => RequestType::AddHttpListener(
+                ListenerBuilder::new_http(address).to_http(None).unwrap(),
+            ),
+            ListenerType::Https => RequestType::AddHttpsListener(
+                ListenerBuilder::new_https(address).to_tls(None).unwrap(),
+            ),
+            ListenerType::Tcp => {
+                RequestType::AddTcpListener(ListenerBuilder::new_tcp(address).to_tcp(None).unwrap())
+            }
+            ListenerType::Udp => {
+                RequestType::AddUdpListener(ListenerBuilder::new_udp(address).to_udp(None).unwrap())
+            }
+        }
+    }
+
+    fn patch_order(proxy: ListenerType, address: SocketAddress) -> RequestType {
+        match proxy {
+            ListenerType::Http => RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                address,
+                drain_timeout_seconds: Some(42),
+                ..Default::default()
+            }),
+            ListenerType::Https => RequestType::UpdateHttpsListener(UpdateHttpsListenerConfig {
+                address,
+                drain_timeout_seconds: Some(42),
+                ..Default::default()
+            }),
+            ListenerType::Tcp => RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+                address,
+                drain_timeout_seconds: Some(42),
+                ..Default::default()
+            }),
+            ListenerType::Udp => RequestType::UpdateUdpListener(UpdateUdpListenerConfig {
+                address,
+                front_timeout: Some(42),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn activate_order(proxy: ListenerType, address: SocketAddress) -> RequestType {
+        RequestType::ActivateListener(ActivateListener {
+            interface: None,
+            address,
+            proxy: proxy as i32,
+            from_scm: false,
+        })
+    }
+
+    fn deactivate_order(proxy: ListenerType, address: SocketAddress) -> RequestType {
+        RequestType::DeactivateListener(DeactivateListener {
+            interface: None,
+            address,
+            proxy: proxy as i32,
+            to_scm: false,
+        })
+    }
+
+    fn remove_order(proxy: ListenerType, address: SocketAddress) -> RequestType {
+        RequestType::RemoveListener(RemoveListener {
+            interface: None,
+            address,
+            proxy: proxy as i32,
+        })
+    }
+
+    fn listener_token(
+        server: &Server,
+        proxy: ListenerType,
+        address: SocketAddress,
+    ) -> Option<Token> {
+        server.listener_token(proxy, &address.into())
+    }
+
+    /// Whether anything of this worker is still bound to `address`. A socket
+    /// that sets no `SO_REUSEPORT` cannot bind a UDP address that is taken, and
+    /// the port reservation of the tests never listens on the TCP one.
+    fn is_bound(proxy: ListenerType, address: SocketAddress) -> bool {
+        let address: SocketAddr = address.into();
+        match proxy {
+            ListenerType::Udp => std::net::UdpSocket::bind(address).is_err(),
+            _ => std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok(),
+        }
+    }
+
+    fn order_soft_stop(server: &mut Server) {
+        server.shutting_down = Some("test-soft-stop".to_owned());
+        server.soft_stop_at = Some(Instant::now());
+        let entries = server.sessions.borrow().slab.len();
+        server.last_sessions_len = entries;
+        server.notify_proxys(WorkerRequest {
+            id: "test-soft-stop".to_owned(),
+            content: RequestType::SoftStop(SoftStop {}).into(),
+        });
+    }
+
+    /// A worker that served `proxy` at the returned address, and drains one
+    /// session after its soft stop.
+    fn draining_worker(proxy: ListenerType) -> (Server, SocketAddress, Token) {
+        let mut server = bare_server();
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        accepted(&mut server, add_listener_order(proxy, address));
+        accepted(&mut server, activate_order(proxy, address));
+        assert!(is_bound(proxy, address), "premise: the listener is active");
+        let (session, _) = insert_pipe(
+            &server,
+            DrainedSession::Tcp,
+            Some(Duration::from_secs(3600)),
+        );
+        order_soft_stop(&mut server);
+        assert!(
+            !server.shut_down_sessions(),
+            "premise: a session holds the soft stop open"
+        );
+        assert!(!is_bound(proxy, address), "the soft stop closes the socket");
+        (server, address, session)
+    }
+
+    /// The last session of `server` ends: the worker must answer its soft stop.
+    #[track_caller]
+    fn assert_the_drain_ends(server: &mut Server, session: Token) {
+        assert!(!server.shut_down_sessions(), "a session is still open");
+        server.shut_down_sessions_by_frontend_tokens(HashSet::from([session]));
+        assert!(
+            server.shut_down_sessions(),
+            "the drain must end with the last session: slab.len() = {}, base_sessions_count = {}",
+            server.sessions.borrow().slab.len(),
+            server.base_sessions_count
+        );
+    }
+
+    fn http_front(address: SocketAddress, cluster_id: &str) -> RequestHttpFrontend {
+        RequestHttpFrontend {
+            cluster_id: Some(cluster_id.to_owned()),
+            address,
+            hostname: "drain.example".to_owned(),
+            path: PathRule::prefix("/".to_owned()),
+            position: RulePosition::Tree as i32,
+            ..Default::default()
+        }
+    }
+
+    /// The cluster that `listener` gives a request of the frontend above.
+    fn route<L: L7ListenerHandler>(listener: &Rc<RefCell<L>>) -> Option<String> {
+        listener
+            .borrow()
+            .frontend_from_request(
+                "drain.example",
+                "/",
+                &Method::Get,
+                &crate::router::NoHeaders,
+            )
+            .ok()?
+            .cluster_id
+            .map(|cluster_id| cluster_id.to_string())
+    }
+
+    /// The frontends change under the listener that the open sessions hold, so
+    /// a request that is not routed yet follows them.
+    ///
+    /// To SEE THIS RED: clear `listeners` in `HttpProxy::soft_stop`. The patch
+    /// is then answered "found no listener at".
+    #[test]
+    fn a_draining_worker_applies_the_orders_about_its_http_listener() {
+        let (mut server, address, session) = draining_worker(ListenerType::Http);
+        accepted(&mut server, patch_order(ListenerType::Http, address));
+        accepted(
+            &mut server,
+            RequestType::AddHttpFrontend(http_front(address, "first")),
+        );
+        let token = listener_token(&server, ListenerType::Http, address).unwrap();
+        let listener = server.http.borrow().get_listener(&token).unwrap();
+        assert_eq!(
+            listener.borrow().drain_timeout(),
+            Some(Duration::from_secs(42))
+        );
+        assert_eq!(route(&listener).as_deref(), Some("first"));
+
+        accepted(
+            &mut server,
+            RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
+                frontend: http_front(address, "second"),
+                current_cluster_id: Some("first".to_owned()),
+            }),
+        );
+        assert_eq!(route(&listener).as_deref(), Some("second"));
+
+        accepted(
+            &mut server,
+            RequestType::RemoveHttpFrontend(http_front(address, "second")),
+        );
+        assert_eq!(route(&listener), None);
+        assert_the_drain_ends(&mut server, session);
+    }
+
+    /// As for HTTP, and the certificates, which name a listener too.
+    ///
+    /// To SEE THIS RED: clear `listeners` in `HttpsProxy::soft_stop`.
+    #[test]
+    fn a_draining_worker_applies_the_orders_about_its_https_listener() {
+        let (mut server, address, session) = draining_worker(ListenerType::Https);
+        accepted(&mut server, patch_order(ListenerType::Https, address));
+        accepted(
+            &mut server,
+            RequestType::AddHttpsFrontend(http_front(address, "first")),
+        );
+        let token = listener_token(&server, ListenerType::Https, address).unwrap();
+        let listener = server.https.borrow().get_listener(&token).unwrap();
+        assert_eq!(
+            listener.borrow().drain_timeout(),
+            Some(Duration::from_secs(42))
+        );
+        assert_eq!(route(&listener).as_deref(), Some("first"));
+
+        accepted(
+            &mut server,
+            RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
+                frontend: http_front(address, "second"),
+                current_cluster_id: Some("first".to_owned()),
+            }),
+        );
+        assert_eq!(route(&listener).as_deref(), Some("second"));
+
+        accepted(
+            &mut server,
+            RequestType::RemoveHttpsFrontend(http_front(address, "second")),
+        );
+        assert_eq!(route(&listener), None);
+        accepted(
+            &mut server,
+            RequestType::AddCertificate(AddCertificate {
+                address,
+                certificate: CertificateAndKey {
+                    certificate: include_str!("../assets/local-certificate.pem").to_owned(),
+                    key: include_str!("../assets/local-key.pem").to_owned(),
+                    ..Default::default()
+                },
+                expired_at: None,
+            }),
+        );
+        assert_the_drain_ends(&mut server, session);
+    }
+
+    /// To SEE THIS RED: clear `listeners` in the `SoftStop` arm of
+    /// `TcpProxy::notify`.
+    #[test]
+    fn a_draining_worker_applies_the_orders_about_its_tcp_listener() {
+        let (mut server, address, session) = draining_worker(ListenerType::Tcp);
+        let front = RequestTcpFrontend {
+            cluster_id: "first".to_owned(),
+            address,
+            ..Default::default()
+        };
+        accepted(&mut server, patch_order(ListenerType::Tcp, address));
+        accepted(&mut server, RequestType::AddTcpFrontend(front.to_owned()));
+        assert_eq!(
+            server
+                .tcp
+                .borrow()
+                .listener_cluster(&address.into())
+                .as_deref(),
+            Some("first")
+        );
+
+        accepted(&mut server, RequestType::RemoveTcpFrontend(front));
+        assert_eq!(server.tcp.borrow().listener_cluster(&address.into()), None);
+        assert_the_drain_ends(&mut server, session);
+    }
+
+    /// The flows of a UDP listener are closed by the soft stop and its flow
+    /// manager admits no other, whatever an order changes in its settings.
+    ///
+    /// To SEE THIS RED: in the `SoftStop` arm of `UdpProxy::notify`, take the
+    /// listeners out of the map, as the `HardStop` arm does.
+    #[test]
+    fn a_draining_worker_applies_the_orders_about_its_udp_listener() {
+        let (mut server, address, session) = draining_worker(ListenerType::Udp);
+        let front = RequestUdpFrontend {
+            cluster_id: "first".to_owned(),
+            address,
+            ..Default::default()
+        };
+        accepted(&mut server, patch_order(ListenerType::Udp, address));
+        accepted(&mut server, RequestType::AddUdpFrontend(front.to_owned()));
+        assert_eq!(
+            server
+                .udp
+                .borrow()
+                .listener_cluster(&address.into())
+                .as_deref(),
+            Some("first")
+        );
+        let token = listener_token(&server, ListenerType::Udp, address).unwrap();
+        let manager = server.udp.borrow().manager(token).unwrap();
+        assert!(
+            manager.borrow().is_draining(),
+            "an order must not let a new flow in"
+        );
+
+        accepted(&mut server, RequestType::RemoveUdpFrontend(front));
+        assert_eq!(server.udp.borrow().listener_cluster(&address.into()), None);
+        assert_the_drain_ends(&mut server, session);
+    }
+
+    /// `RemoveListener` finds the listener, so it releases its slot and counts
+    /// it out once. A second one finds nothing and leaves both alone, even when
+    /// the slab has given the slot to someone else since.
+    ///
+    /// To SEE THIS RED: clear the listeners in any of the four soft stops.
+    #[test]
+    fn a_listener_removed_during_the_drain_gives_its_slot_back_once() {
+        for proxy in PROTOCOLS {
+            let (mut server, address, session) = draining_worker(proxy);
+            let slab_len = server.sessions.borrow().slab.len();
+            let base_sessions_count = server.base_sessions_count;
+            let token = listener_token(&server, proxy, address)
+                .unwrap_or_else(|| panic!("a draining worker keeps its {proxy:?} listener"));
+
+            accepted(&mut server, remove_order(proxy, address));
+            assert!(!server.sessions.borrow().slab.contains(token.0));
+            assert_eq!(server.sessions.borrow().slab.len(), slab_len - 1);
+            assert_eq!(server.base_sessions_count, base_sessions_count - 1);
+
+            // The slab gives the slot to the next session, here a backend connection.
+            let (reused, _) = insert_pipe(
+                &server,
+                DrainedSession::Tcp,
+                Some(Duration::from_secs(3600)),
+            );
+            assert_eq!(reused, token, "premise: the slab gives the freed key first");
+            ask(&mut server, remove_order(proxy, address));
+            assert!(server.sessions.borrow().slab.contains(reused.0));
+            assert_eq!(server.base_sessions_count, base_sessions_count - 1);
+
+            server.shut_down_sessions_by_frontend_tokens(HashSet::from([reused]));
+            assert_the_drain_ends(&mut server, session);
+        }
+    }
+
+    /// Whatever is ordered about its listeners, a draining worker takes no
+    /// client: the kernel would give it a share of those of the workers that
+    /// replace it.
+    ///
+    /// To SEE THIS RED: remove the `shutting_down` guard of
+    /// `Worker::notify_activate_listener`.
+    #[test]
+    fn no_order_gives_a_draining_worker_a_listening_socket() {
+        for proxy in PROTOCOLS {
+            let (mut server, address, session) = draining_worker(proxy);
+            for order in [
+                patch_order(proxy, address),
+                activate_order(proxy, address),
+                deactivate_order(proxy, address),
+                activate_order(proxy, address),
+                remove_order(proxy, address),
+                add_listener_order(proxy, address),
+                activate_order(proxy, address),
+            ] {
+                let is_refused = matches!(
+                    order,
+                    RequestType::ActivateListener(_) | RequestType::DeactivateListener(_)
+                );
+                let answer = ask(&mut server, order.to_owned());
+                assert_eq!(
+                    answer.status == ResponseStatus::Failure as i32,
+                    is_refused,
+                    "{order:?}: {answer:?}"
+                );
+                assert!(!is_bound(proxy, address), "{order:?} opened a socket");
+                assert_eq!(
+                    server.active_listener_fds(),
+                    Listeners::default(),
+                    "{order:?} left a socket to hand over"
+                );
+            }
+            assert_the_drain_ends(&mut server, session);
+        }
+    }
+
+    /// Every kind of order that a client has the main process send to all the workers.
+    /// They succeed on a worker that has an active listener for `proxy` at `address`.
+    fn orders_about(proxy: ListenerType, address: SocketAddress) -> Vec<RequestType> {
+        let cluster = || Cluster {
+            cluster_id: "first".to_owned(),
+            ..Default::default()
+        };
+        let backend = AddBackend {
+            cluster_id: "first".to_owned(),
+            backend_id: "first-0".to_owned(),
+            address: SocketAddress::new_v4(127, 0, 0, 1, 1),
+            ..Default::default()
+        };
+        let http = http_front(address, "first");
+        let replacement = ReplaceHttpFrontend {
+            frontend: http.to_owned(),
+            current_cluster_id: Some("first".to_owned()),
+        };
+        let tcp = RequestTcpFrontend {
+            cluster_id: "first".to_owned(),
+            address,
+            ..Default::default()
+        };
+        let udp = RequestUdpFrontend {
+            cluster_id: "first".to_owned(),
+            address,
+            ..Default::default()
+        };
+        let certificate = CertificateAndKey {
+            certificate: include_str!("../assets/local-certificate.pem").to_owned(),
+            key: include_str!("../assets/local-key.pem").to_owned(),
+            ..Default::default()
+        };
+        let fingerprint =
+            sozu_command::certificate::calculate_fingerprint(certificate.certificate.as_bytes())
+                .map(hex::encode)
+                .unwrap();
+        let mut orders = vec![
+            RequestType::AddCluster(cluster()),
+            RequestType::SetHealthCheck(SetHealthCheck {
+                cluster_id: "first".to_owned(),
+                config: HealthCheckConfig {
+                    uri: "/".to_owned(),
+                    interval: 10,
+                    timeout: 5,
+                    healthy_threshold: 3,
+                    unhealthy_threshold: 3,
+                    ..Default::default()
+                },
+            }),
+            RequestType::RemoveHealthCheck("first".to_owned()),
+            RequestType::AddBackend(backend.to_owned()),
+            RequestType::RemoveBackend(RemoveBackend {
+                cluster_id: backend.cluster_id.to_owned(),
+                backend_id: backend.backend_id.to_owned(),
+                address: backend.address,
+            }),
+            RequestType::SetMaxConnectionsPerIp(10),
+            RequestType::SetMaxConnectionsPerSubnet(10),
+            RequestType::SetMaxConnectionAttempts(3),
+            RequestType::ConfigureMetrics(MetricsConfiguration::Enabled as i32),
+            RequestType::SetMetricDetail(SetMetricDetail {
+                client_id: "top".to_owned(),
+                detail: Some(MetricDetail::DetailBackend as i32),
+                ..Default::default()
+            }),
+            RequestType::Logging("info".to_owned()),
+            patch_order(proxy, address),
+        ];
+        orders.extend(match proxy {
+            ListenerType::Http => vec![
+                RequestType::AddHttpFrontend(http.to_owned()),
+                RequestType::ReplaceHttpFrontend(replacement),
+                RequestType::RemoveHttpFrontend(http.to_owned()),
+                RequestType::AddHttpFrontend(http),
+            ],
+            ListenerType::Https => vec![
+                RequestType::AddHttpsFrontend(http.to_owned()),
+                RequestType::ReplaceHttpsFrontend(replacement),
+                RequestType::RemoveHttpsFrontend(http.to_owned()),
+                RequestType::AddHttpsFrontend(http),
+                RequestType::AddCertificate(AddCertificate {
+                    address,
+                    certificate: certificate.to_owned(),
+                    expired_at: None,
+                }),
+                RequestType::ReplaceCertificate(ReplaceCertificate {
+                    address,
+                    new_certificate: certificate,
+                    old_fingerprint: fingerprint.to_owned(),
+                    new_expired_at: None,
+                }),
+                RequestType::RemoveCertificate(RemoveCertificate {
+                    address,
+                    fingerprint,
+                }),
+            ],
+            ListenerType::Tcp => vec![
+                RequestType::AddTcpFrontend(tcp.to_owned()),
+                RequestType::RemoveTcpFrontend(tcp.to_owned()),
+                RequestType::AddTcpFrontend(tcp),
+            ],
+            ListenerType::Udp => vec![
+                RequestType::AddUdpFrontend(udp.to_owned()),
+                RequestType::RemoveUdpFrontend(udp.to_owned()),
+                RequestType::AddUdpFrontend(udp),
+            ],
+        });
+        // The cluster takes its last frontend with it.
+        orders.extend([
+            RequestType::RemoveCluster("first".to_owned()),
+            deactivate_order(proxy, address),
+            activate_order(proxy, address),
+            remove_order(proxy, address),
+            add_listener_order(proxy, address),
+            RequestType::CloseSessions(CloseSessions {
+                cluster_id: "first".to_owned(),
+                ..Default::default()
+            }),
+        ]);
+        orders
+    }
+
+    /// The main process tells a client that its order failed as soon as one worker refuses
+    /// it, and asks the one that leaves too. That one refuses what is about its listening
+    /// sockets, which the main process does not ask it (`Server::scatter_on`,
+    /// `crates/bin/src/command/server.rs`), and nothing else.
+    ///
+    /// To SEE THIS RED: clear the listeners in any of the four soft stops.
+    #[test]
+    fn a_draining_worker_only_refuses_what_is_about_its_sockets() {
+        for proxy in PROTOCOLS {
+            let (mut draining, address, _) = draining_worker(proxy);
+            let mut serving = bare_server();
+            accepted(&mut serving, add_listener_order(proxy, address));
+            accepted(&mut serving, activate_order(proxy, address));
+            for order in orders_about(proxy, address) {
+                accepted(&mut serving, order.to_owned());
+                let is_about_socket = matches!(
+                    order,
+                    RequestType::ActivateListener(_) | RequestType::DeactivateListener(_)
+                );
+                let answer = ask(&mut draining, order.to_owned());
+                assert_eq!(
+                    answer.status == ResponseStatus::Failure as i32,
+                    is_about_socket,
+                    "{order:?}: {answer:?}"
+                );
+            }
+            // `CloseSessions`, the last order, ended the session that held the drain open.
+            assert!(draining.shut_down_sessions(), "the drain must end");
+        }
+    }
+
+    /// A worker with a listener for `proxy`, whose `drain_timeout_seconds` is set, and a
+    /// client that it accepted without giving it a session yet.
+    fn worker_with_a_queued_client(
+        proxy: ListenerType,
+        expect_proxy: bool,
+    ) -> (Server, std::net::TcpStream) {
+        let mut server = bare_server();
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let mut listener = add_listener_order(proxy, address);
+        match &mut listener {
+            RequestType::AddHttpListener(its) => its.expect_proxy = expect_proxy,
+            RequestType::AddHttpsListener(its) => its.expect_proxy = expect_proxy,
+            _ => assert!(!expect_proxy, "a TCP listener is told so by its cluster"),
+        }
+        accepted(&mut server, listener);
+        accepted(&mut server, activate_order(proxy, address));
+        accepted(&mut server, patch_order(proxy, address));
+        let protocol = match proxy {
+            ListenerType::Http => Protocol::HTTPListen,
+            ListenerType::Https => Protocol::HTTPSListen,
+            _ => {
+                let frontend = RequestTcpFrontend {
+                    cluster_id: "first".to_owned(),
+                    address,
+                    ..Default::default()
+                };
+                accepted(&mut server, RequestType::AddTcpFrontend(frontend));
+                Protocol::TCPListen
+            }
+        };
+        let token = listener_token(&server, proxy, address).unwrap();
+        let client = std::net::TcpStream::connect(SocketAddr::from(address)).unwrap();
+        server.accept(ListenToken(token.0), protocol);
+        assert_eq!(server.admission.accept_queue.len(), 1, "premise");
+        (server, client)
+    }
+
+    /// Whether the worker closed the connection of `client`.
+    fn is_closed(client: &mut std::net::TcpStream) -> bool {
+        let patience = Some(Duration::from_secs(5));
+        client.set_read_timeout(patience).unwrap();
+        let read = client.read(&mut [0]);
+        let waits = |error: &std::io::Error| {
+            matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+        };
+        !read.as_ref().is_err_and(waits)
+    }
+
+    /// A TCP connection accepted before the soft stop, and still without a session
+    /// when it comes, is closed. With its listener kept, it could get a session, which
+    /// `drain_timeout_seconds` would then hold open.
+    ///
+    /// To SEE THIS RED: remove the `shutting_down` arm of
+    /// `Worker::create_sessions`.
+    #[test]
+    fn a_tcp_connection_queued_before_the_soft_stop_gets_no_session() {
+        let (mut server, mut client) = worker_with_a_queued_client(ListenerType::Tcp, false);
+        let slab_len = server.sessions.borrow().slab.len();
+
+        order_soft_stop(&mut server);
+        server.create_sessions();
+
+        assert!(server.admission.accept_queue.is_empty());
+        assert_eq!(
+            server.sessions.borrow().slab.len(),
+            slab_len,
+            "a stopping worker must give no session to a TCP client"
+        );
+        assert!(is_closed(&mut client), "the connection must be closed");
+        assert!(server.shut_down_sessions());
+    }
+
+    /// An HTTP or HTTPS client may have sent its request with its connection, and no wait
+    /// has told it yet. It gets its session, and the worker waits for a moment.
+    ///
+    /// To SEE THIS RED: in `Worker::create_sessions`, let the `shutting_down` arm take every
+    /// connection. Or in `Worker::shut_down_sessions`, leave while the accept queue has one.
+    /// Or in the `awaits_first_request` of `HttpSession` (`crates/proto/src/http.rs`) or of
+    /// `HttpsSession` (`crates/proto/src/https.rs`), answer `false` for one of the states
+    /// that a session begins in.
+    #[test]
+    fn a_client_queued_before_the_soft_stop_gets_its_session() {
+        use ListenerType::{Http, Https};
+        for (proxy, expect_proxy) in [(Http, false), (Http, true), (Https, false), (Https, true)] {
+            let case = format!("{proxy:?}, expect_proxy={expect_proxy}");
+            let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+            let (mut server, mut client) = worker_with_a_queued_client(proxy, expect_proxy);
+            let slab_len = server.sessions.borrow().slab.len();
+
+            order_soft_stop(&mut server);
+            assert!(!server.shut_down_sessions(), "{case}: a client waits");
+            server.create_sessions();
+
+            assert!(server.admission.accept_queue.is_empty());
+            assert_eq!(server.sessions.borrow().slab.len(), slab_len + 1);
+            assert!(!server.shut_down_sessions(), "{case}: it may speak");
+            clock.advance(FIRST_BYTES_GRACE);
+            server.heard = turn::Heard::as_of(clock::now());
+            assert!(server.shut_down_sessions(), "{case}: it said nothing");
+            assert!(is_closed(&mut client));
+        }
+    }
+}
+
 #[cfg(test)]
 mod send_queue_tests {
     use std::{sync::mpsc, thread, time::Duration};
@@ -8872,6 +11361,31 @@ mod command_channel_read_tests {
             main.sock.write_all(&bytes).expect("the socket has room");
             assert_eq!(server.turn([(Token(0), ready)]), after, "{case}");
         }
+    }
+
+    /// An event that a turn makes leaves with that turn. A worker without traffic only
+    /// starts the next one when its wait runs out, one second later.
+    ///
+    /// To SEE THIS RED: in `Worker::turn`, drop the last call of `Worker::send_queue`.
+    #[test]
+    fn an_event_leaves_with_the_turn_that_makes_it() {
+        let (mut server, mut main) = bare_server_with_command_channel(1000, 10000);
+        server.start();
+        server.channel.handle_events(Ready::WRITABLE);
+        assert_eq!(server.turn([]), AfterTurn::Wait);
+        // `Worker::turn` reads what the sockets report behind its first `send_queue`.
+        let while_served = std::iter::from_fn(|| {
+            push_event(Event {
+                kind: EventKind::HealthCheckUnhealthy as i32,
+                ..Default::default()
+            });
+            None
+        });
+        assert_eq!(server.turn(while_served), AfterTurn::Wait);
+        assert!(QUEUE.with(|queue| queue.borrow().is_empty()));
+        let limit = Some(Duration::from_secs(5));
+        let event = main.read_message_blocking_timeout(limit);
+        assert_eq!(event.expect("the event").id, "EVENT");
     }
 
     /// The network of a worker watches neither its channel nor its statsd socket: who
@@ -9335,6 +11849,293 @@ mod health_check_port_unix_tests {
             None,
             "the previous probe config stays"
         );
+    }
+}
+
+/// A probe has no timer: the worker must turn at its deadline by itself. If it slept
+/// until its next look, up to a second later, it would take an answer that came
+/// after the deadline for one that waited while the worker was held up.
+#[cfg(test)]
+mod health_probe_deadline_tests {
+    use sozu_command::proto::command::{
+        HealthCheckConfig, HealthCheckMode, UdpClusterConfig, UdpHealthConfig,
+    };
+
+    use super::listener_lifecycle_tests::bare_server;
+    use super::*;
+
+    /// To SEE THIS RED: leave `HealthChecker::next_deadline` or
+    /// `UdpProxy::next_health_deadline` out of `Worker::before_wait`, or the probes of
+    /// either out of `Worker::sockets`.
+    #[test]
+    fn a_worker_wakes_at_the_deadline_of_its_probes() {
+        let seconds = 40;
+        let check = HealthCheckConfig {
+            interval: 100,
+            timeout: seconds,
+            healthy_threshold: 3,
+            unhealthy_threshold: 3,
+            mode: HealthCheckMode::Tcp as i32,
+            ..Default::default()
+        };
+        let udp = UdpClusterConfig {
+            health: Some(UdpHealthConfig {
+                probe_interval_seconds: Some(100),
+                probe_timeout_seconds: Some(seconds),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (health_check, udp) in [(Some(check), None), (None, Some(udp))] {
+            let case = format!("{health_check:?}, {udp:?}");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut server = bare_server();
+            // Nothing else wakes this worker.
+            server.poll_timeout = None;
+            server.start();
+            let cluster_id = "probed".to_owned();
+            let cluster = Cluster {
+                cluster_id: cluster_id.to_owned(),
+                health_check,
+                udp,
+                ..Default::default()
+            };
+            let backend = AddBackend {
+                backend_id: "b".to_owned(),
+                address: listener.local_addr().unwrap().into(),
+                cluster_id,
+                ..Default::default()
+            };
+            for order in [
+                RequestType::AddCluster(cluster),
+                RequestType::AddBackend(backend),
+            ] {
+                server.notify_proxys(WorkerRequest {
+                    id: "order".to_owned(),
+                    content: order.into(),
+                });
+            }
+            let before = Instant::now();
+            let without_probe = server.sockets();
+            assert_eq!(server.turn([]), AfterTurn::Wait);
+            assert_eq!(server.sockets(), without_probe + 1, "{case}");
+            let wait = server.before_wait().expect("a probe is in flight");
+            let timeout = Duration::from_secs(seconds.into());
+            assert!(
+                wait <= timeout && wait >= timeout.saturating_sub(before.elapsed()),
+                "{case}: it waits {wait:?}"
+            );
+        }
+    }
+}
+
+/// A worker that was held up reads what its peers sent before it judges their
+/// deadlines.
+#[cfg(test)]
+mod held_up_worker_tests {
+    use std::time::SystemTime;
+
+    use super::listener_lifecycle_tests::bare_server;
+    use super::*;
+    use crate::{clock::GivenClock, timer::TimeoutContainer, turn::EVENTS_PER_TURN};
+
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    const HOLD_UP: Duration = Duration::from_secs(5);
+    const TURN: Duration = Duration::from_millis(100);
+
+    /// Each run of it takes `costs`. A client that has a deadline moves it when it is
+    /// read.
+    struct Client {
+        token: Token,
+        costs: Duration,
+        deadline: Option<TimeoutContainer>,
+        clock: Rc<GivenClock>,
+        said: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl ProxySession for Client {
+        fn protocol(&self) -> Protocol {
+            Protocol::HTTP
+        }
+        fn ready(&mut self, _session: Rc<RefCell<dyn ProxySession>>) -> SessionIsToBeClosed {
+            self.clock.advance(self.costs);
+            if let Some(deadline) = &mut self.deadline {
+                deadline.reset();
+                self.said.borrow_mut().push("read");
+            }
+            false
+        }
+        fn shutting_down(&mut self) -> SessionIsToBeClosed {
+            true
+        }
+        fn update_readiness(&mut self, _token: Token, _events: Ready) {}
+        fn close(&mut self) {}
+        fn timeout(&mut self, _token: Token) -> SessionIsToBeClosed {
+            self.said.borrow_mut().push("timeout");
+            if let Some(deadline) = &mut self.deadline {
+                deadline.triggered();
+            }
+            false
+        }
+        fn last_event(&self) -> Instant {
+            clock::now()
+        }
+        fn print_session(&self) {}
+        fn frontend_token(&self) -> Token {
+            self.token
+        }
+    }
+
+    struct Scene {
+        server: Server,
+        clock: Rc<GivenClock>,
+        /// What the client with a deadline lived.
+        said: Rc<RefCell<Vec<&'static str>>>,
+        client: Token,
+    }
+
+    impl Scene {
+        /// A worker with one client that has [`TIMEOUT`] to say something.
+        fn new() -> Self {
+            let start = Instant::now();
+            let clock = Rc::new(GivenClock::new(start, SystemTime::now()));
+            TIMER.set(crate::timer::Builder::default().build_at(start));
+            let mut server = bare_server();
+            server.sessions.borrow_mut().max_connections = 4 * EVENTS_PER_TURN;
+            server.start();
+            let mut scene = Scene {
+                server,
+                clock,
+                said: Rc::default(),
+                client: Token(0),
+            };
+            scene.client = scene.insert(Duration::ZERO, true);
+            scene.turn([]);
+            scene
+        }
+
+        fn insert(&mut self, costs: Duration, has_deadline: bool) -> Token {
+            let mut sessions = self.server.sessions.borrow_mut();
+            let entry = sessions.slab.vacant_entry();
+            let token = Token(entry.key());
+            entry.insert(Rc::new(RefCell::new(Client {
+                token,
+                costs,
+                deadline: has_deadline.then(|| TimeoutContainer::new(TIMEOUT, token)),
+                clock: self.clock.clone(),
+                said: self.said.clone(),
+            })));
+            sessions.incr();
+            token
+        }
+
+        fn insert_many(&mut self, clients: usize) -> Vec<Token> {
+            let insert = |_| self.insert(Duration::ZERO, false);
+            (0..clients).map(insert).collect()
+        }
+
+        fn turn(&mut self, readable: impl IntoIterator<Item = Token>) {
+            let events = readable.into_iter().map(|token| (token, Ready::READABLE));
+            let events = events.collect::<Vec<_>>();
+            assert_eq!(self.server.turn(events), AfterTurn::Wait);
+        }
+
+        /// The client was held up, and its bytes are in the events of the next wait.
+        fn assert_reads_first(mut self, case: &str) {
+            assert_eq!(*self.said.borrow(), [""; 0], "{case}: judged unread");
+            assert_eq!(
+                self.server.before_wait(),
+                Some(Duration::ZERO),
+                "{case}: a deadline that elapsed is not slept on"
+            );
+            self.turn([self.client]);
+            self.server.before_wait();
+            self.turn([]);
+            assert_eq!(*self.said.borrow(), ["read"], "{case}");
+        }
+    }
+
+    /// To SEE THIS RED: judge deadlines as of `clock::now()` in `Worker::turn`, or only
+    /// those behind the first, leave the count of the events out of it, or filter out of
+    /// `turn::wait` a deadline that elapsed.
+    #[test]
+    fn a_client_that_spoke_in_time_is_read_before_its_deadline_is_judged() {
+        let case = "another session took all the turn";
+        let mut scene = Scene::new();
+        let slow = scene.insert(HOLD_UP, false);
+        scene.server.before_wait();
+        scene.turn([slow]);
+        scene.assert_reads_first(case);
+
+        let case = "no CPU when the wait ends";
+        let mut scene = Scene::new();
+        scene.server.before_wait();
+        scene.clock.advance(HOLD_UP);
+        scene.turn([]);
+        scene.assert_reads_first(case);
+
+        let case = "the worker judges another client meanwhile";
+        let mut scene = Scene::new();
+        let silent = scene.insert(Duration::ZERO, false);
+        TIMER.with_borrow_mut(|timer| {
+            timer.set_timeout_from(clock::now(), TIMEOUT / 3, silent);
+        });
+        scene.server.before_wait();
+        scene.turn([]);
+        scene.clock.advance(TIMEOUT / 2);
+        scene.server.before_wait();
+        scene.clock.advance(HOLD_UP);
+        scene.turn([]);
+        let said = scene.said.take();
+        assert_eq!(said, ["timeout"], "{case}: only the silent one is");
+        scene.assert_reads_first(case);
+
+        let case = "more sockets are ready than one wait reports";
+        let mut scene = Scene::new();
+        let others = scene.insert_many(3 * EVENTS_PER_TURN);
+        scene.clock.advance(HOLD_UP);
+        for others in others.chunks(EVENTS_PER_TURN) {
+            scene.server.before_wait();
+            scene.turn(others.iter().copied());
+            // It takes the worker a while to come to the client.
+            scene.clock.advance(TURN);
+        }
+        scene.assert_reads_first(case);
+    }
+
+    /// The protection against a silent client holds: it is judged by the first turn that
+    /// can tell. When the others keep more sockets ready than one wait reports, the worker
+    /// goes round all of them once before that, or has two turns if these are long.
+    ///
+    /// To SEE THIS RED: leave the count of the sockets out of `Heard::serve`, or give it no
+    /// time for the turn.
+    #[test]
+    fn a_silent_client_is_judged_however_busy_the_others_are() {
+        let mut scene = Scene::new();
+        scene.clock.advance(TIMEOUT);
+        scene.server.before_wait();
+        scene.turn([]);
+        assert_eq!(*scene.said.borrow(), ["timeout"]);
+        drop(scene);
+
+        // The deadline elapses in one turn, and is judged that many after it.
+        for (turn, turns_after) in [(TURN, 4), (6 * TURN, 2)] {
+            let mut scene = Scene::new();
+            let others = scene.insert_many(3 * EVENTS_PER_TURN);
+            let slow = scene.insert(turn, false);
+            let start = clock::now();
+            let mut ready = others.iter().copied().cycle();
+            while scene.said.borrow().is_empty() {
+                assert!(clock::now() - start < 2 * TIMEOUT, "it is never judged");
+                scene.server.before_wait();
+                let others = ready.by_ref().take(EVENTS_PER_TURN - 1);
+                scene.turn(std::iter::once(slow).chain(others));
+            }
+            let late = clock::now() - start - TIMEOUT;
+            assert!(late > TURN, "the others never left the worker behind");
+            assert!(late <= (turns_after + 1) * turn, "{late:?} late");
+            assert_eq!(*scene.said.borrow(), ["timeout"]);
+        }
     }
 }
 
@@ -10080,6 +12881,24 @@ mod remove_cluster_cascade_tests {
         }
     }
 
+    /// A listener of each type at `address`, in the state of the worker and not in its
+    /// proxies: they refuse what the state accepts at this address.
+    fn hold_listeners_that_no_proxy_has(server: &mut Server, address: SocketAddress) {
+        let http = ListenerBuilder::new_http(address).to_http(None);
+        let https = ListenerBuilder::new_https(address).to_tls(None);
+        let tcp = ListenerBuilder::new_tcp(address).to_tcp(None);
+        let udp = ListenerBuilder::new_udp(address).to_udp(None);
+        for add in [
+            RequestType::AddHttpListener(http.expect("an HTTP listener")),
+            RequestType::AddHttpsListener(https.expect("an HTTPS listener")),
+            RequestType::AddTcpListener(tcp.expect("a TCP listener")),
+            RequestType::AddUdpListener(udp.expect("a UDP listener")),
+        ] {
+            let held = server.config_state.dispatch(&add.into());
+            held.expect("the listener must enter the worker state");
+        }
+    }
+
     /// A proxy can reject an order after the worker's `ConfigState` accepted
     /// it. The worker must then restore its state, or `QueryClusterById`
     /// reports an object the runtime never installed and disagrees with the
@@ -10218,6 +13037,7 @@ mod remove_cluster_cascade_tests {
 
         for (protocol, add, remove) in cases {
             let mut server = bare_server();
+            hold_listeners_that_no_proxy_has(&mut server, address);
             server
                 .config_state
                 .dispatch(
@@ -10257,8 +13077,8 @@ mod remove_cluster_cascade_tests {
     }
 
     /// A listener added back gets the rules of its address in the order of the worker's
-    /// state, and the first `PRE` rule that matches answers. The worker refuses to remove
-    /// the first one while the listener is away: that rule stays ahead of the other one.
+    /// state, and the first `PRE` rule that matches answers. A proxy that does not have the
+    /// listener refuses to remove the first one: that rule stays ahead of the other one.
     ///
     /// TO SEE THIS RED: in `Worker::finish_proxy_order`, give the inverse alone to the
     /// state: `self.config_state.dispatch(&rollback.request)`.
@@ -10272,6 +13092,7 @@ mod remove_cluster_cascade_tests {
         };
         let [ahead, behind] = ["protected.test", "*.test"].map(rule);
         let mut server = bare_server();
+        hold_listeners_that_no_proxy_has(&mut server, address);
         for front in [&ahead, &behind] {
             for add in [
                 RequestType::AddHttpFrontend(front.to_owned()),
@@ -10302,8 +13123,8 @@ mod remove_cluster_cascade_tests {
 
     /// A proxy finds a rule by its route alone: a replacement that the state refuses,
     /// here for its cluster, stops there. One that the state accepts and the proxy
-    /// refuses (this worker has no listener) leaves the frontend and its place as they
-    /// were (sozu-proxy/sozu#2181).
+    /// refuses (here it does not have the listener) leaves the frontend and its place as
+    /// they were (sozu-proxy/sozu#2181).
     ///
     /// TO SEE THIS RED: in `Worker::notify_proxys_inner`, drop the early answer to a
     /// refused replacement: the proxy answers in its place. Or in
@@ -10319,6 +13140,7 @@ mod remove_cluster_cascade_tests {
         };
         let ahead = rule("protected.test");
         let mut server = bare_server();
+        hold_listeners_that_no_proxy_has(&mut server, address);
         for front in [&ahead, &rule("*.test")] {
             for add in [
                 RequestType::AddHttpFrontend(front.to_owned()),
@@ -10363,6 +13185,179 @@ mod remove_cluster_cascade_tests {
                 assert_eq!(fronts(&server), before, "{current}");
             }
         }
+    }
+
+    /// A cluster keeps its own limit when the global one is turned off, and what it
+    /// counted with it: a client that is at that limit is still refused. The order
+    /// forgot the connections that were open, those of every cluster, and the
+    /// client got as many again.
+    ///
+    /// TO SEE THIS RED: in `Server::notify`, clear `connections_per_cluster_ip` or
+    /// `connections_per_cluster_subnet` of the sessions when the limit is 0.
+    #[test]
+    fn turning_a_global_limit_off_forgets_no_connection_of_a_cluster_with_its_own() {
+        for order in [
+            RequestType::SetMaxConnectionsPerIp(0),
+            RequestType::SetMaxConnectionsPerSubnet(0),
+        ] {
+            let mut server = bare_server();
+            let (cluster, ip) = ("api", IpAddr::from([203, 0, 113, 9]));
+            let sessions = server.sessions.clone();
+            let refused = |token| {
+                let sessions = sessions.borrow();
+                sessions.cluster_connection_at_limit(token, cluster, &ip, Some(1), Some(0))
+                    && sessions.cluster_connection_at_limit(token, cluster, &ip, Some(0), Some(1))
+            };
+            sessions
+                .borrow_mut()
+                .track_cluster_connection(Token(1), cluster.into(), ip, Some(1));
+            assert!(refused(Token(2)), "premise: the client is at its limit");
+
+            server.notify(WorkerRequest {
+                id: "limit-off".to_owned(),
+                content: order.into(),
+            });
+
+            assert!(refused(Token(2)), "its connection is still open");
+            sessions.borrow_mut().untrack_all_cluster_ip(Token(1));
+            assert!(!refused(Token(2)), "its connection has closed");
+        }
+    }
+
+    /// What the state of a worker refuses to add must not reach its proxies:
+    /// they took it and answered ok, so a second listener shared the address of
+    /// the first, and a frontend routed where the state did not say. The main
+    /// process heard ok, and nothing removed the surplus.
+    ///
+    /// TO SEE THIS RED: in `Worker::notify_proxys_inner`, drop the early answer
+    /// to a refused addition.
+    #[test]
+    fn an_addition_that_the_state_refuses_never_reaches_the_proxies() {
+        let address = || SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let (http, https, tcp, udp) = (address(), address(), address(), address());
+        let rule = |cluster: &str, address, position: RulePosition| RequestHttpFrontend {
+            position: position.into(),
+            address,
+            ..http_front(Some(cluster), "example.com", "/")
+        };
+        let udp_rule = |cluster: &str| RequestUdpFrontend {
+            cluster_id: cluster.to_owned(),
+            address: udp,
+            tags: Default::default(),
+        };
+        let listeners = [
+            RequestType::AddHttpListener(ListenerBuilder::new_http(http).to_http(None).unwrap()),
+            RequestType::AddHttpsListener(ListenerBuilder::new_https(https).to_tls(None).unwrap()),
+            RequestType::AddTcpListener(ListenerBuilder::new_tcp(tcp).to_tcp(None).unwrap()),
+            RequestType::AddUdpListener(ListenerBuilder::new_udp(udp).to_udp(None).unwrap()),
+        ];
+        let mut server = bare_server();
+        let order = |server: &mut Server, order: RequestType| -> (i32, String) {
+            let mut responses = send(server, "order", order);
+            assert_eq!(responses.len(), 1, "{responses:?}");
+            let response = responses.remove(0);
+            (response.status, response.message)
+        };
+        let (ok, failure) = (ResponseStatus::Ok as i32, ResponseStatus::Failure as i32);
+        for listener in &listeners {
+            assert_eq!(order(&mut server, listener.to_owned()).0, ok);
+        }
+        for front in [
+            RequestType::AddHttpFrontend(rule("held", http, RulePosition::Tree)),
+            RequestType::AddHttpsFrontend(rule("held", https, RulePosition::Tree)),
+            RequestType::AddUdpFrontend(udp_rule("held")),
+        ] {
+            assert_eq!(order(&mut server, front).0, ok);
+        }
+        let slots = server.sessions.borrow().slab.len();
+        let (listening, state) = (server.base_sessions_count, server.config_state.to_owned());
+
+        let refused = [
+            RequestType::AddHttpFrontend(rule("held", http, RulePosition::Pre)),
+            RequestType::AddHttpsFrontend(rule("held", https, RulePosition::Pre)),
+            RequestType::AddUdpFrontend(udp_rule("other")),
+        ];
+        for addition in listeners.into_iter().chain(refused) {
+            let what = format!("{addition:?}");
+            let (status, message) = order(&mut server, addition);
+            assert_eq!(status, failure, "{what}");
+            assert!(
+                message.starts_with("Could not execute order on config state"),
+                "{what}: {message}"
+            );
+        }
+        assert_eq!(server.sessions.borrow().slab.len(), slots);
+        assert_eq!(server.base_sessions_count, listening);
+        assert_eq!(server.config_state.hash_state(), state.hash_state());
+
+        // The frontend that is there already changes nothing: still ok.
+        let again = RequestType::AddUdpFrontend(udp_rule("held"));
+        assert_eq!(order(&mut server, again).0, ok);
+    }
+
+    /// A frontend with a priority, an answer, a redirect or header predicates comes under an
+    /// order of its own (`RequestType::add_http_frontend`). The worker refuses each of them
+    /// for a route that its state has, and goes on routing as the state says.
+    ///
+    /// TO SEE THIS RED: in `is_refused_addition`, look at the orders `AddHttpFrontend` and
+    /// `AddHttpsFrontend` rather than at the error.
+    #[test]
+    fn no_order_adds_a_second_frontend_to_a_route() {
+        type Verb = fn(RequestHttpFrontend) -> RequestType;
+        let http_verbs: [Verb; 6] = [
+            RequestType::AddHttpFrontend,
+            RequestType::AddHttpFrontendWithHeaderPredicates,
+            RequestType::AddHttpFrontendWithSilentClose,
+            RequestType::AddHttpFrontendWithAnswer,
+            RequestType::AddHttpFrontendWithExtendedRedirect,
+            RequestType::AddHttpFrontendWithPriority,
+        ];
+        let https_verbs: [Verb; 6] = [
+            RequestType::AddHttpsFrontend,
+            RequestType::AddHttpsFrontendWithHeaderPredicates,
+            RequestType::AddHttpsFrontendWithSilentClose,
+            RequestType::AddHttpsFrontendWithAnswer,
+            RequestType::AddHttpsFrontendWithExtendedRedirect,
+            RequestType::AddHttpsFrontendWithPriority,
+        ];
+        let address = || SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let (http, https) = (address(), address());
+        let rule = |cluster: &str, address, position: RulePosition| RequestHttpFrontend {
+            position: position.into(),
+            address,
+            ..http_front(Some(cluster), "example.com", "/")
+        };
+        let mut server = bare_server();
+        for order in [
+            RequestType::AddHttpListener(ListenerBuilder::new_http(http).to_http(None).unwrap()),
+            RequestType::AddHttpsListener(ListenerBuilder::new_https(https).to_tls(None).unwrap()),
+            RequestType::AddHttpFrontend(rule("held", http, RulePosition::Tree)),
+            RequestType::AddHttpsFrontend(rule("held", https, RulePosition::Tree)),
+        ] {
+            for response in send(&mut server, "setup", order) {
+                assert!(!response.is_failure(), "{response:?}");
+            }
+        }
+
+        // The router looks at the `PRE` rules first: one more would answer for the route.
+        let again = [(http, http_verbs), (https, https_verbs)].map(|(address, verbs)| {
+            verbs.map(|verb| verb(rule("other", address, RulePosition::Pre)))
+        });
+        for order in again.into_iter().flatten() {
+            let what = format!("{order:?}");
+            let responses = send(&mut server, "again", order);
+            let [response] = &responses[..] else {
+                panic!("{what}: {responses:?}");
+            };
+            assert!(response.is_failure(), "{what}: {response:?}");
+            let refusal = "Could not execute order on config state";
+            assert!(
+                response.message.starts_with(refusal),
+                "{what}: {response:?}"
+            );
+        }
+        let route = http_route(&server, http, "example.com", "/");
+        assert_eq!(route, Some(Some("held".to_owned())));
     }
 
     /// A request-only inverse is safe only after the corresponding `Add`
@@ -12380,9 +15375,8 @@ mod tests {
     }
 
     /// A cluster override can drop to `Some(0)` AFTER a session was
-    /// tracked under a positive limit: `AddCluster` is an upsert and
-    /// clears no counters, and only the GLOBAL `SetMaxConnectionsPerSubnet(0)`
-    /// drains the bookkeeping. The next track for that still-open session
+    /// tracked under a positive limit: no order clears a counter, only the
+    /// end of the session does. The next track for that still-open session
     /// then takes the disabled-limiter early return with its slot already
     /// recorded, which must be an ordinary no-op rather than a panic.
     #[test]
@@ -12546,16 +15540,17 @@ mod initial_protected_bootstrap_tests {
         channel::Channel,
         config::ListenerBuilder,
         proto::command::{
-            AddCertificate, CertificateAndKey, CountRequests, HealthCheckConfig, HealthCheckHeader,
-            HealthCheckHeaderValue, InitialState, LoadBalancingParams, PathRule,
-            ProtectedHealthCheckOrder, ProtectedHealthCheckPhase, QueryCertificatesFilters,
-            QueryProtectedHealthCheckSupport, RemoveListener, RequestHttpFrontend,
-            RequestTcpFrontend, RequestUdpFrontend, SetProtectedHealthCheck, Status,
+            AddCertificate, CertificateAndKey, CountRequests, HeaderMatchKind, HeaderPredicate,
+            HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue, InitialState,
+            LoadBalancingParams, PathRule, ProtectedHealthCheckOrder, ProtectedHealthCheckPhase,
+            QueryCertificatesFilters, QueryProtectedHealthCheckSupport, RemoveCertificate,
+            RemoveListener, ReplaceHttpFrontend, RequestHttpFrontend, RequestTcpFrontend,
+            RequestUdpFrontend, SetProtectedHealthCheck, Status,
         },
         secret::{FingerprintKey, ProtectedHeader, SecretValue, Zeroizing},
     };
 
-    use super::*;
+    use super::{listener_lifecycle_tests::bare_server, *};
     use crate::{
         L7ListenerHandler,
         protocol::kawa_h1::parser::Method,
@@ -13187,8 +16182,161 @@ mod initial_protected_bootstrap_tests {
         };
         assert_eq!(request_id, "empty-order");
         assert_eq!(message, StateError::EmptyRequest.to_string());
-        assert!(peer.read_message_blocking_timeout(Some(DEADLINE)).is_err());
+        assert_eq!(
+            peer.read_message_blocking_timeout(Some(DEADLINE))
+                .expect("the main process is told why"),
+            WorkerResponse::error(
+                "st",
+                format!("could not apply initial request empty-order: {message}")
+            )
+        );
         assert!(QUEUE.with(|queue| queue.borrow().is_empty()));
+    }
+
+    /// What a worker answers when it does not start goes to the log and to `sozu status`:
+    /// it says what is wrong, and never the content of the order.
+    ///
+    /// TO SEE THIS RED: in `Worker::replay_initial_state`, add `{request:?}` of the content
+    /// (`request.content.request_type`) or one of its values to the message.
+    #[test]
+    fn a_refused_initial_state_is_told_without_its_content() {
+        const MARK: &str = "do-not-tell";
+
+        let address = SocketAddr::from(([127, 0, 0, 1], 8443)).into();
+        let http = || {
+            ListenerBuilder::new_http(address)
+                .to_http(None)
+                .expect("a listener")
+        };
+        let https = ListenerBuilder::new_https(address)
+            .to_tls(None)
+            .expect("a listener");
+        let tcp = ListenerBuilder::new_tcp(address)
+            .to_tcp(None)
+            .expect("a listener");
+        let frontend = || RequestHttpFrontend {
+            cluster_id: Some(MARK.to_owned()),
+            address,
+            hostname: format!("{MARK}.st"),
+            path: PathRule::prefix(format!("/{MARK}")),
+            ..Default::default()
+        };
+        let certificate = |certificate: &str, key: String| {
+            RequestType::AddCertificate(AddCertificate {
+                address,
+                certificate: CertificateAndKey {
+                    certificate: certificate.to_owned(),
+                    key,
+                    ..Default::default()
+                },
+                expired_at: None,
+            })
+        };
+        let pem = |kind: &str| format!("-----BEGIN {kind}-----\n{MARK}\n-----END {kind}-----\n");
+        let good = include_str!("../assets/certificate.pem");
+
+        let mut bad_answer = http();
+        bad_answer.answers.insert(MARK.to_owned(), MARK.to_owned());
+        let http = RequestType::AddHttpListener(http());
+        let https = RequestType::AddHttpsListener(https);
+        let cases = [
+            vec![RequestType::AddHttpListener(bad_answer)],
+            vec![https.to_owned(), certificate(MARK, MARK.to_owned())],
+            vec![
+                https.to_owned(),
+                certificate(&pem("CERTIFICATE"), pem("PRIVATE KEY")),
+            ],
+            vec![https, certificate(good, pem("PRIVATE KEY"))],
+            vec![
+                http.to_owned(),
+                RequestType::AddHttpFrontend(RequestHttpFrontend {
+                    hostname: format!("/{MARK}(/.st"),
+                    ..frontend()
+                }),
+            ],
+            vec![
+                http.to_owned(),
+                RequestType::AddHttpFrontend(RequestHttpFrontend {
+                    path: PathRule::regex(format!("{MARK}(")),
+                    ..frontend()
+                }),
+            ],
+            vec![
+                http,
+                RequestType::AddHttpFrontend(RequestHttpFrontend {
+                    header_predicates: vec![HeaderPredicate {
+                        name: MARK.to_owned(),
+                        kind: HeaderMatchKind::Regex.into(),
+                        value: Some(format!("{MARK}(")),
+                    }],
+                    ..frontend()
+                }),
+            ],
+            vec![
+                RequestType::AddTcpListener(tcp),
+                RequestType::AddTcpFrontend(RequestTcpFrontend {
+                    cluster_id: MARK.to_owned(),
+                    address,
+                    sni: Some(format!("{MARK}..st")),
+                    ..Default::default()
+                }),
+            ],
+        ];
+        for (case, orders) in cases.into_iter().enumerate() {
+            let requests = (orders.into_iter().enumerate())
+                .map(|(index, order)| request(&index.to_string(), order))
+                .collect();
+            let (result, mut peer) = replay_before_status(InitialState { requests });
+            assert!(result.is_err(), "case {case} is refused");
+            let told = peer
+                .read_message_blocking_timeout(Some(DEADLINE))
+                .expect("the main process is told why");
+            println!("case {case}: {}", told.message);
+            assert!(told.is_failure() && !told.message.is_empty(), "case {case}");
+            assert!(!told.message.to_lowercase().contains(MARK), "{told:?}");
+        }
+    }
+
+    /// A worker that is given no listening socket says so too.
+    #[test]
+    fn a_worker_without_its_listening_sockets_says_so() {
+        let ServerParts {
+            event_loop,
+            sessions,
+            pool,
+            backends,
+            client_scm_socket,
+            server_scm_socket,
+            server_config,
+            ..
+        } = prebuild_server(16, 16384, false).expect("a server");
+        let (mut peer, proxy_channel) = Channel::generate(1000, 10000).expect("a channel");
+        peer.write_message(&status("st")).expect("the order fits");
+        // SAFETY: the descriptor is open, and stays so: only the connection ends.
+        let is_open = unsafe { libc::shutdown(client_scm_socket.raw_fd(), libc::SHUT_RDWR) };
+        assert_eq!(is_open, 0);
+
+        let refused = Server::new(
+            event_loop,
+            proxy_channel,
+            server_scm_socket,
+            sessions,
+            pool,
+            backends,
+            None,
+            None,
+            None,
+            server_config,
+            None,
+            true,
+        );
+        assert!(matches!(refused, Err(ServerError::ScmSocket { .. })));
+        let told = peer
+            .read_message_blocking_timeout(Some(DEADLINE))
+            .expect("the main process is told why");
+        assert!(told.is_failure());
+        let expected = "could not receive listeners from the scm socket";
+        assert!(told.message.starts_with(expected), "{told:?}");
     }
 
     fn replay_before_status(
@@ -13266,19 +16414,11 @@ mod initial_protected_bootstrap_tests {
         );
     }
 
-    /// The state keeps the frontends and the certificates of a listener that was removed:
-    /// they serve again once it is added back. A worker that starts from such a state
-    /// holds them the same way, for each type of listener.
-    ///
-    /// TO SEE THIS RED: in `Worker::notify_proxys_inner`, drop the return for the orders
-    /// that `ConfigState::waits_for_its_listener` (`crates/command/src/state.rs`) names.
-    /// The worker then refuses its state, as every worker that follows it.
-    /// Or empty `retained_frontends` in one of `Worker::notify_add_http_listener`,
-    /// `Worker::notify_add_https_listener`, `Worker::notify_add_tcp_listener` and
-    /// `Worker::notify_add_udp_listener`: the listener comes back without its frontend.
-    #[test]
-    fn a_worker_starts_from_a_state_that_lost_a_listener() {
-        let address = SocketAddr::from(([127, 0, 0, 1], 8443));
+    /// A listener of each type at `address`, with what it serves: a frontend of `CLUSTER`,
+    /// and a certificate for the HTTPS one.
+    fn listeners_with_a_frontend(
+        address: SocketAddr,
+    ) -> [(ListenerType, RequestType, Vec<RequestType>); 4] {
         let http_frontend = RequestHttpFrontend {
             cluster_id: Some(CLUSTER.to_owned()),
             address: address.into(),
@@ -13299,7 +16439,7 @@ mod initial_protected_bootstrap_tests {
         let https = ListenerBuilder::new_https(address.into()).to_tls(None);
         let tcp = ListenerBuilder::new_tcp(address.into()).to_tcp(None);
         let udp = ListenerBuilder::new_udp(address.into()).to_udp(None);
-        let cases = [
+        [
             (
                 ListenerType::Http,
                 RequestType::AddHttpListener(http.expect("an HTTP listener")),
@@ -13331,8 +16471,51 @@ mod initial_protected_bootstrap_tests {
                     ..Default::default()
                 })],
             ),
-        ];
-        for (proxy, add_listener, dependants) in cases {
+        ]
+    }
+
+    /// The cluster that the listener of type `proxy` at `address` gives its clients to.
+    fn cluster_served(server: &Server, proxy: ListenerType, address: SocketAddr) -> Option<String> {
+        let key = ListenerKey::from(address);
+        let route_of = |listener: &dyn L7ListenerHandler| {
+            listener
+                .frontend_from_request("lolcatho.st", "/", &Method::Get, &NoHeaders)
+                .ok()
+                .and_then(|route| route.cluster_id)
+        };
+        let cluster = match proxy {
+            ListenerType::Http => {
+                let http = server.http.borrow();
+                let token = http.listener_token(&key).expect("the HTTP listener");
+                let listener = http.get_listener(&token).expect("the HTTP listener");
+                route_of(&*listener.borrow())
+            }
+            ListenerType::Https => {
+                let https = server.https.borrow();
+                let token = https.listener_token(&key).expect("the HTTPS listener");
+                let listener = https.get_listener(&token).expect("the HTTPS listener");
+                route_of(&*listener.borrow())
+            }
+            ListenerType::Tcp => server.tcp.borrow().listener_cluster(&key),
+            ListenerType::Udp => server.udp.borrow().listener_cluster(&key),
+        };
+        cluster.map(|cluster_id| cluster_id.to_string())
+    }
+
+    /// The state keeps the frontends and the certificates of a listener that was removed:
+    /// they serve again once it is added back. A worker that starts from such a state
+    /// holds them the same way, for each type of listener.
+    ///
+    /// TO SEE THIS RED: in `Worker::notify_proxys_inner`, drop the return for the orders
+    /// that `ConfigState::waits_for_its_listener` (`crates/command/src/state.rs`) names.
+    /// The worker then refuses its state, as every worker that follows it.
+    /// Or empty `retained_frontends` in one of `Worker::notify_add_http_listener`,
+    /// `Worker::notify_add_https_listener`, `Worker::notify_add_tcp_listener` and
+    /// `Worker::notify_add_udp_listener`: the listener comes back without its frontend.
+    #[test]
+    fn a_worker_starts_from_a_state_that_lost_a_listener() {
+        let address = SocketAddr::from(([127, 0, 0, 1], 8443));
+        for (proxy, add_listener, dependants) in listeners_with_a_frontend(address) {
             let mut state = ConfigState::new();
             let cluster = RequestType::AddCluster(Cluster {
                 cluster_id: CLUSTER.to_owned(),
@@ -13383,34 +16566,136 @@ mod initial_protected_bootstrap_tests {
                 .sum();
             assert_eq!(served, usize::from(is_https), "{proxy:?}");
 
-            let key = ListenerKey::from(address);
-            let route_of = |listener: &dyn L7ListenerHandler| {
-                listener
-                    .frontend_from_request("lolcatho.st", "/", &Method::Get, &NoHeaders)
-                    .ok()
-                    .and_then(|route| route.cluster_id)
-            };
-            let cluster = match proxy {
-                ListenerType::Http => {
-                    let http = server.http.borrow();
-                    let token = http.listener_token(&key).expect("the HTTP listener");
-                    let listener = http.get_listener(&token).expect("the HTTP listener");
-                    route_of(&*listener.borrow())
-                }
-                ListenerType::Https => {
-                    let https = server.https.borrow();
-                    let token = https.listener_token(&key).expect("the HTTPS listener");
-                    let listener = https.get_listener(&token).expect("the HTTPS listener");
-                    route_of(&*listener.borrow())
-                }
-                ListenerType::Tcp => server.tcp.borrow().listener_cluster(&key),
-                ListenerType::Udp => server.udp.borrow().listener_cluster(&key),
-            };
             assert_eq!(
-                cluster.as_deref(),
+                cluster_served(&server, proxy, address).as_deref(),
                 Some(CLUSTER),
                 "{proxy:?}: the listener that is back serves the frontend that was kept"
             );
+        }
+    }
+
+    /// What waits for a listener that was removed can be removed or replaced meanwhile: the
+    /// listener comes back with what the state then holds.
+    ///
+    /// TO SEE THIS RED: in `Worker::notify_proxys_inner`, drop the return for the orders that
+    /// `ConfigState::changes_what_waits_for_its_listener` (`crates/command/src/state.rs`)
+    /// names. The worker answers that it found no listener.
+    #[test]
+    fn what_waits_for_a_removed_listener_can_be_changed() {
+        const OTHER: &str = "other";
+        let address = SocketAddr::from(([127, 0, 0, 1], 8443));
+        for (proxy, add_listener, dependants) in listeners_with_a_frontend(address) {
+            let mut server = bare_server();
+            let mut give = |order: RequestType| {
+                let answer = run(&mut server, request("order", order));
+                assert_eq!(answer, WorkerResponse::ok("order"), "{proxy:?}");
+            };
+            for cluster_id in [CLUSTER, OTHER] {
+                give(RequestType::AddCluster(Cluster {
+                    cluster_id: cluster_id.to_owned(),
+                    ..Default::default()
+                }));
+            }
+            give(add_listener.to_owned());
+            dependants.iter().cloned().for_each(&mut give);
+            give(RequestType::RemoveListener(RemoveListener {
+                address: address.into(),
+                proxy: proxy.into(),
+                interface: None,
+            }));
+
+            let moved = |front: &RequestHttpFrontend| ReplaceHttpFrontend {
+                frontend: RequestHttpFrontend {
+                    cluster_id: Some(OTHER.to_owned()),
+                    ..front.to_owned()
+                },
+                current_cluster_id: Some(CLUSTER.to_owned()),
+            };
+            for dependant in &dependants {
+                match dependant {
+                    RequestType::AddHttpFrontend(front) => {
+                        give(RequestType::ReplaceHttpFrontend(moved(front)));
+                    }
+                    RequestType::AddHttpsFrontend(front) => {
+                        give(RequestType::ReplaceHttpsFrontend(moved(front)));
+                    }
+                    RequestType::AddCertificate(add) => {
+                        let fingerprint = add.certificate.fingerprint();
+                        give(RequestType::RemoveCertificate(RemoveCertificate {
+                            address: add.address,
+                            fingerprint: fingerprint.expect("a fingerprint").to_string(),
+                        }));
+                    }
+                    RequestType::AddTcpFrontend(front) => {
+                        give(RequestType::RemoveTcpFrontend(front.to_owned()));
+                    }
+                    RequestType::AddUdpFrontend(front) => {
+                        give(RequestType::RemoveUdpFrontend(front.to_owned()));
+                    }
+                    other => panic!("no order changes {other:?}"),
+                }
+            }
+            give(add_listener);
+            let is_moved = matches!(proxy, ListenerType::Http | ListenerType::Https);
+            assert_eq!(
+                cluster_served(&server, proxy, address).as_deref(),
+                is_moved.then_some(OTHER),
+                "{proxy:?}"
+            );
+            assert!(
+                server
+                    .config_state
+                    .certificates
+                    .values()
+                    .all(|held| held.is_empty())
+            );
+        }
+    }
+
+    /// The HTTP and HTTPS frontends of the test above are moved. Here they are removed, and a
+    /// frontend added without its listener is still refused.
+    #[test]
+    fn a_frontend_that_waits_for_its_listener_can_be_removed() {
+        let address = SocketAddr::from(([127, 0, 0, 1], 8443));
+        for (proxy, add_listener, dependants) in listeners_with_a_frontend(address) {
+            let mut server = bare_server();
+            let cluster = RequestType::AddCluster(Cluster {
+                cluster_id: CLUSTER.to_owned(),
+                ..Default::default()
+            });
+            let remove_listener = RequestType::RemoveListener(RemoveListener {
+                address: address.into(),
+                proxy: proxy.into(),
+                interface: None,
+            });
+            let front = dependants.last().expect("a frontend").to_owned();
+            let removal = match front.to_owned() {
+                RequestType::AddHttpFrontend(front) => RequestType::RemoveHttpFrontend(front),
+                RequestType::AddHttpsFrontend(front) => RequestType::RemoveHttpsFrontend(front),
+                RequestType::AddTcpFrontend(front) => RequestType::RemoveTcpFrontend(front),
+                RequestType::AddUdpFrontend(front) => RequestType::RemoveUdpFrontend(front),
+                other => panic!("not a frontend: {other:?}"),
+            };
+            let orders = [cluster, add_listener.to_owned(), front.to_owned()];
+            for order in orders
+                .into_iter()
+                .chain([remove_listener, removal.to_owned()])
+            {
+                let answer = run(&mut server, request("order", order));
+                assert_eq!(answer, WorkerResponse::ok("order"), "{proxy:?}");
+            }
+
+            for refused in [removal, front] {
+                let answer = run(&mut server, request("order", refused));
+                assert_eq!(
+                    answer.status,
+                    ResponseStatus::Failure as i32,
+                    "{proxy:?}: {answer:?}"
+                );
+            }
+            let answer = run(&mut server, request("order", add_listener));
+            assert_eq!(answer, WorkerResponse::ok("order"), "{proxy:?}");
+            assert_eq!(cluster_served(&server, proxy, address), None, "{proxy:?}");
         }
     }
 
@@ -13465,18 +16750,24 @@ mod initial_protected_bootstrap_tests {
 mod silent_connection_tests {
     use std::{
         cell::Cell,
+        collections::HashMap,
         io::{ErrorKind, Read, Write},
-        net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream},
+        net::{IpAddr, Shutdown, TcpListener as StdTcpListener, TcpStream as StdTcpStream},
     };
 
     use sozu_command::{
         config::ListenerBuilder,
-        proto::command::{PathRule, RequestHttpFrontend, SocketAddress, filtered_metrics::Inner},
+        proto::command::{
+            Header, HeaderPosition, PathRule, RequestHttpFrontend, SocketAddress,
+            filtered_metrics::Inner,
+        },
     };
 
     use super::*;
     use crate::{
         admission::{GATE_LOOK_DELAY, oldest_candidates},
+        protocol::mux::{hpack::Decoder, parser::FRAME_HEADER_SIZE},
+        socket::rustls_read_tests::{TEST_SNI, fresh_pair},
         testing::{ServerParts, prebuild_server, provide_port},
     };
 
@@ -13501,7 +16792,7 @@ mod silent_connection_tests {
 
     /// A worker with one activated plain HTTP listener, a pool of
     /// `max_buffers` buffers and a cap of `max_connections`.
-    fn http_worker(
+    pub(super) fn http_worker(
         max_buffers: usize,
         max_connections: usize,
         evict: bool,
@@ -14326,12 +17617,12 @@ mod silent_connection_tests {
     }
 
     /// The slab can be further over its gate than one session covers, since
-    /// backend connections and UDP flows take slots without asking. Silent
+    /// backend connections take slots without asking. Silent
     /// sessions are then closed until there is room, and none is when closing
     /// them all would not do.
     #[test]
     fn a_slab_over_its_gate_is_emptied_as_far_as_needed_or_not_at_all() {
-        /// Take slab slots, as UDP flows do, until `slots` are charged.
+        /// Take slab slots, as backend connections do, until `slots` are charged.
         fn fill_the_slab(server: &Server, slots: usize) {
             let mut sessions = server.sessions.borrow_mut();
             while sessions.session_slots() < slots {
@@ -14555,33 +17846,47 @@ mod silent_connection_tests {
     /// Route the requests for `localhost` of the listener at `address` to one
     /// backend that speaks HTTP/2, and return its socket.
     fn add_http2_backend(server: &mut Server, address: SocketAddr) -> StdTcpListener {
-        const CLUSTER: &str = "http2";
+        let cluster = Cluster {
+            cluster_id: "http2".to_owned(),
+            http2: Some(true),
+            ..Default::default()
+        };
+        let frontend = RequestHttpFrontend {
+            address: address.into(),
+            hostname: "localhost".to_owned(),
+            ..Default::default()
+        };
+        add_backend(server, cluster, frontend)
+    }
+
+    /// Route every request of `frontend` to one backend of `cluster`, and return
+    /// its socket.
+    fn add_backend(
+        server: &mut Server,
+        cluster: Cluster,
+        frontend: RequestHttpFrontend,
+    ) -> StdTcpListener {
         let backend = StdTcpListener::bind("127.0.0.1:0").expect("could not bind the test backend");
         let backend_address = backend
             .local_addr()
             .expect("the test backend must have a local address");
+        let cluster_id = cluster.cluster_id.clone();
         for request in [
-            RequestType::AddCluster(Cluster {
-                cluster_id: CLUSTER.to_owned(),
-                http2: Some(true),
-                ..Default::default()
-            }),
+            RequestType::AddCluster(cluster),
             RequestType::AddHttpFrontend(RequestHttpFrontend {
-                cluster_id: Some(CLUSTER.to_owned()),
-                address: address.into(),
-                hostname: "localhost".to_owned(),
+                cluster_id: Some(cluster_id.clone()),
                 path: PathRule::prefix("/"),
-                ..Default::default()
+                ..frontend
             }),
             RequestType::AddBackend(AddBackend {
-                cluster_id: CLUSTER.to_owned(),
-                backend_id: "http2-0".to_owned(),
+                backend_id: format!("{cluster_id}-0"),
+                cluster_id,
                 address: backend_address.into(),
                 ..Default::default()
             }),
         ] {
             server.notify_proxys(WorkerRequest {
-                id: "test-add-http2-backend".to_owned(),
+                id: "test-add-backend".to_owned(),
                 content: request.into(),
             });
         }
@@ -14611,6 +17916,1584 @@ mod silent_connection_tests {
             "the session must be connected to its backend"
         );
         assert!(closed_by_the_worker(&mut silent));
+    }
+
+    /// Run the sessions that yielded, as the worker does behind the next poll.
+    /// The answer is how many there were.
+    fn resume_yielded(server: &mut Server) -> usize {
+        next_turn(server);
+        let yielded = std::mem::take(&mut server.yielded_sessions);
+        let count = yielded.len();
+        server.resume_yielded_sessions(yielded);
+        count
+    }
+
+    /// The backend of `first.test`, and its end of the connections that the worker opened
+    /// to it. A request goes over one that another client left at rest, if there is one.
+    struct FirstBackend {
+        listener: StdTcpListener,
+        connections: RefCell<HashMap<Token, StdTcpStream>>,
+    }
+
+    impl FirstBackend {
+        /// Its end of the connection that the worker holds at `token`.
+        fn connection(&self, token: Token) -> StdTcpStream {
+            let mut connections = self.connections.borrow_mut();
+            self.listener.set_nonblocking(true).expect("a socket");
+            // The worker may have had another one at `token`.
+            if let Ok((new, _)) = self.listener.accept() {
+                new.set_nonblocking(false).expect("a socket");
+                // What it writes does not wait for the worker to acknowledge the last piece.
+                new.set_nodelay(true).expect("a socket");
+                connections.insert(token, new);
+            }
+            let connection = connections.get(&token).expect("the worker must connect");
+            connection.try_clone().expect("a socket")
+        }
+    }
+
+    /// Route the requests for `first.test` to a backend that speaks HTTP/1.1.
+    fn add_first_backend(server: &mut Server, address: SocketAddr) -> FirstBackend {
+        let cluster = Cluster {
+            cluster_id: "http1".to_owned(),
+            ..Default::default()
+        };
+        let frontend = RequestHttpFrontend {
+            address: address.into(),
+            hostname: "first.test".to_owned(),
+            ..Default::default()
+        };
+        FirstBackend {
+            listener: add_backend(server, cluster, frontend),
+            connections: RefCell::default(),
+        }
+    }
+
+    /// Let `backend` take the request of the session at `token`, and answer it.
+    /// The caller tells the worker what the socket of the backend has then.
+    fn respond(server: &mut Server, token: Token, backend: &FirstBackend) -> (StdTcpStream, Token) {
+        let backend_token = backend_of(server, token);
+        let mut backend = backend.connection(backend_token);
+        server.ready(backend_token, Ready::WRITABLE);
+        let mut request = [0; 1024];
+        let read = backend
+            .read(&mut request)
+            .expect("the test backend must read");
+        assert!(request[..read].ends_with(b"\r\n\r\n"), "precondition");
+        backend
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .expect("the test backend must write");
+        (backend, backend_token)
+    }
+
+    /// Serve one request of a client at `first.test`. Both the client and the
+    /// backend keep their connections.
+    fn serve_at_first(
+        server: &mut Server,
+        client: &mut StdTcpStream,
+        token: Token,
+        backend: &FirstBackend,
+    ) -> (StdTcpStream, Token) {
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: first.test\r\n\r\n")
+            .expect("the test client must write");
+        deliver_together(server, &[token]);
+        let (backend, backend_token) = respond(server, token, backend);
+        server.ready(backend_token, Ready::READABLE);
+        let mut answer = [0; 1024];
+        let read = client.read(&mut answer).expect("the test client must read");
+        assert!(answer[..read].starts_with(b"HTTP/1.1 200 "), "precondition");
+        let at_rest = server.sessions.borrow().slab[backend_token.0]
+            .borrow()
+            .protocol();
+        assert_eq!(at_rest, Protocol::IdleBackends, "precondition");
+        (backend, backend_token)
+    }
+
+    /// How many times the header `name` is in the requests that an HTTP/2 backend
+    /// `received`. They are decoded, since the second one takes a single byte.
+    fn count_header(received: &[u8], name: &str) -> usize {
+        const HEADERS: u8 = 1;
+
+        let mut decoder = Decoder::new();
+        let mut count = 0;
+        let mut frames = received
+            .strip_prefix(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .expect("the worker must send the preface of HTTP/2");
+        while !frames.is_empty() {
+            let (head, rest) = frames.split_at(FRAME_HEADER_SIZE);
+            let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+            let (payload, rest) = rest.split_at(length as usize);
+            if head[3] == HEADERS {
+                decoder
+                    .decode_with_cb(payload, |key, _| {
+                        count += usize::from(*key == *name.as_bytes())
+                    })
+                    .expect("the worker must send a header block that decodes");
+            }
+            frames = rest;
+        }
+        count
+    }
+
+    /// A client keeps its connection, and Sōzu the one to the backend that served
+    /// it. Its next request goes to another cluster, over HTTP/2. It must not be
+    /// answered 503 because silent connections hold every buffer.
+    ///
+    /// That cluster allows one attempt, which the wait for a buffer does not spend,
+    /// and its frontend adds a header, which the backend must receive once.
+    ///
+    /// To SEE THIS RED: in `Mux::ready_inner`, let no request wait for a buffer
+    /// (`room_was_made` always true): the session does not yield, and the answer is
+    /// a 503. Keep the attempt counted there, and it is one too, on the next turn.
+    /// In `Router::plan_connect`, tell a request that was routed by its attempts
+    /// alone, and the backend receives the header twice.
+    #[test]
+    fn a_request_for_another_backend_gets_a_buffer_of_silent_sessions() {
+        const H2_SETTINGS: &[u8] = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+        const ADDED: &str = "x-added";
+
+        let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+        let first = add_first_backend(&mut server, address);
+        let second = add_backend(
+            &mut server,
+            Cluster {
+                cluster_id: "http2".to_owned(),
+                http2: Some(true),
+                max_connection_attempts: Some(1),
+                ..Default::default()
+            },
+            RequestHttpFrontend {
+                address: address.into(),
+                hostname: "localhost".to_owned(),
+                headers: vec![Header {
+                    position: HeaderPosition::Request as i32,
+                    key: ADDED.to_owned(),
+                    val: "by the frontend".to_owned(),
+                }],
+                ..Default::default()
+            },
+        );
+        let (mut client, token) = connect_new_session(&mut server, listen, address);
+        let (_kept, first_token) = serve_at_first(&mut server, &mut client, token, &first);
+        let (mut silent, _) = connect_new_session(&mut server, listen, address);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        assert_eq!(
+            resume_yielded(&mut server),
+            1,
+            "the request must wait for the worker to make room"
+        );
+
+        assert!(closed_by_the_worker(&mut silent));
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(BUFFERS_PER_SESSION + 1),
+            "the session must be connected to the other backend"
+        );
+        let (mut second, _) = second.accept().expect("the worker must connect");
+        let second_token = server
+            .sessions
+            .borrow()
+            .slab
+            .iter()
+            .filter(|(_, session)| session.borrow().frontend_token() == token)
+            .map(|(key, _)| Token(key))
+            .find(|key| ![token, first_token].contains(key))
+            .expect("the session must be connected to its backend");
+        second
+            .write_all(H2_SETTINGS)
+            .expect("the test backend must write");
+        server.ready(second_token, Ready::READABLE | Ready::WRITABLE);
+        let mut received = [0; 1024];
+        let read = second
+            .read(&mut received)
+            .expect("the test backend must read");
+        let added = count_header(&received[..read], ADDED);
+        assert_eq!(added, 1, "the request was routed {added} times");
+    }
+
+    /// A client sends two requests at once. The second is looked at in the pass
+    /// that sends the response to the first, for an event of a backend: nothing
+    /// told the worker beforehand that a request would need a buffer.
+    ///
+    /// To SEE THIS RED: as for
+    /// [`a_request_for_another_backend_gets_a_buffer_of_silent_sessions`].
+    #[test]
+    fn a_request_behind_another_one_gets_a_buffer_of_silent_sessions() {
+        let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+        let first = add_first_backend(&mut server, address);
+        let _second = add_http2_backend(&mut server, address);
+        let (mut client, token) = connect_new_session(&mut server, listen, address);
+        client
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: first.test\r\n\r\n\
+                  GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        let (_kept, first_token) = respond(&mut server, token, &first);
+        let (mut silent, _) = connect_new_session(&mut server, listen, address);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        next_turn(&mut server);
+        server.ready(first_token, Ready::READABLE);
+        assert!(server.starved_sessions.is_empty(), "precondition");
+        assert_eq!(
+            resume_yielded(&mut server),
+            1,
+            "the request must wait for the worker to make room"
+        );
+
+        assert!(closed_by_the_worker(&mut silent));
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(BUFFERS_PER_SESSION + 1),
+            "the session must be connected to its second backend"
+        );
+    }
+
+    /// Three streams of one HTTP/2 client go to three clusters, over HTTP/2. Each
+    /// finds a buffer for the connection to its backend, for as long as silent
+    /// sessions hold some: room is made again for the one that finds none
+    /// behind the others.
+    ///
+    /// To SEE THIS RED: in `Mux::ready_inner`, do not forget that room was made
+    /// (`room_was_made`) once a request found its buffer: the third stream is
+    /// answered 503.
+    #[test]
+    fn each_stream_of_a_client_gets_a_buffer_of_silent_sessions_for_its_backend() {
+        const HOSTS: [&str; 3] = ["a.test", "b.test", "c.test"];
+        let streams = HOSTS.len() * BUFFERS_PER_SESSION;
+        let (mut server, listen, address) = http_worker(1 + streams + TWO_SESSIONS, 100, false);
+        let (h2c_listen, h2c_address) = add_http_listener(&mut server, |listener| {
+            listener.with_h2c_prior_knowledge(true);
+        });
+        let _backends = HOSTS.map(|host| {
+            let cluster = Cluster {
+                cluster_id: host.to_owned(),
+                http2: Some(true),
+                ..Default::default()
+            };
+            let frontend = RequestHttpFrontend {
+                address: h2c_address.into(),
+                hostname: host.to_owned(),
+                ..Default::default()
+            };
+            add_backend(&mut server, cluster, frontend)
+        });
+        let mut silent: Vec<StdTcpStream> = (0..2)
+            .map(|_| connect_new_session(&mut server, listen, address).0)
+            .collect();
+        let (mut client, token) = connect_new_session(&mut server, h2c_listen, h2c_address);
+        let mut requests = H2_PREFACE.to_vec();
+        for (host, stream) in HOSTS.into_iter().zip([1, 3, 5]) {
+            requests.extend(b"\x00\x00\x0b\x01\x05\x00\x00\x00");
+            requests.push(stream);
+            requests.extend(b"\x82\x86\x84\x41\x06");
+            requests.extend(host.as_bytes());
+        }
+        client
+            .write_all(&requests)
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        assert_eq!(
+            (buffers_of(&server, token), server.pool.borrow().available()),
+            (Some(1 + streams), 0),
+            "precondition: the streams take the last buffers"
+        );
+
+        for closed in 1..=2 {
+            assert_eq!(resume_yielded(&mut server), 1, "a stream must wait");
+            let gone = silent
+                .iter_mut()
+                .filter_map(|client| closed_by_the_worker(client).then_some(()));
+            assert_eq!(gone.count(), closed, "one silent session makes room");
+        }
+
+        assert_eq!(resume_yielded(&mut server), 0);
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(1 + streams + HOSTS.len()),
+            "each stream must be connected to its backend"
+        );
+    }
+
+    /// A request that needs a buffer is answered 503 when nobody has one to give:
+    /// on the next turn, and the session then waits for its client as any other.
+    ///
+    /// To SEE THIS RED: in `Mux::ready_inner`, forget that the request waited
+    /// (`room_was_made` always false): the session yields without end.
+    #[test]
+    fn a_request_waits_once_for_a_buffer_that_no_silent_session_holds() {
+        let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+        let first = add_first_backend(&mut server, address);
+        let _second = add_http2_backend(&mut server, address);
+        let (mut client, token) = connect_new_session(&mut server, listen, address);
+        let _kept = serve_at_first(&mut server, &mut client, token, &first);
+        let (mut active, active_token) = connect_new_session(&mut server, listen, address);
+        speak(&mut server, &mut active, active_token);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        assert_eq!(resume_yielded(&mut server), 1, "the request must wait");
+
+        assert_eq!(resume_yielded(&mut server), 0, "it must wait only once");
+        let mut answer = [0; 64];
+        let read = client.read(&mut answer).expect("the test client must read");
+        assert!(
+            answer[..read].starts_with(b"HTTP/1.1 503 "),
+            "{:?}",
+            String::from_utf8_lossy(&answer[..read])
+        );
+        assert!(!closed_by_the_worker(&mut active));
+    }
+
+    /// The worker is told to stop while a request waits for a buffer. It closes the
+    /// silent sessions for that, and the request, which it owes an answer, finds a
+    /// buffer.
+    ///
+    /// To SEE THIS RED: in `Mux::shutting_down_inner`, let a request in
+    /// `StreamState::Link` hold an HTTP/2 session only: the client of this one is
+    /// closed without an answer.
+    #[test]
+    fn a_stop_does_not_cut_a_request_that_waits_for_a_buffer() {
+        let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+        let first = add_first_backend(&mut server, address);
+        let _second = add_http2_backend(&mut server, address);
+        let (mut client, token) = connect_new_session(&mut server, listen, address);
+        let _kept = serve_at_first(&mut server, &mut client, token, &first);
+        let (mut silent, _) = connect_new_session(&mut server, listen, address);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        assert!(!closed_by_the_worker(&mut silent), "precondition");
+
+        // The worker heard the silent one, which had said nothing.
+        server.heard = turn::Heard::as_of(clock::now());
+        server.shutting_down = Some("test-soft-stop".to_owned());
+        server.shut_down_sessions();
+
+        assert!(closed_by_the_worker(&mut silent));
+        assert_eq!(resume_yielded(&mut server), 1, "the request must wait");
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(BUFFERS_PER_SESSION + 1),
+            "the session must be connected to its second backend"
+        );
+    }
+
+    /// Patch the listener at `address` with this `drain_timeout_seconds`.
+    fn set_drain(server: &mut Server, address: SocketAddr, seconds: Option<u32>) {
+        server.notify_proxys(WorkerRequest {
+            id: "drain".to_owned(),
+            content: RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                address: address.into(),
+                drain_timeout_seconds: seconds,
+                ..Default::default()
+            })
+            .into(),
+        });
+    }
+
+    /// `count` clients served once on a new worker, whose pool has `free` more buffers and
+    /// whose listener leaves them `seconds` when it stops. `before_last` connects others
+    /// while the pool still admits them. The worker is then told to stop, and makes its
+    /// first pass.
+    struct Stopped<T> {
+        server: Server,
+        idle: Vec<(StdTcpStream, Token)>,
+        others: T,
+        _backend: (FirstBackend, Vec<(StdTcpStream, Token)>),
+    }
+
+    fn stopped_with_idle_clients<T>(
+        count: usize,
+        free: usize,
+        seconds: Option<u32>,
+        before_last: impl FnOnce(&mut Server, ListenToken, SocketAddr) -> T,
+    ) -> Stopped<T> {
+        let buffers = count * BUFFERS_PER_SESSION + free;
+        let (mut server, listen, address) = http_worker(buffers, 100, false);
+        set_drain(&mut server, address, seconds);
+        let backend = add_first_backend(&mut server, address);
+        let mut kept = Vec::new();
+        let mut serve = |server: &mut Server| {
+            let (mut client, token) = connect_new_session(server, listen, address);
+            kept.push(serve_at_first(server, &mut client, token, &backend));
+            (client, token)
+        };
+        let mut idle: Vec<_> = (1..count).map(|_| serve(&mut server)).collect();
+        let others = before_last(&mut server, listen, address);
+        idle.push(serve(&mut server));
+        server.shutting_down = Some("test-soft-stop".to_owned());
+        assert!(!server.shut_down_sessions(), "precondition: someone stays");
+        Stopped {
+            server,
+            idle,
+            others,
+            _backend: (backend, kept),
+        }
+    }
+
+    /// Connect a client, and let the worker hear the `start` of what it sends first.
+    fn connect_and_send(
+        server: &mut Server,
+        listen: ListenToken,
+        address: SocketAddr,
+        start: &[u8],
+    ) -> (StdTcpStream, Token) {
+        let (mut client, token) = connect_new_session(server, listen, address);
+        client.write_all(start).expect("the test client must write");
+        deliver_together(server, &[token]);
+        (client, token)
+    }
+
+    /// How many of these clients still have their session.
+    fn still_open(server: &Server, clients: &[(StdTcpStream, Token)]) -> usize {
+        let sessions = server.sessions.borrow();
+        // A slab key that is free again can be that of a connection to a backend, or that
+        // of a later session: the client read its end then.
+        let is_open = |(client, token): &&(StdTcpStream, Token)| {
+            let session = sessions.slab.get(token.0);
+            client.set_nonblocking(true).expect("a socket");
+            let has_ended = matches!(client.peek(&mut [0]), Ok(0));
+            client.set_nonblocking(false).expect("a socket");
+            session.is_some_and(|session| session.borrow().frontend_token() == *token) && !has_ended
+        };
+        clients.iter().filter(is_open).count()
+    }
+
+    /// An HTTP/2 client whose connection is opening, and what answers for its requests: a
+    /// backend that never does.
+    fn connect_over_http2(
+        server: &mut Server,
+        _: ListenToken,
+        _: SocketAddr,
+    ) -> ((StdTcpStream, Token), StdTcpListener) {
+        let (listen, address) = add_http_listener(server, |listener| {
+            listener.with_h2c_prior_knowledge(true);
+        });
+        let cluster = Cluster {
+            cluster_id: "silent".to_owned(),
+            ..Default::default()
+        };
+        let frontend = RequestHttpFrontend {
+            address: address.into(),
+            hostname: "localhost".to_owned(),
+            ..Default::default()
+        };
+        let backend = add_backend(server, cluster, frontend);
+        let client = connect_and_send(server, listen, address, &H2_PREFACE[..16]);
+        (client, backend)
+    }
+
+    /// The rest of what opens that connection, with so many requests behind it, and the
+    /// buffers that it all takes.
+    fn burst_of_requests(requests: u8) -> (Vec<u8>, usize) {
+        let mut burst = H2_PREFACE[16..].to_vec();
+        for number in 0..requests {
+            let mut request = H2_GET.to_vec();
+            request[8] = 2 * number + 1;
+            burst.extend(request);
+        }
+        (burst, 1 + usize::from(requests) * BUFFERS_PER_SESSION)
+    }
+
+    const RST_STREAM: u8 = 3;
+
+    /// The frames that an HTTP/2 client has received: the kind, the stream and the payload
+    /// of each.
+    fn frames_received(client: &mut StdTcpStream) -> Vec<(u8, u32, Vec<u8>)> {
+        client
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("the test client must take a read timeout");
+        let mut received = Vec::new();
+        // Ends with the connection, or with the timeout.
+        let _ = client.read_to_end(&mut received);
+        let mut frames = Vec::new();
+        let mut rest = &received[..];
+        while let Some((head, behind)) = rest.split_first_chunk::<FRAME_HEADER_SIZE>() {
+            let length = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+            let stream = u32::from_be_bytes([head[5], head[6], head[7], head[8]]);
+            let (payload, behind) = behind.split_at(length);
+            frames.push((head[3], stream, payload.to_vec()));
+            rest = behind;
+        }
+        frames
+    }
+
+    /// An HTTP/2 client whose connection was opening at the stop sends its first requests
+    /// at once, and the idle connections hold what they need. The worker closes those, as
+    /// it would have done when the stop began, and refuses none of the requests, wherever
+    /// in the burst the pool runs dry. Where it has enough, it closes no one.
+    ///
+    /// To SEE THIS RED: in `Admission::may_lack_buffers`, answer `false` during a stop: with
+    /// no free buffer the client is closed. Or, in `ConnectionH2::handle_header_state`
+    /// (`crates/proto/src/protocol/mux/h2.rs`), do not ask
+    /// `Context::stream_waits_for_buffers`, or in `Worker::stops_short_of_buffers`, answer
+    /// `false`: the last streams of a burst are refused.
+    #[test]
+    fn a_stopping_worker_serves_a_burst_of_requests_before_its_idle_connections() {
+        for requests in [1, 3, 10] {
+            for free in [0, 1, 4, 7, 20, 21] {
+                let case = format!("{requests} requests, {free} free buffers");
+                let Stopped {
+                    mut server,
+                    idle,
+                    others: ((mut client, token), _silent_backend),
+                    _backend,
+                } = stopped_with_idle_clients(12, free, None, connect_over_http2);
+                assert_eq!(still_open(&server, &idle), 12, "{case}: precondition");
+                assert_eq!(server.pool.borrow().available(), free, "{case}");
+
+                let (burst, needed) = burst_of_requests(requests);
+                client.write_all(&burst).expect("the client must write");
+                deliver_together(&mut server, &[token]);
+
+                assert!(server.yielded_sessions.is_empty(), "{case}");
+                // What it may need is known as four buffers at most before it is read.
+                let is_short = free < needed.max(BUFFERS_PER_REQUEST - 1);
+                let left = if is_short { 0 } else { 12 };
+                assert_eq!(still_open(&server, &idle), left, "{case}");
+                server.shut_down_sessions();
+                assert_eq!(buffers_of(&server, token), Some(needed), "{case}");
+                let frames = frames_received(&mut client);
+                let is_reset = frames.iter().any(|(kind, ..)| *kind == RST_STREAM);
+                assert!(!is_reset, "{case}: {frames:?}");
+            }
+        }
+    }
+
+    /// The idle connections may not hold enough for the whole burst. The client has what
+    /// they give, and the other requests are refused at once, as without a stop: it may
+    /// send them again. None waits for room that nobody can make.
+    ///
+    /// To SEE THIS RED: in `Worker::make_room_to_serve`, leave `Pool::can_be_refilled` as it
+    /// is: the client waits. In `ConnectionH2::refuse_stream_and_discard`
+    /// (`crates/proto/src/protocol/mux/h2.rs`), give another error than `RefusedStream`.
+    #[test]
+    fn a_stopping_worker_refuses_the_requests_that_its_idle_connections_leave_no_room_for() {
+        let Stopped {
+            mut server,
+            idle,
+            others: ((mut client, token), _silent_backend),
+            _backend,
+        } = stopped_with_idle_clients(2, 1, None, connect_over_http2);
+        let (burst, _) = burst_of_requests(5);
+        client.write_all(&burst).expect("the client must write");
+        deliver_together(&mut server, &[token]);
+
+        assert!(server.yielded_sessions.is_empty(), "nobody waits");
+        assert_eq!(still_open(&server, &idle), 0);
+        let held = 1 + 2 * BUFFERS_PER_SESSION;
+        assert_eq!(buffers_of(&server, token), Some(held));
+        server.shut_down_sessions();
+        let resets = frames_received(&mut client).into_iter();
+        let resets: Vec<_> = resets.filter(|(kind, ..)| *kind == RST_STREAM).collect();
+        let refused = 7u32.to_be_bytes().to_vec();
+        let expected = [5, 7, 9].map(|stream| (RST_STREAM, stream, refused.clone()));
+        assert_eq!(resets, expected);
+    }
+
+    /// Tell the worker, in one turn of its loop, that each of these has something to read.
+    fn turn_to(server: &mut Server, tokens: &[Token]) {
+        let events = tokens.iter().map(|token| (*token, Ready::READABLE));
+        assert_eq!(server.turn(events), AfterTurn::Wait);
+    }
+
+    /// Whether the worker waits for an event before its next turn.
+    fn waits_for_an_event(server: &mut Server) -> bool {
+        server.before_wait() != Some(Duration::ZERO)
+    }
+
+    /// The streams that were refused, in the order of the refusals.
+    fn refused_streams(client: &mut StdTcpStream) -> Vec<u32> {
+        let refused = 7u32.to_be_bytes();
+        let frames = frames_received(client).into_iter();
+        let resets = frames.filter(|(kind, ..)| *kind == RST_STREAM);
+        resets
+            .map(|(_, stream, code)| {
+                assert_eq!(code, refused, "{stream}");
+                stream
+            })
+            .collect()
+    }
+
+    /// The last pass of the stop counted idle connections, and each of them has sent its next
+    /// request since: there is none to close. A stream that finds no buffer is refused in the
+    /// turn that reads it, at the start of a burst or inside it, and the worker then waits for
+    /// an event. Who sent those requests keeps its connection.
+    ///
+    /// To SEE THIS RED: in `Worker::make_room_to_serve`, leave `Pool::can_be_refilled` as it
+    /// is: the assertion of `Worker::stops_short_of_buffers` fails, and without it the stream
+    /// waits for the next turn.
+    #[test]
+    fn a_stopping_worker_refuses_a_request_when_its_idle_connections_are_busy_again() {
+        for (free, refused) in [(1, vec![1, 3, 5]), (3, vec![3, 5])] {
+            let Stopped {
+                mut server,
+                mut idle,
+                others: ((mut client, token), _silent_backend),
+                _backend,
+            } = stopped_with_idle_clients(2, free, None, connect_over_http2);
+            let counted = server.admission.idle_grace();
+            assert_eq!(counted, IdleGrace::Holds(2 * BUFFERS_PER_SESSION));
+            for (client, _) in &mut idle {
+                client
+                    .write_all(b"GET / HTTP/1.1\r\nHost: first.test\r\n\r\n")
+                    .expect("the test client must write");
+            }
+            let (burst, _) = burst_of_requests(3);
+            client.write_all(&burst).expect("the client must write");
+
+            turn_to(&mut server, &[idle[0].1, idle[1].1, token]);
+
+            assert!(waits_for_an_event(&mut server), "{free} free buffers");
+            assert_eq!(still_open(&server, &idle), 2, "{free} free buffers");
+            assert_eq!(refused_streams(&mut client), refused);
+        }
+    }
+
+    /// Nothing waits for a buffer in a worker that goes on, nor in one that stops with a
+    /// `drain_timeout_seconds` of 0: what finds none is refused in the turn that reads it,
+    /// with an empty pool, as before there was a grace for idle connections.
+    ///
+    /// To SEE THIS RED: in `PoolBufferSource::can_be_refilled`
+    /// (`crates/proto/src/protocol/mux/buffer_source.rs`), do not ask
+    /// `Pool::can_be_refilled`. Or set it at each pass of a stop, whatever that pass kept:
+    /// the assertion of `Worker::stops_short_of_buffers` fails.
+    #[test]
+    fn a_request_waits_for_no_buffer_without_a_stop_nor_without_a_drain() {
+        for (stops, free) in [(false, 1), (false, 3), (true, 1), (true, 3)] {
+            let case = format!("stops: {stops}, {free} free buffers");
+            let (mut server, listen, address) =
+                http_worker(2 * BUFFERS_PER_SESSION + free, 100, false);
+            set_drain(&mut server, address, Some(0));
+            let backend = add_first_backend(&mut server, address);
+            let (mut first, first_token) = connect_new_session(&mut server, listen, address);
+            let _first = serve_at_first(&mut server, &mut first, first_token, &backend);
+            let ((mut client, token), _silent) = connect_over_http2(&mut server, listen, address);
+            let (mut second, second_token) = connect_new_session(&mut server, listen, address);
+            let _second = serve_at_first(&mut server, &mut second, second_token, &backend);
+            let mut others = [(first, first_token), (second, second_token)];
+            if stops {
+                // They would be closed otherwise, and leave the pool their buffers.
+                for (client, _) in &mut others {
+                    client
+                        .write_all(b"GET / HTTP/1.1\r\nHost: first.test\r\n\r\n")
+                        .expect("the test client must write");
+                }
+                turn_to(&mut server, &[first_token, second_token]);
+                server.shutting_down = Some("test-soft-stop".to_owned());
+                turn_to(&mut server, &[]);
+            }
+            assert_eq!(server.pool.borrow().available(), free, "{case}");
+            assert_eq!(server.admission.idle_grace(), IdleGrace::None, "{case}");
+
+            let (burst, _) = burst_of_requests(3);
+            client.write_all(&burst).expect("the client must write");
+            turn_to(&mut server, &[token]);
+
+            assert!(waits_for_an_event(&mut server), "{case}");
+            assert_eq!(still_open(&server, &others), 2, "{case}");
+            let refused = if free == 1 { vec![1, 3, 5] } else { vec![3, 5] };
+            assert_eq!(refused_streams(&mut client), refused, "{case}");
+        }
+    }
+
+    /// A client whose connection was accepted during the stop has its time to speak, which
+    /// the pool may not have been dry for had the idle connections been closed.
+    ///
+    /// To SEE THIS RED: in `Worker::first_request_by`, ask for the free buffers alone.
+    #[test]
+    fn idle_connections_do_not_cost_a_silent_client_its_time_to_speak() {
+        let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+        let Stopped {
+            mut server,
+            idle,
+            others: (listen, address),
+            _backend,
+        } = stopped_with_idle_clients(3, BUFFERS_PER_SESSION, None, |_, listen, address| {
+            (listen, address)
+        });
+        let (_client, token) = connect_new_session(&mut server, listen, address);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        assert!(!server.shut_down_sessions());
+        assert_eq!(buffers_of(&server, token), Some(BUFFERS_PER_SESSION));
+        clock.advance(FIRST_BYTES_GRACE);
+        server.heard = turn::Heard::as_of(clock::now());
+        assert!(!server.shut_down_sessions());
+        assert_eq!(buffers_of(&server, token), None, "it said nothing");
+        assert_eq!(still_open(&server, &idle), 3, "and costs no one anything");
+    }
+
+    /// The same for what takes buffers at another moment: the end of a PROXY header, for
+    /// which a TLS handshake would do as well.
+    ///
+    /// To SEE THIS RED: in `Admission::may_lack_buffers`, answer `false` during a stop.
+    #[test]
+    fn a_stopping_worker_closes_its_idle_connections_for_the_end_of_a_proxy_header() {
+        let Stopped {
+            mut server,
+            idle,
+            others: (mut client, token),
+            _backend,
+        } = stopped_with_idle_clients(3, 0, None, |server, _, _| {
+            let (listen, address) = add_http_listener(server, |listener| {
+                listener.with_expect_proxy(true);
+            });
+            connect_and_send(server, listen, address, &PROXY_HEADER[..14])
+        });
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+        let evicted_before = local_count(names::sessions::EVICTED);
+
+        client
+            .write_all(&PROXY_HEADER[14..])
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+
+        assert_eq!(buffers_of(&server, token), Some(BUFFERS_PER_SESSION));
+        assert!(!closed_by_the_worker(&mut client));
+        assert_eq!(still_open(&server, &idle), 0);
+        let evicted = local_count(names::sessions::EVICTED) - evicted_before;
+        assert_eq!(evicted, 3, "they are counted");
+    }
+
+    /// And the connection to an HTTP/2 backend, for the first request of a client.
+    ///
+    /// To SEE THIS RED: in `Admission::may_lack_buffers`, answer `false` during a stop: the
+    /// request is answered 503.
+    #[test]
+    fn a_stopping_worker_closes_its_idle_connections_for_a_connection_to_a_backend() {
+        let Stopped {
+            mut server,
+            idle,
+            others: (mut client, token, _http2_backend),
+            _backend,
+        } = stopped_with_idle_clients(3, BUFFERS_PER_SESSION, None, |server, listen, address| {
+            let backend = add_http2_backend(server, address);
+            let (mut client, token) = connect_new_session(server, listen, address);
+            speak(server, &mut client, token);
+            (client, token, backend)
+        });
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        client
+            .write_all(b"\r\n")
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+
+        assert_eq!(buffers_of(&server, token), Some(BUFFERS_PER_SESSION + 1));
+        assert_eq!(still_open(&server, &idle), 0);
+    }
+
+    /// The client that asks may be one of those left open: it is served, and the others
+    /// close.
+    ///
+    /// To SEE THIS RED: in `SessionManager::kept_idle`, do not leave out the one `asking`.
+    #[test]
+    fn a_stopping_worker_serves_an_idle_client_that_needs_a_buffer_itself() {
+        let Stopped {
+            mut server,
+            mut idle,
+            others: _http2_backend,
+            mut _backend,
+        } = stopped_with_idle_clients(3, 0, None, |server, _, address| {
+            add_http2_backend(server, address)
+        });
+        // Without the connection that served it, it may need a buffer for any request.
+        let (kept, kept_token) = _backend.1.remove(0);
+        kept.shutdown(Shutdown::Both).expect("a connection");
+        server.ready(kept_token, Ready::READABLE | Ready::HUP);
+        assert_eq!(still_open(&server, &idle), 3, "precondition");
+
+        let (client, token) = &mut idle[0];
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("the test client must write");
+        deliver_together(&mut server, &[*token]);
+        // Its request finds no buffer when it comes to its backend, and waits.
+        let token = *token;
+        while resume_yielded(&mut server) > 0 {}
+
+        assert_eq!(buffers_of(&server, token), Some(BUFFERS_PER_SESSION + 1));
+        assert_eq!(still_open(&server, &idle), 1);
+    }
+
+    /// A connection that the worker had accepted when it was told to stop gets its session
+    /// too. A TCP one gets none during a stop, and costs no one theirs.
+    ///
+    /// To SEE THIS RED: in `Admission::make_room_for_a_session`, refuse during a stop: the
+    /// client is closed. Or, in `Admission::next_step`, make room for a TCP connection as
+    /// for another one: the idle connections are closed for it.
+    #[test]
+    fn a_stopping_worker_closes_its_idle_connections_for_one_that_waits_for_a_session() {
+        let Stopped {
+            mut server,
+            idle,
+            others: (listen, address),
+            _backend,
+        } = stopped_with_idle_clients(3, 0, None, |_, listen, address| (listen, address));
+        let queue = |server: &mut Server, protocol| {
+            let client = StdTcpStream::connect(address).expect("the test client must connect");
+            server.accept(listen, Protocol::HTTPListen);
+            let accepted = server.admission.accept_queue.back_mut();
+            accepted.expect("it was accepted").2 = protocol;
+            client
+        };
+
+        let mut tcp = queue(&mut server, Protocol::TCPListen);
+        server.create_sessions();
+        assert!(closed_by_the_worker(&mut tcp));
+        assert_eq!(still_open(&server, &idle), 3, "closed for a TCP connection");
+
+        let mut client = queue(&mut server, Protocol::HTTPListen);
+        server.create_sessions();
+        assert!(!closed_by_the_worker(&mut client));
+        assert_eq!(still_open(&server, &idle), 0);
+    }
+
+    /// Once a client lacked a buffer, the worker leaves no connection open between two
+    /// requests any more: one that was opening at the stop closes behind its first answer.
+    /// While no one lacks any, it has the time that the others have.
+    ///
+    /// To SEE THIS RED: in `Worker::shut_down_sessions`, do not ask `IdleGrace::Over`.
+    #[test]
+    fn a_stopping_worker_that_lacked_a_buffer_leaves_no_connection_idle_any_more() {
+        for is_short in [true, false] {
+            let free = BUFFERS_PER_SESSION * if is_short { 1 } else { 3 };
+            let Stopped {
+                mut server,
+                idle,
+                others: (mut opening, opening_token, mut client, token),
+                _backend: (backend, _kept),
+            } = stopped_with_idle_clients(3, free, None, |server, listen, address| {
+                let (proxied, proxied_address) = add_http_listener(server, |listener| {
+                    listener.with_expect_proxy(true);
+                });
+                let start = &PROXY_HEADER[..14];
+                let (client, token) = connect_and_send(server, proxied, proxied_address, start);
+                let start = b"GET / HTTP/1.1\r\nHost: first.test\r\n";
+                let (opening, opening_token) = connect_and_send(server, listen, address, start);
+                (opening, opening_token, client, token)
+            });
+            client
+                .write_all(&PROXY_HEADER[14..])
+                .expect("the test client must write");
+            deliver_together(&mut server, &[token]);
+            let left = if is_short { 0 } else { 3 };
+            assert_eq!(still_open(&server, &idle), left, "{is_short}");
+
+            opening
+                .write_all(b"\r\n")
+                .expect("the test client must write");
+            deliver_together(&mut server, &[opening_token]);
+            let (_answers, backend_token) = respond(&mut server, opening_token, &backend);
+            server.ready(backend_token, Ready::READABLE);
+            server.shut_down_sessions();
+            let is_open = http_session_tokens(&server).contains(&opening_token.0);
+            assert_eq!(is_open, !is_short, "{is_short}");
+        }
+    }
+
+    /// Send another request of an idle client for `host`, and give the worker one turn.
+    fn asks_again(server: &mut Server, client: &mut (StdTcpStream, Token), host: &str) {
+        let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        client.0.write_all(request.as_bytes()).expect("room for it");
+        turn_to(server, &[client.1]);
+    }
+
+    /// What `client` reads at once.
+    fn heard_by(client: &mut StdTcpStream) -> String {
+        let mut heard = [0; 1024];
+        let read = client.read(&mut heard).expect("the worker must answer");
+        String::from_utf8_lossy(&heard[..read]).into_owned()
+    }
+
+    const PING: &[u8] = b"\x00\x00\x08\x06\x00\x00\x00\x00\x00 a ping ";
+
+    /// A backend answers, over HTTP/2, the request of this `stream`.
+    fn answer_over_http2(connection: &mut StdTcpStream, stream: u8) {
+        let mut answer = b"\x00\x00\x01\x01\x05\x00\x00\x00\x01\x88".to_vec();
+        answer[8] = stream;
+        connection.write_all(&answer).expect("room for it");
+    }
+
+    /// A client of `localhost` that was served, and the connection to its HTTP/2 backend,
+    /// which is at rest.
+    fn leave_http2_at_rest(
+        server: &mut Server,
+        listen: ListenToken,
+        address: SocketAddr,
+    ) -> ((StdTcpStream, Token), (StdTcpStream, Token)) {
+        const EMPTY_SETTINGS: &[u8] = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+        let backend = add_http2_backend(server, address);
+        let mut client = connect_new_session(server, listen, address);
+        asks_again(server, &mut client, "localhost");
+        let token = backend_of(server, client.1);
+        let (mut connection, _) = backend.accept().expect("the worker must connect");
+        connection.write_all(EMPTY_SETTINGS).expect("room for it");
+        answer_over_http2(&mut connection, 1);
+        server.ready(token, Ready::READABLE | Ready::WRITABLE);
+        assert!(heard_by(&mut client.0).starts_with("HTTP/1.1 200 "));
+        (client, (connection, token))
+    }
+
+    /// The idle clients of a stopping worker are served over the connections at rest, which
+    /// an order to stop leaves open. Over HTTP/1.1 such a connection serves one request
+    /// more: every request of a stop tells its backend to close behind the answer. Over
+    /// HTTP/2, where none says so, it rests again. The worker waits for the clients alone:
+    /// it leaves when the time of the last one is over, and closes what is at rest then.
+    ///
+    /// To SEE THIS RED: in `Worker::shut_down_sessions`, call `IdleBackends::close_all` on
+    /// the first pass: nothing is at rest. Or compare the length of the slab instead of
+    /// `SessionManager::slots_besides_idle`: the worker stays.
+    #[test]
+    fn a_stopping_worker_serves_its_idle_clients_over_the_connections_at_rest() {
+        for over_http2 in [false, true] {
+            let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+            let Stopped {
+                mut server,
+                mut idle,
+                others: (_client, mut http2),
+                _backend: (backend, mut kept),
+            } = stopped_with_idle_clients(3, TWO_SESSIONS, None, leave_http2_at_rest);
+            let at_rest = |server: &Server| server.idle_backends.borrow().len();
+            assert_eq!(at_rest(&server), 2, "the order closes none");
+
+            let asking = if over_http2 { 2 } else { 1 };
+            for (client, stream) in idle[..asking].iter_mut().zip([3, 5]) {
+                let token = if over_http2 {
+                    asks_again(&mut server, client, "localhost");
+                    answer_over_http2(&mut http2.0, stream);
+                    assert_eq!(backend_of(&server, client.1), http2.1);
+                    http2.1
+                } else {
+                    asks_again(&mut server, client, "first.test");
+                    let (connection, token) = respond(&mut server, client.1, &backend);
+                    let peer = |one: &StdTcpStream| one.peer_addr().expect("a connection");
+                    assert_eq!(peer(&connection), peer(&kept[0].0));
+                    token
+                };
+                turn_to(&mut server, &[token]);
+                let answer = heard_by(&mut client.0);
+                assert!(answer.contains("\r\nConnection: close\r\n"), "{answer}");
+                let left = if over_http2 { 2 } else { 1 };
+                assert_eq!(at_rest(&server), left, "over HTTP/2: {over_http2}");
+            }
+            assert_eq!(still_open(&server, &idle), 3 - asking);
+
+            for (after, leaves) in [(4, false), (1, true)] {
+                clock.advance(Duration::from_secs(after));
+                server.heard = turn::Heard::as_of(clock::now());
+                assert_eq!(server.shut_down_sessions(), leaves, "{after}");
+                assert_eq!(at_rest(&server) == 0, leaves, "{after}");
+            }
+            assert!(closed_by_the_worker(&mut kept[0].0));
+        }
+    }
+
+    /// A connection that stays with its client, whom the backend knows there, changes
+    /// nothing for the stop: between two requests the client is idle as any other. It has
+    /// the same time, its next request goes to the same connection, and both close then.
+    ///
+    /// To SEE THIS RED: in `Mux::is_kept_idle` (`crates/proto/src/protocol/mux/mod.rs`), ask
+    /// that the session holds no connection to a backend.
+    #[test]
+    fn an_idle_client_that_keeps_its_backend_connection_has_the_time_of_the_others() {
+        for asks in [true, false] {
+            let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+            let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+            let backend = add_first_backend(&mut server, address);
+            let mut client = connect_new_session(&mut server, listen, address);
+            asks_again(
+                &mut server,
+                &mut client,
+                "first.test\r\nAuthorization: NTLM TlRM",
+            );
+            let (mut kept, kept_token) = respond(&mut server, client.1, &backend);
+            turn_to(&mut server, &[kept_token]);
+            assert!(heard_by(&mut client.0).starts_with("HTTP/1.1 200 "));
+            let known = backend_of(&server, client.1);
+            assert_eq!(known, kept_token, "precondition: it stays with its client");
+
+            server.shutting_down = Some("test-soft-stop".to_owned());
+            assert!(
+                !server.shut_down_sessions(),
+                "{asks}: the client has its time"
+            );
+            let counted = server.admission.idle_grace();
+            assert_eq!(counted, IdleGrace::Holds(BUFFERS_PER_SESSION), "{asks}");
+            if asks {
+                asks_again(&mut server, &mut client, "first.test");
+                let (_, token) = respond(&mut server, client.1, &backend);
+                assert_eq!(token, kept_token);
+                turn_to(&mut server, &[]);
+                server.ready(kept_token, Ready::READABLE);
+                let answer = heard_by(&mut client.0);
+                assert!(answer.contains("\r\nConnection: close\r\n"), "{answer}");
+            } else {
+                clock.advance(Duration::from_secs(5));
+                server.heard = turn::Heard::as_of(clock::now());
+            }
+            assert!(server.shut_down_sessions(), "{asks}: nobody is left");
+            assert!(closed_by_the_worker(&mut client.0), "{asks}");
+            assert!(closed_by_the_worker(&mut kept), "{asks}");
+            assert!(server.idle_backends.borrow().is_empty(), "{asks}");
+        }
+    }
+
+    /// The idle clients lose their time for a client that waits for a buffer, and for
+    /// nothing else. An HTTP/2 backend that speaks while its connection rests, and for which
+    /// there is no buffer, loses that connection. A request that needs no buffer closes
+    /// nobody. One that goes to the HTTP/2 connection at rest, which has to be read, does.
+    ///
+    /// To SEE THIS RED: in `Mux::had_backend` (`crates/proto/src/protocol/mux/mod.rs`),
+    /// forget the connection that was given back. Or, in `Mux::connect_to_backend`, go on
+    /// without a buffer.
+    #[test]
+    fn only_a_client_that_lacks_a_buffer_ends_the_time_of_the_idle_ones() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            TheBackendSpeaks,
+            OneAsksOverHttp1,
+            OneAsksOverHttp2,
+        }
+        for then in [
+            Then::TheBackendSpeaks,
+            Then::OneAsksOverHttp1,
+            Then::OneAsksOverHttp2,
+        ] {
+            let Stopped {
+                mut server,
+                mut idle,
+                others: (_client, (mut http2, http2_token)),
+                _backend,
+            } = stopped_with_idle_clients(3, BUFFERS_PER_SESSION, None, leave_http2_at_rest);
+            let at_rest = |server: &Server| server.idle_backends.borrow().len();
+            let state = (at_rest(&server), server.pool.borrow().available());
+            assert_eq!(state, (2, 0), "{then:?}: precondition");
+
+            match then {
+                Then::TheBackendSpeaks => {
+                    http2.write_all(PING).expect("room for it");
+                    turn_to(&mut server, &[http2_token]);
+                }
+                Then::OneAsksOverHttp1 => asks_again(&mut server, &mut idle[0], "first.test"),
+                Then::OneAsksOverHttp2 => asks_again(&mut server, &mut idle[0], "localhost"),
+            }
+            while server.before_wait() == Some(Duration::ZERO) {
+                turn_to(&mut server, &[]);
+            }
+
+            assert_eq!(at_rest(&server), 1, "{then:?}");
+            let lacks_one = then == Then::OneAsksOverHttp2;
+            let left = if lacks_one { 1 } else { 3 };
+            assert_eq!(still_open(&server, &idle), left, "{then:?}");
+            let is_over = server.admission.idle_grace() == IdleGrace::Over;
+            assert_eq!(is_over, lacks_one, "{then:?}");
+            if lacks_one {
+                let connection = backend_of(&server, idle[0].1);
+                assert_eq!(connection, http2_token, "the one at rest serves");
+                let held = buffers_of(&server, idle[0].1);
+                assert_eq!(held, Some(BUFFERS_PER_SESSION + 1));
+            }
+        }
+    }
+
+    /// With `drain_timeout_seconds = 0`, a stopping worker sends the page of an operator as
+    /// it is, and so does one that is told to close its sessions. Where the connection had
+    /// some time left, the page says that it ends.
+    ///
+    /// To SEE THIS RED: in `set_default_answer_with`
+    /// (`crates/proto/src/protocol/mux/answers.rs`), ask `HttpContext::closing` instead of
+    /// `HttpContext::closes_after_grace`.
+    #[test]
+    fn only_a_page_after_the_grace_is_told_to_close() {
+        const PAGE: &str = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 4\r\n\r\nbusy";
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Order {
+            Stop(Option<u32>),
+            CloseSessions,
+        }
+        for order in [
+            Order::Stop(Some(0)),
+            Order::CloseSessions,
+            Order::Stop(None),
+        ] {
+            let (mut server, listen, address) = http_worker(4 * BUFFERS_PER_SESSION, 100, false);
+            if let Order::Stop(seconds) = order {
+                set_drain(&mut server, address, seconds);
+            }
+            let cluster = Cluster {
+                cluster_id: "page".to_owned(),
+                answers: BTreeMap::from([("502".to_owned(), PAGE.to_owned())]),
+                ..Default::default()
+            };
+            let frontend = RequestHttpFrontend {
+                address: address.into(),
+                hostname: "page.test".to_owned(),
+                ..Default::default()
+            };
+            let backend = add_backend(&mut server, cluster, frontend);
+            let request = b"GET / HTTP/1.1\r\nHost: page.test\r\n\r\n";
+            let (mut client, token) = connect_and_send(&mut server, listen, address, request);
+            let backend_token = backend_of(&server, token);
+            let (mut connection, _) = backend.accept().expect("the worker must connect");
+            server.ready(backend_token, Ready::WRITABLE);
+
+            if order == Order::CloseSessions {
+                let closed = server.close_sessions(&SessionTarget {
+                    cluster_id: "page".to_owned(),
+                    backend_id: None,
+                    address: None,
+                });
+                assert_eq!(closed.draining, 1, "precondition: a request is under way");
+            } else {
+                server.shutting_down = Some("test-soft-stop".to_owned());
+                assert!(!server.shut_down_sessions(), "precondition: the same");
+            }
+            let read = connection.read(&mut [0; 1024]);
+            assert!(read.is_ok_and(|read| read > 0), "the request must leave");
+            drop(connection);
+            server.ready(backend_token, Ready::READABLE | Ready::HUP);
+
+            let mut answer = [0; 1024];
+            let read = client
+                .read(&mut answer)
+                .expect("the client must be answered");
+            let answer = String::from_utf8_lossy(&answer[..read]);
+            let page = match order {
+                Order::Stop(None) => PAGE.replace("\r\n\r\n", "\r\nConnection: close\r\n\r\n"),
+                _ => PAGE.to_owned(),
+            };
+            assert_eq!(answer, page, "{order:?}");
+        }
+    }
+
+    /// A client over HTTP/1.1, in the clear or behind TLS.
+    struct Http1Client {
+        socket: StdTcpStream,
+        token: Token,
+        tls: Option<rustls::ClientConnection>,
+    }
+
+    impl Http1Client {
+        /// Connect to the plain listener at `address`, or to an HTTPS one in front of the
+        /// backend of `first.test`.
+        fn connect(
+            server: &mut Server,
+            listen: ListenToken,
+            address: SocketAddr,
+            over_tls: bool,
+        ) -> Self {
+            if !over_tls {
+                let (socket, token) = connect_new_session(server, listen, address);
+                let tls = None;
+                return Self { socket, token, tls };
+            }
+            let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+            let config = ListenerBuilder::new_https(address).to_tls(None);
+            let frontend = RequestHttpFrontend {
+                cluster_id: Some("http1".to_owned()),
+                address,
+                hostname: TEST_SNI.to_owned(),
+                path: PathRule::prefix("/"),
+                ..Default::default()
+            };
+            for request in [
+                RequestType::AddHttpsListener(config.expect("an HTTPS listener")),
+                RequestType::ActivateListener(ActivateListener {
+                    address,
+                    proxy: ListenerType::Https as i32,
+                    ..Default::default()
+                }),
+                RequestType::AddHttpsFrontend(frontend),
+            ] {
+                server.notify_proxys(WorkerRequest {
+                    id: "https".to_owned(),
+                    content: request.into(),
+                });
+            }
+            let listen = server.https.borrow().listener_token(&address.into());
+            let listen = listen.expect("the HTTPS listener");
+            let socket = StdTcpStream::connect(SocketAddr::from(address)).expect("a connection");
+            let next = server.sessions.borrow().slab.vacant_key();
+            server.accept(ListenToken(listen.0), Protocol::HTTPSListen);
+            server.create_sessions();
+            let (_, tls) = fresh_pair(vec![b"http/1.1".to_vec()]);
+            let mut client = Self {
+                socket,
+                token: Token(next),
+                tls: Some(tls),
+            };
+            client.shake_hands(server);
+            client
+        }
+
+        fn shake_hands(&mut self, server: &mut Server) {
+            let tls = self.tls.as_mut().expect("a client behind TLS");
+            while tls.is_handshaking() {
+                tls.write_tls(&mut self.socket).expect("a flight");
+                server.ready(self.token, Ready::READABLE | Ready::WRITABLE);
+                if tls.is_handshaking() {
+                    tls.read_tls(&mut self.socket).expect("a flight");
+                    tls.process_new_packets().expect("a valid flight");
+                }
+            }
+            tls.write_tls(&mut self.socket).expect("the last flight");
+            server.ready(self.token, Ready::READABLE | Ready::WRITABLE);
+        }
+
+        /// Send a request, and leave what follows to the worker.
+        fn asks(&mut self) {
+            let host = if self.tls.is_some() {
+                TEST_SNI
+            } else {
+                "first.test"
+            };
+            let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            let Some(tls) = &mut self.tls else {
+                self.socket
+                    .write_all(request.as_bytes())
+                    .expect("room for it");
+                return;
+            };
+            tls.writer()
+                .write_all(request.as_bytes())
+                .expect("room for it");
+            tls.write_tls(&mut self.socket).expect("room for it");
+        }
+
+        /// All that the worker has sent, up to the end of the stream.
+        fn hears_to_the_end(mut self) -> std::io::Result<String> {
+            let mut heard = Vec::new();
+            self.socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("a read timeout");
+            self.socket.read_to_end(&mut heard)?;
+            if let Some(mut tls) = self.tls {
+                let mut records = &*std::mem::take(&mut heard);
+                while !records.is_empty() {
+                    tls.read_tls(&mut records)?;
+                    tls.process_new_packets().expect("valid records");
+                    // It takes what there is, also when it says that more may come.
+                    let _ = tls.reader().read_to_end(&mut heard);
+                }
+                // An error without a `close_notify`.
+                assert_eq!(tls.reader().read(&mut [0])?, 0);
+            }
+            Ok(String::from_utf8(heard).expect("text"))
+        }
+    }
+
+    /// A client that the worker closes before its time, for another one that lacks a buffer,
+    /// has the end of its last answer, as from a stop that leaves it no time: what it sent
+    /// meanwhile is read before the close, which would reset the connection otherwise. This
+    /// holds for a connection that is idle then, and for one that is idle later in that stop.
+    ///
+    /// To SEE THIS RED: in `SessionManager::kept_idle`
+    /// (`crates/proto/src/admission/sessions.rs`), or where `Worker::shut_down_sessions`
+    /// asks `IdleGrace::Over`, do not call `ProxySession::shutting_down`: the client reads
+    /// `ConnectionReset`.
+    #[test]
+    fn a_stopping_worker_resets_no_connection_that_it_closes_for_another() {
+        const BODY: usize = 200_000;
+        // More than the client has room for: the rest is in the socket of the worker.
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\n\r\n");
+        let answer = [head.as_bytes(), &[b'a'; BODY]].concat();
+        for (over_tls, is_later) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("over TLS: {over_tls}, later: {is_later}");
+            let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+            let backend = add_first_backend(&mut server, address);
+            let (proxied, proxied_address) = add_http_listener(&mut server, |listener| {
+                listener.with_expect_proxy(true);
+            });
+            let start = &PROXY_HEADER[..14];
+            let (mut other, other_token) =
+                connect_and_send(&mut server, proxied, proxied_address, start);
+            let mut client = Http1Client::connect(&mut server, listen, address, over_tls);
+            let (mut idle, idle_token) = connect_new_session(&mut server, listen, address);
+            let _kept = serve_at_first(&mut server, &mut idle, idle_token, &backend);
+            assert_eq!(server.pool.borrow().available(), 0, "{case}: precondition");
+
+            client.asks();
+            deliver_together(&mut server, &[client.token]);
+            let backend_token = backend_of(&server, client.token);
+            let mut connection = backend.connection(backend_token);
+            server.ready(backend_token, Ready::WRITABLE);
+            let last = if is_later { 2 } else { 0 };
+            let (sooner, later) = answer.split_at(answer.len() - last);
+            for piece in sooner.chunks(16_000) {
+                connection.write_all(piece).expect("room for it");
+                server.ready(backend_token, Ready::READABLE);
+                server.ready(client.token, Ready::WRITABLE);
+            }
+            server.shutting_down = Some("test-soft-stop".to_owned());
+            assert!(!server.shut_down_sessions(), "{case}: precondition");
+
+            if is_later {
+                other.write_all(&PROXY_HEADER[14..]).expect("room for it");
+                deliver_together(&mut server, &[other_token]);
+                connection.write_all(later).expect("its end");
+                server.ready(backend_token, Ready::READABLE);
+                client.asks();
+                assert!(buffers_of(&server, client.token).is_some(), "{case}");
+                server.shut_down_sessions();
+            } else {
+                client.asks();
+                other.write_all(&PROXY_HEADER[14..]).expect("room for it");
+                deliver_together(&mut server, &[other_token]);
+            }
+
+            assert_eq!(buffers_of(&server, client.token), None, "{case}: it stays");
+            let heard = client.hears_to_the_end();
+            let heard = heard.unwrap_or_else(|error| panic!("{case}: {error}"));
+            let body = heard.bytes().filter(|byte| *byte == b'a').count();
+            assert_eq!(body, BODY, "{case}");
+        }
+    }
+
+    /// An idle client whose request was announced in the same poll, and waits for its turn
+    /// behind the client that lacks a buffer, has asked for something: it is served.
+    ///
+    /// To SEE THIS RED: in `SessionManager::kept_idle`
+    /// (`crates/proto/src/admission/sessions.rs`), do not call
+    /// `ProxySession::shutting_down`: its connection is reset.
+    #[test]
+    fn a_stopping_worker_serves_an_idle_client_whose_request_waits_its_turn() {
+        for over_tls in [false, true] {
+            let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+            let backend = add_first_backend(&mut server, address);
+            let _http2_backend = add_http2_backend(&mut server, address);
+            let (proxied, proxied_address) = add_http_listener(&mut server, |listener| {
+                listener.with_expect_proxy(true);
+            });
+            let start = &PROXY_HEADER[..14];
+            let (mut other, other_token) =
+                connect_and_send(&mut server, proxied, proxied_address, start);
+            let mut client = Http1Client::connect(&mut server, listen, address, over_tls);
+            client.asks();
+            deliver_together(&mut server, &[client.token]);
+            let (kept, kept_token) = respond(&mut server, client.token, &backend);
+            server.ready(kept_token, Ready::READABLE);
+            let (mut idle, idle_token) = connect_new_session(&mut server, listen, address);
+            let _kept = serve_at_first(&mut server, &mut idle, idle_token, &backend);
+            // Without the connection that served it, it may need a buffer for any request.
+            kept.shutdown(Shutdown::Both).expect("a connection");
+            server.ready(kept_token, Ready::READABLE | Ready::HUP);
+            server.shutting_down = Some("test-soft-stop".to_owned());
+            assert!(!server.shut_down_sessions(), "precondition: someone stays");
+            assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+            client.asks();
+            other.write_all(&PROXY_HEADER[14..]).expect("room for it");
+            deliver_together(&mut server, &[other_token, client.token]);
+
+            let (_answers, backend_token) = respond(&mut server, client.token, &backend);
+            server.ready(backend_token, Ready::READABLE);
+            let heard = client.hears_to_the_end().expect("the end, not a reset");
+            assert_eq!(heard.matches("HTTP/1.1 200 OK").count(), 2, "{heard}");
+            assert_eq!(heard.matches("Connection: close").count(), 1, "{heard}");
+        }
+    }
+
+    /// Hold that the connections of `clients`, all from this host, are the ones that count for
+    /// their address and for their network, once each, and that the counters hold nothing else.
+    fn assert_counted(server: &Server, clients: &[Token], case: &str) {
+        let sessions = server.sessions.borrow();
+        let expected = |source: [u8; 4]| match clients.len() {
+            0 => HashMap::new(),
+            count => {
+                let counts = HashMap::from([(IpAddr::from(source), count)]);
+                HashMap::from([("http1".into(), counts)])
+            }
+        };
+        let addresses = &sessions.connections_per_cluster_ip;
+        assert_eq!(addresses, &expected([127, 0, 0, 1]), "{case}: the address");
+        let networks = &sessions.connections_per_cluster_subnet;
+        assert_eq!(networks, &expected([127, 0, 0, 0]), "{case}: the network");
+        let clients: HashSet<Token> = clients.iter().copied().collect();
+        for tracks in [&sessions.cluster_ip_tracks, &sessions.cluster_subnet_tracks] {
+            let counted: HashSet<Token> = tracks.keys().copied().collect();
+            assert_eq!(counted, clients, "{case}: who counts");
+        }
+    }
+
+    /// A connection that a stop leaves idle gives its place back once, however many passes
+    /// find it idle, and takes one again with its next request. Another one from the same
+    /// address, with a request under way, counts all along. Without a stop, an idle
+    /// connection keeps its place. Without a drain, it keeps it until it closes.
+    ///
+    /// To SEE THIS RED: in `Worker::shut_down_sessions`, give back the place of every
+    /// session, or do so in `Worker::turn`. In `SessionManager::untrack_all_cluster_ip`
+    /// (`crates/proto/src/admission/sessions.rs`), count two connections less for one.
+    #[test]
+    fn a_connection_that_a_stop_leaves_idle_counts_again_with_its_next_request() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Next {
+            Nothing,
+            NoDrain,
+            Asks,
+            AsksTooLate,
+        }
+
+        fn asks(server: &mut Server, client: &mut StdTcpStream, token: Token) {
+            let request = b"GET / HTTP/1.1\r\nHost: first.test\r\n\r\n";
+            client.write_all(request).expect("room for it");
+            deliver_together(server, &[token]);
+        }
+        fn is_there(server: &Server, token: Token) -> bool {
+            http_session_tokens(server).contains(&token.0)
+        }
+        /// The backend answers, and the connection of the client closes behind it.
+        fn ends(server: &mut Server, token: Token, backend: &mut (StdTcpStream, Token)) {
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            server.ready(backend.1, Ready::WRITABLE);
+            backend.0.write_all(answer).expect("room for it");
+            server.ready(backend.1, Ready::READABLE);
+            server.shut_down_sessions();
+            assert!(!is_there(server, token), "its last answer is sent");
+        }
+
+        for next in [Next::Nothing, Next::NoDrain, Next::Asks, Next::AsksTooLate] {
+            let case = |step: &str| format!("{next:?}, {step}");
+            let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+            let (mut server, listen, address) = http_worker(8 * BUFFERS_PER_SESSION, 100, false);
+            {
+                let mut sessions = server.sessions.borrow_mut();
+                sessions.max_connections_per_ip = 2;
+                sessions.max_connections_per_subnet = 2;
+                sessions.subnet_ipv4_prefix = 24;
+            }
+            let drain = (next == Next::NoDrain).then_some(0);
+            set_drain(&mut server, address, drain);
+            let listener = add_first_backend(&mut server, address);
+            let accept = |server: &Server, token| {
+                let backend_token = backend_of(server, token);
+                (listener.connection(backend_token), backend_token)
+            };
+
+            let (mut client, busy) = connect_new_session(&mut server, listen, address);
+            assert_counted(&server, &[], &case("nobody has asked"));
+            asks(&mut server, &mut client, busy);
+            let mut busy_backend = accept(&server, busy);
+            assert_counted(&server, &[busy], &case("one asks"));
+            let (mut client, idle) = connect_new_session(&mut server, listen, address);
+            let mut kept = serve_at_first(&mut server, &mut client, idle, &listener);
+            let (mut other_client, other) = connect_new_session(&mut server, listen, address);
+            for _ in 0..3 {
+                assert_counted(&server, &[busy, idle], &case("idle, without a stop"));
+                turn_to(&mut server, &[idle, busy]);
+            }
+            assert_counted(&server, &[busy, idle], &case("idle, without a stop"));
+
+            server.shutting_down = Some("test-soft-stop".to_owned());
+            server.soft_stop_at = Some(clock::now());
+            for pass in 1..=3 {
+                assert!(!server.shut_down_sessions(), "{next:?}: someone stays");
+                assert_counted(&server, &[busy], &case(&format!("pass {pass}")));
+                let stays = next != Next::NoDrain;
+                assert_eq!(is_there(&server, idle), stays, "{next:?}, pass {pass}");
+            }
+            match next {
+                Next::NoDrain => {}
+                Next::Nothing => {
+                    clock.advance(Duration::from_secs(5));
+                    server.heard = turn::Heard::as_of(clock::now());
+                    server.shut_down_sessions();
+                }
+                Next::Asks => {
+                    asks(&mut server, &mut client, idle);
+                    for _ in 0..3 {
+                        assert_counted(&server, &[busy, idle], &case("it asks again"));
+                        server.shut_down_sessions();
+                    }
+                    ends(&mut server, idle, &mut kept);
+                }
+                Next::AsksTooLate => {
+                    asks(&mut server, &mut other_client, other);
+                    let mut other_backend = accept(&server, other);
+                    assert_counted(&server, &[busy, other], &case("its place is taken"));
+                    asks(&mut server, &mut client, idle);
+                    let mut status = [0; 12];
+                    client.read_exact(&mut status).expect("an answer");
+                    assert_eq!(&status, b"HTTP/1.1 429");
+                    assert_counted(&server, &[busy, other], &case("it is refused"));
+                    server.shut_down_sessions();
+                    assert!(!is_there(&server, idle), "its last answer is sent");
+                    assert_counted(&server, &[busy, other], &case("it is closed"));
+                    ends(&mut server, other, &mut other_backend);
+                }
+            }
+            assert!(!is_there(&server, idle), "{next:?}");
+            assert_counted(&server, &[busy], &case("it is gone"));
+            ends(&mut server, busy, &mut busy_backend);
+            assert_counted(&server, &[], &case("nobody is left"));
+        }
+    }
+
+    /// A client that was served has `drain_timeout_seconds` to send its next request, and
+    /// one that has asked for nothing yet has the two seconds of
+    /// `Worker::first_request_by`, whatever that option says. The worker leaves once both
+    /// times are over.
+    ///
+    /// To SEE THIS RED: have `Mux::awaits_first_request`
+    /// (`crates/proto/src/protocol/mux/mod.rs`) say so of a client that had one request, or
+    /// of none. Or, in `HttpSession::soft_stop_drain` (`crates/proto/src/http.rs`), do not
+    /// ask it.
+    #[test]
+    fn a_worker_leaves_at_the_later_deadline_of_an_idle_client_and_an_opening_one() {
+        const TICK: Duration = Duration::from_millis(100);
+        for (seconds, drain) in [(Some(0), 0), (Some(1), 1), (Some(3), 3), (None, 5)] {
+            let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+            let (mut server, listen, address) = http_worker(4 * BUFFERS_PER_SESSION, 100, false);
+            set_drain(&mut server, address, seconds);
+            let backend = add_first_backend(&mut server, address);
+            let (mut idle, idle_token) = connect_new_session(&mut server, listen, address);
+            let _kept = serve_at_first(&mut server, &mut idle, idle_token, &backend);
+            let (mut opening, opening_token) = connect_new_session(&mut server, listen, address);
+            speak(&mut server, &mut opening, opening_token);
+
+            server.shutting_down = Some("test-soft-stop".to_owned());
+            server.soft_stop_at = Some(clock::now());
+            let (mut idle_for, mut opening_for) = (None, None);
+            let mut waited = Duration::ZERO;
+            let left_after = loop {
+                server.heard = turn::Heard::as_of(clock::now());
+                let leaves = server.shut_down_sessions();
+                let is_there = http_session_tokens(&server);
+                for (token, time) in [
+                    (idle_token, &mut idle_for),
+                    (opening_token, &mut opening_for),
+                ] {
+                    if !is_there.contains(&token.0) {
+                        time.get_or_insert(waited);
+                    }
+                }
+                if leaves {
+                    break waited;
+                }
+                assert!(waited < Duration::from_secs(10), "{seconds:?}: it stays");
+                clock.advance(TICK);
+                waited += TICK;
+            };
+            let drain = Duration::from_secs(drain);
+            assert_eq!(idle_for, Some(drain), "{seconds:?}: the idle client");
+            assert_eq!(opening_for, Some(FIRST_REQUEST_GRACE), "{seconds:?}");
+            assert_eq!(left_after, drain.max(FIRST_REQUEST_GRACE), "{seconds:?}");
+        }
     }
 
     /// With `evict_on_queue_full`, a session that is still being admitted may

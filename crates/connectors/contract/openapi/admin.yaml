@@ -1,0 +1,1487 @@
+openapi: 3.1.1
+info:
+  title: Sōzu admin connector API
+  version: 0.1.0-draft.1
+  summary: Desired state, reconciliations and mandates of one cluster of load balancers.
+  description: |
+    Two ports, two credentials. The browser port serves the interface and `/api` on one origin,
+    with a session cookie. The service port takes mutual TLS and a Biscuit. Neither accepts the credential of the other.
+
+    Rules that hold for every operation:
+    - A `GET` changes nothing.
+    - The only Biscuit that a browser handles is the account token, when the operator signs in or proves their identity again. The page sends it in a body, empties the field and never stores it.
+    - On the browser port no answer holds a secret value, a private key or a Biscuit. On the service port a member receives its own service token, and nothing of another.
+    - A state that was not proved is shown as `unknown`, with the age of the last observation. `ok` never means converged.
+    - Each write names its precondition: `If-Match` for an edit, `Idempotency-Key` for a creation.
+    - `x-rights` lists the `right(action, type)` pairs the operator needs. Every pair is required, except those that end in `hides` or `changes`.
+      `changes`: required on each type that the draft adds, edits or removes. Without one, the answer is 403 and nothing is written.
+      `hides`: evaluated type by type. Without one, the answer leaves the content of that type out and names it in `hidden_types`. It is never an empty list that would read as "there is none".
+    - An account can be kept to some backend clusters: `only_backend_clusters` of the session names them. The pairs above then hold for these only.
+      An answer leaves out each frontend, backend cluster and backend that names another one, or none, and repeats the list in `only_backend_clusters`. Certificates are hidden. So are the `secrets` of the local parameters, which belong to no backend cluster: the key is absent.
+      A draft that changes anything else than resources of these backend clusters is refused with 403, whatever the rights: a listener, a limit, a certificate and a local parameter are shared by all of them.
+    - States, counts, dates, digests and member names need no such pair. No `label`, `detail` or `text` names a resource of a hidden type or of a backend cluster that is left out, or its value.
+    - Cursors are opaque and lists are newest first. Every list, body and stream has a bound.
+  license: {name: Apache-2.0, identifier: Apache-2.0}
+servers:
+  - url: https://admin.example.com:8443
+    description: Browser port. `Sec-Fetch-Site` must be `same-origin`, or `Origin` the configured one.
+security: [{session: []}]
+tags:
+  - {name: session, description: Who is connected and what they may do}
+  - {name: cluster, description: 'Members, their state and their observations'}
+  - {name: enrollment, description: Adding and removing a member}
+  - {name: revisions, description: Desired revisions and their differences}
+  - {name: reconciliations, description: 'Start, follow, cancel, history'}
+  - {name: mandates, description: What the controller may do and until when}
+  - {name: audit, description: Who did what}
+  - {name: services, description: Service port only}
+
+paths:
+  /api/session:
+    get:
+      tags: [session]
+      operationId: getSession
+      summary: The operator, their effective rights and the CSRF token
+      x-rights: []
+      responses:
+        '200': {description: The session, content: {application/json: {schema: {$ref: '#/components/schemas/Session'}}}}
+        '401': {$ref: '#/components/responses/Problem'}
+    post:
+      tags: [session]
+      operationId: signIn
+      summary: Show an account token to sign in
+      description: |
+        `token` is the account token of the operator: a Biscuit signed by the issuer, with an end and the operations of this account. The admin only carries it: the issuer checks it, then signs a session of 15 minutes that holds no other operation and never outlives it.
+        An account token can name several clusters of load balancers. The session is for the one of this admin only: the operator signs in to each admin with the same token.
+        No session exists yet, so no CSRF token either: the origin and the JSON body protect this call.
+        A refusal is 401 `login-refused`. Its `authorization_code` says `account-expired` or `account-closed` when the issuer signed this token, and `refused` in every other case. 10 calls per minute and per address (429 beyond).
+      security: []
+      x-rights: []
+      requestBody: {$ref: '#/components/requestBodies/AccountToken'}
+      responses:
+        '200':
+          description: Signed in. The page reads `GET /api/session` next.
+          headers: {Set-Cookie: {$ref: '#/components/headers/SessionCookie'}}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      tags: [session]
+      operationId: endSession
+      summary: Sign out and revoke the session token
+      description: Mandates and reconciliations go on. The answer names the live mandates of this operator, so that they can be revoked.
+      x-rights: []
+      parameters: [{$ref: '#/components/parameters/Csrf'}]
+      responses:
+        '200': {$ref: '#/components/responses/SignedOut'}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/sessions:
+    delete:
+      tags: [session]
+      operationId: endAllSessions
+      summary: Sign out everywhere
+      description: Ends every session of this operator, this one included, and revokes their tokens. Mandates and reconciliations go on.
+      x-rights: []
+      parameters: [{$ref: '#/components/parameters/Csrf'}]
+      responses:
+        '200': {$ref: '#/components/responses/SignedOut'}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/session/step-up:
+    post:
+      tags: [session]
+      operationId: proveIdentity
+      summary: Show the account token again, to prove the identity during a session
+      description: |
+        What lifts 401 `step-up-required`. The token must be of the same account as the session, or the answer is 401 `login-refused` with `other-account`. Same limits as the sign-in.
+        The proof changes the session cookie and the CSRF token, so the page reads `/api/session` again, then sends its request with the same `Idempotency-Key`. It does not extend the session.
+      x-rights: []
+      parameters: [{$ref: '#/components/parameters/Csrf'}]
+      requestBody: {$ref: '#/components/requestBodies/AccountToken'}
+      responses:
+        '200':
+          description: Proved. The page reads `GET /api/session` next.
+          headers: {Set-Cookie: {$ref: '#/components/headers/SessionCookie'}}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/lb-cluster:
+    get:
+      tags: [cluster]
+      operationId: getLbCluster
+      summary: Desired revision, counts per state, current mandate and controller
+      x-rights: [['member:read', member], ['desired:read', desired-revision]]
+      responses:
+        '200': {description: The cluster of load balancers, content: {application/json: {schema: {$ref: '#/components/schemas/LbCluster'}}}}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/members:
+    get:
+      tags: [cluster]
+      operationId: listMembers
+      summary: Every member with its state, its differences and what unblocks it
+      x-rights: [['member:read', member], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
+      responses:
+        '200':
+          description: All members in rollout order. An installation holds 64 at most.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [generated_at, items]
+                properties:
+                  generated_at: {$ref: '#/components/schemas/Timestamp'}
+                  items: {type: array, maxItems: 64, items: {$ref: '#/components/schemas/Member'}}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/members/{member}:
+    parameters: [{$ref: '#/components/parameters/Member'}]
+    get:
+      tags: [cluster]
+      operationId: getMember
+      summary: One member
+      x-rights: [['member:read', member], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
+      responses:
+        '200': {description: The member, content: {application/json: {schema: {$ref: '#/components/schemas/Member'}}}}
+        default: {$ref: '#/components/responses/Problem'}
+    patch:
+      tags: [enrollment]
+      operationId: updateMember
+      summary: Pause or resume a member, or rename its label
+      description: The controller sends nothing to a paused member and keeps reading it. The address changes only through a new enrolment.
+      x-rights: [['member:enroll', member], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
+      parameters: [{$ref: '#/components/parameters/Csrf'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                paused: {type: boolean}
+                label: {type: string, minLength: 1, maxLength: 200}
+            example: {paused: true}
+      responses:
+        '200': {description: The member, content: {application/json: {schema: {$ref: '#/components/schemas/Member'}}}}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      tags: [enrollment]
+      operationId: removeMember
+      summary: Remove a member from the inventory
+      description: Sends nothing to it. What it serves stays as it is. Refused with 409 `reconciliation-running` while a running reconciliation has it, and 409 `outcome-unresolved` while one of its commands is unknown. The operator proved their identity less than 5 minutes ago, or the answer is 401 `step-up-required`.
+      x-rights: [['member:enroll', member]]
+      parameters: [{$ref: '#/components/parameters/Csrf'}]
+      responses:
+        '204': {description: Removed}
+        '401': {$ref: '#/components/responses/StepUpRequired'}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/members/{member}/refresh:
+    parameters: [{$ref: '#/components/parameters/Member'}]
+    post:
+      tags: [cluster]
+      operationId: refreshMember
+      summary: Read this member as soon as possible
+      description: Brings its next read forward. An unresolved command still waits for its `settle_at`. This never sends a command.
+      x-rights: [['member:read', member]]
+      parameters: [{$ref: '#/components/parameters/Csrf'}]
+      responses:
+        '202':
+          description: The read is planned
+          content:
+            application/json:
+              schema: {type: object, required: [next_read_at], properties: {next_read_at: {$ref: '#/components/schemas/Timestamp'}}}
+              example: {next_read_at: '2026-12-31T17:20:01Z'}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/members/{member}/observations:
+    parameters: [{$ref: '#/components/parameters/Member'}]
+    get:
+      tags: [cluster]
+      operationId: listObservations
+      summary: The observations that were kept
+      description: An observation is kept when its digest, its incarnation or its health differs from the previous one, or when a fact relies on it. It carries no resource, so it needs no right on their content.
+      x-rights: [['member:read', member]]
+      parameters: [{$ref: '#/components/parameters/Limit'}, {$ref: '#/components/parameters/Before'}]
+      responses:
+        '200':
+          description: Observations, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next]
+                properties: {items: {type: array, maxItems: 100, items: {$ref: '#/components/schemas/Observation'}}, next: {$ref: '#/components/schemas/Cursor'}}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/members/{member}/foreign-resources:
+    parameters: [{$ref: '#/components/parameters/Member'}]
+    get:
+      tags: [cluster]
+      operationId: listForeignResources
+      summary: What was found on this member and never managed
+      description: The controller never touches these. To manage one, publish a revision of kind `adoption` with the digest shown here.
+      x-rights: [['member:read', member], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
+      parameters: [{$ref: '#/components/parameters/Limit'}, {$ref: '#/components/parameters/Before'}]
+      responses:
+        '200':
+          description: Found resources, in canonical order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [observation_id, items, hidden_types, only_backend_clusters, next]
+                properties:
+                  observation_id: {$ref: '#/components/schemas/ObservationId'}
+                  hidden_types: {$ref: '#/components/schemas/HiddenTypes'}
+                  only_backend_clusters: {$ref: '#/components/schemas/OnlyBackendClusters'}
+                  items:
+                    type: array
+                    maxItems: 100
+                    items:
+                      type: object
+                      required: [resource, seen_digest, needed_by_revision]
+                      properties:
+                        resource: {$ref: '#/components/schemas/ResourceRef'}
+                        seen_digest: {$ref: '#/components/schemas/Digest'}
+                        needed_by_revision: {type: boolean, description: The desired revision wants this key with another value}
+                  next: {$ref: '#/components/schemas/Cursor'}
+              example:
+                observation_id: obs-lb-03-1366
+                items:
+                  - resource: {type: backend, id: be_4yyyrnevk3aibfruotmhqe22fv, label: shop-web / web-secours, backend_cluster_id: shop-web}
+                    seen_digest: sha256:05c00eb78c95423e96c6571a8bcd870be3b71072c1e850bf022a6d3de5218519
+                    needed_by_revision: false
+                hidden_types: []
+                only_backend_clusters: null
+                next: null
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/enrollments:
+    post:
+      tags: [enrollment]
+      operationId: createEnrollment
+      summary: A one-time code for a new member, or for a new address of a known one
+      description: The operator proved their identity less than 5 minutes ago, or the answer is 401 `step-up-required`.
+      x-rights: [['member:enroll', member]]
+      parameters: [{$ref: '#/components/parameters/Csrf'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [member, endpoint]
+              properties:
+                member: {$ref: '#/components/schemas/MemberId'}
+                endpoint: {$ref: '#/components/schemas/Endpoint'}
+                label: {type: string, maxLength: 200}
+            example: {member: lb-04, endpoint: 'https://lb-04.example.com:8443', label: Instance lb-04}
+      responses:
+        '201':
+          description: The code is shown once and never stored in clear
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enrollment_id, member, code, expires_at]
+                properties:
+                  enrollment_id: {type: string, maxLength: 64}
+                  member: {$ref: '#/components/schemas/MemberId'}
+                  code: {type: string, maxLength: 128}
+                  expires_at: {$ref: '#/components/schemas/Timestamp'}
+              example: {enrollment_id: enr-01KDT3A9, member: lb-04, code: example-without-value, expires_at: '2026-12-31T17:35:00Z'}
+        '401': {$ref: '#/components/responses/StepUpRequired'}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/enrollments/{enrollment_id}:
+    parameters: [{name: enrollment_id, in: path, required: true, schema: {type: string, maxLength: 64}}]
+    delete:
+      tags: [enrollment]
+      operationId: cancelEnrollment
+      summary: Void a code that was not used
+      x-rights: [['member:enroll', member]]
+      parameters: [{$ref: '#/components/parameters/Csrf'}]
+      responses:
+        '204': {description: The code is void}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/revisions:
+    get:
+      tags: [revisions]
+      operationId: listRevisions
+      summary: Revisions without their content
+      x-rights: [['desired:read', desired-revision]]
+      parameters: [{$ref: '#/components/parameters/Limit'}, {$ref: '#/components/parameters/Before'}]
+      responses:
+        '200':
+          description: Revisions, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next]
+                properties: {items: {type: array, maxItems: 100, items: {$ref: '#/components/schemas/RevisionSummary'}}, next: {$ref: '#/components/schemas/Cursor'}}
+              example:
+                items:
+                  - {revision: r42, parent: r41, kind: edit, digest: 'sha256:007235ecd87f082c3f950915a37d4e329a3bb48c122e9d6651fb492ef2fce37a', created_at: '2026-12-31T16:38:00Z', created_by: 'user:alice', message: Raise the weight of api-b to 100, status: current, replaced_by: null}
+                next: null
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      tags: [revisions]
+      operationId: publishRevision
+      summary: Publish a new desired revision
+      description: |
+        `If-Match` is the ETag of the revision the author read. If another one is in force, the answer is 412 `revision-conflict` with both sets of changes, and nothing is written.
+        Publishing sends nothing to any member, and ends the running reconciliation as `superseded`. The new revision needs its own mandate.
+        A rollback is a new revision with the content of an old one. A draft that changes a type its author may not read is refused with 403. So is one that adds, edits or removes a resource of a type on which the author lacks this operation: the admin is no way around an account.
+        To remove a limit takes `config:apply` on `limit`, because an instance sets limits and never deletes one. Local parameters take the operation of what they are about: `config:apply` on `listener` for `listeners`, `certificate:apply` on `certificate` for `certificates`, and `config:apply` on both `frontend` and `backend-cluster` for `secrets`.
+        For an account kept to some backend clusters, each operation is evaluated with every backend cluster that the changed resources of this type name, before the change and after it. So is a change that the draft makes by leaving something out.
+        Such an account does not publish while a reconciliation runs that still changes something else, since it would end it: 403, as to cancel it. Without one, it publishes. What drifts in the other backend clusters then waits for a mandate on the new revision, and is shown meanwhile.
+      x-rights: [['desired:write', desired-revision], ['config:apply', listener, changes], ['config:apply', frontend, changes], ['config:apply', backend-cluster, changes], ['config:apply', backend, changes], ['config:apply', limit, changes], ['certificate:apply', certificate, changes], ['config:delete', listener, changes], ['config:delete', frontend, changes], ['config:delete', backend-cluster, changes], ['config:delete', backend, changes], ['config:delete', certificate, changes], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
+      parameters:
+        - {$ref: '#/components/parameters/Csrf'}
+        - {$ref: '#/components/parameters/IfMatchRevision'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody: {$ref: '#/components/requestBodies/RevisionDraft'}
+      responses:
+        '201':
+          description: The revision is now desired
+          headers:
+            ETag: {$ref: '#/components/headers/RevisionEtag'}
+            Location: {schema: {type: string, format: uri-reference, maxLength: 300}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Revision'}}}
+        '412': {$ref: '#/components/responses/RevisionConflict'}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/revisions/preview:
+    post:
+      tags: [revisions]
+      operationId: previewRevision
+      summary: What this draft would do on each member
+      description: Computed against the last usable observation of each member. Writes nothing. Shows every transitive effect and every blocker before the author commits.
+      x-rights: [['desired:read', desired-revision], ['member:read', member], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
+      parameters: [{$ref: '#/components/parameters/Csrf'}, {$ref: '#/components/parameters/IfMatchRevision'}]
+      requestBody: {$ref: '#/components/requestBodies/RevisionDraft'}
+      responses:
+        '200': {description: The plan of each member, content: {application/json: {schema: {$ref: '#/components/schemas/RevisionPreview'}}}}
+        '412': {$ref: '#/components/responses/RevisionConflict'}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/revisions/{revision}:
+    parameters: [{$ref: '#/components/parameters/Revision'}]
+    get:
+      tags: [revisions]
+      operationId: getRevision
+      summary: One revision with its whole content
+      x-rights: [['desired:read', desired-revision], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
+      responses:
+        '200':
+          description: The revision. It never changes, except for `status` and `replaced_by`.
+          headers: {ETag: {$ref: '#/components/headers/RevisionEtag'}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Revision'}}}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/revisions/{revision}/diff:
+    parameters: [{$ref: '#/components/parameters/Revision'}]
+    get:
+      tags: [revisions]
+      operationId: diffRevision
+      summary: Changes from another revision, or from what a member holds
+      description: Give `from` or `member`, not both.
+      x-rights: [['desired:read', desired-revision], ['member:read', member], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
+      parameters:
+        - {name: from, in: query, schema: {$ref: '#/components/schemas/RevisionId'}, description: 'Another revision. The parent, when neither is given.'}
+        - {name: member, in: query, schema: {$ref: '#/components/schemas/MemberId'}, description: The last usable observation of this member}
+      responses:
+        '200':
+          description: The changes in the order in which the commands would leave
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revision, from, member, observation_id, changes, hidden_types, only_backend_clusters, truncated]
+                properties:
+                  revision: {$ref: '#/components/schemas/RevisionId'}
+                  from: {anyOf: [{$ref: '#/components/schemas/RevisionId'}, {type: 'null'}]}
+                  member: {anyOf: [{$ref: '#/components/schemas/MemberId'}, {type: 'null'}]}
+                  observation_id: {anyOf: [{$ref: '#/components/schemas/ObservationId'}, {type: 'null'}]}
+                  changes: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/Change'}}
+                  hidden_types: {$ref: '#/components/schemas/HiddenTypes'}
+                  only_backend_clusters: {$ref: '#/components/schemas/OnlyBackendClusters'}
+                  truncated: {type: boolean}
+              example:
+                revision: r42
+                from: r41
+                member: null
+                observation_id: null
+                changes:
+                  - resource: {type: backend, id: be_thwqwk3o6hbgka2zpcqbygswmu, label: api / api-b, backend_cluster_id: api}
+                    kind: changed
+                    fields: [{path: weight, from: 80, to: 100}]
+                hidden_types: [certificate, limit]
+                only_backend_clusters: null
+                truncated: false
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/reconciliations:
+    get:
+      tags: [reconciliations]
+      operationId: listReconciliations
+      summary: History without commands and timeline
+      x-rights: [['reconciliation:read', reconciliation], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
+      parameters:
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Before'}
+        - {name: revision, in: query, schema: {$ref: '#/components/schemas/RevisionId'}}
+      responses:
+        '200':
+          description: Reconciliations, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next]
+                properties: {items: {type: array, maxItems: 100, items: {$ref: '#/components/schemas/Reconciliation'}}, next: {$ref: '#/components/schemas/Cursor'}}
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      tags: [reconciliations]
+      operationId: startReconciliation
+      summary: Bring the members to the desired revision
+      description: |
+        Answers as soon as the intent is on disk. The work goes on without the browser. `revision` must be the one in force (409 `revision-not-current`). One runs at a time (409 `reconciliation-running`).
+        Without a valid mandate it starts, reads and shows `blocked`. It sends nothing.
+        An operator kept to some backend clusters starts it only if all that it would change belongs to these, whoever granted the mandate.
+      x-rights: [['reconciliation:start', reconciliation], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
+      parameters: [{$ref: '#/components/parameters/Csrf'}, {$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision]
+              properties:
+                revision: {$ref: '#/components/schemas/RevisionId'}
+                members: {type: array, minItems: 1, maxItems: 64, uniqueItems: true, items: {$ref: '#/components/schemas/MemberId'}, description: 'Rollout order. Every member that is not paused, when absent.'}
+                policy: {$ref: '#/components/schemas/RolloutPolicyInput'}
+            example: {revision: r42, policy: {soak_seconds: 120}}
+      responses:
+        '202':
+          description: Started
+          headers: {Location: {schema: {type: string, format: uri-reference, maxLength: 300}}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Reconciliation'}}}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/reconciliations/{reconciliation_id}:
+    parameters: [{$ref: '#/components/parameters/Reconciliation'}]
+    get:
+      tags: [reconciliations]
+      operationId: getReconciliation
+      summary: Progress, commands and timeline
+      x-rights: [['reconciliation:read', reconciliation], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
+      parameters:
+        - {name: after, in: query, schema: {type: integer, minimum: 0, maximum: 9007199254740991}, description: Timeline entries after this index}
+      responses:
+        '200': {description: The reconciliation, content: {application/json: {schema: {$ref: '#/components/schemas/Reconciliation'}}}}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/reconciliations/{reconciliation_id}/cancel:
+    parameters: [{$ref: '#/components/parameters/Reconciliation'}]
+    post:
+      tags: [reconciliations]
+      operationId: cancelReconciliation
+      summary: Send nothing more
+      description: What already left is reread. Nothing is undone. To go back, publish a revision of kind `rollback`. Repeating the call changes nothing. An operator kept to some backend clusters cancels it only if all that it still changes belongs to these.
+      x-rights: [['reconciliation:cancel', reconciliation], ['config:read', listener, hides], ['config:read', frontend, hides], ['config:read', backend-cluster, hides], ['config:read', backend, hides], ['config:read', limit, hides], ['certificate:read', certificate, hides]]
+      parameters: [{$ref: '#/components/parameters/Csrf'}]
+      responses:
+        '200': {description: Cancelled or already over, content: {application/json: {schema: {$ref: '#/components/schemas/Reconciliation'}}}}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/mandates:
+    get:
+      tags: [mandates]
+      operationId: listMandates
+      summary: Mandates without their tokens
+      description: An operator kept to some backend clusters does not see a mandate that names another one, and `only_backend_clusters` says so. A mandate that is kept to none is shown.
+      x-rights: [['reconciliation:read', reconciliation]]
+      parameters:
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Before'}
+        - {name: revision, in: query, schema: {$ref: '#/components/schemas/RevisionId'}}
+      responses:
+        '200':
+          description: Mandates, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, only_backend_clusters, next]
+                properties: {items: {type: array, maxItems: 100, items: {$ref: '#/components/schemas/Mandate'}}, only_backend_clusters: {$ref: '#/components/schemas/OnlyBackendClusters'}, next: {$ref: '#/components/schemas/Cursor'}}
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      tags: [mandates]
+      operationId: grantMandate
+      summary: Let the controller apply one revision on named members
+      description: |
+        The admin asks the issuer, which gives no more than the operator holds. The mandate never covers the privileged scope.
+        An operator kept to some backend clusters grants mandates kept to some of these. Any operator can keep a mandate to some. The admin and the issuer evaluate `mandate:grant` once for each.
+        The operator proved their identity less than 5 minutes ago for more than 24 hours, or the answer is 401 `step-up-required`.
+      x-rights: [['mandate:grant', mandate]]
+      parameters: [{$ref: '#/components/parameters/Csrf'}, {$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision, members, rights]
+              properties:
+                revision: {$ref: '#/components/schemas/RevisionId'}
+                members: {type: array, minItems: 1, maxItems: 64, uniqueItems: true, items: {$ref: '#/components/schemas/MemberId'}}
+                rights: {$ref: '#/components/schemas/MandateRights'}
+                only_backend_clusters: {$ref: '#/components/schemas/OnlyBackendClusters', description: 'Keeps the mandate to some backend clusters. Absent or null: to those of the account, if it is kept to some.'}
+                duration_seconds: {type: integer, minimum: 60, maximum: 604800, description: The default is a setting of the installation.}
+            example:
+              revision: r42
+              members: [lb-01, lb-02, lb-03]
+              rights: [['config:apply', backend]]
+              duration_seconds: 86400
+      responses:
+        '201': {description: Granted, content: {application/json: {schema: {$ref: '#/components/schemas/Mandate'}}}}
+        '401': {$ref: '#/components/responses/StepUpRequired'}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/mandates/{mandate_id}/revoke:
+    parameters: [{name: mandate_id, in: path, required: true, schema: {$ref: '#/components/schemas/MandateId'}}]
+    post:
+      tags: [mandates]
+      operationId: revokeMandate
+      summary: End a mandate now
+      description: The controller stops using it before this call answers. The members learn it with the next revocation list. A command that already left is reread, not undone. An operator kept to some backend clusters revokes only mandates kept to these.
+      x-rights: [['mandate:revoke', mandate]]
+      parameters: [{$ref: '#/components/parameters/Csrf'}]
+      responses:
+        '200': {description: Revoked or already over, content: {application/json: {schema: {$ref: '#/components/schemas/Mandate'}}}}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/audit:
+    get:
+      tags: [audit]
+      operationId: listAudit
+      summary: Who did what, with which right and what followed
+      x-rights: [['audit:read', audit]]
+      parameters:
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Before'}
+        - {name: actor, in: query, schema: {$ref: '#/components/schemas/Subject'}}
+        - {name: action, in: query, schema: {$ref: '#/components/schemas/Action'}}
+      responses:
+        '200':
+          description: Entries, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next]
+                properties: {items: {type: array, maxItems: 100, items: {$ref: '#/components/schemas/AuditEntry'}}, next: {$ref: '#/components/schemas/Cursor'}}
+              example:
+                items:
+                  - {audit_id: 5121, at: '2026-12-31T16:38:40Z', actor: 'user:alice', on_behalf_of: null, action: 'reconciliation:start', target: {type: reconciliation, id: rec-7f3a}, member: null, decision: allowed, outcome: ok, request_id: req-01KDT0P8, details: {revision: r42}}
+                  - {audit_id: 5120, at: '2026-12-31T16:38:20Z', actor: 'user:alice', on_behalf_of: null, action: 'mandate:grant', target: {type: mandate, id: mdt-01KDT0N2}, member: null, decision: allowed, outcome: ok, request_id: req-01KDT0N1, details: {revision: r42}}
+                next: null
+        default: {$ref: '#/components/responses/Problem'}
+
+  /api/events:
+    get:
+      tags: [cluster]
+      operationId: followEvents
+      summary: What to read again
+      description: |
+        Server-sent events. An event names what changed and carries no state, so a lost event costs only a delay: the page also reads `/api/lb-cluster` every 30 seconds.
+        `id` is `<writer_epoch>:<sequence>`. With `Last-Event-ID` the server replays what it still has: 1000 events, or 10 minutes. If the id is older or of another epoch, the first event is `reset`, and the page reads everything again.
+        Bounds: 4 streams per session, 64 in all (429 beyond), 16 pending events per stream, then they merge into one `reset`. One event per object and per second at most. A comment every 15 seconds. The server closes a stream after 15 minutes, and when the session ends.
+        This stream does not count as activity for the session.
+      x-rights: [['member:read', member]]
+      parameters: [{name: Last-Event-ID, in: header, schema: {type: string, pattern: '^[0-9]{1,20}:[0-9]{1,20}$'}}]
+      responses:
+        '200':
+          description: The stream. Each `data` line is an `Event`.
+          headers: {Cache-Control: {schema: {type: string, const: no-store}}}
+          content:
+            text/event-stream:
+              schema: {type: string}
+              example: "id: 12:88\nevent: change\ndata: {\"type\":\"member\",\"id\":\"lb-03\"}\n\n"
+        default: {$ref: '#/components/responses/Problem'}
+
+  /v1/enrollments:
+    servers: [{url: 'https://admin.example.com:8444', description: Service port}]
+    post:
+      tags: [services]
+      operationId: enrollMember
+      summary: A new member trades its one-time code for its identity
+      description: |
+        The only call of this port without a client certificate: the code stands for it. The admin passes the body on, and the issuer checks the code and the member, destroys the code, then signs.
+        A refusal is 401 `enrollment-refused` and gives no reason. If the answer is lost, the code is dead and the operator makes another one.
+      security: []
+      x-rights: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [member, code, certificate_request]
+              additionalProperties: false
+              properties:
+                member: {$ref: '#/components/schemas/MemberId'}
+                code: {type: string, maxLength: 128}
+                certificate_request: {$ref: '#/components/schemas/CertificateRequest'}
+            example: {member: lb-04, code: example-without-value, certificate_request: example-without-value}
+      responses:
+        '201':
+          description: What the member keeps. Its private key never left it.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [member, certificate, certificate_expires_at, authority, root_public_keys, service_token, service_token_expires_at, revocation_list]
+                properties:
+                  member: {$ref: '#/components/schemas/MemberId'}
+                  certificate: {$ref: '#/components/schemas/CertificateChain'}
+                  certificate_expires_at: {$ref: '#/components/schemas/Timestamp'}
+                  authority: {$ref: '#/components/schemas/CertificateChain'}
+                  root_public_keys:
+                    type: array
+                    minItems: 1
+                    maxItems: 8
+                    items: {type: object, required: [key_id, public_key], properties: {key_id: {type: integer, minimum: 0, maximum: 4294967295}, public_key: {type: string, maxLength: 256}}}
+                  service_token: {$ref: '#/components/schemas/ServiceToken'}
+                  service_token_expires_at: {$ref: '#/components/schemas/Timestamp'}
+                  revocation_list: {type: string, maxLength: 400000, description: Signed by the issuer. It is not a token.}
+              example:
+                member: lb-04
+                certificate: example-without-value
+                certificate_expires_at: '2027-01-30T17:20:00Z'
+                authority: example-without-value
+                root_public_keys: [{key_id: 1, public_key: example-without-value}]
+                service_token: example-without-value
+                service_token_expires_at: '2027-01-01T17:20:00Z'
+                revocation_list: example-without-value
+        default: {$ref: '#/components/responses/Problem'}
+
+  /v1/members/{member}/certificate:
+    servers: [{url: 'https://admin.example.com:8444', description: Service port}]
+    parameters: [{$ref: '#/components/parameters/Member'}]
+    post:
+      tags: [services]
+      operationId: renewMemberCertificate
+      summary: A member renews its certificate for a new key
+      description: |
+        The current key signs the request too, and the issuer checks that signature: the admin cannot ask for a certificate in the place of a member. Repeating the call is safe.
+        403 when the certificate names another member, or a member that was removed.
+      security: [{mutualTls: []}]
+      x-rights: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [certificate_request, current_key_signature]
+              additionalProperties: false
+              properties:
+                certificate_request: {$ref: '#/components/schemas/CertificateRequest'}
+                current_key_signature: {type: string, maxLength: 1024, description: 'Of `certificate_request`, in base64'}
+            example: {certificate_request: example-without-value, current_key_signature: example-without-value}
+      responses:
+        '201':
+          description: A certificate of 30 days
+          content:
+            application/json:
+              schema: {type: object, required: [certificate, expires_at], properties: {certificate: {$ref: '#/components/schemas/CertificateChain'}, expires_at: {$ref: '#/components/schemas/Timestamp'}}}
+              example: {certificate: example-without-value, expires_at: '2027-01-30T17:20:00Z'}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /v1/members/{member}/service-token:
+    servers: [{url: 'https://admin.example.com:8444', description: Service port}]
+    parameters: [{$ref: '#/components/parameters/Member'}]
+    post:
+      tags: [services]
+      operationId: renewServiceToken
+      summary: A member renews its service token
+      description: The issuer binds the token to the name in the certificate. The previous one lives until its end. Repeating the call is safe. 403 when the certificate names another member, or a member that was removed.
+      security: [{mutualTls: []}]
+      x-rights: []
+      responses:
+        '201':
+          description: A token of 24 hours
+          content:
+            application/json:
+              schema: {type: object, required: [service_token, expires_at], properties: {service_token: {$ref: '#/components/schemas/ServiceToken'}, expires_at: {$ref: '#/components/schemas/Timestamp'}}}
+              example: {service_token: example-without-value, expires_at: '2027-01-01T17:20:00Z'}
+        default: {$ref: '#/components/responses/Problem'}
+
+  /v1/members/{member}/observations:
+    servers: [{url: 'https://admin.example.com:8444', description: Service port}]
+    parameters: [{$ref: '#/components/parameters/Member'}]
+    post:
+      tags: [services]
+      operationId: publishObservation
+      summary: A connector says that its instance changed
+      description: |
+        Brings the next read of this member forward, once per second at most. It never changes a displayed state: `GET /v1/state` of the member is the only source.
+        The certificate names the member, and must name the one in the path.
+      security: [{mutualTls: [], biscuit: []}]
+      x-rights: [['observation:publish', observation]]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [boot_id, incarnation, epoch, reason]
+              properties:
+                boot_id: {type: string, maxLength: 64}
+                incarnation: {type: integer, minimum: 0, maximum: 9007199254740991}
+                epoch: {type: string, maxLength: 64}
+                reason: {type: string, enum: [state_changed, restarted, workers_changed, health_changed]}
+            example: {boot_id: boot_01KDSZ9Y3E7RB6QKX1M4TVN2C8, incarnation: 3, epoch: '1366:88', reason: state_changed}
+      responses:
+        '202': {description: Heard}
+        default: {$ref: '#/components/responses/Problem'}
+
+components:
+  securitySchemes:
+    session: {type: apiKey, in: cookie, name: __Host-sozu_admin, description: 'Opaque. `Secure; HttpOnly; SameSite=Strict; Path=/`.'}
+    mutualTls: {type: mutualTLS, description: Certificate of the member}
+    biscuit: {type: http, scheme: bearer, bearerFormat: Biscuit}
+
+  parameters:
+    Csrf: {name: X-CSRF-Token, in: header, required: true, schema: {type: string, minLength: 16, maxLength: 256}, description: Given by `GET /api/session`}
+    Member: {name: member, in: path, required: true, schema: {$ref: '#/components/schemas/MemberId'}}
+    Revision: {name: revision, in: path, required: true, schema: {$ref: '#/components/schemas/RevisionId'}}
+    Reconciliation: {name: reconciliation_id, in: path, required: true, schema: {$ref: '#/components/schemas/ReconciliationId'}}
+    Limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+    Before: {name: before, in: query, schema: {type: string, maxLength: 200}, description: '`next` of the previous page'}
+    IfMatchRevision:
+      name: If-Match
+      in: header
+      required: true
+      schema: {type: string, pattern: '^(\*|"r[0-9]{1,12}")$'}
+      description: ETag of the revision that was read. `*` only for the first revision of an installation. 428 when absent.
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: {type: string, minLength: 8, maxLength: 200}
+      description: The same key and the same body give the first answer again. The same key and another body give 422 `idempotency-key-reused`. Kept 24 hours on disk.
+
+  headers:
+    RevisionEtag: {description: The quoted revision, schema: {type: string, pattern: '^"r[0-9]{1,12}"$'}}
+    SessionCookie: {description: '`__Host-sozu_admin`, a new value at each sign-in and at each new proof of identity', schema: {type: string, maxLength: 512}}
+
+  requestBodies:
+    AccountToken:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [token]
+            additionalProperties: false
+            properties: {token: {type: string, minLength: 1, maxLength: 8192, writeOnly: true, description: 'A Biscuit in base64url, about 1100 characters, and more for an account kept to many backend clusters. Never logged, never stored'}}
+          example: {token: example-without-value}
+    RevisionDraft:
+      required: true
+      description: 4 MiB at most (413 beyond).
+      content:
+        application/json:
+          schema:
+            oneOf: [{$ref: '#/components/schemas/EditDraft'}, {$ref: '#/components/schemas/RollbackDraft'}, {$ref: '#/components/schemas/AdoptionDraft'}]
+            discriminator: {propertyName: kind, mapping: {edit: '#/components/schemas/EditDraft', rollback: '#/components/schemas/RollbackDraft', adoption: '#/components/schemas/AdoptionDraft'}}
+          examples:
+            edit:
+              value:
+                kind: edit
+                message: Raise the weight of api-b to 100
+                changes: [{op: put, type: backend, value: {backend_cluster_id: api, backend_id: api-b, address: '198.51.100.22:8080', weight: 100}}]
+            rollback: {value: {kind: rollback, message: Go back to r41, from_revision: r41}}
+            adoption:
+              value:
+                kind: adoption
+                message: Manage the rescue backend
+                member: lb-03
+                resources: [{type: backend, id: be_4yyyrnevk3aibfruotmhqe22fv, seen_digest: 'sha256:05c00eb78c95423e96c6571a8bcd870be3b71072c1e850bf022a6d3de5218519'}]
+
+  responses:
+    Problem:
+      description: RFC 9457. The status tells the family and `code` the reason.
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+          examples:
+            session: {value: {type: 'urn:problem-type:sozu-admin:unauthenticated', title: The session ended, status: 401, code: unauthenticated, request_id: req-01KDT1ZA, retry: {allowed: false, how: sign_in}, authorization_code: session-expired}}
+            login: {value: {type: 'urn:problem-type:sozu-admin:login-refused', title: Sign-in refused, status: 401, code: login-refused, request_id: req-01KDT1ZE, retry: {allowed: false, how: sign_in}, authorization_code: account-expired}}
+            running: {value: {type: 'urn:problem-type:sozu-admin:reconciliation-running', title: Another reconciliation is running, status: 409, code: reconciliation-running, request_id: req-01KDT1ZB, retry: {allowed: true, how: after_change}, conflicting_id: rec-7f3a}}
+    StepUpRequired:
+      description: The session ended, or the proof of identity is older than 5 minutes. `step_up_url` names the call that lifts the second one.
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+          example: {type: 'urn:problem-type:sozu-admin:step-up-required', title: Prove your identity again, status: 401, code: step-up-required, request_id: req-01KDT1ZD, retry: {allowed: true, how: step_up}, step_up_url: /api/session/step-up}
+    SignedOut:
+      description: Signed out. The mandates of this operator that still live, so that they can be revoked.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [live_mandates]
+            properties: {live_mandates: {type: array, maxItems: 100, items: {$ref: '#/components/schemas/MandateId'}}}
+          example: {live_mandates: [mdt-01KDT0N2]}
+    RevisionConflict:
+      description: Another revision is in force. Nothing was written, and the draft of the author is theirs to keep.
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/RevisionConflict'}}}
+
+  schemas:
+    Timestamp: {type: string, format: date-time, maxLength: 35}
+    Digest: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+    Cursor: {type: [string, 'null'], maxLength: 200}
+    MemberId: {type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'}
+    RevisionId: {type: string, pattern: '^r[0-9]{1,12}$'}
+    ReconciliationId: {type: string, pattern: '^rec-[0-9a-z]{4,32}$', description: 'Random, so a restored database never gives an old one again.'}
+    MandateId: {type: string, pattern: '^mdt-[0-9A-Z]{4,32}$'}
+    ObservationId: {type: string, maxLength: 128}
+    Subject: {type: string, maxLength: 200, pattern: '^(user|controller|member|client):.+$'}
+    Endpoint: {type: string, format: uri, maxLength: 300, pattern: '^https://[^/?#@]+$', description: 'https, a host and a port. No path, no credentials.'}
+    SocketAddress: {type: string, maxLength: 64}
+    ResourceType: {type: string, enum: [listener, frontend, backend-cluster, backend, certificate, limit]}
+    HiddenTypes:
+      type: array
+      maxItems: 6
+      uniqueItems: true
+      items: {$ref: '#/components/schemas/ResourceType'}
+      description: The types whose content this operator may not read. They are named whether there was something to hide or not, and nothing of them is in the answer. Empty when all is shown.
+    OnlyBackendClusters:
+      type: [array, 'null']
+      minItems: 1
+      maxItems: 192
+      uniqueItems: true
+      items: {type: string, minLength: 1, maxLength: 256}
+      description: The backend clusters that the account of this operator is kept to. What belongs to another one, or to none, is not in the answer. Null when the account is kept to none, and all is shown.
+    CertificateRequest: {type: string, maxLength: 8192, description: PKCS#10 in PEM. The key stays on the machine of the member.}
+    CertificateChain: {type: string, maxLength: 32768, description: X.509 in PEM}
+    ServiceToken: {type: string, maxLength: 8192, description: 'A Biscuit of the member, useless without its certificate'}
+    Action:
+      type: string
+      enum: ['member:read', 'member:enroll', 'desired:read', 'desired:write', 'reconciliation:read', 'reconciliation:start', 'reconciliation:cancel', 'observation:publish', 'mandate:grant', 'mandate:revoke', 'audit:read', 'config:read', 'config:apply', 'config:delete', 'certificate:read', 'certificate:apply', 'account:prove']
+    Right:
+      type: array
+      description: The pair `right(action, type)`
+      prefixItems: [{type: string, maxLength: 64}, {type: string, maxLength: 64}]
+      minItems: 2
+      maxItems: 2
+    MandateRights:
+      type: array
+      minItems: 1
+      maxItems: 16
+      uniqueItems: true
+      items:
+        type: array
+        prefixItems: [{enum: ['config:apply', 'config:delete', 'certificate:apply']}, {$ref: '#/components/schemas/ResourceType'}]
+        minItems: 2
+        maxItems: 2
+
+    Session:
+      type: object
+      required: [subject, display_name, expires_at, idle_expires_at, proved_at, account_expires_at, previous_sign_in, csrf_token, rights, instance_rights, instance_members, only_backend_clusters]
+      properties:
+        subject: {$ref: '#/components/schemas/Subject'}
+        display_name: {type: string, maxLength: 200}
+        expires_at: {$ref: '#/components/schemas/Timestamp'}
+        idle_expires_at: {$ref: '#/components/schemas/Timestamp'}
+        proved_at: {$ref: '#/components/schemas/Timestamp', description: The last proof of identity. Some calls want one of less than 5 minutes.}
+        account_expires_at: {$ref: '#/components/schemas/Timestamp', description: The end of the account token that opened this session. The page warns 7 days before.}
+        previous_sign_in:
+          type: [object, 'null']
+          description: The sign-in of this account before this one, so that its operator notices a copied token. Null the first time.
+          required: [at, address]
+          additionalProperties: false
+          properties: {at: {$ref: '#/components/schemas/Timestamp'}, address: {type: string, maxLength: 45}}
+        csrf_token: {type: string, maxLength: 256}
+        rights: {type: array, maxItems: 64, items: {$ref: '#/components/schemas/Right'}, description: What this server will accept now. The page shows the rest disabled and names the right that is missing. The server still refuses it. For an account kept to some backend clusters, a right that such an account can never use is left out.}
+        instance_rights: {type: array, maxItems: 64, items: {$ref: '#/components/schemas/Right'}, description: 'What this operator holds on the members below. A mandate gets no more than its `config:apply`, `config:delete` and `certificate:apply` pairs. `config:read` and `certificate:read` decide which types this API shows.'}
+        instance_members: {type: array, maxItems: 64, uniqueItems: true, items: {$ref: '#/components/schemas/MemberId'}, description: The members where `instance_rights` hold}
+        only_backend_clusters: {$ref: '#/components/schemas/OnlyBackendClusters', description: 'The backend clusters where `instance_rights` hold, on frontends, backend clusters and backends. Null: everywhere. The page shows the actions on another one disabled, and says why.'}
+
+    MemberState: {type: string, enum: [pending, applying, converged, drifted, unreachable, incompatible, failed, unknown, blocked]}
+    BlockedReason: {type: string, enum: [mandate_missing, mandate_expired, mandate_revoked, mandate_insufficient, adoption_required, foreign_effects, gap_not_accepted, secret_unavailable, restore_review, clock_skew]}
+    StateReason:
+      type: string
+      description: Why this state. For `blocked` it repeats `blockedReason`.
+      enum:
+        [no_answer, never_observed, observation_stale, observation_torn, workers_differ, outcome_unresolved, capability_unknown, capability_missing, attempts_exhausted, refused_by_sozu, restart, other_writer,
+         first_member, budget, backoff, not_started, rollout_stopped, paused, no_desired_revision,
+         mandate_missing, mandate_expired, mandate_revoked, mandate_insufficient, adoption_required, foreign_effects, gap_not_accepted, secret_unavailable, restore_review, clock_skew]
+
+    LbCluster:
+      type: object
+      required: [lb_cluster, generated_at, head, counts, active_reconciliation, mandate, controller, revocation_list_age_seconds]
+      properties:
+        lb_cluster: {type: string, maxLength: 63}
+        generated_at: {$ref: '#/components/schemas/Timestamp'}
+        head:
+          type: [object, 'null']
+          description: The desired revision. Null before the first one.
+          required: [revision, digest, created_at, created_by, message]
+          properties:
+            revision: {$ref: '#/components/schemas/RevisionId'}
+            digest: {$ref: '#/components/schemas/Digest'}
+            created_at: {$ref: '#/components/schemas/Timestamp'}
+            created_by: {$ref: '#/components/schemas/Subject'}
+            message: {type: string, maxLength: 1000}
+        counts:
+          type: object
+          required: [total, pending, applying, converged, drifted, unreachable, incompatible, failed, unknown, blocked]
+          additionalProperties: false
+          properties:
+            total: {$ref: '#/components/schemas/Count'}
+            pending: {$ref: '#/components/schemas/Count'}
+            applying: {$ref: '#/components/schemas/Count'}
+            converged: {$ref: '#/components/schemas/Count'}
+            drifted: {$ref: '#/components/schemas/Count'}
+            unreachable: {$ref: '#/components/schemas/Count'}
+            incompatible: {$ref: '#/components/schemas/Count'}
+            failed: {$ref: '#/components/schemas/Count'}
+            unknown: {$ref: '#/components/schemas/Count'}
+            blocked: {$ref: '#/components/schemas/Count'}
+        active_reconciliation: {anyOf: [{$ref: '#/components/schemas/ReconciliationId'}, {type: 'null'}]}
+        mandate:
+          type: [object, 'null']
+          description: The mandate the controller would use now, or the last one.
+          required: [mandate_id, revision, state, expires_at]
+          properties:
+            mandate_id: {$ref: '#/components/schemas/MandateId'}
+            revision: {$ref: '#/components/schemas/RevisionId'}
+            state: {$ref: '#/components/schemas/MandateState'}
+            expires_at: {$ref: '#/components/schemas/Timestamp'}
+        controller:
+          type: object
+          required: [state, writer_epoch, last_tick_at, next_tick_at, on_drift]
+          properties:
+            state: {type: string, enum: [running, restore_review, disk_full, stopping]}
+            writer_epoch: {type: integer, minimum: 1, maximum: 9007199254740991, description: Grows at each start}
+            last_tick_at: {$ref: '#/components/schemas/Timestamp'}
+            next_tick_at: {$ref: '#/components/schemas/Timestamp'}
+            on_drift:
+              type: object
+              description: What the controller does alone, while a mandate covers it. `correct` is the default of both.
+              required: [restart, other_writer]
+              properties: {restart: {type: string, enum: [correct, report]}, other_writer: {type: string, enum: [correct, report]}}
+        revocation_list_age_seconds: {type: [integer, 'null'], minimum: 0, maximum: 9007199254740991, description: The members refuse writes beyond 600}
+    Count: {type: integer, minimum: 0, maximum: 64}
+
+    ResourceRef:
+      type: object
+      required: [type, id, label]
+      properties:
+        type: {$ref: '#/components/schemas/ResourceType'}
+        id: {type: string, maxLength: 256, description: Identifier in the HTTP contract of this member. It holds the address and can differ between members.}
+        label: {type: string, maxLength: 500}
+        backend_cluster_id: {type: [string, 'null'], maxLength: 256}
+    Effect:
+      type: object
+      required: [type, id, label, owned]
+      properties:
+        type: {$ref: '#/components/schemas/ResourceType'}
+        id: {type: string, maxLength: 256}
+        label: {type: string, maxLength: 500}
+        backend_cluster_id: {type: [string, 'null'], maxLength: 256}
+        owned: {type: boolean, description: False blocks the deletion until an adoption}
+
+    Difference:
+      type: object
+      required: [resource, kind, owned, cause, fields, correction]
+      properties:
+        resource: {$ref: '#/components/schemas/ResourceRef'}
+        kind: {type: string, enum: [changed, missing, unexpected, conflict]}
+        owned: {type: boolean}
+        cause: {type: string, enum: [revision, restart, other_writer]}
+        fields:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            required: [path, desired, observed]
+            properties:
+              path: {type: string, maxLength: 200}
+              desired: {description: Any JSON value. A secret shows as its reference and its fingerprint.}
+              observed: {description: Any JSON value. `null` for a field the instance does not report.}
+        correction:
+          type: object
+          required: [action, effects, traffic_gap]
+          properties:
+            action: {type: string, enum: ['config:apply', 'config:delete', 'certificate:apply']}
+            effects: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/Effect'}}
+            traffic_gap: {type: boolean}
+
+    Observation:
+      type: object
+      required: [observation_id, member, requested_at, observed_at, fresh_until, stale, consistency, boot_id, incarnation, projected_digest, workers, health, capabilities, gaps]
+      properties:
+        observation_id: {$ref: '#/components/schemas/ObservationId'}
+        member: {$ref: '#/components/schemas/MemberId'}
+        requested_at: {$ref: '#/components/schemas/Timestamp'}
+        observed_at: {$ref: '#/components/schemas/Timestamp'}
+        fresh_until: {$ref: '#/components/schemas/Timestamp'}
+        stale: {type: boolean}
+        consistency: {type: string, enum: [stable, torn, partial]}
+        boot_id: {type: string, maxLength: 64}
+        incarnation: {type: integer, minimum: 0, maximum: 9007199254740991}
+        epoch: {type: string, maxLength: 64}
+        projected_digest: {$ref: '#/components/schemas/Digest'}
+        workers:
+          type: array
+          maxItems: 1024
+          items:
+            type: object
+            required: [worker_id, run_state, matches_main]
+            properties:
+              worker_id: {type: integer, minimum: 0}
+              pid: {type: integer, minimum: 0}
+              run_state: {type: string, enum: [running, stopping, stopped, not_answering]}
+              matches_main: {type: [boolean, 'null'], description: Null when the worker did not answer}
+        health:
+          type: object
+          required: [status, checks]
+          properties:
+            status: {type: string, enum: [ok, degraded, failing, unknown]}
+            checks: {type: array, maxItems: 32, items: {type: object, required: [name, ok], properties: {name: {type: string, maxLength: 64}, ok: {type: boolean}}}}
+        capabilities: {type: object, maxProperties: 64, additionalProperties: {type: string, enum: [supported, unsupported, unknown]}}
+        gaps: {type: array, maxItems: 64, items: {type: string, maxLength: 64}, description: What Sōzu does not report. The comparison leaves these out and says so.}
+
+    NextStep:
+      type: object
+      required: [action, label, verify]
+      properties:
+        action: {type: string, enum: ['mandate:grant', 'desired:write', 'reconciliation:start', refresh_member, upgrade_sozu, provide_secret, check_issuer, check_clock], description: 'With a colon: a right of the contract, and the call that needs it. Without: a gesture. `refresh_member` is a call of this API, the others happen elsewhere.'}
+        label: {type: string, maxLength: 500, description: Names no resource of a hidden type}
+        verify: {type: string, maxLength: 500, description: What shows that it worked}
+
+    Member:
+      type: object
+      required: [member, label, endpoint, enrolled_at, paused, state, state_reason, since, target_revision, last_converged, observation, differences, hidden_types, only_backend_clusters, foreign_count, drift_cause, unresolved_commands, active_reconciliation, next_attempt_at, attempts, blockedReason, blockedNextSteps, available_actions]
+      properties:
+        member: {$ref: '#/components/schemas/MemberId'}
+        label: {type: string, maxLength: 200}
+        endpoint: {$ref: '#/components/schemas/Endpoint'}
+        enrolled_at: {$ref: '#/components/schemas/Timestamp'}
+        paused: {type: boolean}
+        state: {$ref: '#/components/schemas/MemberState'}
+        state_reason: {anyOf: [{$ref: '#/components/schemas/StateReason'}, {type: 'null'}]}
+        since: {$ref: '#/components/schemas/Timestamp'}
+        target_revision: {anyOf: [{$ref: '#/components/schemas/RevisionId'}, {type: 'null'}]}
+        last_converged:
+          type: [object, 'null']
+          required: [revision, at, observation_id]
+          properties: {revision: {$ref: '#/components/schemas/RevisionId'}, at: {$ref: '#/components/schemas/Timestamp'}, observation_id: {$ref: '#/components/schemas/ObservationId'}}
+        observation: {anyOf: [{$ref: '#/components/schemas/Observation'}, {type: 'null'}], description: The last usable one. Null before the first read.}
+        differences: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/Difference'}}
+        hidden_types: {$ref: '#/components/schemas/HiddenTypes'}
+        only_backend_clusters: {$ref: '#/components/schemas/OnlyBackendClusters'}
+        foreign_count: {type: integer, minimum: 0, maximum: 9007199254740991, description: Of every type}
+        drift_cause: {type: [string, 'null'], enum: [restart, other_writer, null]}
+        unresolved_commands: {type: array, maxItems: 1, items: {$ref: '#/components/schemas/CommandResult'}, description: One command is open per member at most}
+        active_reconciliation: {anyOf: [{$ref: '#/components/schemas/ReconciliationId'}, {type: 'null'}]}
+        next_attempt_at: {anyOf: [{$ref: '#/components/schemas/Timestamp'}, {type: 'null'}]}
+        attempts: {type: integer, minimum: 0, maximum: 100}
+        last_error:
+          type: [object, 'null']
+          required: [at, code, detail]
+          properties: {at: {$ref: '#/components/schemas/Timestamp'}, code: {type: string, maxLength: 64}, detail: {type: string, maxLength: 1000}}
+        incompatibilities:
+          type: array
+          maxItems: 64
+          items:
+            type: object
+            required: [capability, status, workers, resources]
+            properties: {capability: {type: string, maxLength: 64}, status: {type: string, enum: [unsupported, unknown]}, workers: {type: array, minItems: 1, maxItems: 1024, items: {type: integer, minimum: 0}, description: The `worker_id` of each worker that does not prove it. One is enough to hold the member back.}, resources: {type: array, maxItems: 100, items: {$ref: '#/components/schemas/ResourceRef'}}}
+        blockedReason: {anyOf: [{$ref: '#/components/schemas/BlockedReason'}, {type: 'null'}], description: 'Set when `state` is `blocked` and only then. `adoption_required` also covers a resource of ours that must go and that somebody changed since our last proof.'}
+        blockedNextSteps: {type: array, maxItems: 8, items: {$ref: '#/components/schemas/NextStep'}}
+        available_actions: {type: array, maxItems: 16, uniqueItems: true, items: {type: string, enum: [refresh_member, show_diff, 'desired:write', 'mandate:grant', 'reconciliation:start', 'reconciliation:cancel']}, description: 'What the state of this member allows now, whoever asks. The page shows an action disabled when the session lacks its right, and names that right. The two without a colon are gestures that need none.'}
+
+    RevisionSummary:
+      type: object
+      required: [revision, parent, kind, digest, created_at, created_by, message, status, replaced_by]
+      properties:
+        revision: {$ref: '#/components/schemas/RevisionId'}
+        parent: {anyOf: [{$ref: '#/components/schemas/RevisionId'}, {type: 'null'}]}
+        kind: {type: string, enum: [edit, rollback, adoption]}
+        digest: {$ref: '#/components/schemas/Digest'}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        created_by: {$ref: '#/components/schemas/Subject'}
+        message: {type: string, maxLength: 1000}
+        status: {type: string, enum: [current, superseded]}
+        replaced_by: {anyOf: [{$ref: '#/components/schemas/RevisionId'}, {type: 'null'}]}
+    Revision:
+      type: object
+      required: [revision, number, parent, kind, lb_cluster, created_at, created_by, message, digest, projected_digests, resources, local, hidden_types, only_backend_clusters, status, replaced_by]
+      properties:
+        revision: {$ref: '#/components/schemas/RevisionId'}
+        number: {type: integer, minimum: 1, maximum: 999999999999}
+        parent: {anyOf: [{$ref: '#/components/schemas/RevisionId'}, {type: 'null'}]}
+        kind: {type: string, enum: [edit, rollback, adoption]}
+        lb_cluster: {type: string, maxLength: 63}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        created_by: {$ref: '#/components/schemas/Subject'}
+        message: {type: string, maxLength: 1000}
+        accept_gap: {type: boolean, default: false}
+        digest: {$ref: '#/components/schemas/Digest'}
+        projected_digests: {type: object, maxProperties: 64, additionalProperties: {$ref: '#/components/schemas/Digest'}, description: What each member must equal}
+        resources: {$ref: '#/components/schemas/DesiredResources'}
+        local: {type: object, maxProperties: 64, additionalProperties: {$ref: '#/components/schemas/LocalParameters'}}
+        hidden_types: {$ref: '#/components/schemas/HiddenTypes'}
+        only_backend_clusters: {$ref: '#/components/schemas/OnlyBackendClusters'}
+        status: {type: string, enum: [current, superseded]}
+        replaced_by: {anyOf: [{$ref: '#/components/schemas/RevisionId'}, {type: 'null'}]}
+    DesiredResources:
+      type: object
+      description: |
+        Common to every member. The other fields of each item are those of the schema named by `x-fields-from` in the HTTP contract, without the address.
+        A collection is absent when its type is in `hidden_types`, and only then. An empty one means that the revision holds none.
+      properties:
+        listeners: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/DesiredListener'}}
+        backend_clusters: {type: array, maxItems: 100000, items: {$ref: '#/components/schemas/DesiredBackendCluster'}}
+        backends: {type: array, maxItems: 100000, items: {$ref: '#/components/schemas/DesiredBackend'}}
+        frontends: {type: array, maxItems: 100000, items: {$ref: '#/components/schemas/DesiredFrontend'}}
+        certificates: {type: array, maxItems: 100000, items: {$ref: '#/components/schemas/DesiredCertificate'}}
+        limits: {type: array, maxItems: 8, items: {$ref: '#/components/schemas/DesiredLimit'}}
+    DesiredListener:
+      type: object
+      x-fields-from: ListenerCreate
+      required: [name, protocol]
+      additionalProperties: true
+      properties: {name: {type: string, maxLength: 63, description: 'Stable name. Each member gives its address in `local`.'}, protocol: {type: string, enum: [http, https, tcp, udp]}}
+    DesiredBackendCluster:
+      type: object
+      x-fields-from: BackendClusterWrite
+      required: [backend_cluster_id]
+      additionalProperties: true
+      properties: {backend_cluster_id: {type: string, maxLength: 256}}
+    DesiredBackend:
+      type: object
+      x-fields-from: BackendWrite
+      required: [backend_cluster_id, backend_id, address]
+      additionalProperties: true
+      properties: {backend_cluster_id: {type: string, maxLength: 256}, backend_id: {type: string, maxLength: 256}, address: {$ref: '#/components/schemas/SocketAddress'}}
+    DesiredFrontend:
+      type: object
+      x-fields-from: HttpFrontendWrite
+      description: The route key is `listener` with `hostname`, `path`, `method` and `header_predicates` for HTTP, and with `sni` and `alpn` for TCP.
+      required: [listener, backend_cluster_id]
+      additionalProperties: true
+      properties: {listener: {type: string, maxLength: 63}, backend_cluster_id: {type: [string, 'null'], maxLength: 256}}
+    DesiredCertificate:
+      type: object
+      x-fields-from: CertificateWrite
+      required: [listener, name]
+      additionalProperties: true
+      properties: {listener: {type: string, maxLength: 63}, name: {type: string, maxLength: 200, description: 'Each member gives the secret reference in `local`.'}}
+    DesiredLimit:
+      type: object
+      x-fields-from: LimitWrite
+      description: 'A limit of the whole instance. A worker that is replaced comes back with the value of its configuration file, so the controller reads it again like any resource. `max-connection-attempts` is refused: Sōzu has no verb to read it.'
+      required: [limit_name, value]
+      additionalProperties: false
+      properties: {limit_name: {type: string, enum: [max-connections-per-ip, max-connections-per-subnet]}, value: {type: integer, minimum: 0, maximum: 4294967295}}
+    LocalParameters:
+      type: object
+      description: In an answer, `listeners` and `certificates` are absent when their type is hidden, and `secrets` when `frontend` or `backend-cluster` is, or when `only_backend_clusters` is not null. In an edit, an absent key keeps its value.
+      properties:
+        listeners: {type: object, maxProperties: 1000, additionalProperties: {type: object, required: [address], properties: {address: {$ref: '#/components/schemas/SocketAddress'}, interface: {type: [string, 'null'], maxLength: 15}, public_address: {$ref: '#/components/schemas/SocketAddress'}}}}
+        certificates: {type: object, maxProperties: 100000, additionalProperties: {type: object, required: [secret_ref, expected_fingerprint], properties: {secret_ref: {$ref: '#/components/schemas/SecretReference'}, expected_fingerprint: {type: string, pattern: '^[0-9a-f]{64}$'}}}}
+        secrets: {type: object, maxProperties: 1000, additionalProperties: {$ref: '#/components/schemas/SecretReference'}}
+    SecretReference:
+      type: object
+      description: The reference that the HTTP connector takes, with the same patterns. A version, never "the last one", and never a value.
+      required: [name, version]
+      additionalProperties: false
+      properties: {name: {type: string, pattern: '^[a-z0-9][a-z0-9._-]{0,127}$'}, version: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'}}
+
+    EditDraft:
+      type: object
+      required: [kind, message, changes]
+      additionalProperties: false
+      properties:
+        kind: {const: edit}
+        message: {type: string, minLength: 1, maxLength: 1000}
+        accept_gap: {type: boolean, default: false, description: Accept a change that Sōzu can only do by a removal and an addition}
+        changes:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          description: Applied in order to the revision named by `If-Match`. The result is validated as a whole.
+          items:
+            oneOf:
+              - type: object
+                required: [op, type, value]
+                additionalProperties: false
+                properties: {op: {const: put}, type: {$ref: '#/components/schemas/ResourceType'}, value: {type: object, description: The desired item}}
+              - type: object
+                required: [op, type, key]
+                additionalProperties: false
+                properties: {op: {const: remove}, type: {$ref: '#/components/schemas/ResourceType'}, key: {type: object, description: The identity fields of the desired item}}
+              - type: object
+                required: [op, member, value]
+                additionalProperties: false
+                properties: {op: {const: local}, member: {$ref: '#/components/schemas/MemberId'}, value: {$ref: '#/components/schemas/LocalParameters'}}
+        confirmation: {type: string, maxLength: 500, description: '`confirmation.type_to_confirm` of the preview, when it asks for one'}
+    RollbackDraft:
+      type: object
+      required: [kind, message, from_revision]
+      additionalProperties: false
+      properties:
+        kind: {const: rollback}
+        message: {type: string, minLength: 1, maxLength: 1000}
+        from_revision: {$ref: '#/components/schemas/RevisionId'}
+        accept_gap: {type: boolean, default: false}
+        confirmation: {type: string, maxLength: 500}
+    AdoptionDraft:
+      type: object
+      required: [kind, message, member, resources]
+      additionalProperties: false
+      properties:
+        kind: {const: adoption}
+        message: {type: string, minLength: 1, maxLength: 1000}
+        member: {$ref: '#/components/schemas/MemberId'}
+        resources:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          items:
+            type: object
+            required: [type, id, seen_digest]
+            properties:
+              type: {$ref: '#/components/schemas/ResourceType'}
+              id: {type: string, maxLength: 256}
+              seen_digest: {$ref: '#/components/schemas/Digest', description: The value the operator saw. 409 `adoption-changed` if it is another one now.}
+              into_revision: {type: boolean, default: true, description: Also write the value into the new revision. False when the revision already wants this key.}
+
+    Change:
+      type: object
+      required: [resource, kind, fields]
+      properties:
+        resource: {$ref: '#/components/schemas/ResourceRef'}
+        kind: {type: string, enum: [added, changed, removed]}
+        fields: {type: array, maxItems: 100, items: {type: object, required: [path, from, to], properties: {path: {type: string, maxLength: 200}, from: {}, to: {}}}}
+        effects: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/Effect'}}
+        effects_digest: {$ref: '#/components/schemas/Digest', description: The digest that the connector gives in `deletion-effects`. It covers the identifier and the etag of each effect.}
+        traffic_gap: {type: boolean}
+        required_rights: {type: array, maxItems: 16, items: {$ref: '#/components/schemas/Right'}}
+    RevisionPreview:
+      type: object
+      required: [base_revision, message, members, hidden_types, only_backend_clusters, required_rights, confirmation]
+      properties:
+        base_revision: {anyOf: [{$ref: '#/components/schemas/RevisionId'}, {type: 'null'}]}
+        message: {type: string, maxLength: 1000}
+        members:
+          type: array
+          maxItems: 64
+          items:
+            type: object
+            required: [member, changes, commands, blockers]
+            properties:
+              member: {$ref: '#/components/schemas/MemberId'}
+              changes: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/Change'}}
+              commands: {type: integer, minimum: 0, maximum: 100000}
+              blockers:
+                type: array
+                maxItems: 16
+                items:
+                  type: object
+                  required: [code, resources]
+                  properties: {code: {type: string, enum: [adoption_required, foreign_effects, gap_not_accepted, capability_unknown, capability_missing, secret_unavailable, never_observed]}, resources: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/Effect'}}}
+        hidden_types: {$ref: '#/components/schemas/HiddenTypes'}
+        only_backend_clusters: {$ref: '#/components/schemas/OnlyBackendClusters'}
+        required_rights: {type: array, maxItems: 16, items: {$ref: '#/components/schemas/Right'}, description: What the mandate must hold}
+        confirmation:
+          type: object
+          required: [required, type_to_confirm]
+          properties: {required: {type: boolean}, type_to_confirm: {type: [string, 'null'], maxLength: 500}}
+
+    RolloutPolicyInput:
+      type: object
+      additionalProperties: false
+      description: Each absent field takes the setting of the installation.
+      properties:
+        first_members: {type: integer, minimum: 1, maximum: 64}
+        max_in_progress: {type: integer, minimum: 1, maximum: 16}
+        max_unavailable: {type: integer, minimum: 1, maximum: 16}
+        quorum: {type: integer, minimum: 0, maximum: 63, description: 'Other members that must serve before one more opens. It gates the progress, it never means converged.'}
+        soak_seconds: {type: integer, minimum: 0, maximum: 86400}
+        health_deadline_seconds: {type: integer, minimum: 10, maximum: 86400}
+        max_attempts: {type: integer, minimum: 1, maximum: 10}
+    RolloutPolicy:
+      type: object
+      required: [order, first_members, max_in_progress, max_unavailable, quorum, soak_seconds, health_deadline_seconds, max_attempts]
+      properties:
+        order: {type: array, maxItems: 64, items: {$ref: '#/components/schemas/MemberId'}}
+        first_members: {type: integer, minimum: 1, maximum: 64}
+        max_in_progress: {type: integer, minimum: 1, maximum: 16}
+        max_unavailable: {type: integer, minimum: 1, maximum: 16}
+        quorum: {type: integer, minimum: 0, maximum: 63}
+        soak_seconds: {type: integer, minimum: 0, maximum: 86400}
+        health_deadline_seconds: {type: integer, minimum: 10, maximum: 86400}
+        max_attempts: {type: integer, minimum: 1, maximum: 10}
+    Reconciliation:
+      type: object
+      required: [reconciliation_id, revision, digest, trigger, started_by, mandate_id, state, stop_reason, created_at, finished_at, policy, progress, members, hidden_types, only_backend_clusters]
+      properties:
+        reconciliation_id: {$ref: '#/components/schemas/ReconciliationId'}
+        revision: {$ref: '#/components/schemas/RevisionId'}
+        digest: {$ref: '#/components/schemas/Digest'}
+        trigger: {type: string, enum: [operator, drift]}
+        started_by: {$ref: '#/components/schemas/Subject'}
+        mandate_id: {anyOf: [{$ref: '#/components/schemas/MandateId'}, {type: 'null'}]}
+        state: {type: string, enum: [running, succeeded, stopped, cancelled, superseded], description: '`succeeded`: each member was reread equal once. What holds now is the state of each member.'}
+        stop_reason: {type: [string, 'null'], enum: [member_failed, member_unhealthy, null]}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        finished_at: {anyOf: [{$ref: '#/components/schemas/Timestamp'}, {type: 'null'}]}
+        policy: {$ref: '#/components/schemas/RolloutPolicy'}
+        progress: {type: object, required: [total, done, quorum_met], properties: {total: {$ref: '#/components/schemas/Count'}, done: {$ref: '#/components/schemas/Count'}, quorum_met: {type: boolean}}}
+        members:
+          type: array
+          maxItems: 64
+          items:
+            type: object
+            required: [member, phase, opened_at, done_at, done_observation_id, commands_sent]
+            properties:
+              member: {$ref: '#/components/schemas/MemberId'}
+              phase: {type: string, enum: [waiting, open, done, failed, excluded]}
+              opened_at: {anyOf: [{$ref: '#/components/schemas/Timestamp'}, {type: 'null'}]}
+              done_at: {anyOf: [{$ref: '#/components/schemas/Timestamp'}, {type: 'null'}]}
+              done_observation_id: {anyOf: [{$ref: '#/components/schemas/ObservationId'}, {type: 'null'}]}
+              commands_sent: {type: integer, minimum: 0, maximum: 100000}
+        hidden_types: {$ref: '#/components/schemas/HiddenTypes'}
+        only_backend_clusters: {$ref: '#/components/schemas/OnlyBackendClusters'}
+        commands: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/CommandResult'}, description: The last 1000 on types that are not hidden. Absent from lists.}
+        timeline:
+          type: array
+          description: The next 1000 after `after`, without those of a command on a hidden type. Absent from lists.
+          maxItems: 1000
+          items:
+            type: object
+            required: [at, kind, member, command_id, text]
+            properties:
+              index: {type: integer, minimum: 0, maximum: 9007199254740991}
+              at: {$ref: '#/components/schemas/Timestamp'}
+              kind: {type: string, enum: [created, plan_computed, member_opened, intent_written, sent, answered, reread, outcome_unknown, outcome_resolved, member_converged, member_failed, member_reopened, withheld, blocked, unblocked, stopped, cancelled, superseded, finished]}
+              member: {anyOf: [{$ref: '#/components/schemas/MemberId'}, {type: 'null'}]}
+              command_id: {type: [string, 'null'], maxLength: 200}
+              observation_id: {$ref: '#/components/schemas/ObservationId'}
+              text: {type: string, maxLength: 1000}
+    CommandResult:
+      type: object
+      required: [command_id, reconciliation_id, revision, member, action, resource, intent_at, sent_at, valid_until, answered_at, result, applied, main_state, workers, message, settle_at, resolution, resolved_by]
+      properties:
+        command_id: {type: string, maxLength: 200, pattern: '^rec-[0-9a-z]{4,32}/[0-9]{1,9}$', description: Also the idempotency key at the member. Never used twice.}
+        reconciliation_id: {$ref: '#/components/schemas/ReconciliationId'}
+        revision: {$ref: '#/components/schemas/RevisionId'}
+        member: {$ref: '#/components/schemas/MemberId'}
+        action: {type: string, enum: ['config:apply', 'config:delete', 'certificate:apply']}
+        resource: {$ref: '#/components/schemas/ResourceRef'}
+        intent_at: {$ref: '#/components/schemas/Timestamp'}
+        sent_at: {anyOf: [{$ref: '#/components/schemas/Timestamp'}, {type: 'null'}]}
+        valid_until: {$ref: '#/components/schemas/Timestamp'}
+        answered_at: {anyOf: [{$ref: '#/components/schemas/Timestamp'}, {type: 'null'}]}
+        result: {type: [string, 'null'], enum: [ok, failure, unknown, not_sent, null], description: Null while the answer is awaited}
+        applied: {type: [string, 'null'], enum: [all_workers, some_workers, no_worker, unknown, null]}
+        main_state: {type: [string, 'null'], enum: [changed, unchanged, reverted, kept, unknown, null]}
+        workers: {type: array, maxItems: 1024, items: {type: object, required: [worker_id, result], properties: {worker_id: {type: integer, minimum: 0}, result: {type: string, enum: [ok, failure, no_answer]}}}}
+        message: {type: [string, 'null'], maxLength: 8192}
+        settle_at: {anyOf: [{$ref: '#/components/schemas/Timestamp'}, {type: 'null'}], description: A read asked from this time on decides an outcome that is not known}
+        resolution: {type: [string, 'null'], enum: [effect_present, effect_absent, effect_partial, null], description: '`effect_partial`: the first of two orders took effect and the second never left. What exists is owned, and a new command does the rest.'}
+        resolved_by: {anyOf: [{$ref: '#/components/schemas/ObservationId'}, {type: 'null'}]}
+
+    MandateState: {type: string, enum: [valid, expired, revoked, replaced]}
+    Mandate:
+      type: object
+      required: [mandate_id, revision, members, rights, only_backend_clusters, granted_by, granted_at, expires_at, state, revoked_at, replaces]
+      properties:
+        mandate_id: {$ref: '#/components/schemas/MandateId'}
+        revision: {$ref: '#/components/schemas/RevisionId'}
+        members: {type: array, maxItems: 64, items: {$ref: '#/components/schemas/MemberId'}}
+        rights: {$ref: '#/components/schemas/MandateRights'}
+        only_backend_clusters: {$ref: '#/components/schemas/OnlyBackendClusters', description: The backend clusters that the mandate is kept to. Null when it is kept to none.}
+        granted_by: {$ref: '#/components/schemas/Subject'}
+        granted_at: {$ref: '#/components/schemas/Timestamp'}
+        expires_at: {$ref: '#/components/schemas/Timestamp'}
+        state: {$ref: '#/components/schemas/MandateState'}
+        revoked_at: {anyOf: [{$ref: '#/components/schemas/Timestamp'}, {type: 'null'}]}
+        replaces: {anyOf: [{$ref: '#/components/schemas/MandateId'}, {type: 'null'}]}
+
+    AuditEntry:
+      type: object
+      required: [audit_id, at, actor, on_behalf_of, action, target, member, decision, outcome, request_id, details]
+      properties:
+        audit_id: {type: integer, minimum: 1, maximum: 9007199254740991, description: Never reused}
+        at: {$ref: '#/components/schemas/Timestamp'}
+        actor: {$ref: '#/components/schemas/Subject'}
+        on_behalf_of: {anyOf: [{$ref: '#/components/schemas/Subject'}, {type: 'null'}], description: 'For the controller, who granted the mandate'}
+        action: {type: string, maxLength: 64}
+        target: {type: object, required: [type, id], properties: {type: {type: string, maxLength: 64}, id: {type: string, maxLength: 256}}}
+        member: {anyOf: [{$ref: '#/components/schemas/MemberId'}, {type: 'null'}]}
+        decision: {type: string, enum: [allowed, refused]}
+        outcome: {type: [string, 'null'], enum: [ok, failure, unknown, not_sent, null]}
+        request_id: {type: string, maxLength: 128}
+        details: {type: object, maxProperties: 16, additionalProperties: {type: [string, number, boolean, 'null'], maxLength: 1000}, description: 'Never a secret, a token, or the content of a resource'}
+
+    Event:
+      type: object
+      description: The `data` of one event. `reset` has no id.
+      required: [type]
+      properties:
+        type: {type: string, enum: [lb-cluster, member, revision, reconciliation, mandate, session, reset]}
+        id: {type: string, maxLength: 200}
+      example: {type: member, id: lb-03}
+
+    Problem:
+      type: object
+      required: [type, title, status, code, request_id, retry]
+      properties:
+        type: {type: string, format: uri-reference, maxLength: 200}
+        title: {type: string, maxLength: 200}
+        status: {type: integer, minimum: 400, maximum: 599}
+        detail: {type: string, maxLength: 2000}
+        code:
+          type: string
+          enum:
+            [invalid-request, unauthenticated, step-up-required, login-refused, enrollment-refused, forbidden, csrf-rejected, origin-rejected, not-found, method-not-allowed, revision-not-current, reconciliation-running, outcome-unresolved, member-exists,
+             adoption-changed, confirmation-required, precondition-required, invalid-revision, idempotency-key-reused, body-too-large, unsupported-media-type, too-many-requests, issuer-unavailable, storage-unavailable, internal-error]
+        request_id: {type: string, maxLength: 128}
+        retry: {type: object, required: [allowed, how], properties: {allowed: {type: boolean}, how: {type: string, enum: [never, same_key, after_change, sign_in, step_up, later]}, after_seconds: {type: [integer, 'null'], minimum: 0, maximum: 3600}}}
+        errors: {type: array, maxItems: 100, items: {type: object, required: [pointer, detail], properties: {pointer: {type: string, maxLength: 512}, detail: {type: string, maxLength: 1024}}}}
+        authorization_code: {type: string, maxLength: 128}
+        step_up_url: {const: /api/session/step-up, description: The call that lifts `step-up-required`}
+        conflicting_id: {type: string, maxLength: 200}
+      if: {required: [code], properties: {code: {const: step-up-required}}}
+      then: {required: [step_up_url]}
+      else: {not: {required: [step_up_url]}}
+    RevisionConflict:
+      type: object
+      required: [type, title, status, code, request_id, base_revision, current_revision, current_author, current_created_at, their_changes, your_changes, overlap, hidden_types, only_backend_clusters]
+      properties:
+        type: {type: string, format: uri-reference, maxLength: 200}
+        title: {type: string, maxLength: 200}
+        status: {const: 412}
+        code: {const: revision-conflict}
+        request_id: {type: string, maxLength: 128}
+        base_revision: {$ref: '#/components/schemas/RevisionId'}
+        current_revision: {$ref: '#/components/schemas/RevisionId'}
+        current_author: {$ref: '#/components/schemas/Subject'}
+        current_created_at: {$ref: '#/components/schemas/Timestamp'}
+        their_changes: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/Change'}}
+        your_changes: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/Change'}}
+        overlap: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/ResourceRef'}, description: 'Changed on both sides. Empty: the edit can be replayed on the current revision after a look.'}
+        hidden_types: {$ref: '#/components/schemas/HiddenTypes', description: 'Their changes on these types are left out, and `overlap` cannot count them.'}
+        only_backend_clusters: {$ref: '#/components/schemas/OnlyBackendClusters'}

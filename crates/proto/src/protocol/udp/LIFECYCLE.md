@@ -609,7 +609,9 @@ the listener (the module doc of `crates/proto/src/udp/health.rs`, MASTER-PLAN §
 
 Results feed `Backend::health` through rise/fall hysteresis
 (`HealthState`), steering only **new** selections — a flow already pinned to a
-now-unhealthy backend stays until idle-timeout (the flow table pins it). Probes
+now-unhealthy backend stays until idle-timeout (the flow table pins it). A verdict that
+changes is an event, as for the other probes (`push_health_event`,
+`crates/proto/src/backends.rs`). Probes
 run **non-blocking in the event loop** (`UdpProxy::health_poll` `udp.rs`,
 called once per event-loop turn by `Worker::turn`, `crates/proto/src/server.rs`; `health_owns_token`/`health_ready` route readiness,
 `udp.rs`, `Worker::ready`'s UDP health arm, `crates/proto/src/server.rs`). No background threads — consistent with the
@@ -680,7 +682,10 @@ Worker requests reach UDP via `UdpProxy::notify` (`udp.rs`), routed from
   the worker and the control plane disagreeing about it, until a retried
   activation that nothing forces.
 - **Front add/remove**: `UdpProxy::add_udp_front` (`udp.rs`) / `UdpProxy::remove_udp_front`
-  (`udp.rs`).
+  (`udp.rs`). A removal gives the manager a `ClusterConfig` without a cluster, so
+  no new flow is admitted (`DropReason::NoBackend`). The live flows keep their
+  backend and their contract, both ways, until they end:
+  `UdpManager::on_client_datagram` asks for the cluster behind the flow lookup.
 - **Cluster knobs**: `UdpProxy::apply_cluster` (`udp.rs`) → `apply_udp_knobs`
   (`udp.rs`) fold the `UdpClusterConfig` proto into the core `ClusterConfig`,
   delivered as `ConfigEvent::SetCluster` (`mod.rs`). A mid-flow reconfig
@@ -750,8 +755,13 @@ model.
    `MetricEvent::DatagramDropped`; the paired `Output::Drop` is not counted.
 2. **Bounded flow table = bounded fds.** `max_flows` (`UdpManager::max_flows`, `manager.rs`;
    `effective_max_flows` `udp.rs`) defaults to ~70 % of the soft
-   `RLIMIT_NOFILE`, **clamped against shared-slab headroom** so a UDP listener
-   cannot starve HTTP/TCP. At the cap, a new flow takes the slot of a flow
+   `RLIMIT_NOFILE`, and to no more than `max_connections`. Its slots in the
+   shared slab are **not charged to the accept gate**
+   (`SessionManager::insert_flow_slot`, `crates/proto/src/admission/sessions.rs`):
+   anyone can open flows, from addresses that nothing proves, and they closed the
+   gate to the clients of HTTP and TCP when they were. What HTTP, TCP and UDP
+   still share is the file descriptors, which have to cover the `max_flows` of
+   every UDP listener and the connections. At the cap, a new flow takes the slot of a flow
    that is not yet a conversation (`MetricEvent::FlowDisplaced`), and is
    **shed** only when every flow is one (`MetricEvent::FlowShed`, both emitted
    by `UdpManager::on_client_datagram`); a conversation is protected, a
@@ -824,6 +834,10 @@ model.
    the socket is full: they are in no counter of Sōzu (`nstat UdpRcvbufErrors`).
    A listener whose ingress a handoff pauses forgets what it had left to read
    (`UdpProxy::pause_ingress`): the worker that takes the socket over reads it.
+   No flow of the listener is judged while a socket is noted, since the datagram that
+   puts its deadline off may be among those left (`Unread::read_until`). With clients
+   that never let the worker catch up, a flow is judged all the same a second after it was
+   due (`turn::HEARS_AT_MOST`), of which one turn counts for half at most.
 
 ---
 

@@ -9,10 +9,12 @@ tests = [
   "sozu::command::server::tests::scatter_sends_client_auth_listeners_on_the_mtls_verb",
   "mutable_commands_runtime_e2e::rejected_*",
 ]
+core = true
 
 [[behaviour]]
 name = "A mutation changes the saved state and the traffic together, for every kind of object"
 tests = ["mutable_commands_runtime_e2e::*"]
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "A change no worker accepted is reverted; one acknowledgement keeps it"
@@ -23,31 +25,37 @@ tests = [
   "sozu::command::server::tests::stacked_unacknowledged_orders_*",
   "sozu::command::server::tests::cancelling_*",
 ]
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "The undo of an order leaves alone what a worker accepted since"
 tests = []
 gap = "The initial state took back a listener although a worker had accepted a later order on it, and put back the frontend of a cluster that was gone. `a_listener_stands_once_a_worker_accepted_a_later_order_on_it` and `a_failed_removal_does_not_bring_back_the_frontend_of_a_removed_cluster` came with the fix, and the simulation `main_process_simulation` after it."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "An order that is undone is undone on the workers that started with it too"
 tests = []
 gap = "The initial state undid it for the main process only. `an_order_is_undone_on_the_worker_that_started_with_it` and `an_activation_is_undone_on_the_worker_made_to_listen_with_it` came with the fix, and the simulation `main_process_simulation` after it."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "An order that is undone is undone on the workers that did not answer in time too"
 tests = []
 gap = "The initial state undid it for the main process only, and a slow worker did it late and kept it. `an_order_is_undone_on_the_worker_that_is_late` and `a_reload_that_a_slow_worker_misses_can_be_sent_again` came with the fix, and a rule of the simulation `main_process_simulation`."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "A removal that a state file holds is undone as a live one is"
 tests = []
 gap = "The initial state kept it, and undid the older orders on the same frontend as if it did not exist. `a_removal_that_a_file_holds_is_undone_like_a_live_one`, `a_removal_that_a_file_holds_outlives_the_undo_of_older_orders` and `an_add_is_undone_on_its_worker_after_a_file_removed_it_in_vain` came with the fix, and the simulation `main_process_simulation` after it."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "Whatever its workers and its clients do, the workers end up with the configuration of the main process"
 tests = []
-gap = "Each test of the initial state plays a few orders. The simulation `main_process_simulation` plays random series of them since, with refusals, deaths, upgrades, stops and restarts."
+gap = "Each test of the initial state plays a few orders. The simulation `main_process_simulation` plays random series of them since, with refusals, deaths, upgrades, stops and restarts, on workers of production."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "A gathered answer is a success only when every worker answered it"
@@ -62,33 +70,40 @@ tests = [
   "sozu::command::server::tests::reversible_ops_*",
   "soft_stop_waits_for_drain_e2e::*",
 ]
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "An order ends as soon as no worker is left to answer it"
 tests = []
 gap = "The initial state waited for the deadline of the orders sent to a worker that failed while it started, and for ever at the end of a worker upgrade that had nobody left to ask. `the_orders_of_a_worker_fenced_before_its_close_is_read_fail_at_once` and `a_task_that_waits_for_nobody_ends_without_an_event` came with the fix, and the simulation `main_process_simulation` after it."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "The failure of an order says how many workers did not answer in time"
 tests = []
 gap = "The initial state only told what the others had answered. `a_client_is_told_how_many_workers_did_not_answer_in_time` came with the fix."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "Certificates are found by domain, with the wildcard and expiration rules of the workers"
 tests = ["sozu::command::requests::certificate_domain_filter_tests::*"]
+core = true
 
 [[behaviour]]
 name = "A reload with a probe port and a Unix backend swapping converges"
 tests = ["sozu::command::requests::health_check_port_transition_tests::*"]
+core = true
 
 [[behaviour]]
 name = "A state file is private, replaced and not rewritten, and never written through a link"
 tests = ["sozu::command::requests::save_state_file_tests::*"]
+core = true
 
 [[behaviour]]
 name = "A saved state is read to its end, whatever the size and the place of its records"
 tests = []
 gap = "The initial state stopped at a record of more than half of its buffer that began in the first half, and lost every record after it. `a_state_loads_whatever_the_size_and_the_place_of_its_records` came with the fix, with the unit tests of `crates/bin/src/command/saved_state.rs`."
+core = true
 
 [[behaviour]]
 name = "A client of the command socket only reads and writes files it owns"
@@ -96,6 +111,7 @@ tests = [
   "sozu::command::paths::tests::*",
   "sozu::command::requests::path_confinement_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "Every order is audited on one line that a client cannot forge"
@@ -109,36 +125,43 @@ tests = [
   "sozu::command::server::tests::task_completion_audit_*",
   "sozu::command::server::tests::*debug*",
 ]
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "A name in an order adds no column to its line of the audit trail"
 tests = []
 gap = "In the initial state, a cluster named `x, result=ok` gave its line a second `result`. `an_order_cannot_forge_a_column`, `text_keeps_what_sozu_writes` and `text_holds_no_column` came with the fix."
+core = true
 
 [[behaviour]]
 name = "The audit line of a listener update names every field that it changes"
 tests = []
 gap = "The initial state left out `answers`, `elide_x_real_ip`, `send_x_real_ip` and `hsts`. `the_audit_diff_names_the_answers_the_real_ip_flags_and_hsts` came with the fix."
+core = true
 
 [[behaviour]]
 name = "The file of the audit trail loses the rights beyond `0640` at a start, gains none, and a target that is no regular file keeps its mode"
 tests = []
 gap = "The initial state set every existing target to `0640`, which opened a `0600` file to its group. `an_audit_log_file_never_gains_a_right` and `an_audit_target_that_is_no_regular_file_keeps_its_mode` came with the fix."
+core = true
 
 [[behaviour]]
 name = "The audit trail says how an order ended when the main process stops before its workers answer"
 tests = []
 gap = "The initial state wrote no last line for such an order, and a state load or a protected health check has no other. `the_trail_of_an_order_has_its_end_when_the_main_process_stops_before` and a case of `a_protected_change_is_on_the_audit_trail_without_its_values` came with the fix, and the simulation `main_process_simulation` after it."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "The audit trail says how an order ended, in the name of the client that sent it, even if this client has left"
 tests = []
 gap = "The initial state wrote no last line once the client had left. `the_trail_of_an_order_is_the_same_whether_its_author_waits_or_leaves` and `a_new_main_process_signs_the_end_of_an_order_with_its_author` came with the fix, and the simulation `main_process_simulation` after it."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "A client whose answer is longer than a channel can carry reads a failure that names the limit, and stays connected"
 tests = []
 gap = "The initial state closed the connection, and only the log of the main process told why. `an_answer_too_long_for_the_channel_is_replaced_by_a_failure` came with the fix."
+simulations = ["command_channel_walk"]
 
 [[behaviour]]
 name = "A client session survives a malformed or partial frame, and closes on an oversized one"
@@ -149,6 +172,7 @@ tests = [
   "sozu::command::server::tests::client_channel_initial_capacity_*",
   "sozu::command::server::tests::stopping_main_does_not_wait_forever_*",
 ]
+simulations = ["command_channel_walk"]
 
 [[behaviour]]
 name = "A dead worker is reaped, removed and replaced, at a bounded pace"
@@ -167,6 +191,7 @@ tests = [
   "sozu::command::sessions::tests::dropping_paused_worker_*",
   "broken_stdout_e2e::*",
 ]
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "Task deadlines wake the main process and are charged for the time a handoff takes"
@@ -177,6 +202,7 @@ tests = [
   "sozu::command::server::tests::zero_worker_timeout_*",
   "sozu::command::requests::load_state_rollback_tests::a_bulk_replay_*",
 ]
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "A stop answers every waiting client, soft or hard, and ends the workers"
@@ -186,21 +212,25 @@ tests = [
   "sozu::command::server::tests::dispatched_stop_task_*",
   "sigterm_soft_stop_e2e::*",
 ]
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "A client whose order is in flight when the main process stops gets an answer too"
 tests = []
 gap = "The initial state closed its connection without a word. `an_order_in_flight_is_answered_when_the_main_process_stops` came with the fix, and the simulation `main_process_simulation` after it."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "A lease on the detail of the metrics is a failure when a worker does not take it, and names the workers that did"
 tests = []
 gap = "The initial state answered with a success. `a_lease_that_a_worker_does_not_take_is_a_failure_that_names_the_holders` and `the_owner_renews_a_lease_that_only_some_workers_hold` came with the fix, and the simulation `main_process_simulation` takes such leases since."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "A worker that cannot start is launched again later and later, until one is ready"
 tests = []
 gap = "The initial state launched another one at once, for ever. `workers_that_cannot_start_are_replaced_later_and_later` and `a_worker_that_is_ready_ends_the_pause_between_two_launches` came with the fix, and the simulation `main_process_simulation` holds the main process to that pace since."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "`status` and `READY=1` describe what the workers really do"
@@ -209,14 +239,17 @@ tests = [
   "sozu::command::server::tests::cold_*",
   "sozu::command::server::tests::update_counts_*",
 ]
+one_runtime = "`main_process_simulation` holds `status` to what the workers do. `READY=1` goes to systemd, and no simulation reads it."
 
 [[behaviour]]
 name = "A worker launch that fails leaves no descriptor, no child and no half-made worker"
 tests = ["sozu::worker::tests::*"]
+one_runtime = "A simulated worker is an object, and not a process."
 
 [[behaviour]]
 name = "A worker process is hardened: no core dump, not dumpable"
 tests = ["sozu::util::tests::*hardened*"]
+one_runtime = "A simulated worker is an object, and not a process."
 
 [[behaviour]]
 name = "Workers are pinned to CPUs only when asked, within the CPUs allowed"
@@ -225,6 +258,7 @@ tests = [
   "sozu::util::tests::allowed_cpus_*",
   "process_affinity_e2e::*",
 ]
+one_runtime = "A simulated worker is an object, and not a process."
 
 [[behaviour]]
 name = "The PID file is published late, through links, and a slow clock source is reported"
@@ -233,11 +267,13 @@ tests = [
   "sozu::util::tests::slow_clocksource_*",
   "sozu::util::tests::get_executable_exec_path_*",
 ]
+core = true
 
 [[behaviour]]
 name = "The sockets of the main process have their mode before anybody can connect"
 tests = []
 gap = "The initial state listened first, with the rights that the umask leaves, and set the mode next. `a_socket_has_its_mode_before_anybody_can_connect` came with the fix."
+core = true
 
 [[behaviour]]
 name = "Backend events are published on the events socket"
@@ -245,7 +281,9 @@ tests = [
   "crates/bin/tests/events_socket_e2e.rs::*",
   "sozu::ctl::top::transport::events_socket_tests::*",
 ]
+simulations = ["main_process_simulation", "command_channel_walk"]
 
 [[behaviour]]
 name = "Packages never ship the test keys of the repository"
 tests = ["package_recipes::*"]
+core = true

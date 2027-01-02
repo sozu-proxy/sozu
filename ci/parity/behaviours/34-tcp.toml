@@ -7,7 +7,7 @@ tests = [
   "sozu_lib::tcp::tests::*",
   "sozu_e2e::tests::tcp_tests::*",
 ]
-runtimes = ["bytes_go_both_ways", "several_sessions_at_once"]
+runtimes = ["bytes_go_both_ways", "several_sessions_at_once", "backend_that_speaks_first"]
 
 [[behaviour]]
 name = "A half close, a reset or a hang-up delivers what was sent before it, then closes"
@@ -41,7 +41,12 @@ tests = [
   "sozu_e2e::tests::tcp_sni_tests::test_tcp_sni_reject_*",
 ]
 fuzz = ["fuzz_tcp_clienthello"]
-runtimes = ["client_hello_cut", "client_hello_malformed"]
+runtimes = [
+  "client_hello_cut",
+  "client_hello_with_more_behind",
+  "backend_that_speaks_before_it_hears_a_name",
+  "client_hello_malformed",
+]
 
 [[behaviour]]
 name = "A connection is routed by server name and ALPN, and its frontends never overlap"
@@ -49,7 +54,11 @@ tests = [
   "sozu_lib::tcp::sni_routing_tests::*",
   "sozu_e2e::tests::tcp_sni_tests::*",
 ]
-runtimes = ["client_hello_whole", "client_hello_of_another_host"]
+runtimes = [
+  "client_hello_whole",
+  "client_hello_of_another_host",
+  "client_hello_of_another_protocol",
+]
 
 [[behaviour]]
 name = "The preread keeps its invariants under any cut, order and clock (simulation)"

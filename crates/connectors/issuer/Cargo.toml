@@ -1,0 +1,41 @@
+[package]
+name = "sozu-connector-issuer"
+description = "The issuer of the tokens and of the certificates that the http and admin connectors of Sōzu accept"
+homepage = "https://sozu.io"
+version = "2.3.8"
+rust-version = "1.98.0"
+edition = "2024"
+# Apache-2.0 as the other connectors, NOT sozu's AGPL/LGPL.
+license = "Apache-2.0"
+repository = "https://github.com/sozu-proxy/sozu"
+authors = ["Florentin Dubois <florentin.dubois@clever-cloud.com>"]
+# `RELEASE.md` says what this asks of the publication of `sozu`.
+publish = false
+
+# Neither `sozu-client` nor `sozu-command-lib`: what holds the root key has no way to the command
+# socket of a Sōzu (`.github/scripts/check_dependencies.sh`).
+[dependencies]
+biscuit-auth = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+data-encoding = { workspace = true }
+# `user` to know who runs the issuer. The rest keeps the root key out of a core dump of the
+# standalone binary, as `sozu` does.
+nix = { workspace = true, features = ["process", "resource", "user"] }
+rand = { workspace = true }
+# aws-lc-rs as every connector: `ring` here would put it in the build of `sozu`.
+rcgen = { workspace = true, features = ["aws_lc_rs", "pem", "x509-parser"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sozu-connector-contract = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true, features = ["formatting", "parsing"] }
+x509-parser = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# `tests/private_key.rs` reads the sources without their comments.
+proc-macro2 = { workspace = true }
+# `tests/certificates.rs` opens a connection with the certificates, as the connectors will.
+rustls = { workspace = true, features = ["aws-lc-rs"] }

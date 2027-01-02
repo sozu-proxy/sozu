@@ -111,7 +111,7 @@ thread_local! {
     /// feeds lives in the `thread_local!` `crate::metrics::METRICS`. A shared
     /// static would let one worker thread in a multi-worker test process
     /// exhaust another's budget while their gauges disagreed about it.
-    static ARMED_REPLAY_CAPTURES: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static ARMED_REPLAY_CAPTURES: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A request capture that owns its charge against
@@ -439,7 +439,9 @@ impl Stream {
     ///   slot reuse).
     /// - a `Recycle` slot is fully reset — no counted request can be left
     ///   pending on a slot advertised as reusable, or `create_stream` would
-    ///   resurrect a stale `http.active_requests` charge.
+    ///   resurrect a stale `http.active_requests` charge, and no copy of a
+    ///   request, which every session of the worker would find missing in its
+    ///   capture budget.
     /// - a `Linked` stream names a backend token; the `Linked(token)`
     ///   discriminant and `linked_token()` must agree (the access-log and
     ///   reverse-index lookups both depend on this equivalence).
@@ -459,6 +461,10 @@ impl Stream {
                 !self.request_counted,
                 "a Recycle slot must not carry a counted request (active-requests leak)"
             );
+            debug_assert!(
+                self.retry_buffer.is_none(),
+                "a Recycle slot must not hold the copy of a request (capture budget leak)"
+            );
         }
         // `linked_token()` is the canonical accessor for the backend token; it
         // must return Some iff the slot is `Linked`, since the reverse index
@@ -477,6 +483,21 @@ impl Stream {
             StreamState::Linked(token) => Some(token),
             _ => None,
         }
+    }
+
+    /// Whether the attempt of this request that runs asks for a connection that served
+    /// nothing yet: over HTTP/1.1, one that follows another attempt. When a backend
+    /// restarts, all that it had at rest is dead at once, and each dead connection would
+    /// cost an attempt, the request being sent again when it closes without an answer
+    /// ([`Self::can_replay_on_fresh_upstream`]). Over HTTP/2 (`h2`) it is not, so it may
+    /// join the others of its session wherever there is room.
+    pub(super) fn wants_new_connection(&self, h2: bool) -> bool {
+        debug_assert!(self.attempts > 0, "an attempt is counted before it is made");
+        debug_assert!(
+            self.state == StreamState::Link,
+            "only a request without a connection looks for one"
+        );
+        !h2 && self.attempts > 1
     }
 
     /// Returns true when both front and back kawa buffers are in a terminal
@@ -615,6 +636,30 @@ impl Stream {
     /// holding the copy would only cost memory.
     pub fn forget_upstream_replay(&mut self) {
         self.retry_buffer = None;
+    }
+
+    /// Give the slot back: its request has ended, and
+    /// `Context::create_stream` (`crates/proto/src/protocol/mux/mod.rs`) may take
+    /// it for the next one. Returns the state it leaves.
+    ///
+    /// The copy of a request that ends without a byte of response goes now. An
+    /// HTTP/2 connection can keep the slot for as long as it stays open.
+    pub(super) fn recycle(&mut self) -> StreamState {
+        self.forget_upstream_replay();
+        std::mem::replace(&mut self.state, StreamState::Recycle)
+    }
+
+    /// Ask for another backend, when the one of this stream is lost before anything of the
+    /// request left. What came from it answers nobody, such as a response that it sent at
+    /// the end of a connection kept open: the response of the next one would come behind.
+    pub(super) fn relink(&mut self) {
+        debug_assert!(
+            !self.front.consumed,
+            "a request that a backend has in part goes to no other one as it is"
+        );
+        self.back.clear();
+        self.back.storage.clear();
+        self.state = StreamState::Link;
     }
 
     /// May this stream's request be re-issued on a fresh upstream

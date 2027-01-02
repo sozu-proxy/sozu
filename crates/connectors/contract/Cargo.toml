@@ -1,0 +1,31 @@
+[package]
+name = "sozu-connector-contract"
+description = "What the http and admin connectors of Sōzu decide alike: actions, Biscuit policies, JSON types and canonical form"
+homepage = "https://sozu.io"
+version = "2.3.8"
+rust-version = "1.98.0"
+edition = "2024"
+# Apache-2.0 as the connectors that it serves, NOT sozu's AGPL/LGPL.
+license = "Apache-2.0"
+repository = "https://github.com/sozu-proxy/sozu"
+authors = ["Florentin Dubois <florentin.dubois@clever-cloud.com>"]
+# Nothing that ships depends on it yet: see `RELEASE.md`.
+publish = false
+
+# These six and no other: neither `sozu-command-lib`, which would bring the whole protocol
+# of the command socket to the admin, nor a crate that does I/O (`tests/sans_io.rs`).
+[dependencies]
+biscuit-auth = { workspace = true }
+data-encoding = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# `tests/official_samples.rs` compares the errors of the library with those of `samples.json`.
+biscuit-auth = { workspace = true, features = ["serde-types"] }
+# `tests/sans_io.rs` reads the sources without their comments and strings.
+proc-macro2 = { workspace = true }
+# `tests/routes.rs` and `tests/types.rs` read the two OpenAPI documents.
+yaml-rust2 = { workspace = true }

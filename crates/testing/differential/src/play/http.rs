@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use futures::future;
-use moonpool_core::{LocalNetworkProvider, LocalProviders};
+use moonpool_core::LocalProviders;
 use sozu_sim::{
     http1::Kind,
     peer::{
@@ -16,7 +16,7 @@ use super::{Ear, Ending, Mouth, Shared, Side, Stream, Tally, World, speech, talk
 use crate::scenario::{Body, Client, Exchange, Expects, Fault, Framing, Host, Leave, Pace};
 
 /// The name of the host that `client` asks for.
-fn host(host: Host, client: usize) -> String {
+pub(super) fn host(host: Host, client: usize) -> String {
     match host {
         Host::Served => SERVED.to_owned(),
         Host::Refused => refused(client),
@@ -53,7 +53,7 @@ enum Rest {
 }
 
 /// The tag of the body of a request. The one of its answer comes next.
-fn tag(client: usize, exchange: usize) -> u8 {
+pub(super) fn tag(client: usize, exchange: usize) -> u8 {
     (client * 32 + exchange * 2) as u8
 }
 
@@ -62,20 +62,13 @@ pub async fn client<P: LocalProviders>(world: &World<P>, number: usize, client: 
     let who = format!("client {number}");
     world.sleep(client.late).await;
     let play = async {
-        let front = world.places.front.to_string();
-        let stream = match world.providers.network().connect(&front).await {
-            Ok(stream) => stream,
-            Err(error) => return world.fail(&who, format!("cannot connect: {:?}", error.kind())),
+        let header = client.header.map(|header| header.of(number));
+        let header = header.unwrap_or_default();
+        let tls = client.tls.as_ref();
+        let reached = wire::reach(world, &who, client.paces.client, &header, tls).await;
+        let Some((ear, mouth)) = reached else {
+            return;
         };
-        let (mut ear, mut mouth) = wire::open(world, Side::Client, stream, client.paces.client);
-        if let Some(tls) = &client.tls {
-            match ear.greet(&mut mouth, tls).await {
-                Ok(greeting) => world.say(&who, greeting),
-                Err(refusal) => {
-                    return world.fail(&who, refusal.to_string());
-                }
-            }
-        }
         let progress = Shared::<Progress>::default();
         let ask = ask(world, &who, number, client, mouth, &progress);
         let listen = listen(world, &who, number, client, ear, &progress);
@@ -196,6 +189,7 @@ async fn listen<'a, P: LocalProviders>(
                 world.say(who, format!("{n}: {}", words(&head)));
                 let heads = &world.heads;
                 heads.change(|its| *its.entry((number, n)).or_default() += 1);
+                world.hear_the_id(who, (number, n), &head);
                 if head.status() == 101 {
                     return (ear, Rest::Switched(reader.into_rest()));
                 }
@@ -283,9 +277,9 @@ async fn serve<P: LocalProviders>(
     mut mouth: Mouth<P>,
 ) {
     let mut reader = Reader::new(Kind::Request);
+    // The exchange that the connection serves. Which ones it serves depends on who is faster.
     let mut who = "backend of nobody".to_owned();
     let mut asked: Option<(usize, usize, Tally)> = None;
-    let mut served = 0;
     let end = loop {
         match reader.next(|_| false) {
             Err(error) => {
@@ -294,12 +288,10 @@ async fn serve<P: LocalProviders>(
             }
             Ok(Some(Part::Head(head))) => {
                 let (client, n) = numbers(&head.start[1]);
-                if served == 0 {
-                    who = format!("backend of {client}.{n}");
-                    ear.pace = clients[client].paces.backend;
-                }
-                served += 1;
-                world.say(&who, format!("{client}.{n}: {}", words(&head)));
+                who = format!("backend of {client}.{n}");
+                ear.pace = clients[client].paces.backend;
+                world.say(&who, words(&head));
+                world.hear_the_id(&who, (client, n), &head);
                 asked = Some((client, n, Tally::new(tag(client, n))));
                 let exchange = &clients[client].exchanges[n];
                 if exchange.expects == Expects::Waits {
@@ -315,7 +307,7 @@ async fn serve<P: LocalProviders>(
             }
             Ok(Some(Part::End(_))) => {
                 let (client, n, body) = asked.take().expect("an end has a head");
-                world.weigh(&who, format!("{client}.{n}: {body}, whole"), &body);
+                world.weigh(&who, format!("{body}, whole"), &body);
                 let its = &clients[client];
                 let exchange = &its.exchanges[n];
                 let answer = answer(client, n, exchange);
@@ -343,9 +335,12 @@ async fn serve<P: LocalProviders>(
             }
             Ok(None) => match ear.hear().await {
                 Ok(bytes) => reader.push(bytes),
+                // It rests, maybe since another exchange than the last one here on the other
+                // runtime.
+                Err(Ending::End) if asked.is_none() => return,
                 Err(end) => {
-                    if let Some((client, n, body)) = &asked {
-                        world.weigh(&who, format!("{client}.{n}: {body}, cut"), body);
+                    if let Some((.., body)) = &asked {
+                        world.weigh(&who, format!("{body}, cut"), body);
                     }
                     break end.to_string();
                 }
@@ -458,7 +453,7 @@ fn body(body: Body, tag: u8, fields: &mut Vec<(&str, String)>) -> Vec<u8> {
 
 const PADDING: &str = "x-padding";
 
-fn padding(size: usize) -> Option<(&'static str, String)> {
+pub(super) fn padding(size: usize) -> Option<(&'static str, String)> {
     (size > 0).then(|| (PADDING, "x".repeat(size)))
 }
 
@@ -467,7 +462,7 @@ fn head_of(status: &str, fields: &[(&str, String)]) -> Vec<u8> {
 }
 
 /// The client and the exchange that a target names.
-fn numbers(target: &str) -> (usize, usize) {
+pub(super) fn numbers(target: &str) -> (usize, usize) {
     let mut numbers = target
         .trim_start_matches('/')
         .split('/')
@@ -476,7 +471,7 @@ fn numbers(target: &str) -> (usize, usize) {
     (next(), next())
 }
 
-fn words(head: &Head) -> String {
+pub(super) fn words(head: &Head) -> String {
     let mut words = head.start.join(" ");
     for (name, value) in &head.fields {
         let value = match name.as_str() {

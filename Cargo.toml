@@ -9,6 +9,9 @@ members = [
   "crates/kawa",
   "crates/poule",
   "crates/runtime-moonpool",
+  "crates/connectors/acme",
+  "crates/connectors/issuer",
+  "crates/connectors/contract",
   "crates/connectors/pki",
   "crates/connectors/prometheus",
   "crates/connectors/pulsar",
@@ -68,8 +71,13 @@ aws-lc-rs = { version = "^1.20.0", default-features = false }
 axum = "^0.8.9"
 base64 = "^0.23.1"
 bb8 = "^0.9.1"
+# The tokens of the connectors (`sozu-connector-contract`). Without its default features:
+# `datalog-macro` parses policies at compile time and `regex-full` brings the tables of
+# Unicode, and the contract uses neither. `pem` stays, for the root keys.
+biscuit-auth = { version = "^7.1.0", default-features = false, features = ["pem"] }
 clap = "^4.6.10"
 config = "^0.15.27"
+data-encoding = "^2.11.1"
 flate2 = "^1.1.11"
 futures = "^0.3.34"
 getrandom = "^0.4.4"
@@ -79,10 +87,15 @@ hickory-proto = "^0.26.4"
 hmac = { version = "^0.13.0", features = ["zeroize"] }
 hostname = "^0.4.2"
 http-body-util = "^0.1.5"
+httpdate = "^1.0.4"
 hyper = "^1.13.1"
 hyper-rustls = { version = "^0.27.11", default-features = false }
 hyper-util = "^0.1.22"
 idna = "^1.1.0"
+# The ACME client of `sozu-acme-connector`. Without its default features, which bring
+# an HTTP client that asks rustls for the provider of the process: the connector gives
+# its own, whose TLS names aws-lc-rs.
+instant-acme = { version = "^0.8.6", default-features = false, features = ["aws-lc-rs"] }
 itoa = "^1.0.19"
 jemallocator = "^0.5.4"
 kawa = { version = "^2.3.8", path = "crates/kawa", default-features = false }
@@ -149,13 +162,18 @@ socket2 = "^0.6.7"
 # Library target of the main process, for its simulations in `crates/testing/sim/`.
 sozu = { version = "^2.3.8", path = "crates/bin", default-features = false }
 sozu-client = { version = "^2.3.8", path = "crates/client" }
-# Library targets of the three companion connectors, so `crates/bin/` can run
-# them from a subcommand behind a feature (#2002/#2004) while staying free of
+# Library targets of the four companion connectors and of the issuer, so `crates/bin/`
+# can run them from a subcommand behind a feature (#2002/#2004) while staying free of
 # `async fn`: they expose blocking entry points that own their runtime.
+# `sozu-acme-connector` and `sozu-connector-issuer` are not published: see `RELEASE.md`.
+sozu-acme-connector = { version = "^2.3.8", path = "crates/connectors/acme" }
+sozu-connector-issuer = { version = "^2.3.8", path = "crates/connectors/issuer" }
 sozu-pki-connector = { version = "^2.3.8", path = "crates/connectors/pki" }
 sozu-prometheus-connector = { version = "^2.3.8", path = "crates/connectors/prometheus" }
 sozu-pulsar-connector = { version = "^2.3.8", path = "crates/connectors/pulsar" }
 sozu-command-lib = { version = "^2.3.8", path = "crates/command" }
+# What the `http` and `admin` connectors share. Not published, as `sozu-acme-connector`.
+sozu-connector-contract = { version = "^2.3.8", path = "crates/connectors/contract" }
 sozu-lib = { version = "^2.3.8", path = "crates/lib", default-features = false }
 # The other runtime of a worker, for `sozu-sim` and `sozu-differential`. None of the three
 # is ever published.
@@ -172,6 +190,7 @@ thiserror = "^2.0.21"
 time = "^0.3.55"
 tiny_http = "^0.12.0"
 tokio = "^1.55.0"
+tokio-rustls = { version = "^0.26.6", default-features = false }
 tokio-postgres = { version = "^0.7.19", default-features = false }
 toml = { version = "^1.2.3", features = ["preserve_order"] }
 tonic = { version = "^0.14.11", default-features = false }
@@ -184,6 +203,9 @@ urlencoding = "^2.1.3"
 # its deps through the workspace, so it is declared here too.
 windows-sys = { version = "^0.101.0", features = ["Win32_System_Memory"] }
 x509-parser = "^0.18.1"
+# Reads the OpenAPI documents of `sozu-connector-contract` in its tests. Already in the
+# tree of `config`.
+yaml-rust2 = { version = "^0.11.1", default-features = false }
 zeroize = "^1.9.2"
 
 # Dependencies for the `sozu top` TUI subcommand. All gated behind the

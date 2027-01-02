@@ -292,9 +292,16 @@ pub enum SubCmd {
         cmd: ConnectionAttemptsCmd,
     },
     /// Run a companion connector from this binary. Each connector has its
-    /// Cargo feature, on by default; without the feature the subcommand does
-    /// not exist.
-    #[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
+    /// Cargo feature, on by default except `connector-acme`, `connector-admin`
+    /// and `connector-http`; without the feature the subcommand does not exist.
+    /// `issuer` comes with each of the last two.
+    #[cfg(any(
+        feature = "connector-acme",
+        feature = "connector-admin",
+        feature = "connector-http",
+        feature = "connector-pki",
+        feature = "connector-pulsar"
+    ))]
     #[clap(
         name = "connector",
         about = "run a companion connector from this binary"
@@ -1698,7 +1705,7 @@ pub enum HttpListenerCmd {
         h2c_prior_knowledge: bool,
         #[clap(
             long = "drain-timeout-seconds",
-            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding before closing it; 0 closes it at once (default)"
+            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding, and an HTTP/1.1 connection between two requests stay open; 0 closes both at once. Unset: at once for WebSocket, 5 seconds for HTTP/1.1"
         )]
         drain_timeout_seconds: Option<u32>,
     },
@@ -1889,12 +1896,17 @@ pub enum HttpListenerCmd {
         h2_stream_idle_timeout_seconds: Option<u32>,
         #[clap(
             long,
+            help = "Seconds a stream past its idle timeout may stay until what its peer already sent is read; at most the idle timeout, 0 = none"
+        )]
+        h2_stream_read_grace_seconds: Option<u32>,
+        #[clap(
+            long,
             help = "Seconds to wait after GOAWAY(NO_ERROR) before force-closing; 0 = wait forever"
         )]
         h2_graceful_shutdown_deadline_seconds: Option<u32>,
         #[clap(
             long = "drain-timeout-seconds",
-            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding before closing it; 0 closes it at once (default)"
+            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding, and an HTTP/1.1 connection between two requests stay open; 0 closes both at once. Unset: at once for WebSocket, 5 seconds for HTTP/1.1"
         )]
         drain_timeout_seconds: Option<u32>,
         #[clap(
@@ -2048,7 +2060,7 @@ pub enum HttpsListenerCmd {
         no_elide_client_forwarding_headers: bool,
         #[clap(
             long = "drain-timeout-seconds",
-            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding before closing it; 0 closes it at once (default)"
+            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding, and an HTTP/1.1 connection between two requests stay open; 0 closes both at once. Unset: at once for WebSocket, 5 seconds for HTTP/1.1"
         )]
         drain_timeout_seconds: Option<u32>,
     },
@@ -2257,12 +2269,17 @@ pub enum HttpsListenerCmd {
         h2_stream_idle_timeout_seconds: Option<u32>,
         #[clap(
             long,
+            help = "Seconds a stream past its idle timeout may stay until what its peer already sent is read; at most the idle timeout, 0 = none"
+        )]
+        h2_stream_read_grace_seconds: Option<u32>,
+        #[clap(
+            long,
             help = "Seconds to wait after GOAWAY(NO_ERROR) before force-closing; 0 = wait forever"
         )]
         h2_graceful_shutdown_deadline_seconds: Option<u32>,
         #[clap(
             long = "drain-timeout-seconds",
-            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding before closing it; 0 closes it at once (default)"
+            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding, and an HTTP/1.1 connection between two requests stay open; 0 closes both at once. Unset: at once for WebSocket, 5 seconds for HTTP/1.1"
         )]
         drain_timeout_seconds: Option<u32>,
         #[clap(
@@ -3956,14 +3973,23 @@ mod tests {
         for (group, services) in [
             (
                 "connector",
-                [
-                    ("pulsar", cfg!(feature = "connector-pulsar")),
+                &[
+                    ("acme", cfg!(feature = "connector-acme")),
+                    (
+                        "issuer",
+                        cfg!(any(feature = "connector-admin", feature = "connector-http")),
+                    ),
                     ("pki", cfg!(feature = "connector-pki")),
-                ],
+                    ("pulsar", cfg!(feature = "connector-pulsar")),
+                    (
+                        "token",
+                        cfg!(any(feature = "connector-admin", feature = "connector-http")),
+                    ),
+                ][..],
             ),
             (
                 "exporter",
-                [
+                &[
                     ("pulsar", cfg!(feature = "exporter-pulsar")),
                     ("prometheus", cfg!(feature = "exporter-prometheus")),
                 ],
@@ -3979,7 +4005,7 @@ mod tests {
             for (name, built) in services {
                 assert_eq!(
                     found.is_some_and(|group| group.find_subcommand(name).is_some()),
-                    built,
+                    *built,
                     "`sozu {group} {name}`"
                 );
             }
@@ -3989,8 +4015,9 @@ mod tests {
     /// `--config` is the file of Sōzu: the help of the exporter named it for
     /// the exporter's own.
     #[cfg(any(
-        feature = "connector-pulsar",
+        feature = "connector-acme",
         feature = "connector-pki",
+        feature = "connector-pulsar",
         feature = "exporter-pulsar",
         feature = "exporter-prometheus"
     ))]
@@ -4021,6 +4048,12 @@ mod tests {
                 cfg!(feature = "connector-pki"),
                 "connector",
                 "pki",
+                "--connector-config",
+            ),
+            (
+                cfg!(feature = "connector-acme"),
+                "connector",
+                "acme",
                 "--connector-config",
             ),
         ] {
@@ -4090,8 +4123,16 @@ pub enum ExporterCmd {
     },
 }
 
-/// Connectors available in this build. One variant per `connector-*` feature.
-#[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
+/// Connectors available in this build. One variant per `connector-*` feature, and the
+/// tokens of the `http` and `admin` connectors, which are to come: their issuer, and
+/// what their holders do with them.
+#[cfg(any(
+    feature = "connector-acme",
+    feature = "connector-admin",
+    feature = "connector-http",
+    feature = "connector-pki",
+    feature = "connector-pulsar"
+))]
 #[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
 pub enum ConnectorCmd {
     /// Consume a Pulsar topic and apply the requests it carries to Sōzu.
@@ -4125,5 +4166,47 @@ pub enum ConnectorCmd {
         // The names of the option and of the field: see `Pulsar` above.
         #[clap(short = 'n', long = "connector-config")]
         connector_config: Option<PathBuf>,
+    },
+    /// Obtain certificates from an ACME server, such as Let's Encrypt, renew
+    /// them and load them into Sōzu.
+    ///
+    /// `-c` and `-n` are those of `sozu connector pki`.
+    #[cfg(feature = "connector-acme")]
+    #[clap(
+        name = "acme",
+        about = "obtain certificates from an ACME server and load them into Sōzu"
+    )]
+    Acme {
+        /// Path to the connector's configuration file. Omitted, the connector
+        /// searches its usual locations, as the standalone binary does.
+        //
+        // The names of the option and of the field: see `Pulsar` above.
+        #[clap(short = 'n', long = "connector-config")]
+        connector_config: Option<PathBuf>,
+    },
+    /// Sign the tokens and the certificates that the `http` and `admin`
+    /// connectors accept, and revoke the tokens.
+    ///
+    /// The issuer alone holds the private root key. Run it on a machine, or at
+    /// least under an account, that no connector uses. It reads no configuration
+    /// of Sōzu, and runs where there is no Sōzu. The global `--json` prints its
+    /// answers in JSON.
+    #[cfg(any(feature = "connector-admin", feature = "connector-http"))]
+    #[clap(
+        name = "issuer",
+        about = "sign the tokens and the certificates of the connectors, and revoke the tokens"
+    )]
+    Issuer(sozu_connector_issuer::cli::IssuerArgs),
+    /// Read a token that the issuer signed, or make one that does less from the
+    /// token of a client.
+    ///
+    /// The holder of a token can do it: it needs neither a key nor the issuer.
+    /// It reads no configuration of Sōzu, and runs where there is no Sōzu. The
+    /// global `--json` prints its answers in JSON.
+    #[cfg(any(feature = "connector-admin", feature = "connector-http"))]
+    #[clap(name = "token", about = "read a token, or make one that does less")]
+    Token {
+        #[clap(subcommand)]
+        cmd: sozu_connector_issuer::cli::token::TokenCmd,
     },
 }

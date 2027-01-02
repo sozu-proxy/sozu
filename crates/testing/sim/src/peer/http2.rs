@@ -47,7 +47,7 @@ impl Default for Settings {
 }
 
 /// How one side cuts what it says into frames.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Style {
     /// How much a frame holds at most.
     pub piece: usize,
@@ -60,6 +60,19 @@ pub struct Style {
     pub pauses: bool,
     /// How much padding a DATA frame carries.
     pub padding: Option<u8>,
+}
+
+impl Default for Style {
+    /// As few frames as every peer takes.
+    fn default() -> Self {
+        Style {
+            piece: 16_384,
+            ends_alone: false,
+            starts_alone: false,
+            pauses: false,
+            padding: None,
+        }
+    }
 }
 
 /// How far the message that comes on a stream is.
@@ -109,6 +122,8 @@ struct Block {
 pub struct Http2 {
     /// What it receives.
     kind: Kind,
+    /// What its requests say of the connection.
+    scheme: &'static str,
     /// How many bytes came before `bytes`.
     read: usize,
     bytes: Vec<u8>,
@@ -118,6 +133,8 @@ pub struct Http2 {
     settled: bool,
     block: Option<Block>,
     events: VecDeque<Event>,
+    /// The streams that both sides reset, this one first.
+    crossed: VecDeque<u32>,
 
     out: VecDeque<u8>,
     written: usize,
@@ -162,12 +179,14 @@ impl Http2 {
         decoder.set_max_allowed_table_size(4096);
         let mut endpoint = Http2 {
             kind,
+            scheme: "http",
             read: 0,
             bytes: Vec::new(),
             preface: kind == Kind::Request,
             settled: false,
             block: None,
             events: VecDeque::new(),
+            crossed: VecDeque::new(),
             out: VecDeque::new(),
             written: 0,
             settled_at: None,
@@ -193,6 +212,18 @@ impl Http2 {
         }
         endpoint.announce(settings);
         endpoint
+    }
+
+    /// It asks for `https` targets.
+    pub fn over_tls(mut self) -> Self {
+        self.scheme = "https";
+        self
+    }
+
+    /// Whether a window holds back some of what it says on `stream`.
+    pub fn is_held_back(&self, stream: u32) -> bool {
+        let stream = self.streams.get(&stream);
+        stream.is_some_and(|it| !it.reset && (!it.waiting.is_empty() || (it.ends && !it.done)))
     }
 
     fn announce(&mut self, settings: Settings) {
@@ -408,9 +439,9 @@ impl Http2 {
             Content::Reset(code) => {
                 let known = self.streams.get_mut(&stream);
                 let known = known.ok_or(Malformed(format!("RST_STREAM on idle {stream}")))?;
-                if !known.reset {
-                    known.reset = true;
-                    self.events.push_back(Event::Reset(stream, code));
+                match std::mem::replace(&mut known.reset, true) {
+                    false => self.events.push_back(Event::Reset(stream, code)),
+                    true => self.crossed.push_back(stream),
                 }
             }
             Content::Settings(_) if frame.has(ACK) => self.read_acknowledgement()?,
@@ -665,7 +696,7 @@ impl Endpoint for Http2 {
             Kind::Request => vec![(":status", start[1])],
             Kind::Response => vec![
                 (":method", start[0]),
-                (":scheme", "http"),
+                (":scheme", self.scheme),
                 (":path", start[1]),
             ],
         };
@@ -770,6 +801,14 @@ impl Endpoint for Http2 {
 
     fn is_acknowledged(&self) -> bool {
         self.pings == 0 && self.announced.is_empty()
+    }
+
+    fn crossed_reset(&mut self) -> Option<u32> {
+        self.crossed.pop_front()
+    }
+
+    fn takes_requests(&self) -> bool {
+        self.ours.max_concurrent_streams > 0
     }
 
     fn frame_at(&self, at: usize) -> Option<(u32, usize)> {

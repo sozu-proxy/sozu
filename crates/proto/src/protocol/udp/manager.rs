@@ -380,11 +380,6 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
             self.drop_datagram(DropReason::Truncated);
             return;
         }
-        // No backend cluster configured → nothing to route to.
-        if self.cluster.cluster.is_empty() {
-            self.drop_datagram(DropReason::NoBackend);
-            return;
-        }
         // Extract the flow key; rejection allocates nothing.
         let key = match self.extractor.flow_key(src, payload, &self.cluster) {
             Some(key) => key,
@@ -397,6 +392,14 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
         // Tracked flow → reuse its backend (two-tier selection).
         if let Some(&flow_id) = self.table.get(&key) {
             self.forward_on_existing_flow(flow_id, dst, payload, now);
+            return;
+        }
+
+        // No cluster → no backend for a new flow. Asked behind the lookup: the
+        // flows of a frontend that is removed keep the backend and the contract
+        // they were admitted with, both ways, until they end.
+        if self.cluster.cluster.is_empty() {
+            self.drop_datagram(DropReason::NoBackend);
             return;
         }
 
@@ -2802,6 +2805,53 @@ mod tests {
             },
             now,
         );
+        assert_eq!(mgr.flow_count(), 1);
+    }
+
+    /// Taking the cluster away, what `UdpProxy::remove_udp_front`
+    /// (`crates/proto/src/udp.rs`) does, stops new flows and leaves the live
+    /// ones whole. The client side used to be cut while the replies went on
+    /// passing, each one keeping a flow alive that its client could not use.
+    ///
+    /// To SEE THIS RED: in `UdpManager::on_client_datagram`, ask for the
+    /// cluster before the flow lookup.
+    #[test]
+    fn a_removed_frontend_keeps_both_ways_of_its_live_flows() {
+        let mut mgr = UdpManager::new(cluster("dns"), 16, 65535, 7);
+        let now = Instant::now();
+        let src = client(1, 1000);
+        let flow = admitted(&send_from(&mut mgr, src, now)).expect("admitted");
+
+        mgr.handle_input(
+            ManagerInput::Config(ConfigEvent::SetCluster(ClusterConfig::default())),
+            now,
+        );
+        drain(&mut mgr);
+
+        let outs = send_from(&mut mgr, src, now);
+        assert!(
+            outs.iter().any(|o| matches!(o, Output::SendToBackend(_))),
+            "the client of a live flow still reaches its backend: {outs:?}"
+        );
+        assert!(
+            !outs.iter().any(|o| matches!(o, Output::Drop(_))),
+            "{outs:?}"
+        );
+        mgr.handle_input(
+            ManagerInput::BackendDatagram {
+                flow,
+                payload: b"reply",
+            },
+            now,
+        );
+        let outs = drain(&mut mgr);
+        assert!(
+            outs.iter().any(|o| matches!(o, Output::SendToClient(_))),
+            "{outs:?}"
+        );
+
+        let outs = send_from(&mut mgr, client(2, 1000), now);
+        assert!(has(&outs, &Output::Drop(DropReason::NoBackend)), "{outs:?}");
         assert_eq!(mgr.flow_count(), 1);
     }
 

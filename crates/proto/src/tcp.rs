@@ -2619,8 +2619,8 @@ impl TcpListener {
     /// How long a soft stop lets the TCP sessions of this listener keep forwarding,
     /// from its `drain_timeout_seconds`: `None` when unset or `0`, the
     /// historical close on the first pass of the soft stop. Read on every
-    /// pass of the drain (`TcpSession::soft_stop_drain`), so it is the value the listener holds
-    /// when the worker soft-stops that counts.
+    /// pass of the drain (`TcpSession::soft_stop_drain`), so a patch also counts for the
+    /// sessions that are draining already.
     pub fn drain_timeout(&self) -> Option<std::time::Duration> {
         crate::drain_timeout_from_seconds(self.config.drain_timeout_seconds)
     }
@@ -2702,6 +2702,10 @@ impl TcpListener {
     ///   routes, or an SNI-scoped frontend added to a listener that already
     ///   has a no-SNI catch-all cluster (mirrors
     ///   `ConfigError::TcpListenerMixesSniAndNoSni`).
+    /// - a no-SNI frontend added to a listener whose no-SNI frontend is of
+    ///   another cluster (`ConfigState::add_tcp_frontend` refuses it too): the
+    ///   listener would route where the state of the worker does not say. The
+    ///   same frontend once more changes nothing, and is accepted.
     /// - an ALPN protocol, or a catch-all (empty `alpn`), that overlaps an
     ///   existing route already registered for the same `(address, sni)`
     ///   (mirrors `ConfigError::TcpFrontendAlpnOverlap` /
@@ -2733,6 +2737,17 @@ impl TcpListener {
                     return reject(
                         "a no-SNI frontend cannot be added to a listener that already has \
                          SNI-scoped routes"
+                            .to_string(),
+                    );
+                }
+                if self
+                    .cluster_id
+                    .as_deref()
+                    .is_some_and(|current| current != front.cluster_id)
+                {
+                    return reject(
+                        "a no-SNI frontend cannot be added to a listener that already has one, \
+                         of another cluster"
                             .to_string(),
                     );
                 }
@@ -3531,6 +3546,10 @@ impl<N: Network> TcpProxy<N> {
 
         if let Some(token) = self.listener_token(address) {
             self.sockets.close(&self.registry, token);
+            // Its frontends outlive it in the state of the worker, not here: the
+            // removal of one of them finds no listener, so nothing else would.
+            self.fronts
+                .retain(|_, listener_token| *listener_token != token);
         }
         self.listeners.retain(|_, l| !l.borrow().is(address));
         self.listeners.len() < len
@@ -3553,10 +3572,9 @@ impl<N: Network> TcpProxy<N> {
         Ok(token)
     }
 
-    /// Forget every listener, and close its socket. A socket that cannot be
+    /// Close the socket of every listener. A socket that cannot be
     /// deregistered does not fail the stop: it is closed all the same.
-    fn close_listeners(&mut self) {
-        self.listeners.clear();
+    fn close_sockets(&mut self) {
         self.sockets.close_all(&self.registry);
     }
 }
@@ -3590,12 +3608,16 @@ impl<N: Network + 'static> ProxyConfiguration for TcpProxy<N> {
                     log_module_context!(),
                     message.id
                 );
-                self.close_listeners();
+                // The listeners stay: the sessions still open keep them, and the
+                // orders that change them go on until the worker leaves.
+                self.close_sockets();
                 WorkerResponse::processing(message.id)
             }
             RequestType::HardStop(_) => {
                 info!("{} {} hard shutdown", log_module_context!(), message.id);
-                self.close_listeners();
+                self.listeners.clear();
+                self.fronts.clear();
+                self.close_sockets();
                 WorkerResponse::ok(message.id)
             }
             RequestType::Status(_) => {
@@ -5381,6 +5403,60 @@ mod sni_routing_tests {
             None
         );
         assert_eq!(proxy.fronts.get("cluster-legacy"), None);
+    }
+
+    /// The no-SNI frontend of a listener is replaced by its removal, not by the
+    /// one of another cluster: the state of the worker refuses that one, and
+    /// would go on naming the first.
+    ///
+    /// TO SEE THIS RED: in `TcpListener::validate_new_tcp_front`, do not look at
+    /// the cluster of the listener for a frontend without SNI.
+    #[test]
+    fn a_listener_keeps_its_cluster_until_its_frontend_is_removed() {
+        let mut proxy = test_proxy();
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let config = ListenerBuilder::new_tcp(address).to_tcp(None).unwrap();
+        proxy.add_listener(config, Token(0)).unwrap();
+        let front = |cluster: &str| RequestTcpFrontend {
+            address,
+            ..frontend(cluster, None, &[])
+        };
+        let routed = |proxy: &TcpProxy| proxy.listeners[&Token(0)].borrow().cluster_id.clone();
+
+        proxy.add_tcp_front(front("first")).unwrap();
+        proxy.add_tcp_front(front("first")).unwrap();
+        assert!(matches!(
+            proxy.add_tcp_front(front("second")),
+            Err(ProxyError::InvalidTcpFrontend { .. })
+        ));
+        assert_eq!(routed(&proxy).as_deref(), Some("first"));
+
+        proxy.remove_tcp_front(front("first")).unwrap();
+        proxy.add_tcp_front(front("second")).unwrap();
+        assert_eq!(routed(&proxy).as_deref(), Some("second"));
+    }
+
+    /// A listener that is removed before its frontends takes their entries with
+    /// it, and leaves those of the other listeners.
+    ///
+    /// TO SEE THIS RED: in `TcpProxy::remove_listener`, keep `fronts` as it is.
+    #[test]
+    fn a_removed_listener_takes_the_entries_of_its_frontends() {
+        let mut proxy = test_proxy();
+        let addresses = [(); 2].map(|()| SocketAddress::new_v4(127, 0, 0, 1, provide_port()));
+        for (index, address) in addresses.into_iter().enumerate() {
+            let config = ListenerBuilder::new_tcp(address).to_tcp(None).unwrap();
+            proxy.add_listener(config, Token(index)).unwrap();
+            let front = frontend(&format!("cluster-{index}"), None, &[]);
+            proxy
+                .add_tcp_front(RequestTcpFrontend { address, ..front })
+                .unwrap();
+        }
+
+        assert!(proxy.remove_listener(&addresses[0].into()));
+
+        let left: Vec<_> = proxy.fronts.iter().collect();
+        assert_eq!(left, [(&"cluster-1".into(), &Token(1))]);
     }
 
     // ---- add_tcp_front hard-rejects routing-corrupting requests --------

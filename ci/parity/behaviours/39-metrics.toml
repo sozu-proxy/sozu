@@ -4,6 +4,7 @@ note = "What is counted, under which labels, for how long, and how it leaves the
 [[behaviour]]
 name = "A counter, a gauge and a histogram keep their value, never go below zero, and do not allocate"
 tests = ["sozu_lib::metrics::local_drain::tests::*"]
+core = true
 
 [[behaviour]]
 name = "Rows disappear with their cluster or backend, and a late event does not bring them back"
@@ -13,6 +14,7 @@ tests = [
   "sozu_lib::metrics::network_drain::tests::*",
   "sozu_e2e::tests::metrics_lifecycle_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "A session of a removed cluster never counts for the cluster that took its name"
@@ -23,29 +25,36 @@ tests = [
   "sozu_e2e::tests::metrics_lifecycle_tests::*old_*",
   "external_session_metrics_literal::*",
 ]
+core = true
 
 [[behaviour]]
 name = "The level of detail follows the configuration, raised for a while by a lease"
 tests = ["sozu_lib::metrics::tests::*"]
+runtimes = ["lease_on_the_metrics_that_ends"]
 
 [[behaviour]]
 name = "Leases keep their invariants under random clients and clocks (simulation)"
 tests = ["crates/testing/sim/tests/metrics_lease_sim.rs::*"]
+core = true
 
 [[behaviour]]
 name = "The collector receives whole lines, after an outage too"
 tests = ["sozu_lib::metrics::writer::tests::*"]
+one_runtime = "The lines leave through a `StatsdSocket`, and only mio has one: no simulation holds a collector."
 
 [[behaviour]]
 name = "A query for metrics answers with the metrics, the clusters and the backends that it names, and says which ones have none"
 tests = []
 gap = "The initial state showed other backends, and nothing at all for a list with one cluster without a metric. `a_query_answers_with_what_it_names_and_no_more` and `an_id_without_a_metric_is_named_in_the_answer` came with the fix."
+core = true
 
 [[behaviour]]
 name = "A line for statsd stays whole, whatever the ids of its cluster and of its backend"
 tests = []
 gap = "The initial state wrote the ids as they are, and the `:` of an address cut the line. `an_id_does_not_cut_the_line_that_holds_it` came with the fix."
+core = true
 
 [[behaviour]]
 name = "Every key the code emits is one of the declared names"
 tests = ["metric_names::*"]
+core = true

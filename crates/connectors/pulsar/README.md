@@ -120,10 +120,14 @@ deduplicate = true
 
 With `true`, the connector applies each request to a
 [Sōzu state](https://docs.rs/sozu-command-lib/latest/sozu_command_lib/state/struct.ConfigState.html)
-of its own, and leaves out of the batch the ones that this state refuses, such as
-a cluster that is already there. The state starts empty with the connector: it
-knows the requests received since then, and not what Sōzu had before. With
-`false`, every request goes to Sōzu.
+of its own, and leaves out of the batch the ones that add a frontend or a
+listener that this state already holds. The state starts empty with the connector,
+and again when Sōzu restarts: it knows the requests received since then, and not
+what Sōzu had before. So a removal, or a change to something that the state does
+not know, always goes to Sōzu. The state does not know either what another client
+of the command socket changes: when one removes a frontend that the connector had
+sent, a message that adds it again is left out. With `false`, every request goes
+to Sōzu.
 
 ### Broker TLS
 

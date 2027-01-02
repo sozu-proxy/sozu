@@ -1,0 +1,31 @@
+// Direct client of lb-03 that deploys one application: bound to its certificate, and kept to the two
+// backend clusters of the shop. Its rights say on which types, `only_backend_cluster` says on which
+// backend clusters.
+schema(1);
+lb_cluster("jardin");
+token_type("client");
+subject("client:deploy-shop");
+holder("client:deploy-shop");
+expires_at({expires_at});
+
+audience("http:lb-03");
+
+only_backend_cluster("shop-web");
+only_backend_cluster("shop-api");
+
+right("instance:read", "instance");
+right("operation:read", "instance");
+right("metrics:read", "instance");
+right("event:read", "instance");
+right("config:read", "listener");
+right("config:read", "frontend");
+right("config:read", "backend-cluster");
+right("config:read", "backend");
+right("config:read", "limit");
+right("certificate:read", "certificate");
+right("config:apply", "listener");
+right("config:apply", "frontend");
+right("config:apply", "backend");
+right("config:delete", "backend-cluster");
+right("config:delete", "frontend");
+right("config:delete", "backend");

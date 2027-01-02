@@ -1,0 +1,18 @@
+// Mandate that Alice granted: carry r42 to lb-01 and lb-03, three types of resources.
+// Neither `config:delete`, nor certificates, nor lb-02: Alice did not ask for them.
+schema(1);
+lb_cluster("jardin");
+token_type("mandate");
+subject("controller:jardin");
+holder("admin:jardin");
+expires_at({expires_at});
+
+mandate("mdt-01KDT0N2");
+mandate_revision("r42");
+
+audience("http:lb-01");
+audience("http:lb-03");
+
+right("config:apply", "frontend");
+right("config:apply", "backend-cluster");
+right("config:apply", "backend");

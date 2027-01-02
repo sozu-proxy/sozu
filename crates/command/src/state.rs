@@ -16,7 +16,10 @@ use prost::{Message, UnknownEnumValue};
 use crate::{
     ObjectKind,
     certificate::{CertificateError, Fingerprint, IgnoredBlocks, calculate_fingerprint},
-    config::{validate_answer_policy, validate_sni_pattern, validate_weighted_clusters},
+    config::{
+        h2_stream_read_grace_maximum, validate_answer_policy, validate_sni_pattern,
+        validate_weighted_clusters,
+    },
     listener_key::{InterfaceError, ListenerKey, validate_listener_interface},
     proto::{
         command::{
@@ -432,6 +435,12 @@ fn validated_listener_key(key: ListenerKey) -> Result<ListenerKey, StateError> {
         validate_listener_interface(interface).map_err(StateError::ListenerInterface)?;
     }
     Ok(key)
+}
+
+/// Whether none of `listeners` is at `address`, whatever its interface.
+fn is_absent<T>(listeners: &BTreeMap<ListenerKey, T>, address: SocketAddress) -> bool {
+    let address = SocketAddr::from(address);
+    !listeners.keys().any(|key| key.address == address)
 }
 
 /// The one listener an update patch names by `address`: the patch carries no
@@ -2505,6 +2514,16 @@ impl ConfigState {
             validate_forwarded_headers(v)?;
         }
         let current = &self.http_listeners[&key];
+        validate_h2_stream_read_grace_patch(
+            (
+                patch.h2_stream_read_grace_seconds,
+                patch.h2_stream_idle_timeout_seconds,
+            ),
+            (
+                current.h2_stream_read_grace_seconds,
+                current.h2_stream_idle_timeout_seconds,
+            ),
+        )?;
         validate_proxy_protocol_trusted_sources_patch(
             patch.proxy_protocol_trusted_sources.as_ref(),
             patch.expect_proxy,
@@ -2612,6 +2631,9 @@ impl ConfigState {
         if let Some(v) = patch.h2_stream_idle_timeout_seconds {
             listener.h2_stream_idle_timeout_seconds = Some(v);
         }
+        if let Some(v) = patch.h2_stream_read_grace_seconds {
+            listener.h2_stream_read_grace_seconds = Some(v);
+        }
         // 0 is valid for graceful_shutdown_deadline (means "wait forever")
         if let Some(v) = patch.h2_graceful_shutdown_deadline_seconds {
             listener.h2_graceful_shutdown_deadline_seconds = Some(v);
@@ -2697,6 +2719,16 @@ impl ConfigState {
             validate_hsts_patch(hsts)?;
         }
         let current = &self.https_listeners[&key];
+        validate_h2_stream_read_grace_patch(
+            (
+                patch.h2_stream_read_grace_seconds,
+                patch.h2_stream_idle_timeout_seconds,
+            ),
+            (
+                current.h2_stream_read_grace_seconds,
+                current.h2_stream_idle_timeout_seconds,
+            ),
+        )?;
         validate_proxy_protocol_trusted_sources_patch(
             patch.proxy_protocol_trusted_sources.as_ref(),
             patch.expect_proxy,
@@ -2818,6 +2850,9 @@ impl ConfigState {
         }
         if let Some(v) = patch.h2_stream_idle_timeout_seconds {
             listener.h2_stream_idle_timeout_seconds = Some(v);
+        }
+        if let Some(v) = patch.h2_stream_read_grace_seconds {
+            listener.h2_stream_read_grace_seconds = Some(v);
         }
         // 0 is valid for graceful_shutdown_deadline (means "wait forever")
         if let Some(v) = patch.h2_graceful_shutdown_deadline_seconds {
@@ -4079,10 +4114,6 @@ impl ConfigState {
     /// removed, and a worker gives them to the listener that comes back
     /// (`Worker::notify_add_https_listener`, `crates/proto/src/server.rs`).
     pub fn waits_for_its_listener(&self, request: &RequestType) -> bool {
-        fn is_absent<T>(listeners: &BTreeMap<ListenerKey, T>, address: SocketAddress) -> bool {
-            let address = SocketAddr::from(address);
-            !listeners.keys().any(|key| key.address == address)
-        }
         match request {
             RequestType::AddHttpFrontend(front)
             | RequestType::AddHttpFrontendWithSilentClose(front)
@@ -4105,6 +4136,37 @@ impl ConfigState {
             RequestType::AddCertificate(add) => is_absent(&self.https_listeners, add.address),
             RequestType::AddTcpFrontend(front) => is_absent(&self.tcp_listeners, front.address),
             RequestType::AddUdpFrontend(front) => is_absent(&self.udp_listeners, front.address),
+            _ => false,
+        }
+    }
+
+    /// Whether `request` removes or replaces a frontend or a certificate at an address
+    /// where this state holds no listener that takes it. No proxy has it then
+    /// ([`Self::waits_for_its_listener`]): this state is all there is to change.
+    pub fn changes_what_waits_for_its_listener(&self, request: &RequestType) -> bool {
+        match request {
+            RequestType::RemoveHttpFrontend(front)
+            | RequestType::RemoveHttpFrontendWithHeaderPredicates(front) => {
+                is_absent(&self.http_listeners, front.address)
+            }
+            RequestType::ReplaceHttpFrontend(replace) => {
+                is_absent(&self.http_listeners, replace.frontend.address)
+            }
+            RequestType::RemoveHttpsFrontend(front)
+            | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front) => {
+                is_absent(&self.https_listeners, front.address)
+            }
+            RequestType::ReplaceHttpsFrontend(replace) => {
+                is_absent(&self.https_listeners, replace.frontend.address)
+            }
+            RequestType::RemoveCertificate(remove) => {
+                is_absent(&self.https_listeners, remove.address)
+            }
+            RequestType::ReplaceCertificate(replace) => {
+                is_absent(&self.https_listeners, replace.address)
+            }
+            RequestType::RemoveTcpFrontend(front) => is_absent(&self.tcp_listeners, front.address),
+            RequestType::RemoveUdpFrontend(front) => is_absent(&self.udp_listeners, front.address),
             _ => false,
         }
     }
@@ -5872,6 +5934,35 @@ macro_rules! require_h2_knob_floor {
     };
 }
 
+/// Refuse an `h2_stream_read_grace_seconds` longer than the deadline it comes after
+/// (`h2_stream_read_grace_maximum`, `crates/command/src/config.rs`).
+fn validate_h2_stream_read_grace(
+    h2_stream_read_grace_seconds: Option<u32>,
+    h2_stream_idle_timeout_seconds: Option<u32>,
+) -> Result<(), StateError> {
+    let maximum = h2_stream_read_grace_maximum(h2_stream_idle_timeout_seconds);
+    if h2_stream_read_grace_seconds.is_some_and(|seconds| seconds > maximum) {
+        return Err(StateError::InvalidValue {
+            field: "h2_stream_read_grace_seconds",
+            reason: "must be <= h2_stream_idle_timeout_seconds, or 30 when that is unset",
+        });
+    }
+    Ok(())
+}
+
+/// `validate_h2_stream_read_grace` for what a listener would have once patched. Both take
+/// its `h2_stream_read_grace_seconds` first and its `h2_stream_idle_timeout_seconds` then.
+/// A patch that brings neither is not refused for what the listener has.
+pub fn validate_h2_stream_read_grace_patch(
+    patch: (Option<u32>, Option<u32>),
+    current: (Option<u32>, Option<u32>),
+) -> Result<(), StateError> {
+    if patch == (None, None) {
+        return Ok(());
+    }
+    validate_h2_stream_read_grace(patch.0.or(current.0), patch.1.or(current.1))
+}
+
 /// Validate all H2 flood knobs in an HTTP listener patch.
 ///
 /// Every flood-detector knob (including stream-0 WINDOW_UPDATE) requires a
@@ -5927,7 +6018,10 @@ pub fn validate_h2_flood_knobs_http_listener(
     config: &HttpListenerConfig,
 ) -> Result<(), StateError> {
     crate::for_each_h2_knob_floor!(require_h2_knob_floor, config);
-    Ok(())
+    validate_h2_stream_read_grace(
+        config.h2_stream_read_grace_seconds,
+        config.h2_stream_idle_timeout_seconds,
+    )
 }
 
 /// Validate the H2 knobs of a complete HTTPS listener configuration, on the
@@ -5937,7 +6031,10 @@ pub fn validate_h2_flood_knobs_https_listener(
     config: &HttpsListenerConfig,
 ) -> Result<(), StateError> {
     crate::for_each_h2_knob_floor!(require_h2_knob_floor, config);
-    Ok(())
+    validate_h2_stream_read_grace(
+        config.h2_stream_read_grace_seconds,
+        config.h2_stream_idle_timeout_seconds,
+    )
 }
 
 /// Give a listener the pages of a patch. The main process records them with this, and the
@@ -15938,6 +16035,99 @@ pub(crate) mod tests {
             Some(disabled),
             "a patch without hsts keeps the recorded policy"
         );
+    }
+
+    /// A patch is judged by what the listener would have, whichever of the two it brings, and
+    /// refused whole. A listener whose saved state broke the rule still takes the other
+    /// patches.
+    ///
+    /// To SEE THIS RED: judge the patch alone in `validate_h2_stream_read_grace_patch`, or
+    /// drop its first test, or the call of it from `update_http_listener` or
+    /// `update_https_listener`.
+    #[test]
+    fn a_listener_patch_keeps_the_h2_stream_read_grace_within_the_idle_timeout() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8443);
+        // What the listener has, then the patch, as (read grace, idle timeout).
+        for (has, patch, is_accepted) in [
+            ((None, None), (Some(30), None), true),
+            ((None, None), (Some(31), None), false),
+            ((None, None), (Some(31), Some(40)), true),
+            ((None, Some(5)), (Some(6), None), false),
+            ((Some(6), Some(10)), (None, Some(5)), false),
+            ((Some(6), Some(10)), (Some(5), Some(5)), true),
+            ((Some(6), Some(5)), (None, None), true),
+        ] {
+            let mut state = ConfigState::new();
+            let http = HttpListenerConfig {
+                address,
+                h2_stream_read_grace_seconds: has.0,
+                h2_stream_idle_timeout_seconds: has.1,
+                ..Default::default()
+            };
+            let https = HttpsListenerConfig {
+                address,
+                h2_stream_read_grace_seconds: has.0,
+                h2_stream_idle_timeout_seconds: has.1,
+                ..Default::default()
+            };
+            let http_patch = UpdateHttpListenerConfig {
+                address,
+                sticky_name: Some("PATCHED".to_owned()),
+                h2_stream_read_grace_seconds: patch.0,
+                h2_stream_idle_timeout_seconds: patch.1,
+                ..Default::default()
+            };
+            let https_patch = UpdateHttpsListenerConfig {
+                address,
+                sticky_name: Some("PATCHED".to_owned()),
+                h2_stream_read_grace_seconds: patch.0,
+                h2_stream_idle_timeout_seconds: patch.1,
+                ..Default::default()
+            };
+            for (add, update) in [
+                (
+                    RequestType::AddHttpListener(http),
+                    RequestType::UpdateHttpListener(http_patch),
+                ),
+                (
+                    RequestType::AddHttpsListener(https),
+                    RequestType::UpdateHttpsListener(https_patch),
+                ),
+            ] {
+                state.dispatch(&add.into()).expect("the listener is added");
+                let patched = state.dispatch(&update.into());
+                assert_eq!(
+                    patched.is_ok(),
+                    is_accepted,
+                    "{has:?} {patch:?}: {patched:?}"
+                );
+            }
+            let http = state.http_listeners.values().next().expect("the HTTP one");
+            let https = state
+                .https_listeners
+                .values()
+                .next()
+                .expect("the HTTPS one");
+            let merged = match is_accepted {
+                true => (patch.0.or(has.0), patch.1.or(has.1)),
+                false => has,
+            };
+            assert_eq!(
+                (
+                    http.h2_stream_read_grace_seconds,
+                    http.h2_stream_idle_timeout_seconds
+                ),
+                merged
+            );
+            assert_eq!(
+                (
+                    https.h2_stream_read_grace_seconds,
+                    https.h2_stream_idle_timeout_seconds
+                ),
+                merged
+            );
+            assert_eq!(http.sticky_name == "PATCHED", is_accepted);
+        }
     }
 
     /// HTTP listener: flood knob 0 is rejected.

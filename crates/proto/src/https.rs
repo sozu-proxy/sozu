@@ -25,7 +25,10 @@ use rustls::{
     CipherSuite, ProtocolVersion, RootCertStore, ServerConfig as RustlsServerConfig,
     ServerConnection, SupportedCipherSuite,
     crypto::CryptoProvider,
-    pki_types::{CertificateDer, CertificateRevocationListDer, pem::PemObject},
+    pki_types::{
+        CertificateDer, CertificateRevocationListDer,
+        pem::{self, PemObject},
+    },
     server::WebPkiClientVerifier,
 };
 use rusty_ulid::Ulid;
@@ -45,14 +48,15 @@ use sozu_command::{
     response::HttpFrontend,
     state::{
         ClusterId, validate_alpn_protocols, validate_forwarded_headers,
-        validate_h2_flood_knobs_https, validate_proxy_protocol_trusted_sources,
-        validate_proxy_protocol_trusted_sources_patch, validate_sozu_id_header,
+        validate_h2_flood_knobs_https, validate_h2_stream_read_grace_patch,
+        validate_proxy_protocol_trusted_sources, validate_proxy_protocol_trusted_sources_patch,
+        validate_sozu_id_header,
     },
 };
 
 use crate::metrics::names;
 use crate::{
-    AcceptError, CachedTags, FrontendFromRequestError, FrontendSilence, Interest,
+    AcceptError, CachedTags, FrontendFromRequestError, FrontendSilence, Http1Exchange, Interest,
     L7ListenerHandler, L7Proxy, ListenerError, ListenerHandler, Protocol, ProxyConfiguration,
     ProxyError, ProxySession, SessionIsToBeClosed, SessionMetrics, SessionResult,
     StateMachineBuilder, StateResult, Token,
@@ -65,7 +69,7 @@ use crate::{
         Pipe, SessionState,
         http::answers::HttpAnswers,
         http::parser::{Method, hostname_and_port},
-        mux::{self, MuxTls},
+        mux::{self, MuxTls, idle_backends::IdleBackends},
         proxy_protocol::{expect::ExpectProxyProtocol, source::ProxySourceGate},
         rustls::TlsHandshake,
     },
@@ -179,7 +183,7 @@ thread_local! {
     /// worker build listener contexts on their single event-loop thread, so
     /// this is once per process for them; libtest runs each test on its own
     /// thread, so each test starts empty.
-    static LOGGED_KX_SKIPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    pub(crate) static LOGGED_KX_SKIPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Whether `summary` is a skip warning this thread has not logged yet.
@@ -354,6 +358,9 @@ pub struct HttpsSession<N: Network<Stream: HttpsStream>> {
     /// (PROXY header or ClientHello), so the session is silent from accept
     /// until its frontend first turns readable.
     silence: FrontendSilence,
+    /// The pass of a soft stop that left this connection one more turn, once
+    /// its time to send its next request was over (`SoftStopDrain::for_http1`).
+    last_turn: Option<Instant>,
     state: HttpsStateMachine<N::Stream>,
 }
 
@@ -451,6 +458,7 @@ impl<N: Network<Stream: HttpsStream> + 'static> HttpsSession<N> {
             proxy,
             public_address,
             silence: FrontendSilence::new(clock::now()),
+            last_turn: None,
             state,
         }
     }
@@ -1154,7 +1162,7 @@ impl<N: Network<Stream: HttpsStream> + 'static> ProxySession for HttpsSession<N>
 
     fn yielded(&mut self) -> bool {
         match &mut self.state {
-            HttpsStateMachine::Mux(mux) => mux.take_loop_budget_yield(),
+            HttpsStateMachine::Mux(mux) => mux.yielded(),
             _ => false,
         }
     }
@@ -1235,7 +1243,11 @@ impl<N: Network<Stream: HttpsStream> + 'static> ProxySession for HttpsSession<N>
     /// A WebSocket pipe drains like a TCP session: it keeps forwarding until
     /// either peer closes it or the listener's `drain_timeout_seconds` has
     /// elapsed from the soft stop (`SoftStopDrain::for_pipe`,
-    /// `crates/proto/src/lib.rs`). Every other state answers as
+    /// `crates/proto/src/lib.rs`). An HTTP/1.1 connection that had a request and
+    /// has none now waits as long for the next one
+    /// (`SoftStopDrain::for_http1`). One whose client has asked for nothing yet
+    /// has the time of `Worker::first_request_by` (`crates/proto/src/server.rs`)
+    /// instead, and comes here once it is over. Every other state answers as
     /// [`Self::shutting_down`] does: an HTTP/1.x response in flight and the
     /// streams of an HTTP/2 connection drain under their own rules.
     fn soft_stop_drain(&mut self, soft_stop_at: Instant, now: Instant) -> crate::SoftStopDrain {
@@ -1248,10 +1260,38 @@ impl<N: Network<Stream: HttpsStream> + 'static> ProxySession for HttpsSession<N>
                 now,
             );
         }
-        if self.shutting_down() {
-            crate::SoftStopDrain::Close
-        } else {
-            crate::SoftStopDrain::Busy
+        let grace = match self.awaits_first_request() {
+            true => None,
+            false => self.listener.borrow().idle_drain_timeout(),
+        };
+        let exchange = match &mut self.state {
+            // Without a grace, nothing says that another request may come.
+            HttpsStateMachine::Mux(mux) if grace.is_some() => mux.announce_last_exchange(),
+            _ => Http1Exchange::Other,
+        };
+        let state = &mut self.state;
+        let verdict = crate::SoftStopDrain::for_http1(
+            exchange,
+            grace,
+            soft_stop_at,
+            now,
+            &mut self.last_turn,
+            || {
+                let peeked = crate::transport::Transport::peek(state.front_socket(), &mut [0]);
+                matches!(peeked, Ok(1..))
+            },
+        );
+        if verdict.closes() && !self.shutting_down() {
+            return crate::SoftStopDrain::Busy;
+        }
+        verdict
+    }
+
+    fn awaits_first_request(&self) -> bool {
+        match &self.state {
+            HttpsStateMachine::Expect(..) | HttpsStateMachine::Handshake(_) => true,
+            HttpsStateMachine::Mux(mux) => mux.awaits_first_request(),
+            HttpsStateMachine::WebSocket(_) | HttpsStateMachine::FailedUpgrade(_) => false,
         }
     }
 
@@ -1274,6 +1314,10 @@ impl<N: Network<Stream: HttpsStream> + 'static> ProxySession for HttpsSession<N>
 
     fn silent_since(&self) -> Option<Instant> {
         self.silence.since()
+    }
+
+    fn is_kept_idle(&self) -> bool {
+        matches!(&self.state, HttpsStateMachine::Mux(mux) if mux.is_kept_idle())
     }
 
     fn pool_buffers(&self) -> usize {
@@ -1488,6 +1532,13 @@ impl L7ListenerHandler for HttpsListener {
         self.config.h2_stream_idle_timeout_seconds.is_none()
     }
 
+    fn get_h2_stream_read_grace(&self) -> std::time::Duration {
+        crate::h2_stream_read_grace(
+            self.config.h2_stream_read_grace_seconds,
+            self.config.h2_stream_idle_timeout_seconds,
+        )
+    }
+
     fn get_h2_stream_idle_timeout(&self) -> std::time::Duration {
         // Inherit `back_timeout` when the knob is unset so listeners tuned for
         // long-running backends do not cancel streams at the 30 s security
@@ -1514,14 +1565,34 @@ impl L7ListenerHandler for HttpsListener {
     }
 }
 
+/// The refusal of the PEM text of an authority or of a revocation list, named `kind`. The
+/// error itself prints the faulty line, which is the whole text when it has no line break.
+fn invalid_client_auth_pem(kind: &str, error: &pem::Error) -> ListenerError {
+    let reason = match error {
+        pem::Error::MissingSectionEnd { .. } => "a section has no END line",
+        pem::Error::IllegalSectionStart { .. } => "a BEGIN line is malformed",
+        pem::Error::Base64Decode(_) => "the content of a section is not base64",
+        pem::Error::SectionTooLarge => "a section is too large",
+        _ => "it cannot be read",
+    };
+    ListenerError::ClientAuth(format!("invalid {kind} PEM: {reason}"))
+}
+
 impl HttpsListener {
     /// How long a soft stop lets the WebSocket sessions of this listener keep forwarding,
     /// from its `drain_timeout_seconds`: `None` when unset or `0`, the
     /// historical close on the first pass of the soft stop. Read on every
-    /// pass of the drain (`HttpsSession::soft_stop_drain`), so it is the value the listener holds
-    /// when the worker soft-stops that counts.
+    /// pass of the drain (`HttpsSession::soft_stop_drain`), so a patch also counts for the
+    /// sessions that are draining already.
     pub fn drain_timeout(&self) -> Option<std::time::Duration> {
         crate::drain_timeout_from_seconds(self.config.drain_timeout_seconds)
+    }
+
+    /// How long a soft stop leaves the HTTP/1.1 connections of this listener
+    /// open between two requests, for the same option: five seconds when unset,
+    /// `None` when `0`. Read on every pass too.
+    pub fn idle_drain_timeout(&self) -> Option<std::time::Duration> {
+        crate::idle_drain_timeout_from_seconds(self.config.drain_timeout_seconds)
     }
 
     /// This listener's identity: its address, plus the network interface its
@@ -1854,8 +1925,7 @@ impl HttpsListener {
         let mut index = 0;
         for pem in crls {
             for crl in CertificateRevocationListDer::pem_slice_iter(pem.as_bytes()) {
-                let crl =
-                    crl.map_err(|e| ListenerError::ClientAuth(format!("invalid CRL PEM: {e}")))?;
+                let crl = crl.map_err(|e| invalid_client_auth_pem("CRL", &e))?;
                 index += 1;
                 if let Some(next_update) = sozu_command::certificate::crl_next_update(crl.as_ref())
                     && next_update <= now
@@ -1922,8 +1992,7 @@ impl HttpsListener {
         for pem in &config.client_ca_certificates {
             let before = roots.len();
             for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-                let cert =
-                    cert.map_err(|e| ListenerError::ClientAuth(format!("invalid CA PEM: {e}")))?;
+                let cert = cert.map_err(|e| invalid_client_auth_pem("CA", &e))?;
                 roots
                     .add(cert)
                     .map_err(|e| ListenerError::ClientAuth(format!("untrusted CA: {e}")))?;
@@ -1948,9 +2017,7 @@ impl HttpsListener {
         for pem in &config.client_ca_crls {
             let before = crls.len();
             for crl in CertificateRevocationListDer::pem_slice_iter(pem.as_bytes()) {
-                crls.push(
-                    crl.map_err(|e| ListenerError::ClientAuth(format!("invalid CRL PEM: {e}")))?,
-                );
+                crls.push(crl.map_err(|e| invalid_client_auth_pem("CRL", &e))?);
             }
             if crls.len() == before {
                 return Err(ListenerError::ClientAuth(
@@ -2005,6 +2072,16 @@ impl HttpsListener {
         // templates, `validate_listener_request` in
         // `crates/bin/src/command/requests.rs`), so both refuse the same patches.
         validate_h2_flood_knobs_https(patch)?;
+        validate_h2_stream_read_grace_patch(
+            (
+                patch.h2_stream_read_grace_seconds,
+                patch.h2_stream_idle_timeout_seconds,
+            ),
+            (
+                self.config.h2_stream_read_grace_seconds,
+                self.config.h2_stream_idle_timeout_seconds,
+            ),
+        )?;
         if let Some(ref alpn) = patch.alpn_protocols {
             validate_alpn_protocols(&alpn.values)?;
         }
@@ -2134,6 +2211,9 @@ impl HttpsListener {
         }
         if let Some(v) = patch.h2_stream_idle_timeout_seconds {
             config.h2_stream_idle_timeout_seconds = Some(v);
+        }
+        if let Some(v) = patch.h2_stream_read_grace_seconds {
+            config.h2_stream_read_grace_seconds = Some(v);
         }
         if let Some(v) = patch.h2_graceful_shutdown_deadline_seconds {
             config.h2_graceful_shutdown_deadline_seconds = Some(v);
@@ -2330,7 +2410,7 @@ impl HttpsListener {
 
 /// The HTTPS listeners of a worker, their clusters and what a session shares with the
 /// others, on the network `N`: the sockets of the kernel for a worker.
-pub struct HttpsProxy<N: Network> {
+pub struct HttpsProxy<N: Network<Stream: HttpsStream>> {
     listeners: HashMap<Token, Rc<RefCell<HttpsListener>>>,
     /// What the active listeners accept on. It is not in the listeners: a session keeps
     /// the one it came in on, and must not keep its socket open.
@@ -2340,9 +2420,12 @@ pub struct HttpsProxy<N: Network> {
     pool: Rc<RefCell<Pool>>,
     registry: N,
     sessions: Rc<RefCell<SessionManager>>,
+    /// The backend connections at rest of the worker, once it gave them
+    /// ([`Self::share_backends`]).
+    idle_backends: Option<Rc<RefCell<IdleBackends<Named<N>>>>>,
 }
 
-impl<N: Network> HttpsProxy<N> {
+impl<N: Network<Stream: HttpsStream>> HttpsProxy<N> {
     pub fn new(
         registry: N,
         sessions: Rc<RefCell<SessionManager>>,
@@ -2357,7 +2440,13 @@ impl<N: Network> HttpsProxy<N> {
             pool,
             registry,
             sessions,
+            idle_backends: None,
         }
+    }
+
+    /// Share the backend connections at rest of the worker with the sessions of this proxy.
+    pub fn share_backends(&mut self, idle_backends: Rc<RefCell<IdleBackends<Named<N>>>>) {
+        self.idle_backends = Some(idle_backends);
     }
 
     /// Whether this proxy has a listener, active or not.
@@ -2744,10 +2833,14 @@ impl<N: Network> HttpsProxy<N> {
             let mut listener = listener.borrow_mut();
             let (front, hsts_origin) = listener.resolve_hsts(front.clone());
 
-            listener.set_tags(front.hostname.to_owned(), front.tags.to_owned());
+            let (hostname, tags) = (front.hostname.to_owned(), front.tags.to_owned());
+
+            // The tags of a frontend that is refused would replace those of the one
+            // that has its hostname.
             listener
                 .add_https_front_with_hsts_origin(front, hsts_origin)
                 .map_err(ProxyError::AddFrontend)?;
+            listener.set_tags(hostname, tags);
         }
         Ok(None)
     }
@@ -2957,7 +3050,7 @@ impl<N: WorkerNetwork> HttpsProxy<N> {
 }
 
 /// What opens and closes the sockets that a listener accepts on.
-impl<N: Network> HttpsProxy<N> {
+impl<N: Network<Stream: HttpsStream>> HttpsProxy<N> {
     pub fn remove_listener(
         &mut self,
         remove: RemoveListener,
@@ -2999,25 +3092,25 @@ impl<N: Network> HttpsProxy<N> {
         Ok(token)
     }
 
+    /// Close every listening socket. The listeners stay: the sessions still open keep
+    /// them, and the orders that change them go on until the worker leaves.
     pub fn soft_stop(&mut self) -> Result<(), ProxyError> {
-        self.close_listeners()
-            .map_err(|error| ProxyError::SoftStop {
-                proxy_protocol: "HTTPS".to_owned(),
-                error,
-            })
+        self.close_sockets().map_err(|error| ProxyError::SoftStop {
+            proxy_protocol: "HTTPS".to_owned(),
+            error,
+        })
     }
 
     pub fn hard_stop(&mut self) -> Result<(), ProxyError> {
-        self.close_listeners()
-            .map_err(|error| ProxyError::HardStop {
-                proxy_protocol: "HTTPS".to_owned(),
-                error,
-            })
+        self.listeners.clear();
+        self.close_sockets().map_err(|error| ProxyError::HardStop {
+            proxy_protocol: "HTTPS".to_owned(),
+            error,
+        })
     }
 
-    /// Forget every listener, and close its socket.
-    fn close_listeners(&mut self) -> Result<(), String> {
-        self.listeners.clear();
+    /// Close the socket of every listener.
+    fn close_sockets(&mut self) -> Result<(), String> {
         let errors = self.sockets.close_all(&self.registry);
         match errors.is_empty() {
             true => Ok(()),
@@ -3361,6 +3454,10 @@ impl<N: Network<Stream: HttpsStream> + 'static> L7Proxy<Named<N>> for HttpsProxy
 
     fn sessions(&self) -> Rc<RefCell<SessionManager>> {
         self.sessions.clone()
+    }
+
+    fn idle_backends(&self) -> Option<Rc<RefCell<IdleBackends<Named<N>>>>> {
+        self.idle_backends.clone()
     }
 }
 
@@ -5706,6 +5803,172 @@ mod tests {
         assert_eq!(received, SWITCH);
     }
 
+    /// An HTTPS session whose client had one answer, which did not say that the connection
+    /// closes, with both ends of that connection.
+    fn https_session_between_two_requests() -> (
+        Rc<RefCell<HttpsSession>>,
+        rustls::ClientConnection,
+        std::net::TcpStream,
+    ) {
+        use std::io::{Read, Write};
+
+        use crate::socket::rustls_read_tests::handshaken_pair;
+
+        const PAGE: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\npage";
+        let (mut session, mut socket) = https_mux_session_with_peer();
+        // Each record leaves at once, also behind one that the worker did not acknowledge.
+        socket.set_nodelay(true).expect("a TCP socket");
+        let page = BTreeMap::from([("404".to_owned(), PAGE.to_owned())]);
+        let page = HttpAnswers::new(&page).expect("the page must build");
+        *session.listener.borrow().answers.borrow_mut() = page;
+        let HttpsStateMachine::Mux(mux) = &mut session.state else {
+            unreachable!("https_mux_session_with_peer returns a mux session")
+        };
+        let (server, mut client) = handshaken_pair();
+        mux.frontend.socket_handler_mut().session = server;
+        let session = Rc::new(RefCell::new(session));
+        client
+            .writer()
+            .write_all(ASK_NOBODY)
+            .expect("the client must take its request");
+        client.write_tls(&mut socket).expect("a record");
+        assert_eq!(run_both_ways(&session), crate::turn::AfterRun::Wait);
+        client.read_tls(&mut socket).expect("its answer");
+        client.process_new_packets().expect("a valid record");
+        let mut answer = [0; 256];
+        let read = client.reader().read(&mut answer).expect("its answer");
+        let answer = String::from_utf8_lossy(&answer[..read]);
+        assert!(answer.ends_with("page"), "premise: {answer}");
+        assert!(!answer.contains("Connection: close"), "premise: {answer}");
+        (session, client, socket)
+    }
+
+    /// No frontend has this name.
+    const ASK_NOBODY: &[u8] = b"GET / HTTP/1.1\r\nHost: lolcatho.st\r\n\r\n";
+
+    /// A turn of the event loop in which the client can be read and written.
+    fn run_both_ways(session: &Rc<RefCell<HttpsSession>>) -> crate::turn::AfterRun {
+        let events = Ready::READABLE | Ready::WRITABLE;
+        session.borrow_mut().update_readiness(Token(0), events);
+        let shared: crate::turn::SharedSession = session.clone();
+        crate::turn::run(&shared)
+    }
+
+    /// An HTTPS client between two requests keeps its connection for five seconds when the
+    /// worker stops, or for `drain_timeout_seconds`, and not at all when that is 0. One that
+    /// has asked for nothing yet, in its TLS handshake or behind it, has no part in that:
+    /// `Worker::first_request_by` (`crates/proto/src/server.rs`) gives it its time.
+    ///
+    /// TO SEE THIS RED: have `idle_drain_timeout_from_seconds` (`crates/proto/src/lib.rs`)
+    /// read an absent value as 0, or a 0 as absent. Or, in `HttpsSession::soft_stop_drain`,
+    /// do not ask `HttpsSession::awaits_first_request`.
+    #[test]
+    fn a_soft_stop_leaves_an_https_client_between_two_requests_its_drain_timeout() {
+        use crate::{DrainedSession, SoftStopDrain};
+
+        let share = |(session, client)| (Rc::new(RefCell::new(session)), client);
+        for (seconds, grace) in [(None, 5), (Some(0), 0), (Some(2), 2)] {
+            for client in ["in its handshake", "silent", "served"] {
+                let (session, _client) = match client {
+                    "in its handshake" => share(https_session_with_peer()),
+                    "silent" => share(https_mux_session_with_peer()),
+                    _ => {
+                        let (session, _, socket) = https_session_between_two_requests();
+                        (session, socket)
+                    }
+                };
+                let listener = session.borrow().listener.clone();
+                listener.borrow_mut().config.drain_timeout_seconds = seconds;
+                let case = format!("{client}, {seconds:?}");
+                let stop = Instant::now();
+                let grace = Duration::from_secs(grace);
+                let drain = |after| session.borrow_mut().soft_stop_drain(stop, stop + after);
+                if grace.is_zero() || client != "served" {
+                    assert_eq!(drain(Duration::ZERO), SoftStopDrain::Close, "{case}");
+                    continue;
+                }
+                for remaining in [grace, Duration::from_millis(1)] {
+                    let kind = DrainedSession::Http1;
+                    let expected = SoftStopDrain::Draining { kind, remaining };
+                    assert_eq!(drain(grace - remaining), expected, "{case}");
+                }
+                let expired = SoftStopDrain::Expired(DrainedSession::Http1);
+                assert_eq!(drain(grace), expired, "{case}");
+            }
+        }
+    }
+
+    /// What waits in the socket of an HTTPS client when its time is over has one turn of
+    /// the event loop: a request is answered in it, whole or behind a beginning that was read
+    /// before. A record that carries nothing of a request, or the beginning of one, does not
+    /// hold the worker for longer.
+    ///
+    /// TO SEE THIS RED: in `SoftStopDrain::for_http1` (`crates/proto/src/lib.rs`), never
+    /// grant that turn, or grant it whenever `has_input` says so.
+    #[test]
+    fn a_soft_stop_leaves_one_turn_to_the_records_of_an_https_client() {
+        use std::io::{Read, Write};
+
+        use crate::{DrainedSession, SoftStopDrain, turn::AfterRun};
+
+        const GRACE: Duration = Duration::from_secs(5);
+        for sent in ["a request", "the rest of one", "half a record", "a new key"] {
+            let (session, mut client, mut socket) = https_session_between_two_requests();
+            let stop = Instant::now();
+            let drain = |after| session.borrow_mut().soft_stop_drain(stop, stop + after);
+            let verdict = drain(Duration::ZERO);
+            assert!(matches!(verdict, SoftStopDrain::Draining { .. }), "{sent}");
+
+            let begun = if sent == "the rest of one" { 20 } else { 0 };
+            let (start, rest) = ASK_NOBODY.split_at(begun);
+            if !start.is_empty() {
+                client.writer().write_all(start).expect("room for it");
+                client.write_tls(&mut socket).expect("a record");
+                assert_eq!(run_both_ways(&session), AfterRun::Wait, "{sent}");
+            }
+            if sent == "a new key" {
+                client
+                    .refresh_traffic_keys()
+                    .expect("a TLS 1.3 client can change its key");
+            } else {
+                client
+                    .writer()
+                    .write_all(rest)
+                    .expect("the client must take its request");
+            }
+            let mut record = Vec::new();
+            client
+                .write_tls(&mut record)
+                .expect("a record must serialize into memory");
+            if sent == "half a record" {
+                record.truncate(record.len() / 2);
+            }
+            socket.write_all(&record).expect("the record must leave");
+
+            assert_eq!(drain(GRACE), SoftStopDrain::Busy, "{sent}");
+            let after = run_both_ways(&session);
+            if ["a request", "the rest of one"].contains(&sent) {
+                assert_eq!(after, AfterRun::Close, "the answer ends the connection");
+                client
+                    .read_tls(&mut socket)
+                    .expect("the client must have its answer");
+                client
+                    .process_new_packets()
+                    .expect("the record must be valid");
+                let mut answer = [0; 256];
+                let read = client.reader().read(&mut answer).expect("its answer");
+                let answer = String::from_utf8_lossy(&answer[..read]);
+                assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+                assert!(answer.contains("\r\nConnection: close\r\n"), "{answer}");
+                continue;
+            }
+            assert_eq!(after, AfterRun::Wait, "{sent}");
+            let later = GRACE + Duration::from_millis(1);
+            let expired = SoftStopDrain::Expired(DrainedSession::Http1);
+            assert_eq!(drain(later), expired, "{sent}");
+        }
+    }
+
     /// `drain_timeout_seconds` set on a running listener holds for the tunnels that it has
     /// already: a soft stop, which closed them at once, keeps them for as long.
     ///
@@ -6881,6 +7144,25 @@ mod listener_sibling_tests {
         );
     }
 
+    /// An authority or a revocation list whose text lost its line breaks is refused without
+    /// that text: the error goes to the log and to the clients of the main process.
+    ///
+    /// TO SEE THIS RED: in `invalid_client_auth_pem`, print `{error}` in place of `reason`.
+    #[test]
+    fn client_cert_verifier_does_not_tell_the_pem_that_it_refuses() {
+        let provider = test_crypto_provider();
+        let one_line = TEST_CA_PEM.replace('\n', "");
+        let mode = ClientAuthMode::ClientAuthRequired;
+        for (authorities, lists) in [(&*one_line, &[][..]), (TEST_CA_PEM, &[&*one_line][..])] {
+            let config = https_config_with_client_auth(mode, &[authorities], lists);
+            let Err(refusal) = HttpsListener::client_cert_verifier(&config, &provider) else {
+                panic!("a malformed PEM is refused");
+            };
+            let said = refusal.to_string();
+            assert!(said.ends_with("PEM: a section has no END line"), "{said}");
+        }
+    }
+
     #[test]
     fn client_cert_verifier_requires_a_trusted_ca() {
         // A non-NONE mode with an empty CA bundle is a configuration error, not
@@ -7565,10 +7847,8 @@ mod absolute_form_twin_tests {
     const TAG_GONE: &str = "owner=team-removed-twin";
     const TAG_KEPT: &str = "owner=team-kept-twin";
 
-    /// An HTTPS listener holding the twin frontends `kept` and `removed`,
-    /// both on `/app`, after `removed` was taken out the way the command
-    /// path takes a frontend out (`HttpsProxy::remove_https_frontend`).
-    fn proxy_after_removing_a_twin(kept: &str, removed: &str, kept_tagged: bool) -> HttpsProxy {
+    /// A proxy with one HTTPS listener, and its address.
+    fn proxy_with_a_listener() -> (HttpsProxy, SocketAddress) {
         let ServerParts {
             registry,
             sessions,
@@ -7584,7 +7864,17 @@ mod absolute_form_twin_tests {
         proxy
             .add_listener(config, Token(0))
             .expect("could not add the listener");
-        let front = |hostname: &str, cluster: &str, tag: Option<&str>| RequestHttpFrontend {
+        (proxy, address)
+    }
+
+    /// A frontend on `/app`, with one tag at most.
+    fn frontend(
+        address: SocketAddress,
+        hostname: &str,
+        cluster: &str,
+        tag: Option<&str>,
+    ) -> RequestHttpFrontend {
+        RequestHttpFrontend {
             cluster_id: Some(cluster.to_owned()),
             address,
             hostname: hostname.to_owned(),
@@ -7596,17 +7886,51 @@ mod absolute_form_twin_tests {
                 })
                 .unwrap_or_default(),
             ..Default::default()
-        };
+        }
+    }
+
+    /// An HTTPS listener holding the twin frontends `kept` and `removed`,
+    /// both on `/app`, after `removed` was taken out the way the command
+    /// path takes a frontend out (`HttpsProxy::remove_https_frontend`).
+    fn proxy_after_removing_a_twin(kept: &str, removed: &str, kept_tagged: bool) -> HttpsProxy {
+        let (mut proxy, address) = proxy_with_a_listener();
         proxy
-            .add_https_frontend(front(kept, "KEPT", kept_tagged.then_some(TAG_KEPT)))
+            .add_https_frontend(frontend(
+                address,
+                kept,
+                "KEPT",
+                kept_tagged.then_some(TAG_KEPT),
+            ))
             .expect("add the kept twin");
         proxy
-            .add_https_frontend(front(removed, "GONE", Some(TAG_GONE)))
+            .add_https_frontend(frontend(address, removed, "GONE", Some(TAG_GONE)))
             .expect("add the removed twin");
         proxy
-            .remove_https_frontend(front(removed, "GONE", Some(TAG_GONE)))
+            .remove_https_frontend(frontend(address, removed, "GONE", Some(TAG_GONE)))
             .expect("remove the twin");
         proxy
+    }
+
+    /// An order that is refused changes nothing: the tags of the frontend in place
+    /// stay, as they do on an HTTP listener.
+    ///
+    /// TO SEE THIS RED: in `HttpsProxy::add_https_frontend`, set the tags before
+    /// the frontend is added.
+    #[test]
+    fn a_refused_https_frontend_leaves_the_tags_of_the_one_in_place() {
+        let (mut proxy, address) = proxy_with_a_listener();
+        let host = "x.example.net";
+        proxy
+            .add_https_frontend(frontend(address, host, "KEPT", Some(TAG_KEPT)))
+            .expect("add a frontend");
+
+        proxy
+            .add_https_frontend(frontend(address, host, "OTHER", Some(TAG_GONE)))
+            .expect_err("its place is taken");
+
+        let listener = proxy.listeners[&Token(0)].borrow();
+        let tags = listener.get_tags(host).expect("the frontend has tags");
+        assert_eq!(tags.concatenated, TAG_KEPT);
     }
 
     /// The HTTPS mirror of `removing_one_twin_drops_its_tags_for_both_spellings`
@@ -7615,7 +7939,7 @@ mod absolute_form_twin_tests {
     /// other twin routes both spellings with its own tags, and no lookup of
     /// either spelling reaches the removed twin's tags.
     ///
-    /// To SEE THIS RED: drop the `form` comparisons from
+    /// To SEE THIS RED: drop the comparison of `form` from
     /// `Router::has_hostname` (`crates/proto/src/router/mod.rs`): the removed
     /// spelling then still counts as installed and its tags survive.
     #[test]

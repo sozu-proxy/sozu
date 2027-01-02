@@ -43,6 +43,11 @@
 //! mailbox the lease renewer uses); the render loop drains it once per
 //! tick and shows the message in the status bar. The threads continue
 //! running — a single transient socket error never crashes the UI.
+//!
+//! A thread whose connection failed opens another one, so `sozu top` goes on
+//! after a restart or an upgrade of the main process. A connection on which
+//! an answer came too late is closed as well: that answer would be read as
+//! the one to the next request.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -161,6 +166,17 @@ const EVENTS_CAP: usize = 64;
 /// (the master is event-pace; quiet seconds are the common case).
 const EVENTS_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How long the events threads wait before they open a lost connection again.
+const EVENTS_RETRY: Duration = Duration::from_secs(1);
+
+/// The longest wait before another connection to an events socket that closes each
+/// one at once: it has all its readers, or this user is not allowed to read it. The
+/// main process logs each refusal.
+const EVENTS_SOCKET_MAX_RETRY: Duration = Duration::from_secs(60);
+
+/// The connection of a thread to the command socket.
+type CommandChannel = sozu_command_lib::channel::Channel<Request, Response>;
+
 /// How long a collector waits for each message of an answer.
 pub(super) const POLL_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -180,12 +196,12 @@ const SNAPSHOT_CAP: usize = 1;
 /// not abstracted here — only the per-tick polling shape is shared:
 ///
 /// 1. record `Instant::now()`
-/// 2. call the per-thread `poll` closure
+/// 2. call the per-thread `poll` closure, on a connection that `connect` opens
+///    if the last poll failed
 /// 3. on `Ok(v)`: `try_send(v)` — `Full` is dropped (publish-or-skip),
 ///    `Disconnected` exits the thread cleanly when the UI drops `rx`
-/// 4. on `Err(_)`: publish it to `status` and keep going (a transient socket
-///    error never kills the thread; the next tick reconnects via the shared
-///    `Channel` retry path inside `poll`)
+/// 4. on `Err(_)`: publish it to `status`, close the connection and keep going
+///    (a transient socket error never kills the thread)
 /// 5. wait out the remainder of `interval` on `wake`; `run_top` dropping the
 ///    wake sender ends the wait and the thread at once, instead of after up to
 ///    a whole interval
@@ -193,20 +209,34 @@ const SNAPSHOT_CAP: usize = 1;
 /// The events thread (`spawn_events`) has a different shape (single
 /// `SubscribeEvents` write + open-ended drain loop) and intentionally does
 /// not reuse this helper.
-fn poll_loop<T, F>(
+#[allow(clippy::too_many_arguments)]
+fn poll_loop<T, C, F>(
     label: &'static str,
     interval: Duration,
     tx: Sender<T>,
     status: StatusSlot,
     wake: Receiver<()>,
-    mut channel: sozu_command_lib::channel::Channel<Request, Response>,
+    channel: CommandChannel,
+    mut connect: C,
     mut poll: F,
 ) where
-    F: FnMut(&mut sozu_command_lib::channel::Channel<Request, Response>) -> Result<T, String>,
+    C: FnMut() -> Result<CommandChannel, String>,
+    F: FnMut(&mut CommandChannel) -> Result<T, String>,
 {
+    let mut channel = Some(channel);
     loop {
         let started = Instant::now();
-        match poll(&mut channel) {
+        let polled = match channel.take().map_or_else(&mut connect, Ok) {
+            Ok(mut open) => {
+                let polled = poll(&mut open);
+                if polled.is_ok() {
+                    channel = Some(open);
+                }
+                polled
+            }
+            Err(error) => Err(error),
+        };
+        match polled {
             Ok(v) => match tx.try_send(v) {
                 Ok(()) => {}
                 // Publish-or-skip: if the UI hasn't drained the previous
@@ -234,9 +264,13 @@ fn poll_loop<T, F>(
     }
 }
 
+/// Open a connection to the command socket, or say why it did not.
+fn connect_to(config: &Config) -> Result<CommandChannel, String> {
+    create_channel(config).map_err(|error| error.to_string())
+}
+
 /// Spawn the snapshot-collector thread. Returns the `Snapshot` receiver and
-/// a join handle. Thread exits when the receiver is dropped or the channel
-/// returns a permanent socket error.
+/// a join handle. Thread exits when the receiver is dropped.
 pub fn spawn_collector(
     config: Config,
     refresh_ms: u64,
@@ -252,12 +286,21 @@ pub fn spawn_collector(
     let handle = std::thread::Builder::new()
         .name("sozu-top-collector".into())
         .spawn(move || {
-            poll_loop("snapshot", interval, tx, status, wake, channel, |ch| {
-                poll_metrics(ch).map(|metrics| Snapshot {
-                    metrics,
-                    received_at: Instant::now(),
-                })
-            })
+            poll_loop(
+                "snapshot",
+                interval,
+                tx,
+                status,
+                wake,
+                channel,
+                || connect_to(&config),
+                |ch| {
+                    poll_metrics(ch).map(|metrics| Snapshot {
+                        metrics,
+                        received_at: Instant::now(),
+                    })
+                },
+            )
         })
         .map_err(|source| CtlError::SpawnFailed {
             label: "sozu-top-collector",
@@ -266,9 +309,7 @@ pub fn spawn_collector(
     Ok((rx, handle))
 }
 
-fn poll_metrics(
-    channel: &mut sozu_command_lib::channel::Channel<Request, Response>,
-) -> Result<AggregatedMetrics, String> {
+fn poll_metrics(channel: &mut CommandChannel) -> Result<AggregatedMetrics, String> {
     let req = Request {
         request_type: Some(RequestType::QueryMetrics(QueryMetricsOptions {
             list: false,
@@ -342,6 +383,7 @@ pub fn spawn_listeners(
                 status,
                 wake,
                 channel,
+                || connect_to(&config),
                 |ch| poll_listeners(ch).map(|list| ListenersSnapshot { list }),
             )
         })
@@ -352,9 +394,7 @@ pub fn spawn_listeners(
     Ok((rx, handle))
 }
 
-fn poll_listeners(
-    channel: &mut sozu_command_lib::channel::Channel<Request, Response>,
-) -> Result<ListenersList, String> {
+fn poll_listeners(channel: &mut CommandChannel) -> Result<ListenersList, String> {
     let req = Request {
         request_type: Some(RequestType::ListListeners(ListListeners {})),
     };
@@ -409,6 +449,7 @@ pub fn spawn_certs(
                 status,
                 wake,
                 channel,
+                || connect_to(&config),
                 poll_certs,
             )
         })
@@ -419,9 +460,7 @@ pub fn spawn_certs(
     Ok((rx, handle))
 }
 
-fn poll_certs(
-    channel: &mut sozu_command_lib::channel::Channel<Request, Response>,
-) -> Result<CertsSnapshot, String> {
+fn poll_certs(channel: &mut CommandChannel) -> Result<CertsSnapshot, String> {
     let req = Request {
         request_type: Some(RequestType::QueryCertificatesFromTheState(
             QueryCertificatesFilters {
@@ -545,9 +584,8 @@ fn content_type_name(ct: Option<&ContentType>) -> &'static str {
 }
 
 /// Spawn the events-stream thread. Returns the `TopEvent` receiver and
-/// a join handle. Thread exits when `shutdown` is set, when the
-/// SubscribeEvents stream errors out, or when the master closes the
-/// subscription with a terminal Ok/Failure.
+/// a join handle. Thread exits when `shutdown` is set, or when the master
+/// closes the subscription with a terminal Ok/Failure.
 ///
 /// The `shutdown` flag is the canonical wake-up: dropping the
 /// `Receiver<TopEvent>` cannot propagate across the unix socket, so
@@ -563,9 +601,10 @@ fn content_type_name(ct: Option<&ContentType>) -> &'static str {
 /// but carries them enriched with the cluster's tags and the reporting worker.
 /// Reading only the socket would silently empty most of the pane.
 ///
-/// Duplication is avoided by splitting responsibility statically rather than by
-/// matching events at runtime: when the socket is in use, the bus thread drops
-/// the six kinds the socket owns. No timing assumptions, no dedup window.
+/// Duplication is avoided by splitting responsibility rather than by matching
+/// events: while the socket is connected (`socket_connected`), the bus thread
+/// drops the six kinds the socket owns, and it shows them while it is not. A
+/// main upgrade closes the socket and keeps the bus.
 ///
 /// Both threads feed one bounded channel, so the publish-or-skip contract on a
 /// stuck UI is unchanged.
@@ -581,34 +620,39 @@ pub fn spawn_events(
     // never stop `sozu top` from starting, so it is attempted first and
     // degraded to bus-only on any error.
     let events_socket = match config.events_socket_path() {
-        Ok(Some(path)) => match UnixStream::connect(&path) {
-            Ok(stream) => Some(stream),
-            Err(error) => {
-                publish_status(
-                    &status,
-                    format!(
-                        "events: dedicated socket unavailable ({error}), using SubscribeEvents"
-                    ),
-                );
-                None
-            }
-        },
+        Ok(Some(path)) => {
+            let stream = UnixStream::connect(&path)
+                .inspect_err(|error| {
+                    publish_status(
+                        &status,
+                        format!(
+                            "events: dedicated socket unavailable ({error}), using SubscribeEvents"
+                        ),
+                    );
+                })
+                .ok();
+            Some((path, stream))
+        }
         Ok(None) => None,
         Err(error) => {
             publish_status(&status, format!("events: bad events_socket path: {error}"));
             None
         }
     };
-    let socket_in_use = events_socket.is_some();
+    let connected = matches!(events_socket, Some((_, Some(_))));
+    let socket_connected = Arc::new(AtomicBool::new(connected));
 
-    if let Some(stream) = events_socket {
+    if let Some((path, stream)) = events_socket {
         let tx = tx.clone();
+        let socket_connected = Arc::clone(&socket_connected);
         let shutdown = Arc::clone(&shutdown);
         let status = Arc::clone(&status);
         handles.push(
             std::thread::Builder::new()
                 .name("sozu-top-events-socket".into())
-                .spawn(move || events_socket_loop(stream, tx, shutdown, status))
+                .spawn(move || {
+                    events_socket_loop(&path, stream, tx, shutdown, status, &socket_connected)
+                })
                 .map_err(|source| CtlError::SpawnFailed {
                     label: "sozu-top-events-socket",
                     source,
@@ -616,11 +660,12 @@ pub fn spawn_events(
         );
     }
 
-    let mut channel = create_channel(&config)?;
+    let channel = create_channel(&config)?;
+    let connect = move || connect_to(&config);
     handles.push(
         std::thread::Builder::new()
             .name("sozu-top-events".into())
-            .spawn(move || events_loop(&mut channel, tx, shutdown, status, socket_in_use))
+            .spawn(move || events_loop(channel, connect, tx, shutdown, status, &socket_connected))
             .map_err(|source| CtlError::SpawnFailed {
                 label: "sozu-top-events",
                 source,
@@ -630,7 +675,7 @@ pub fn spawn_events(
     Ok((rx, handles))
 }
 
-/// The six kinds the dedicated events socket owns when it is in use.
+/// The six kinds the dedicated events socket owns while it is connected.
 const SOCKET_OWNED_KINDS: [EventKind; 6] = [
     EventKind::BackendDown,
     EventKind::BackendUp,
@@ -640,16 +685,53 @@ const SOCKET_OWNED_KINDS: [EventKind; 6] = [
     EventKind::ClusterRecovered,
 ];
 
-/// Read `BackendEvent` frames off the dedicated socket.
+/// Read the dedicated socket at `path`, from `stream` if it is open already, and
+/// connect to it again when it closes: Sōzu does it at each main upgrade. The bus
+/// covers the time in between, so a failure to connect again is not shown.
+fn events_socket_loop(
+    path: &str,
+    mut stream: Option<UnixStream>,
+    tx: Sender<TopEvent>,
+    shutdown: Arc<AtomicBool>,
+    status: StatusSlot,
+    socket_connected: &AtomicBool,
+) {
+    let mut wait = EVENTS_RETRY;
+    while !shutdown.load(Ordering::Relaxed) {
+        if let Some(open) = stream.take().or_else(|| UnixStream::connect(path).ok()) {
+            let connected_at = Instant::now();
+            socket_connected.store(true, Ordering::Relaxed);
+            read_events_socket(open, &tx, &shutdown, &status);
+            socket_connected.store(false, Ordering::Relaxed);
+            wait = wait_after_a_connection(wait, connected_at.elapsed());
+        }
+        let lost_at = Instant::now();
+        while !shutdown.load(Ordering::Relaxed) && lost_at.elapsed() < wait {
+            std::thread::sleep(EVENTS_RETRY.min(wait.saturating_sub(lost_at.elapsed())));
+        }
+    }
+}
+
+/// How long to wait before the next connection to the events socket, `wait` after the
+/// one before, once a connection that `lasted` so long is closed.
+fn wait_after_a_connection(wait: Duration, lasted: Duration) -> Duration {
+    if lasted < EVENTS_RETRY {
+        (wait * 2).min(EVENTS_SOCKET_MAX_RETRY)
+    } else {
+        EVENTS_RETRY
+    }
+}
+
+/// Read `BackendEvent` frames off the dedicated socket until it closes.
 ///
 /// Same framing as the command channel: an 8-byte little-endian total size
 /// that includes the prefix, then a `Response`. The socket is read-only, so
 /// nothing is ever written to it.
-fn events_socket_loop(
+fn read_events_socket(
     stream: UnixStream,
-    tx: Sender<TopEvent>,
-    shutdown: Arc<AtomicBool>,
-    status: StatusSlot,
+    tx: &Sender<TopEvent>,
+    shutdown: &AtomicBool,
+    status: &StatusSlot,
 ) {
     use std::io::Read;
 
@@ -658,7 +740,7 @@ fn events_socket_loop(
     const MAX_FRAME: usize = 8 * 1024 * 1024;
 
     if let Err(error) = stream.set_read_timeout(Some(EVENTS_READ_TIMEOUT)) {
-        publish_status(&status, format!("events: socket timeout setup: {error}"));
+        publish_status(status, format!("events: socket timeout setup: {error}"));
         return;
     }
 
@@ -668,9 +750,7 @@ fn events_socket_loop(
 
     while !shutdown.load(Ordering::Relaxed) {
         match stream.read(&mut scratch) {
-            // Sōzu closed it — a main upgrade does this routinely. The pane
-            // keeps running on the bus; reconnecting is left to a restart of
-            // `sozu top`, which is a foreground tool.
+            // Sōzu closed it — a main upgrade does this routinely.
             Ok(0) => return,
             Ok(read) => buffer.extend_from_slice(&scratch[..read]),
             Err(error)
@@ -683,7 +763,7 @@ fn events_socket_loop(
                 continue;
             }
             Err(error) => {
-                publish_status(&status, format!("events: socket read error: {error}"));
+                publish_status(status, format!("events: socket read error: {error}"));
                 return;
             }
         }
@@ -699,7 +779,7 @@ fn events_socket_loop(
             ) as usize;
             if !(PREFIX..=MAX_FRAME).contains(&total) {
                 publish_status(
-                    &status,
+                    status,
                     format!("events: socket declared an impossible frame size ({total})"),
                 );
                 return;
@@ -751,23 +831,46 @@ fn unwrap_backend_event(payload: &[u8]) -> Option<TopEvent> {
     })
 }
 
+/// Subscribe to the events on `channel`, and again on another connection when it
+/// fails, until `shutdown` or until the main process ends the subscription.
 fn events_loop(
-    channel: &mut sozu_command_lib::channel::Channel<Request, Response>,
+    channel: CommandChannel,
+    mut connect: impl FnMut() -> Result<CommandChannel, String>,
     tx: Sender<TopEvent>,
     shutdown: Arc<AtomicBool>,
     status: StatusSlot,
-    // When the dedicated socket is being read, it owns the six
+    socket_connected: &AtomicBool,
+) {
+    let mut channel = Some(channel);
+    while !shutdown.load(Ordering::Relaxed) {
+        let followed = match channel.take().map_or_else(&mut connect, Ok) {
+            Ok(mut open) => follow_the_bus(&mut open, &tx, &shutdown, socket_connected),
+            Err(error) => Err(error),
+        };
+        match followed {
+            Ok(()) => return,
+            Err(error) => publish_status(&status, format!("events: {error}")),
+        }
+        std::thread::sleep(EVENTS_RETRY);
+    }
+}
+
+/// Show the events of one subscription. An error is a connection to replace.
+fn follow_the_bus(
+    channel: &mut CommandChannel,
+    tx: &Sender<TopEvent>,
+    shutdown: &AtomicBool,
+    // While the dedicated socket is connected, it owns the six
     // backend-health kinds and this thread drops them, so the pane shows one
     // entry per transition — the enriched one — instead of two.
-    socket_owns_health_kinds: bool,
-) {
+    socket_connected: &AtomicBool,
+) -> Result<(), String> {
     let req = Request {
         request_type: Some(RequestType::SubscribeEvents(SubscribeEvents {})),
     };
-    if let Err(e) = channel.write_message(&req) {
-        publish_status(&status, format!("events: SubscribeEvents write error: {e}"));
-        return;
-    }
+    channel
+        .write_message(&req)
+        .map_err(|e| format!("SubscribeEvents write error: {e}"))?;
     while !shutdown.load(Ordering::Relaxed) {
         let resp = match channel.read_message_blocking_timeout(Some(EVENTS_READ_TIMEOUT)) {
             Ok(r) => r,
@@ -775,15 +878,12 @@ fn events_loop(
             // re-check the shutdown flag. This is the steady-state path
             // on a quiet master, not an error.
             Err(ChannelError::TimeoutReached(_)) => continue,
-            Err(e) => {
-                publish_status(&status, format!("events: read error: {e}"));
-                return;
-            }
+            Err(e) => return Err(format!("read error: {e}")),
         };
         match resp.status() {
             ResponseStatus::Processing => {
                 if let Some(ev) = unwrap_event(resp) {
-                    if socket_owns_health_kinds
+                    if socket_connected.load(Ordering::Relaxed)
                         && EventKind::try_from(ev.kind)
                             .is_ok_and(|kind| SOCKET_OWNED_KINDS.contains(&kind))
                     {
@@ -803,10 +903,11 @@ fn events_loop(
                 }
             }
             // Some servers may close the subscription with an explicit
-            // terminal Ok/Failure; surface it then exit.
-            ResponseStatus::Ok | ResponseStatus::Failure => return,
+            // terminal Ok/Failure: there is nothing to subscribe to again.
+            ResponseStatus::Ok | ResponseStatus::Failure => return Ok(()),
         }
     }
+    Ok(())
 }
 
 fn unwrap_event(resp: Response) -> Option<Event> {
@@ -819,7 +920,64 @@ fn unwrap_event(resp: Response) -> Option<Event> {
 #[cfg(test)]
 mod poll_loop_tests {
     use super::*;
-    use crate::ctl::top::cardinality::new_status_slot;
+    use crate::ctl::top::cardinality::{new_status_slot, take_status};
+
+    /// A connection, and the end of the main process.
+    fn pair() -> (
+        CommandChannel,
+        sozu_command_lib::channel::Channel<Response, Request>,
+    ) {
+        let (ours, mut main) = CommandChannel::generate(4096, 65536).expect("a pair of channels");
+        main.blocking().expect("a blocking end");
+        (ours, main)
+    }
+
+    /// The main process restarts, and the inventory that the pane shows is again the one
+    /// of a live process.
+    ///
+    /// TO SEE THIS RED: in `poll_loop`, put the connection back when the poll failed.
+    #[test]
+    fn a_collector_opens_a_lost_connection_again() {
+        let (ours, main) = pair();
+        drop(main);
+        let (tx, rx) = bounded(1);
+        let status = new_status_slot();
+        let (wake, wake_rx) = bounded::<()>(0);
+        let mut wake = Some(wake);
+        let mut restarted = None;
+        let mut polls = 0;
+
+        poll_loop(
+            "test",
+            Duration::ZERO,
+            tx,
+            Arc::clone(&status),
+            wake_rx,
+            ours,
+            || {
+                let (ours, mut main) = pair();
+                let listeners = ContentType::ListenersList(ListenersList::default());
+                main.write_message(&Response {
+                    status: ResponseStatus::Ok.into(),
+                    message: String::new(),
+                    content: Some(listeners.into()),
+                })
+                .expect("an answer");
+                restarted = Some(main);
+                Ok(ours)
+            },
+            |channel| {
+                polls += 1;
+                if polls == 2 {
+                    wake = None;
+                }
+                poll_listeners(channel)
+            },
+        );
+        let lost = take_status(&status).expect("what the first poll met");
+        assert!(lost.starts_with("test poll error"), "{lost}");
+        assert_eq!(rx.try_recv(), Ok(ListenersList::default()));
+    }
 
     /// Every poll of a main process that does not answer lasts as long as the
     /// read timeout, more than the interval. The collector must stop all the
@@ -844,6 +1002,7 @@ mod poll_loop_tests {
             new_status_slot(),
             wake_rx,
             ours,
+            || Ok(pair().0),
             |_| {
                 polls += 1;
                 assert_eq!(
@@ -874,6 +1033,7 @@ mod poll_loop_tests {
             new_status_slot(),
             wake_rx,
             ours,
+            || Ok(pair().0),
             |_| {
                 polls += 1;
                 assert!(polls <= 3, "the collector goes on after its end");
@@ -1049,6 +1209,166 @@ mod events_socket_tests {
             extras.tags.get("owner").map(Vec::as_slice),
             Some(["team-a".to_owned(), "team-b".to_owned()].as_slice())
         );
+    }
+
+    fn backend_event(kind: EventKind) -> Vec<u8> {
+        let event = BackendEvent {
+            kind: kind.into(),
+            ..Default::default()
+        };
+        frame(&Response {
+            status: ResponseStatus::Processing.into(),
+            message: String::new(),
+            content: Some(ContentType::BackendEvent(event).into()),
+        })
+    }
+
+    /// A main upgrade closes the events socket and keeps the bus. The backend events go on
+    /// through the bus, then through the socket of the new main process, once each.
+    ///
+    /// TO SEE THIS RED: in `events_socket_loop`, leave `socket_connected` as it is, or
+    /// return after the first connection.
+    #[test]
+    fn a_main_upgrade_keeps_the_backend_events_on_the_pane() {
+        use std::io::Write as _;
+
+        let directory = tempfile::tempdir().expect("a directory");
+        let path = directory.path().join("events.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("the events socket");
+        let path = path.to_str().expect("a path in UTF-8");
+        let first = UnixStream::connect(path).expect("a reader");
+        let (mut old_main, _) = listener.accept().expect("a reader");
+        let (ours, mut bus) = CommandChannel::generate(4096, 65536).expect("the bus");
+        bus.blocking().expect("a blocking end");
+        let mut on_the_bus = |kind: EventKind| {
+            let event = Event {
+                kind: kind.into(),
+                ..Default::default()
+            };
+            bus.write_message(&Response {
+                status: ResponseStatus::Processing.into(),
+                message: String::new(),
+                content: Some(ContentType::Event(event).into()),
+            })
+            .expect("an event");
+        };
+
+        let (tx, rx) = bounded::<TopEvent>(EVENTS_CAP);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let status = crate::ctl::top::cardinality::new_status_slot();
+        let socket_connected = AtomicBool::new(true);
+        let shown = || {
+            let event = rx.recv_timeout(Duration::from_secs(30)).expect("an event");
+            let kind = EventKind::try_from(event.event.kind).expect("a kind");
+            (kind, event.extras.is_some())
+        };
+        let becomes = |connected: bool| {
+            let started = Instant::now();
+            while socket_connected.load(Ordering::Relaxed) != connected {
+                assert!(started.elapsed() < Duration::from_secs(30), "{connected}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        std::thread::scope(|scope| {
+            let (to_pane, stop, notes) = (tx.clone(), Arc::clone(&shutdown), Arc::clone(&status));
+            let connected = &socket_connected;
+            scope.spawn(move || {
+                events_socket_loop(path, Some(first), to_pane, stop, notes, connected)
+            });
+            let (stop, notes) = (Arc::clone(&shutdown), Arc::clone(&status));
+            let connect = || Err("no other bus".to_owned());
+            scope.spawn(move || events_loop(ours, connect, tx, stop, notes, connected));
+            // A failed assertion must not leave the threads running: the scope joins them.
+            let _stop = StopOnDrop(&shutdown);
+
+            on_the_bus(EventKind::BackendUp);
+            on_the_bus(EventKind::ClusterAdded);
+            assert_eq!(shown(), (EventKind::ClusterAdded, false));
+            let frame = backend_event(EventKind::BackendUp);
+            old_main.write_all(&frame).expect("an event");
+            assert_eq!(shown(), (EventKind::BackendUp, true));
+
+            drop(old_main);
+            becomes(false);
+            on_the_bus(EventKind::BackendDown);
+            assert_eq!(shown(), (EventKind::BackendDown, false));
+
+            becomes(true);
+            let (mut new_main, _) = listener.accept().expect("the reader is back");
+            on_the_bus(EventKind::NoAvailableBackends);
+            let frame = backend_event(EventKind::NoAvailableBackends);
+            new_main.write_all(&frame).expect("an event");
+            assert_eq!(shown(), (EventKind::NoAvailableBackends, true));
+            on_the_bus(EventKind::ClusterRemoved);
+            assert_eq!(shown(), (EventKind::ClusterRemoved, false));
+        });
+    }
+
+    /// A main process that refuses this reader logs it each time: `sozu top` asks less and
+    /// less often, and again at once after a main upgrade.
+    ///
+    /// TO SEE THIS RED: make `wait_after_a_connection` return `EVENTS_RETRY`.
+    #[test]
+    fn a_refused_reader_asks_less_and_less_often() {
+        let mut wait = EVENTS_RETRY;
+        let waits: Vec<u64> = std::iter::repeat_with(|| {
+            wait = wait_after_a_connection(wait, Duration::ZERO);
+            wait.as_secs()
+        })
+        .take(7)
+        .collect();
+        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(wait_after_a_connection(wait, EVENTS_RETRY), EVENTS_RETRY);
+    }
+
+    struct StopOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The bus itself goes with a main process that restarts: `sozu top` subscribes again.
+    ///
+    /// TO SEE THIS RED: in `events_loop`, return after an error.
+    #[test]
+    fn a_lost_subscription_is_made_again() {
+        let (ours, main) = CommandChannel::generate(4096, 65536).expect("the bus");
+        drop(main);
+        let (tx, rx) = bounded::<TopEvent>(EVENTS_CAP);
+        let mut restarted = None;
+        let connect = || {
+            let (ours, mut main) =
+                CommandChannel::generate(4096, 65536).map_err(|error| error.to_string())?;
+            main.blocking().map_err(|error| error.to_string())?;
+            let event = Event {
+                kind: EventKind::BackendDown.into(),
+                ..Default::default()
+            };
+            for (status, content) in [
+                (ResponseStatus::Processing, Some(ContentType::Event(event))),
+                (ResponseStatus::Ok, None),
+            ] {
+                main.write_message(&Response {
+                    status: status.into(),
+                    message: String::new(),
+                    content: content.map(Into::into),
+                })
+                .map_err(|error| error.to_string())?;
+            }
+            restarted = Some(main);
+            Ok(ours)
+        };
+        let status = crate::ctl::top::cardinality::new_status_slot();
+        let stop = Arc::new(AtomicBool::new(false));
+        events_loop(ours, connect, tx, stop, status, &AtomicBool::new(false));
+
+        let shown = rx.try_recv().expect("the event of the new main process");
+        assert_eq!(shown.event.kind, i32::from(EventKind::BackendDown));
+        let order = restarted.expect("a new main process").read_message();
+        let order = order.expect("a request").request_type;
+        assert!(matches!(order, Some(RequestType::SubscribeEvents(_))));
     }
 
     /// A plain `Event` is what the bus carries; it must not be mistaken for a

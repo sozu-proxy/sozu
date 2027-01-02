@@ -61,6 +61,7 @@ of synthesised replies. It has no `SessionState` implementation.
 | `editor.rs`  | `crates/proto/src/protocol/kawa_h1/editor.rs`       | `HttpContext`, header rewrites (`Forwarded`, `X-Forwarded-*`, `Sozu-Id`), `log_context()`     |
 | `parser.rs`  | `crates/proto/src/protocol/kawa_h1/parser.rs`       | Hostname/port helper, tolerant-vs-strict charset split                                        |
 | `answers.rs` | `crates/proto/src/protocol/kawa_h1/answers.rs`      | `Template`, `HttpAnswers`, `DefaultAnswerStream` for synthesised 3xx/4xx/5xx replies          |
+| `connection_auth.rs` | `crates/proto/src/protocol/kawa_h1/connection_auth.rs` | Whether a challenge or credentials name a scheme that authenticates the connection (`NTLM`, `Negotiate`) |
 
 ### 1.3 Key types
 
@@ -268,15 +269,12 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   callback in `ParsingPhase::Body` with `BodySize::Empty`; a 1xx, a 204 and
   a 304 arrive as `Length(0)`, a response to HEAD is `Terminated` by the
   callback itself, and an H2 response reaches it in the initial phase, so
-  none of them is mistaken for one. An HTTP/1.1 close-delimited response is
-  forwarded as the backend sent it, its `Connection` options aside (above),
-  with no `Connection` line added: its
-  framing already tells the client the body ends with the close.
+  none of them is mistaken for one.
 
   Some clients end a response before Sōzu does. They would send their next
   request on the connection while Sōzu still forwards what this backend sends,
   and read it as the answer, so these responses announce the close
-  (`may_end_too_early`): their `Connection` options are merged into a line
+  (`ends_the_connection`): their `Connection` options are merged into a line
   ending in `close`, as for an HTTP/1.0 response below, and no client sends
   another request on the connection. They are of three kinds:
 
@@ -294,23 +292,27 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
     response states none. The content of a 206 is as long as its range (RFC 9110
     §15.3.7.1), so an honest one keeps the connection, unless it comes in
     chunks: nothing tells the length of those from the head.
-  - A close-delimited response whose status is not a 2xx, which wget ends at
-    its head; one with a `Content-Encoding`, which aria2 ends with the
-    compressed stream; one that asks for `keep-alive`, which Varnish takes for
-    an empty body; and one with a `Transfer-Encoding` line that names `chunked`
-    anywhere (`names_chunked_coding`), as in `chunked, identity` or in a line
-    `chunked` followed by another one, which nginx before 1.23, Varnish or curl
-    end at the last chunk.
+  - A close-delimited response, whatever its head says. wget ends one at its
+    head when its status is not a 2xx, and Varnish when it asks for
+    `keep-alive`; aria2 ends one that has a `Content-Encoding` with the
+    compressed stream; nginx before 1.23, Varnish or curl end one at the last
+    chunk when a `Transfer-Encoding` line names `chunked` without ending the
+    field with it, as in `chunked, identity` or in a line `chunked` followed by
+    another one. No client is known to end the others early, and they announce
+    the close as well: RFC 9112 §9.6 asks a sender that intends to close the
+    connection to say so, and a client that nobody tried is told too.
 
   Behind the first two kinds the callback clears `keep_alive_frontend` too,
   since nothing else would close the connection behind a response that has a
   length or chunks. It cannot see that the head of a response read over HTTP/2
   ends the stream, so one of them that states no length closes the connection
   even when it is empty. Pinned by
+  `an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not`,
   `a_response_that_a_client_may_end_early_announces_the_close`,
   `an_unframed_response_that_asks_for_keep_alive_announces_the_close` and
   `a_response_that_names_chunked_without_being_chunked_announces_the_close`
-  (`editor.rs`), by the e2e tests of the last two names in `mux_tests.rs`, by
+  (`editor.rs`), by the e2e tests of the last two names and
+  `test_h1_unframed_response_announces_the_close` in `mux_tests.rs`, by
   `test_h1_a_response_that_a_client_may_end_early_ends_the_connection`
   (`crates/testing/e2e/src/tests/h1_security_tests.rs`) and, behind an H2
   backend, by `an_h1_client_keeps_its_connection_behind_an_h2_response_it_reads_whole`
@@ -804,8 +806,8 @@ still end the stream.
   rule, so a response without length stays close-delimited, ended by
   `ConnectionH1::terminate_close_delimited`: `on_response_headers` clears
   `keep_alive_backend` for it, so the backend EOF ends the body instead of
-  being judged a truncation. Only an HTTP/1.0 response has its version and
-  `Connection` header edited (§2), never its length.
+  being judged a truncation. The response announces that close, and one in
+  HTTP/1.0 has its version edited too (§2), but none gets a length.
 - **Interactions.** `Expect: 100-continue` with no length has no body to wait
   for. A WebSocket `GET` with `Upgrade` has no body either; the 101 still
   switches to the pipe. Bytes a client sends behind the upgrade request
@@ -1057,11 +1059,11 @@ licensed any 101: a backend that answers a client-chosen status (an
 httpbin-style `/status/101`) with a bare 101, or with `Upgrade: bar`, keeps
 speaking HTTP/1.1, and the tunnel carried the client's next requests to it
 unrouted, past `required_auth` and the deny frontends of the same backend.
-Both recording points therefore go through `HttpContext::record_upgrade_request`
-(`editor.rs`), which stores the flag and, only when it is set, the names the
-request's non-elided `Upgrade` lines offer, in `HttpContext::upgrade_offer`
-(`record_upgrade_offer`, `crates/kawa/src/protocol/h1/connection.rs`):
-the part of each element before any `/version`, trimmed
+Both recording points therefore go through `HttpContext::record_sent_request`
+(`editor.rs`), whose `HttpContext::record_upgrade_request` stores the flag
+and, only when it is set, the names the request's non-elided `Upgrade` lines
+offer, in `HttpContext::upgrade_offer` (`record_upgrade_offer`,
+`crates/kawa/src/protocol/h1/connection.rs`): the part of each element before any `/version`, trimmed
 (`upgrade_protocol_name`, same file, which `is_h2c_protocol` also reads),
 kept once whatever its case, in offer order, each followed by a comma. A name
 that is not a token, or h2c, is left out, since no forwarded 101 can name it;

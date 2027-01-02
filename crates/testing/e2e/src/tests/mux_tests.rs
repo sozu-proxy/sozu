@@ -3157,6 +3157,25 @@ fn test_h1_response_that_names_chunked_without_being_chunked_announces_the_close
     }
 }
 
+/// A body that ends with the connection, of which the backend says nothing: the
+/// client is told of the close, as RFC 9112 §9.6 asks.
+#[test]
+fn test_h1_unframed_response_announces_the_close() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H1: a close-delimited response announces the close",
+            || try_h1_backend_connection_close_closes_client(
+                "H1-UNFRAMED",
+                "HTTP/1.1 200 OK\r\n\r\nabcd",
+                true,
+                "abcd",
+            ),
+        ),
+        State::Success,
+    );
+}
+
 /// A body that ends with the connection, although the backend asks to keep it:
 /// the client is told of the close.
 ///

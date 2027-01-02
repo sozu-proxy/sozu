@@ -251,7 +251,8 @@ sozu --config /etc/sozu/config.toml cluster h2 disable --id <my_cluster_id>
 ```
 
 This queries the current cluster configuration, updates the `http2` flag, and re-applies it
-to all workers without affecting other cluster settings.
+to all workers without affecting other cluster settings. The next request to a backend closes
+the connections at rest that speak the other version.
 
 ## Set the backend connection attempt budget
 
@@ -315,8 +316,8 @@ Removing a cluster also removes every frontend (HTTP, HTTPS, TCP and UDP) and ev
 that names it, in the main process state and in every worker. A request to one of its
 hostnames then gets the listener's 404, unless another cluster's wildcard or catch-all route
 also covers that hostname: that route then serves it. A new connection on one of its TCP
-listeners is closed. A session established before the removal keeps its backend connection
-until it closes. A frontend that names no cluster (a deny or answer route) stays, even on the
+listeners is closed. The backend connections at rest close at once, and one that serves a
+request, or a TCP or WebSocket session, closes when this ends. A frontend that names no cluster (a deny or answer route) stays, even on the
 removed cluster's hostname.
 
 There is no separate `frontend … remove` or `backend remove` to send afterwards. Sent anyway,
@@ -347,7 +348,9 @@ sozu --config /etc/sozu/config.toml cluster close-sessions --id <my_cluster_id> 
 ```
 
 Every worker closes the sessions that hold a backend connection to the cluster, connecting or
-connected. `--backend-id` and `--address` narrow it to one backend; given together, a backend
+connected, and those that wait for their next request and whose last one the cluster answered.
+It also closes the backend connections of the cluster that are at rest. `--backend-id` and
+`--address` narrow it to one backend; given together, a backend
 must match both. The configuration does not change: the cluster and its backends keep
 routing, so a client that reconnects is served again, by whichever backend the load balancer
 picks. To stop routing to a backend, remove it first, then close its sessions.
@@ -366,8 +369,10 @@ Each session closes the way a soft stop closes it, without waiting for the rest:
   the session drains without bound, as it does on a soft stop.
 
 A session counts as one of the cluster's while it holds a backend connection to it. An HTTP/2
-session multiplexing several clusters is closed by a request naming any of them; a keep-alive
-session whose backend connection already closed is not selected. UDP flows are not closed.
+session multiplexing several clusters is closed by a request naming any of them. An HTTP
+session that holds none, between two requests, counts for the cluster and the backend that
+answered its last one. The backend connections at rest belong to no
+session, so they are in neither number below. UDP flows are not closed.
 
 The answer gives, per worker, how many sessions closed at once and how many are draining:
 
@@ -601,20 +606,25 @@ same keys:
 [the one for Prometheus](#serve-the-metrics-to-prometheus) and
 [the one for Apache Pulsar](#publish-the-events-of-the-backends).
 
-Two companion connectors change the configuration of a running Sōzu, over its
+Three companion connectors change the configuration of a running Sōzu, over its
 command socket. Each one is a program of its own, and also a command of the
 `sozu` binary, when that binary has its feature:
 
 | Command | Feature | What it does |
 |---------|---------|--------------|
+| `sozu connector acme` | `connector-acme` | Obtains certificates from an ACME server such as Let's Encrypt, renews them and loads them: see [below](#obtain-certificates-from-an-acme-server) |
 | `sozu connector pki` | `connector-pki` | Loads the certificates of a directory, and follows its changes |
 | `sozu connector pulsar` | `connector-pulsar` | Applies the requests it reads from a Pulsar topic: see [below](#apply-requests-from-a-topic) |
 
-A default build from source has both. So do the published packages with aws-lc-rs:
-the `-crypto-aws-lc-rs` archives, the Docker image, and the RPM and Arch
+A default build from source has the last two. So do the published packages with
+aws-lc-rs: the `-crypto-aws-lc-rs` archives, the Docker image, and the RPM and Arch
 packages as their recipes build them by default. The `-crypto-ring` and
 `-crypto-openssl` archives have neither, nor does an image or a package built with
 ring or OpenSSL: take another one, or run the program of the connector.
+`sozu connector acme` is in none of them: build Sōzu from source with
+`--features connector-acme`. `sozu connector issuer` and `sozu connector token` are in
+none of them either, and are no services: see
+[below](#sign-the-tokens-of-the-http-and-admin-connectors).
 `sozu --version` names each feature, with `+` when the binary has it. A build with
 `--no-default-features` has to name those it wants:
 
@@ -656,6 +666,87 @@ sozu --config /etc/sozu/config.toml connector pki --connector-config /etc/sozu/c
 
 The account of the connector has to read the private keys of the directory and to
 use the command socket.
+
+### Obtain certificates from an ACME server
+
+This is the connector of `crates/connectors/acme`, in the binary of Sōzu. It orders
+certificates from an ACME server, Let's Encrypt for example, renews them when two
+thirds of their lifetime are over, and loads them into an HTTPS listener. No build has
+it by default:
+
+```bash
+cargo build -p sozu --release --locked --features connector-acme
+```
+
+It proves to the ACME server that you control a domain with a DNS record (the DNS-01
+challenge), wildcards included. It adds and removes this record with dynamic updates
+signed with a TSIG key (RFC 2136), so the domain has to be in a zone whose primary name
+server takes them, such as BIND, Knot DNS or PowerDNS. It answers no other challenge.
+
+Start from its [`example.config.toml`](../crates/connectors/acme/example.config.toml),
+which names the staging server of Let's Encrypt.
+[Its README](../crates/connectors/acme/README.md) says how to create the TSIG key, what
+each key of the file is, when a certificate is renewed, and what the connector does not
+do.
+
+```bash
+sozu --config /etc/sozu/config.toml connector acme --connector-config /etc/sozu/connector/acme.toml
+```
+
+The connector keeps the private keys of its account and of the certificates in its
+`state-directory`, which its own account alone can read. It does not start before you
+accept the terms of service of the ACME server in its file.
+
+## Sign the tokens of the HTTP and admin connectors
+
+Two connectors are to come: `http`, which will serve a protected HTTP API for one Sōzu,
+and `admin`, which will keep the configuration of a cluster of load balancers. Both will
+take [Biscuit](https://www.biscuitsec.org) tokens and certificates of one authority.
+`sozu connector issuer` signs them, and revokes the tokens. It is the only part that
+exists today, with `sozu connector token`. The features of the two connectors,
+`connector-http` and `connector-admin`, each add both commands, and no build has them by
+default:
+
+```bash
+cargo build -p sozu --release --locked --features connector-http
+```
+
+It answers and ends. It needs no running Sōzu and reads no configuration of Sōzu: `-c`
+changes nothing. Run it on a machine, or at least under an account, that no connector
+uses, because it holds the private root key. A connector needs the public root key, and
+never the private one:
+
+```bash
+sozu connector issuer init --lb-cluster jardin --address admin.example.com
+sozu connector issuer member-certificate --member lb-03 --request lb-03.csr --address lb-03.example.com --out lb-03
+sozu connector issuer account add alice --role operator --expires 30d --out alice.biscuit
+sozu connector issuer show
+```
+
+A token is never printed: it goes to the file of `--out`, which only its owner can read.
+`--state` names the directory of the keys and of the journal, `/var/lib/sozu-issuer` by
+default, and the issuer does not start when another account has a right on it.
+`--backend-cluster` keeps an account or a client to some clusters of Sōzu. A token that is
+revoked is refused by the instances once they have the next list, which
+`sozu connector issuer revocation-list` signs.
+
+A client can give a script less than it holds, without the issuer and without a key.
+`sozu connector token attenuate` makes, from the token of a client, one that is good for
+some of its instances, operations or backend clusters, or for a shorter time. At least one
+of these options is needed, and what they do not name stays as it was. The first token does
+not change, and nobody can get back to it from the new one:
+
+```bash
+sozu connector issuer client-token --client ci --member lb-03 --allow config:read:backend --allow config:apply:backend --out ci.biscuit
+sozu connector token attenuate --token-file ci.biscuit --allow config:read:backend --backend-cluster shop-web --expires 10m --out script.biscuit
+sozu connector token show --token-file script.biscuit --root-key lb-03/jardin-1.pub
+```
+
+`sozu connector token show` says what a token allows, to whom and until when. Without
+`--root-key`, nobody checked that it is true, and the answer says so.
+
+[Its README](../crates/connectors/issuer/README.md) has the other commands, what each
+file is, how to restore a copy of the journal, and what the issuer does not do.
 
 ## Serve the metrics to Prometheus
 

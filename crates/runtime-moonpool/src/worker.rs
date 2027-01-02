@@ -5,6 +5,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io,
     marker::PhantomData,
+    mem,
     sync::Arc,
     task::{Poll, Wake, Waker},
     time::{Duration, Instant, SystemTime},
@@ -15,8 +16,8 @@ use moonpool_walk::Rng;
 use sozu_command_lib::{
     channel::Channel,
     proto::command::{
-        InitialState, ResponseStatus, ServerConfig, WorkerRequest, WorkerResponse,
-        request::RequestType,
+        Event, InitialState, ResponseStatus, ServerConfig, WorkerRequest, WorkerResponse,
+        request::RequestType, response_content::ContentType,
     },
     ready::Ready,
     scm_socket::{Listeners, ScmSocketError},
@@ -119,6 +120,7 @@ impl<P: LocalProviders> MoonpoolWorker<P> {
             worker: Waker::from(network.alarm()),
             alarm: Arc::default(),
             asked: 0,
+            news: Vec::new(),
         };
         let worker = MoonpoolWorker {
             worker,
@@ -205,6 +207,7 @@ pub struct MainProcess {
     worker: Waker,
     alarm: Arc<Alarm>,
     asked: usize,
+    news: Vec<Event>,
 }
 
 impl MainProcess {
@@ -217,20 +220,48 @@ impl MainProcess {
         self.channel.write_message(&request).ok()?;
         future::poll_fn(|cx| {
             self.alarm.set_sleeper(cx.waker());
-            let events = self.channel.sock.poll();
-            self.channel.handle_events(events);
-            let moved = self.channel.run();
-            self.worker.wake_by_ref();
-            while let Ok(answer) = self.channel.read_message() {
-                if answer.id == id && answer.status() != ResponseStatus::Processing {
+            let is_open = self.exchange();
+            while let Some(answer) = self.next_answer() {
+                if answer.id == id {
                     return Poll::Ready(Some(answer));
                 }
             }
-            if moved.is_err() && !self.channel.readiness().is_readable() {
+            if !is_open && !self.channel.readiness().is_readable() {
                 return Poll::Ready(None);
             }
             Poll::Pending
         })
         .await
+    }
+
+    /// The events that the worker told since the last call. It does not know that somebody
+    /// looks.
+    pub fn news(&mut self) -> Vec<Event> {
+        self.exchange();
+        while self.next_answer().is_some() {}
+        mem::take(&mut self.news)
+    }
+
+    /// Move what waits in the channel. `false` when the worker is not there any more.
+    fn exchange(&mut self) -> bool {
+        let events = self.channel.sock.poll();
+        self.channel.handle_events(events);
+        let moved = self.channel.run();
+        self.worker.wake_by_ref();
+        moved.is_ok()
+    }
+
+    /// The end of an order among what came, and the events before it go to the news.
+    fn next_answer(&mut self) -> Option<WorkerResponse> {
+        loop {
+            let answer = self.channel.read_message().ok()?;
+            if answer.status() != ResponseStatus::Processing {
+                return Some(answer);
+            }
+            let content = answer.content.and_then(|content| content.content_type);
+            if let Some(ContentType::Event(event)) = content {
+                self.news.push(event);
+            }
+        }
     }
 }

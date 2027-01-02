@@ -3,12 +3,23 @@
 //! connection a request takes. Each is played on mio and on Moonpool, and
 //! `.github/scripts/check_parity.py` refuses one that no behaviour names.
 
+mod backends;
+mod choices;
 mod closing;
+mod counts;
+mod forwarded;
+mod http2;
+mod listeners;
+mod main_process;
 mod messages;
+mod pages;
+mod policies;
 mod reuse;
+mod room;
 mod stops;
 mod tcp;
 mod tls;
+mod udp;
 mod upgrades;
 
 use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
@@ -24,6 +35,8 @@ const SECOND: Duration = Duration::from_secs(1);
 const A_MOMENT: Duration = Duration::from_millis(30);
 
 const GET: &str = "GET / HTTP/1.1\r\nHost: served\r\n\r\n";
+/// Nobody serves this one, unless a conversation says so.
+const TO_THE_OTHER_HOST: &str = "GET / HTTP/1.1\r\nHost: refused-0\r\n\r\n";
 const POST_CHUNKED: &str = "POST / HTTP/1.1\r\nHost: served\r\nTransfer-Encoding: chunked\r\n\r\n";
 
 #[test]
@@ -35,7 +48,18 @@ fn seed_sweep() {
         reuse::all(),
         closing::all(),
         stops::all(),
+        room::all(),
+        listeners::all(),
+        main_process::all(),
+        backends::all(),
         tls::all(),
+        http2::all(),
+        choices::all(),
+        policies::all(),
+        forwarded::all(),
+        pages::all(),
+        counts::all(),
+        udp::all(),
     ]
     .concat();
     let names: BTreeSet<_> = conversations.iter().map(|its| its.name).collect();

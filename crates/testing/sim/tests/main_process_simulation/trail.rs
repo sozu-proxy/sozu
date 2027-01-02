@@ -5,7 +5,9 @@
 use std::{collections::BTreeMap, fs::File, io::Read as _};
 
 use serde_json::{Value, json};
-use sozu_command_lib::proto::command::{ResponseStatus, request::RequestType};
+use sozu_command_lib::proto::command::{
+    MetricDetailTransition, ResponseStatus, request::RequestType,
+};
 
 use crate::{
     events::SUBSCRIBED,
@@ -17,6 +19,9 @@ use crate::{
 
 /// The file of the trail. Each main process writes behind the one before.
 pub const TRAIL: &str = "audit.jsonl";
+/// The verb of the lines that no client is behind: a worker collects other metrics than
+/// before.
+const OF_WORKER: &str = "metric_detail_changed_worker_local";
 /// What two lines on the same order do not share.
 const OF_ITS_OWN: [&str; 3] = ["ts", "request_ulid", "boot_generation"];
 
@@ -46,7 +51,9 @@ pub struct Trail {
 /// The verb of `request`, unless it is a question.
 fn verb_of(request: &RequestType) -> Option<&'static str> {
     Some(match request {
-        RequestType::Status(_) | RequestType::QueryClustersHashes(_) => return None,
+        RequestType::Status(_)
+        | RequestType::QueryClustersHashes(_)
+        | RequestType::QueryMetrics(_) => return None,
         RequestType::AddCluster(_) => "cluster_added",
         RequestType::RemoveCluster(_) => "cluster_removed",
         RequestType::AddBackend(_) => "backend_added",
@@ -54,17 +61,25 @@ fn verb_of(request: &RequestType) -> Option<&'static str> {
         RequestType::AddHttpFrontend(_) => "http_frontend_added",
         RequestType::RemoveHttpFrontend(_) => "http_frontend_removed",
         RequestType::ReplaceHttpFrontend(_) => "http_frontend_replaced",
+        RequestType::AddHttpsFrontend(_) => "https_frontend_added",
+        RequestType::RemoveHttpsFrontend(_) => "https_frontend_removed",
+        RequestType::ReplaceHttpsFrontend(_) => "https_frontend_replaced",
+        RequestType::AddCertificate(_) => "certificate_added",
+        RequestType::RemoveCertificate(_) => "certificate_removed",
+        RequestType::ReplaceCertificate(_) => "certificate_replaced",
         RequestType::AddTcpFrontend(_) => "tcp_frontend_added",
         RequestType::RemoveTcpFrontend(_) => "tcp_frontend_removed",
         RequestType::AddUdpFrontend(_) => "udp_frontend_added",
         RequestType::RemoveUdpFrontend(_) => "udp_frontend_removed",
         RequestType::AddHttpListener(_) => "http_listener_added",
+        RequestType::AddHttpsListener(_) => "https_listener_added",
         RequestType::AddTcpListener(_) => "tcp_listener_added",
         RequestType::AddUdpListener(_) => "udp_listener_added",
         RequestType::RemoveListener(_) => "listener_removed",
         RequestType::ActivateListener(_) => "listener_activated",
         RequestType::DeactivateListener(_) => "listener_deactivated",
         RequestType::UpdateHttpListener(_) => "http_listener_updated",
+        RequestType::UpdateHttpsListener(_) => "https_listener_updated",
         RequestType::UpdateTcpListener(_) => "tcp_listener_updated",
         RequestType::UpdateUdpListener(_) => "udp_listener_updated",
         RequestType::SetMetricDetail(_) => "metric_detail_changed",
@@ -85,6 +100,18 @@ fn says(line: &Value, expected: &Value) -> bool {
         Value::Object(fields) => fields.iter().all(|(name, value)| says(&line[name], value)),
         _ => line == expected,
     }
+}
+
+/// Whether `line` is about this `change` of the metrics that a worker collects.
+pub fn tells(line: &Value, change: &MetricDetailTransition) -> bool {
+    let expected = json!({
+        "previous_effective": format!("{:?}", change.previous_effective()),
+        "effective": format!("{:?}", change.effective()),
+        "transition_kind": change.transition_kind,
+        "lease_id": change.client_id,
+        "result": "ok",
+    });
+    says(line, &expected)
 }
 
 /// Have `line` say that all went well, or the `error`.
@@ -191,13 +218,16 @@ impl Trail {
         });
     }
 
-    /// The main process wrote the lines that it owed, in this order, and no other one.
-    /// Returns them.
-    pub fn check(&mut self) -> Vec<Value> {
+    /// The main process wrote the lines that it owed, in this order, and no other one but on
+    /// what the workers told it. Returns them, then these.
+    pub fn check(&mut self) -> (Vec<Value>, Vec<Value>) {
         let mut text = String::new();
         self.file.read_to_string(&mut text).expect("the new lines");
         let lines = text.lines().map(serde_json::from_str::<Value>);
-        let mut lines = lines.map(|line| line.expect("an object")).peekable();
+        let lines = lines.map(|line| line.expect("an object"));
+        let (of_workers, lines): (Vec<_>, Vec<_>) =
+            lines.partition(|line| line["verb"] == OF_WORKER);
+        let mut lines = lines.into_iter().peekable();
         let mut written = Vec::new();
         for due in self.due.drain(..) {
             let expected = &due.line;
@@ -223,7 +253,7 @@ impl Trail {
         if let Some(line) = lines.next() {
             panic!("the trail says {line} for nothing");
         }
-        written
+        (written, of_workers)
     }
 
     /// Whether `line` is about the order of `client`.

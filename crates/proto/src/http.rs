@@ -22,16 +22,17 @@ use sozu_command::{
     response::HttpFrontend,
     state::{
         ClusterId, validate_forwarded_headers, validate_h2_flood_knobs_http,
-        validate_proxy_protocol_trusted_sources, validate_proxy_protocol_trusted_sources_patch,
-        validate_sozu_id_header,
+        validate_h2_stream_read_grace_patch, validate_proxy_protocol_trusted_sources,
+        validate_proxy_protocol_trusted_sources_patch, validate_sozu_id_header,
     },
 };
 
 use crate::metrics::names;
 use crate::{
-    AcceptError, FrontendFromRequestError, FrontendSilence, Interest, L7ListenerHandler, L7Proxy,
-    ListenerError, ListenerHandler, Protocol, ProxyConfiguration, ProxyError, ProxySession,
-    SessionIsToBeClosed, SessionMetrics, SessionResult, StateMachineBuilder, StateResult, Token,
+    AcceptError, FrontendFromRequestError, FrontendSilence, Http1Exchange, Interest,
+    L7ListenerHandler, L7Proxy, ListenerError, ListenerHandler, Protocol, ProxyConfiguration,
+    ProxyError, ProxySession, SessionIsToBeClosed, SessionMetrics, SessionResult,
+    StateMachineBuilder, StateResult, Token,
     backends::BackendMap,
     clock,
     listen_socket::ListenSockets,
@@ -43,7 +44,7 @@ use crate::{
             answers::HttpAnswers,
             parser::{Method, hostname_and_port},
         },
-        mux::{self, MuxClear},
+        mux::{self, MuxClear, idle_backends::IdleBackends},
         proxy_protocol::{expect::ExpectProxyProtocol, source::ProxySourceGate},
     },
     router::{HstsOrigin, RequestHeaders, RouteResult, Router, RouterError},
@@ -144,6 +145,9 @@ pub struct HttpSession<N: Network<Stream: HttpStream>> {
     /// in every state (PROXY header, h2c preface, request), so the session is
     /// silent from accept until its frontend first turns readable.
     silence: FrontendSilence,
+    /// The pass of a soft stop that left this connection one more turn, once
+    /// its time to send its next request was over (`SoftStopDrain::for_http1`).
+    last_turn: Option<Instant>,
 }
 
 impl<N: Network<Stream: HttpStream> + 'static> HttpSession<N> {
@@ -259,6 +263,7 @@ impl<N: Network<Stream: HttpStream> + 'static> HttpSession<N> {
             has_been_closed: false,
             h2c_prior_knowledge,
             silence: FrontendSilence::new(clock::now()),
+            last_turn: None,
             last_event: clock::now(),
             listener,
             metrics,
@@ -710,7 +715,7 @@ impl<N: Network<Stream: HttpStream> + 'static> ProxySession for HttpSession<N> {
 
     fn yielded(&mut self) -> bool {
         match &mut self.state {
-            HttpStateMachine::Mux(mux) => mux.take_loop_budget_yield(),
+            HttpStateMachine::Mux(mux) => mux.yielded(),
             _ => false,
         }
     }
@@ -769,7 +774,11 @@ impl<N: Network<Stream: HttpStream> + 'static> ProxySession for HttpSession<N> {
     /// A WebSocket pipe drains like a TCP session: it keeps forwarding until
     /// either peer closes it or the listener's `drain_timeout_seconds` has
     /// elapsed from the soft stop (`SoftStopDrain::for_pipe`,
-    /// `crates/proto/src/lib.rs`). Every other state answers as
+    /// `crates/proto/src/lib.rs`). An HTTP/1.1 connection that had a request and
+    /// has none now waits as long for the next one
+    /// (`SoftStopDrain::for_http1`). One whose client has asked for nothing yet
+    /// has the time of `Worker::first_request_by` (`crates/proto/src/server.rs`)
+    /// instead, and comes here once it is over. Every other state answers as
     /// [`Self::shutting_down`] does: an HTTP/1.x response in flight and the
     /// streams of an HTTP/2 connection drain under their own rules.
     fn soft_stop_drain(&mut self, soft_stop_at: Instant, now: Instant) -> crate::SoftStopDrain {
@@ -782,10 +791,38 @@ impl<N: Network<Stream: HttpStream> + 'static> ProxySession for HttpSession<N> {
                 now,
             );
         }
-        if self.shutting_down() {
-            crate::SoftStopDrain::Close
-        } else {
-            crate::SoftStopDrain::Busy
+        let grace = match self.awaits_first_request() {
+            true => None,
+            false => self.listener.borrow().idle_drain_timeout(),
+        };
+        let exchange = match &mut self.state {
+            // Without a grace, nothing says that another request may come.
+            HttpStateMachine::Mux(mux) if grace.is_some() => mux.announce_last_exchange(),
+            _ => Http1Exchange::Other,
+        };
+        let state = &mut self.state;
+        let verdict = crate::SoftStopDrain::for_http1(
+            exchange,
+            grace,
+            soft_stop_at,
+            now,
+            &mut self.last_turn,
+            || {
+                let peeked = crate::transport::Transport::peek(state.front_socket(), &mut [0]);
+                matches!(peeked, Ok(1..))
+            },
+        );
+        if verdict.closes() && !self.shutting_down() {
+            return crate::SoftStopDrain::Busy;
+        }
+        verdict
+    }
+
+    fn awaits_first_request(&self) -> bool {
+        match &self.state {
+            HttpStateMachine::Expect(_) | HttpStateMachine::Sniff(_) => true,
+            HttpStateMachine::Mux(mux) => mux.awaits_first_request(),
+            HttpStateMachine::WebSocket(_) | HttpStateMachine::FailedUpgrade(_) => false,
         }
     }
 
@@ -808,6 +845,10 @@ impl<N: Network<Stream: HttpStream> + 'static> ProxySession for HttpSession<N> {
 
     fn silent_since(&self) -> Option<Instant> {
         self.silence.since()
+    }
+
+    fn is_kept_idle(&self) -> bool {
+        matches!(&self.state, HttpStateMachine::Mux(mux) if mux.is_kept_idle())
     }
 
     fn pool_buffers(&self) -> usize {
@@ -1026,6 +1067,13 @@ impl L7ListenerHandler for HttpListener {
         self.config.h2_stream_idle_timeout_seconds.is_none()
     }
 
+    fn get_h2_stream_read_grace(&self) -> std::time::Duration {
+        crate::h2_stream_read_grace(
+            self.config.h2_stream_read_grace_seconds,
+            self.config.h2_stream_idle_timeout_seconds,
+        )
+    }
+
     fn get_h2_stream_idle_timeout(&self) -> std::time::Duration {
         // Inherit `back_timeout` when the knob is unset so listeners tuned for
         // long-running backends do not cancel streams at the 30 s security
@@ -1072,7 +1120,7 @@ impl L7ListenerHandler for HttpListener {
 
 /// The HTTP listeners of a worker, their clusters and what a session shares with the
 /// others, on the network `N`: the sockets of the kernel for a worker.
-pub struct HttpProxy<N: Network> {
+pub struct HttpProxy<N: Network<Stream: HttpStream>> {
     backends: Rc<RefCell<BackendMap>>,
     clusters: HashMap<ClusterId, Cluster>,
     listeners: HashMap<Token, Rc<RefCell<HttpListener>>>,
@@ -1082,9 +1130,12 @@ pub struct HttpProxy<N: Network> {
     pool: Rc<RefCell<Pool>>,
     registry: N,
     sessions: Rc<RefCell<SessionManager>>,
+    /// The backend connections at rest of the worker, once it gave them
+    /// ([`Self::share_backends`]).
+    idle_backends: Option<Rc<RefCell<IdleBackends<Named<N>>>>>,
 }
 
-impl<N: Network> HttpProxy<N> {
+impl<N: Network<Stream: HttpStream>> HttpProxy<N> {
     pub fn new(
         registry: N,
         sessions: Rc<RefCell<SessionManager>>,
@@ -1099,7 +1150,13 @@ impl<N: Network> HttpProxy<N> {
             pool,
             registry,
             sessions,
+            idle_backends: None,
         }
+    }
+
+    /// Share the backend connections at rest of the worker with the sessions of this proxy.
+    pub fn share_backends(&mut self, idle_backends: Rc<RefCell<IdleBackends<Named<N>>>>) {
+        self.idle_backends = Some(idle_backends);
     }
 
     pub fn add_listener(
@@ -1440,7 +1497,7 @@ impl<N: WorkerNetwork> HttpProxy<N> {
 }
 
 /// What opens and closes the sockets that a listener accepts on.
-impl<N: Network> HttpProxy<N> {
+impl<N: Network<Stream: HttpStream>> HttpProxy<N> {
     pub fn remove_listener(&mut self, remove: RemoveListener) -> Result<(), ProxyError> {
         let len = self.listeners.len();
         let remove_address = remove.listener_key();
@@ -1477,25 +1534,25 @@ impl<N: Network> HttpProxy<N> {
         Ok(token)
     }
 
+    /// Close every listening socket. The listeners stay: the sessions still open keep
+    /// them, and the orders that change them go on until the worker leaves.
     pub fn soft_stop(&mut self) -> Result<(), ProxyError> {
-        self.close_listeners()
-            .map_err(|error| ProxyError::SoftStop {
-                proxy_protocol: "HTTP".to_owned(),
-                error,
-            })
+        self.close_sockets().map_err(|error| ProxyError::SoftStop {
+            proxy_protocol: "HTTP".to_owned(),
+            error,
+        })
     }
 
     pub fn hard_stop(&mut self) -> Result<(), ProxyError> {
-        self.close_listeners()
-            .map_err(|error| ProxyError::HardStop {
-                proxy_protocol: "HTTP".to_owned(),
-                error,
-            })
+        self.listeners.clear();
+        self.close_sockets().map_err(|error| ProxyError::HardStop {
+            proxy_protocol: "HTTP".to_owned(),
+            error,
+        })
     }
 
-    /// Forget every listener, and close its socket.
-    fn close_listeners(&mut self) -> Result<(), String> {
-        self.listeners.clear();
+    /// Close the socket of every listener.
+    fn close_sockets(&mut self) -> Result<(), String> {
         let errors = self.sockets.close_all(&self.registry);
         match errors.is_empty() {
             true => Ok(()),
@@ -1508,10 +1565,17 @@ impl HttpListener {
     /// How long a soft stop lets the WebSocket sessions of this listener keep forwarding,
     /// from its `drain_timeout_seconds`: `None` when unset or `0`, the
     /// historical close on the first pass of the soft stop. Read on every
-    /// pass of the drain (`HttpSession::soft_stop_drain`), so it is the value the listener holds
-    /// when the worker soft-stops that counts.
+    /// pass of the drain (`HttpSession::soft_stop_drain`), so a patch also counts for the
+    /// sessions that are draining already.
     pub fn drain_timeout(&self) -> Option<std::time::Duration> {
         crate::drain_timeout_from_seconds(self.config.drain_timeout_seconds)
+    }
+
+    /// How long a soft stop leaves the HTTP/1.1 connections of this listener
+    /// open between two requests, for the same option: five seconds when unset,
+    /// `None` when `0`. Read on every pass too.
+    pub fn idle_drain_timeout(&self) -> Option<std::time::Duration> {
+        crate::idle_drain_timeout_from_seconds(self.config.drain_timeout_seconds)
     }
 
     /// This listener's identity: its address, plus the network interface its
@@ -1606,6 +1670,16 @@ impl HttpListener {
         // templates, `validate_listener_request` in
         // `crates/bin/src/command/requests.rs`), so both refuse the same patches.
         validate_h2_flood_knobs_http(patch)?;
+        validate_h2_stream_read_grace_patch(
+            (
+                patch.h2_stream_read_grace_seconds,
+                patch.h2_stream_idle_timeout_seconds,
+            ),
+            (
+                self.config.h2_stream_read_grace_seconds,
+                self.config.h2_stream_idle_timeout_seconds,
+            ),
+        )?;
         if let Some(ref hdr) = patch.sozu_id_header {
             validate_sozu_id_header(hdr)?;
         }
@@ -1721,6 +1795,9 @@ impl HttpListener {
         }
         if let Some(v) = patch.h2_stream_idle_timeout_seconds {
             config.h2_stream_idle_timeout_seconds = Some(v);
+        }
+        if let Some(v) = patch.h2_stream_read_grace_seconds {
+            config.h2_stream_read_grace_seconds = Some(v);
         }
         if let Some(v) = patch.h2_graceful_shutdown_deadline_seconds {
             config.h2_graceful_shutdown_deadline_seconds = Some(v);
@@ -2126,6 +2203,10 @@ impl<N: Network<Stream: HttpStream> + 'static> L7Proxy<Named<N>> for HttpProxy<N
     fn sessions(&self) -> Rc<RefCell<SessionManager>> {
         self.sessions.clone()
     }
+
+    fn idle_backends(&self) -> Option<Rc<RefCell<IdleBackends<Named<N>>>>> {
+        self.idle_backends.clone()
+    }
 }
 
 #[cfg(test)]
@@ -2154,6 +2235,7 @@ mod tests {
         },
         response::{Backend, HttpFrontend},
     };
+    use crate::{DrainedSession, SoftStopDrain};
     use crate::{
         protocol::proxy_protocol::header::{Command, HeaderV2, ProxyProtocolHeader},
         socket::MioStream,
@@ -3349,6 +3431,41 @@ mod tests {
             self.run(self.token, Ready::READABLE | Ready::WRITABLE)
         }
 
+        /// What a soft stop makes of the session `after` it was ordered, at `stop`. A
+        /// pass asks a session once for each of its tokens, and must hear the same.
+        fn stopped(&self, stop: Instant, after: Duration) -> SoftStopDrain {
+            let ask = || {
+                let mut session = self.session.borrow_mut();
+                session.soft_stop_drain(stop, stop + after)
+            };
+            let verdict = ask();
+            assert_eq!(ask(), verdict, "asked again {after:?} after the stop");
+            verdict
+        }
+
+        /// Give its listener this `drain_timeout_seconds`.
+        fn drains_for(&self, seconds: Option<u32>) {
+            let listener = self.session.borrow().listener.clone();
+            listener.borrow_mut().config.drain_timeout_seconds = seconds;
+        }
+
+        /// `bytes` of the client reach the socket, and no event says so yet.
+        fn client_sent(&self, bytes: &[u8]) {
+            self.session.borrow_mut().state.front_socket().arrived = bytes.to_vec();
+        }
+
+        /// A session whose client was served one request, and has the next one to send.
+        /// The second value is its connection to the backend.
+        fn idle() -> (Self, Token) {
+            let memory = Self::of_a_client(false, ASK);
+            let backend = memory.dialed()[0];
+            assert!(memory.backend_says(backend, PONG));
+            let told = memory.told();
+            assert!(told.ends_with(b"pong") && !announces_close(&told));
+            memory.asked(backend);
+            (memory, backend)
+        }
+
         /// What the client was told since the last time that it was looked at.
         fn told(&self) -> Vec<u8> {
             std::mem::take(&mut self.session.borrow_mut().state.front_socket().sent)
@@ -3392,6 +3509,318 @@ mod tests {
             let backend = backend.borrow();
             (backend.active_connections, backend.active_requests)
         }
+    }
+
+    const ASK: &[u8] = b"GET / HTTP/1.1\r\nHost: memory.test\r\n\r\n";
+    const PONG: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
+    /// What a soft stop gives a client between two requests whose listener does not say.
+    const GRACE: Duration = Duration::from_secs(5);
+    const EXPIRED: SoftStopDrain = SoftStopDrain::Expired(DrainedSession::Http1);
+
+    fn announces_close(response: &[u8]) -> bool {
+        String::from_utf8_lossy(response).contains("\r\nConnection: close\r\n")
+    }
+
+    /// An HTTP/1.1 client between two requests keeps its connection for
+    /// `drain_timeout_seconds` when the worker stops, five seconds when its listener
+    /// does not say, and not at all when it says 0. One that was sending the head of its
+    /// second request has the same time.
+    ///
+    /// TO SEE THIS RED: have `idle_drain_timeout_from_seconds` (`crates/proto/src/lib.rs`)
+    /// read an absent value as 0, or a 0 as absent. Or have `Mux::awaits_first_request`
+    /// (`crates/proto/src/protocol/mux/mod.rs`) say so of a client that had one request.
+    #[test]
+    fn a_soft_stop_leaves_a_client_between_two_requests_its_drain_timeout() {
+        for begun in [&b""[..], &ASK[..20]] {
+            for (seconds, grace) in [(None, 5), (Some(0), 0), (Some(2), 2), (Some(60), 60)] {
+                let case = format!("{} bytes, {seconds:?}", begun.len());
+                let (memory, _) = SessionInMemory::idle();
+                assert!(begun.is_empty() || memory.client_says(begun));
+                memory.drains_for(seconds);
+                let stop = Instant::now();
+                let grace = Duration::from_secs(grace);
+                if grace.is_zero() {
+                    let verdict = memory.stopped(stop, grace);
+                    assert_eq!(verdict, SoftStopDrain::Close, "{case}");
+                    continue;
+                }
+                for remaining in [grace, Duration::from_millis(1)] {
+                    let kind = DrainedSession::Http1;
+                    let expected = SoftStopDrain::Draining { kind, remaining };
+                    let verdict = memory.stopped(stop, grace - remaining);
+                    assert_eq!(verdict, expected, "{case}");
+                }
+                assert_eq!(memory.stopped(stop, grace), EXPIRED, "{case}");
+            }
+        }
+    }
+
+    /// A client that has asked for nothing yet has no part in that, whatever its listener
+    /// says: `Worker::first_request_by` (`crates/proto/src/server.rs`) gives it its time, and
+    /// asks the session once it is over. It closes then.
+    ///
+    /// TO SEE THIS RED: in `HttpSession::soft_stop_drain`, do not ask
+    /// `HttpSession::awaits_first_request`.
+    #[test]
+    fn a_client_that_has_asked_for_nothing_has_no_drain_timeout() {
+        for sent in [None, Some(&b""[..]), Some(&ASK[..20])] {
+            for seconds in [None, Some(0), Some(60)] {
+                let memory = session_in_memory();
+                if let Some(begun) = sent {
+                    assert!(memory.client_says(&[&memory.header, begun].concat()));
+                }
+                memory.drains_for(seconds);
+                assert!(memory.session.borrow().awaits_first_request());
+                let verdict = memory.stopped(Instant::now(), Duration::ZERO);
+                assert_eq!(verdict, SoftStopDrain::Close, "{sent:?}, {seconds:?}");
+            }
+        }
+    }
+
+    /// The first request of a client, under way when the worker stops or sent in the two
+    /// seconds that it has for it then, ends its connection, and its answer says so. The
+    /// client is never between two requests, whatever `drain_timeout_seconds` says.
+    ///
+    /// TO SEE THIS RED: in `Mux::announce_last_exchange`
+    /// (`crates/proto/src/protocol/mux/mod.rs`), leave `HttpContext::closing` of a stream
+    /// that waits for its response alone.
+    #[test]
+    fn a_first_request_under_way_when_the_worker_stops_ends_its_connection() {
+        for seconds in [None, Some(0), Some(60)] {
+            let memory = SessionInMemory::of_a_client(false, ASK);
+            memory.drains_for(seconds);
+            assert!(!memory.session.borrow().awaits_first_request());
+            let verdict = memory.stopped(Instant::now(), Duration::ZERO);
+            assert_eq!(verdict, SoftStopDrain::Busy, "{seconds:?}");
+            let backend = memory.dialed()[0];
+            let goes_on = memory.backend_says(backend, PONG);
+            let told = memory.told();
+            assert!(told.ends_with(b"pong") && announces_close(&told));
+            assert!(!goes_on, "{seconds:?}: the connection closes behind it");
+        }
+    }
+
+    /// The first request of a client can come in the two seconds that a stopping worker
+    /// gives it, and have the page of an operator for an answer in the same turn: nothing
+    /// told the session that it stops by then, and the page does not say that the connection
+    /// closes. The client is between two requests from there on, and its next answer says so.
+    ///
+    /// TO SEE THIS RED: have `Mux::awaits_first_request`
+    /// (`crates/proto/src/protocol/mux/mod.rs`) say so of a client that had one request.
+    #[test]
+    fn a_first_request_answered_in_its_own_turn_leaves_its_client_one_more() {
+        const PAGE: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\npage";
+        let request = b"GET / HTTP/1.1\r\nHost: nowhere.test\r\n\r\n";
+
+        let memory = session_in_memory();
+        let page = BTreeMap::from([("404".to_owned(), PAGE.to_owned())]);
+        let page = HttpAnswers::new(&page).expect("the page must build");
+        let listener = memory.session.borrow().listener.clone();
+        *listener.borrow().answers.borrow_mut() = page;
+
+        assert!(memory.client_says(&[&memory.header, &request[..]].concat()));
+        let told = memory.told();
+        assert!(told.ends_with(b"page") && !announces_close(&told));
+        let verdict = memory.stopped(Instant::now(), Duration::ZERO);
+        assert!(
+            matches!(verdict, SoftStopDrain::Draining { .. }),
+            "{verdict:?}"
+        );
+        assert!(!memory.client_says(request), "the connection ends");
+        let told = memory.told();
+        assert!(told.ends_with(b"page") && announces_close(&told));
+    }
+
+    /// A request that comes while the worker stops is served, and its answer says that it
+    /// is the last one: the client does not send another on a connection that ends.
+    ///
+    /// TO SEE THIS RED: in `Mux::announce_last_exchange`
+    /// (`crates/proto/src/protocol/mux/mod.rs`), leave `HttpContext::closing` of an idle
+    /// stream alone.
+    #[test]
+    fn a_request_of_a_stopping_worker_is_served_and_ends_its_connection() {
+        let (memory, backend) = SessionInMemory::idle();
+        let stop = Instant::now();
+        let verdict = memory.stopped(stop, Duration::ZERO);
+        assert!(matches!(verdict, SoftStopDrain::Draining { .. }));
+
+        assert!(memory.client_says(ASK));
+        assert!(!memory.asked(backend).is_empty(), "the backend has it");
+        let verdict = memory.stopped(stop, Duration::from_secs(1));
+        assert_eq!(verdict, SoftStopDrain::Busy, "a request is under way");
+        let goes_on = memory.backend_says(backend, PONG);
+        let told = memory.told();
+        assert!(told.ends_with(b"pong") && announces_close(&told));
+        assert!(!goes_on, "the connection closes behind it");
+    }
+
+    /// A WebSocket that an idle client asks for while the worker stops does not begin: the
+    /// worker would cut it. The backend gets a request without `Upgrade`, and its answer,
+    /// often an error, says that the connection closes. The client connects again.
+    ///
+    /// TO SEE THIS RED: in `Mux::announce_last_exchange`
+    /// (`crates/proto/src/protocol/mux/mod.rs`), leave `HttpContext::closing` of an idle
+    /// stream alone: the backend is asked for the WebSocket.
+    #[test]
+    fn a_stopping_worker_begins_no_websocket() {
+        let (memory, backend) = SessionInMemory::idle();
+        let verdict = memory.stopped(Instant::now(), Duration::ZERO);
+        assert!(matches!(verdict, SoftStopDrain::Draining { .. }));
+
+        let ask = b"GET /chat HTTP/1.1\r\nHost: memory.test\r\nConnection: Upgrade\r\n\
+            Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        assert!(memory.client_says(ask));
+        let asked = String::from_utf8(memory.asked(backend)).expect("a request is text");
+        assert!(asked.starts_with("GET /chat HTTP/1.1\r\n"), "{asked}");
+        assert!(!asked.to_lowercase().contains("upgrade"), "{asked}");
+
+        let refusal = b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\n\r\n";
+        assert!(
+            !memory.backend_says(backend, refusal),
+            "the connection ends"
+        );
+        let told = memory.told();
+        assert!(told.starts_with(b"HTTP/1.1 426 ") && announces_close(&told));
+    }
+
+    /// A response whose head left before the stop did not say that it is the last one. Its
+    /// connection outlives it, and the next answer says so.
+    ///
+    /// TO SEE THIS RED: in `Mux::announce_last_exchange`, set `HttpContext::closing`
+    /// whatever was read of the response: the connection closes behind a response that did
+    /// not announce it. Or, in `ConnectionH1::handle_write`
+    /// (`crates/proto/src/protocol/mux/h1.rs`), do not carry `closes_after_next` over to the
+    /// next request: the one that waits behind the response is told nothing.
+    #[test]
+    fn a_response_begun_before_the_stop_leaves_its_client_one_more_request() {
+        for waits_behind in [false, true] {
+            let memory = SessionInMemory::of_a_client(false, ASK);
+            let backend = memory.dialed()[0];
+            memory.asked(backend);
+            let (begun, rest) = PONG.split_at(PONG.len() - 2);
+            assert!(memory.backend_says(backend, begun));
+            let verdict = memory.stopped(Instant::now(), Duration::ZERO);
+            assert_eq!(verdict, SoftStopDrain::Busy);
+            if waits_behind {
+                assert!(memory.client_says(ASK));
+            }
+            assert!(memory.backend_says(backend, rest), "{waits_behind}");
+            let told = memory.told();
+            assert!(told.ends_with(b"pong") && !announces_close(&told));
+
+            if !waits_behind {
+                assert!(memory.client_says(ASK));
+            }
+            assert!(!memory.asked(backend).is_empty(), "the backend has it");
+            let goes_on = memory.backend_says(backend, PONG);
+            assert!(announces_close(&memory.told()), "{waits_behind}");
+            assert!(!goes_on, "{waits_behind}");
+        }
+    }
+
+    /// Such a response ends its connection when it lasts for longer than the time that the
+    /// stop gives: the deadline bounds the stop. A request that waits behind it reaches no
+    /// backend and gets no answer, and the response could not say so.
+    /// [`a_response_begun_before_the_stop_leaves_its_client_one_more_request`] is the other
+    /// side of the deadline.
+    ///
+    /// TO SEE THIS RED: in `SoftStopDrain::for_http1` (`crates/proto/src/lib.rs`), answer
+    /// `SoftStopDrain::Busy` for `Http1Exchange::UnderWay` at any time.
+    #[test]
+    fn a_response_that_outlives_the_deadline_of_the_stop_ends_its_connection() {
+        let memory = SessionInMemory::of_a_client(false, ASK);
+        let backend = memory.dialed()[0];
+        memory.asked(backend);
+        let (begun, rest) = PONG.split_at(PONG.len() - 2);
+        assert!(memory.backend_says(backend, begun));
+        let stop = Instant::now();
+        let in_time = memory.stopped(stop, Duration::ZERO);
+        assert_eq!(in_time, SoftStopDrain::Busy);
+        assert!(memory.client_says(ASK));
+        let too_late = memory.stopped(stop, GRACE);
+        assert_eq!(too_late, SoftStopDrain::Busy, "the response ends first");
+
+        memory.backend_says(backend, rest);
+        let told = memory.told();
+        assert!(told.ends_with(b"pong") && !announces_close(&told));
+        assert!(memory.asked(backend).is_empty(), "no backend has the next");
+        assert_eq!(memory.stopped(stop, GRACE), SoftStopDrain::Close);
+    }
+
+    /// A client that sends several requests at once gets the answer of the first one, which
+    /// announces the close. The others reach no backend, and are read: a close that leaves
+    /// bytes unread resets the connection.
+    ///
+    /// TO SEE THIS RED: as for
+    /// [`a_request_of_a_stopping_worker_is_served_and_ends_its_connection`].
+    #[test]
+    fn a_stopping_worker_answers_the_first_of_the_requests_sent_at_once() {
+        let (memory, backend) = SessionInMemory::idle();
+        memory.stopped(Instant::now(), Duration::ZERO);
+        assert!(memory.client_says(&ASK.repeat(3)));
+        let asked = String::from_utf8(memory.asked(backend)).expect("a request is text");
+        assert_eq!(asked.matches("GET /").count(), 1, "{asked}");
+        memory.backend_says(backend, PONG);
+        let told = String::from_utf8(memory.told()).expect("a response is text");
+        assert_eq!(told.matches("HTTP/1.1 200").count(), 1, "{told}");
+        assert!(announces_close(told.as_bytes()), "{told}");
+        let mut session = memory.session.borrow_mut();
+        assert!(session.state.front_socket().arrived.is_empty());
+    }
+
+    /// A request that waits in the socket when the time is over, whole or from the middle of
+    /// its head on, is served: the session has one more turn of the event loop. It has one
+    /// alone. What is there may not end the head, and the event that announces it may be
+    /// lost.
+    ///
+    /// TO SEE THIS RED: in `SoftStopDrain::for_http1` (`crates/proto/src/lib.rs`), never
+    /// grant that turn; or grant it whenever `has_input` says so; or grant it to the first
+    /// token of a pass alone.
+    #[test]
+    fn a_soft_stop_leaves_one_turn_to_what_waits_in_the_socket() {
+        let later = GRACE + Duration::from_millis(1);
+        for (read, sent, runs, end) in [
+            (&b""[..], ASK, true, SoftStopDrain::Busy),
+            (&ASK[..20], &ASK[20..], true, SoftStopDrain::Busy),
+            (b"", &ASK[..20], true, EXPIRED),
+            (b"", ASK, false, EXPIRED),
+        ] {
+            let (memory, backend) = SessionInMemory::idle();
+            assert!(read.is_empty() || memory.client_says(read));
+            let stop = Instant::now();
+            memory.stopped(stop, Duration::ZERO);
+            memory.client_sent(sent);
+            assert_eq!(memory.stopped(stop, GRACE), SoftStopDrain::Busy);
+            if runs {
+                assert!(memory.run(memory.token, Ready::READABLE | Ready::WRITABLE));
+            }
+            let case = format!("{} bytes behind {}, runs: {runs}", sent.len(), read.len());
+            assert_eq!(memory.stopped(stop, later), end, "{case}");
+            if end == SoftStopDrain::Busy {
+                assert!(!memory.asked(backend).is_empty(), "the backend has it");
+                assert!(!memory.backend_says(backend, PONG), "it was the last one");
+                assert!(announces_close(&memory.told()));
+            }
+        }
+    }
+
+    /// The bytes of a head that a client sends slowly give it that turn once, however many
+    /// of them follow.
+    ///
+    /// TO SEE THIS RED: in `SoftStopDrain::for_http1` (`crates/proto/src/lib.rs`), grant
+    /// that turn whenever `has_input` says so.
+    #[test]
+    fn a_soft_stop_does_not_wait_for_the_rest_of_a_slow_head() {
+        let (memory, _) = SessionInMemory::idle();
+        assert!(memory.client_says(&ASK[..20]));
+        memory.client_sent(&ASK[20..22]);
+        let stop = Instant::now();
+        assert_eq!(memory.stopped(stop, GRACE), SoftStopDrain::Busy);
+        assert!(memory.run(memory.token, Ready::READABLE));
+        memory.client_sent(&ASK[22..24]);
+        let later = GRACE + Duration::from_millis(1);
+        assert_eq!(memory.stopped(stop, later), EXPIRED);
     }
 
     /// A kept connection may close under a request that it took and never answered. The
@@ -3881,6 +4310,26 @@ mod tests {
             client.connected(b"");
             // At the first PING behind the deadline.
             assert_eq!(client.ends(1), (CANCELLED, u64::from(idle) + 1));
+        }
+    }
+
+    /// An unset read of late streams lasts a second, also for a state saved before the option
+    /// existed, and one that is too long is lowered to the deadline it comes after.
+    ///
+    /// To SEE THIS RED: change the default, or leave the maximum out of
+    /// `crate::h2_stream_read_grace`.
+    #[test]
+    fn h2_stream_read_grace_is_a_second_and_never_over_its_deadline() {
+        for (grace, idle, seconds) in [
+            (None, None, 1),
+            (None, Some(0), 1),
+            (Some(0), None, 0),
+            (Some(30), None, 30),
+            (Some(31), None, 30),
+            (Some(8), Some(5), 5),
+        ] {
+            let applied = crate::h2_stream_read_grace(grace, idle);
+            assert_eq!(applied, Duration::from_secs(seconds), "{grace:?} {idle:?}");
         }
     }
 

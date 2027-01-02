@@ -23,7 +23,7 @@ use rustls::{pki_types::UnixTime, time_provider::TimeProvider};
 use rusty_ulid::Ulid;
 
 #[derive(Clone, Copy)]
-struct Time {
+pub(crate) struct Time {
     now: Instant,
     system_time: SystemTime,
     /// How many times [`entropy`] was asked for.
@@ -32,7 +32,7 @@ struct Time {
 
 thread_local! {
     /// The time of this thread, when a [`GivenClock`] holds it.
-    static GIVEN: Cell<Option<Time>> = const { Cell::new(None) };
+    pub(crate) static GIVEN: Cell<Option<Time>> = const { Cell::new(None) };
 }
 
 /// The monotonic time, which deadlines and durations are measured on.

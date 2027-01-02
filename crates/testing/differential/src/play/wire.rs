@@ -8,9 +8,9 @@ use std::{
 };
 
 use futures::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
-use moonpool_core::LocalProviders;
+use moonpool_core::{LocalNetworkProvider, LocalProviders};
 use rustls::{AlertDescription, Error, ProtocolVersion};
-use sozu_sim::tls::TlsClient;
+use sozu_sim::tls::{TlsClient, TlsServer};
 
 use super::{PAUSES, Side, Stream, World};
 use crate::{
@@ -18,8 +18,73 @@ use crate::{
     scenario::{Goodbye, Pace, Tls},
 };
 
+/// The first byte of a connection that begins with a ClientHello (RFC 8446 §5.1).
+pub(super) const HANDSHAKE: u8 = 22;
+
 /// What both halves of a connection know of its TLS, `None` in the clear.
-type Session = Option<Rc<RefCell<TlsClient>>>;
+type Session = Option<Rc<RefCell<Peer>>>;
+
+/// One end of a session of TLS.
+enum Peer {
+    Client(TlsClient),
+    /// A backend, for a client that the worker lets through or for a probe.
+    Server(TlsServer),
+}
+
+impl Peer {
+    fn client(&mut self) -> &mut TlsClient {
+        match self {
+            Peer::Client(client) => client,
+            Peer::Server(_) => panic!("only a client does that"),
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        match self {
+            Peer::Client(client) => client.is_ready(),
+            Peer::Server(server) => server.is_ready(),
+        }
+    }
+
+    fn say(&mut self, bytes: &[u8]) {
+        match self {
+            Peer::Client(client) => client.say(bytes),
+            Peer::Server(server) => server.say(bytes),
+        }
+    }
+
+    fn end(&mut self) {
+        match self {
+            Peer::Client(client) => client.end(),
+            Peer::Server(server) => server.end(),
+        }
+    }
+
+    fn take_outgoing(&mut self) -> Vec<u8> {
+        match self {
+            Peer::Client(client) => {
+                let records = client.outgoing().to_vec();
+                client.left(records.len());
+                records
+            }
+            Peer::Server(server) => server.take_outgoing(),
+        }
+    }
+
+    fn hear(&mut self, wire: &[u8]) -> Result<Vec<u8>, Error> {
+        match self {
+            Peer::Client(client) => client.hear(wire),
+            Peer::Server(server) => server.hear(wire),
+        }
+    }
+
+    fn is_told_the_end(&mut self) -> bool {
+        match self {
+            Peer::Client(client) => client.is_told_the_end(),
+            Peer::Server(server) => server.is_told_the_end(),
+        }
+    }
+}
 
 /// Reads one side of a connection, with pauses.
 pub(super) struct Ear<'a, P: LocalProviders> {
@@ -94,6 +159,42 @@ pub(super) fn open<P: LocalProviders>(
     (ear, mouth)
 }
 
+/// Connect a client to the worker. It says `first`, then it goes through the handshake of
+/// `tls`. The log has why it gives nothing.
+pub(super) async fn reach<'a, P: LocalProviders>(
+    world: &'a World<P>,
+    who: &str,
+    pace: Pace,
+    first: &[u8],
+    tls: Option<&Tls>,
+) -> Option<(Ear<'a, P>, Mouth<P>)> {
+    let front = world.places.front.to_string();
+    let stream = match world.providers.network().connect(&front).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            world.fail(who, format!("cannot connect: {:?}", error.kind()));
+            return None;
+        }
+    };
+    let (mut ear, mut mouth) = open(world, Side::Client, stream, pace);
+    if !first.is_empty()
+        && let Err(error) = mouth.say(world, first, pace).await
+    {
+        world.fail(who, format!("cannot write: {:?}", error.kind()));
+        return None;
+    }
+    if let Some(tls) = tls {
+        match ear.greet(&mut mouth, tls).await {
+            Ok(agreed) => world.say(who, agreed),
+            Err(refusal) => {
+                world.fail(who, refusal.to_string());
+                return None;
+            }
+        }
+    }
+    Some((ear, mouth))
+}
+
 /// Close both sides of a connection with a reset.
 pub(super) fn reset<P: LocalProviders>(ear: Ear<'_, P>, mouth: Mouth<P>) {
     let stream = ear.half.reunite(mouth.half);
@@ -103,12 +204,13 @@ pub(super) fn reset<P: LocalProviders>(ear: Ear<'_, P>, mouth: Mouth<P>) {
 impl<P: LocalProviders> Ear<'_, P> {
     /// Have a client go through the handshake of `tls`. It gives what both sides agreed on.
     pub async fn greet(&mut self, mouth: &mut Mouth<P>, tls: &Tls) -> Result<String, Refusal> {
-        let session = Rc::new(RefCell::new(TlsClient::hello(&tls.offer)));
+        let client = Peer::Client(TlsClient::hello(&tls.offer));
+        let session = Rc::new(RefCell::new(client));
         self.session = Some(Rc::clone(&session));
         mouth.session = Some(Rc::clone(&session));
         mouth.goodbye = tls.goodbye;
         loop {
-            let is_ready = session.borrow().is_ready();
+            let is_ready = session.borrow_mut().client().is_ready();
             if !(is_ready && tls.is_eager) {
                 let sent = mouth.send_records(self.world, self.pace).await;
                 sent.map_err(|_| Refusal::Theirs(Ending::Reset))?;
@@ -124,14 +226,15 @@ impl<P: LocalProviders> Ear<'_, P> {
                     return Err(Refusal::Theirs(Ending::Alert(alert)));
                 }
                 Err(error) => {
-                    session.borrow_mut().give_up();
+                    session.borrow_mut().client().give_up();
                     // The worker may have closed already.
                     let _ = mouth.send_records(self.world, self.pace).await;
                     return Err(Refusal::Mine(error));
                 }
             }
         }
-        let session = session.borrow();
+        let mut session = session.borrow_mut();
+        let session = session.client();
         let version = match session.version() {
             Some(ProtocolVersion::TLSv1_2) => "TLS 1.2",
             Some(ProtocolVersion::TLSv1_3) => "TLS 1.3",
@@ -144,6 +247,42 @@ impl<P: LocalProviders> Ear<'_, P> {
         Ok(format!(
             "{version}, {group:?}, {protocol}, the certificate of {certificate}"
         ))
+    }
+
+    /// Have a backend that shows `certificate` go through the handshake of a client that the
+    /// worker lets through, or of a probe. `wire` came already. It gives the name that the
+    /// other side asked for, or how the handshake ended.
+    pub async fn serve(
+        &mut self,
+        mouth: &mut Mouth<P>,
+        certificate: Certificate,
+        goodbye: Goodbye,
+        mut wire: Vec<u8>,
+    ) -> Result<String, Ending> {
+        let session = Rc::new(RefCell::new(Peer::Server(certificate.server())));
+        self.session = Some(Rc::clone(&session));
+        mouth.session = Some(Rc::clone(&session));
+        mouth.goodbye = goodbye;
+        loop {
+            let heard = session.borrow_mut().hear(&wire);
+            let sent = mouth.send_records(self.world, self.pace).await;
+            match heard {
+                Ok(bytes) => self.early.extend(bytes),
+                Err(Error::AlertReceived(alert)) => return Err(Ending::Alert(alert)),
+                Err(error) => panic!("a good handshake: {error}"),
+            }
+            sent.map_err(|_| Ending::Reset)?;
+            if session.borrow().is_ready() {
+                break;
+            }
+            let size = self.read(usize::MAX).await?;
+            wire = self.buffer[..size].to_vec();
+        }
+        let session = session.borrow();
+        let Peer::Server(server) = &*session else {
+            unreachable!("it is one");
+        };
+        Ok(server.name().unwrap_or("nobody").to_owned())
     }
 
     /// The next bytes, or how the stream ended.
@@ -259,8 +398,7 @@ impl<P: LocalProviders> Mouth<P> {
         let Some(session) = self.session.clone() else {
             return Ok(());
         };
-        let records = session.borrow().outgoing().to_vec();
-        session.borrow_mut().left(records.len());
+        let records = session.borrow_mut().take_outgoing();
         self.write(world, &records, pace).await
     }
 
@@ -281,19 +419,19 @@ impl<P: LocalProviders> Mouth<P> {
 
     /// Say that nothing comes behind (`close_notify`), and leave the connection open.
     pub async fn say_goodbye(&mut self, world: &World<P>) -> io::Result<()> {
-        self.with_tls(TlsClient::end);
+        self.with_tls(Peer::end);
         self.goodbye = Goodbye::Nothing;
         self.send_records(world, Pace::QUICK).await
     }
 
     /// Write a record that nobody can open.
     pub async fn say_nonsense(&mut self, world: &World<P>) -> io::Result<()> {
-        self.with_tls(TlsClient::damage);
+        self.with_tls(|peer| peer.client().damage());
         self.goodbye = Goodbye::Nothing;
         self.send_records(world, Pace::QUICK).await
     }
 
-    fn with_tls(&self, change: fn(&mut TlsClient)) {
+    fn with_tls(&self, change: fn(&mut Peer)) {
         let session = self.session.as_ref().expect("a connection over TLS");
         change(&mut session.borrow_mut());
     }

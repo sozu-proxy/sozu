@@ -16,7 +16,8 @@ use std::{
     cell::RefCell,
     collections::{BTreeSet, VecDeque},
     fs, io,
-    os::unix::net::UnixListener,
+    net::Shutdown,
+    os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Once,
@@ -38,7 +39,8 @@ use sozu_command_lib::{
     channel::Channel,
     config::Config,
     proto::command::{
-        Cluster, HardStop, Request, Response, ResponseStatus, WorkerRequest, request::RequestType,
+        AddBackend, Cluster, HardStop, RemoveBackend, Request, RequestTcpFrontend, Response,
+        ResponseStatus, SocketAddress, WorkerRequest, request::RequestType,
     },
 };
 use sozu_pulsar_connector::svc::{
@@ -403,8 +405,11 @@ const LOADED: Outcome = Outcome::Answer(ResponseStatus::Ok, "Successfully loaded
 
 struct FakeSozu {
     directory: TempDir,
-    /// The cluster identifiers of each batch received
+    /// The requests of each batch received, as [`read_batch`] writes them
     batches: Arc<Mutex<Vec<Vec<String>>>>,
+    /// The file of each batch received
+    files: Arc<Mutex<Vec<PathBuf>>>,
+    connections: Arc<Mutex<Vec<UnixStream>>>,
 }
 
 impl FakeSozu {
@@ -425,12 +430,19 @@ impl FakeSozu {
         let listener = UnixListener::bind(&socket).expect("to bind the command socket");
         let outcomes = Arc::new(Mutex::new(VecDeque::from(outcomes.to_owned())));
         let batches = Arc::new(Mutex::new(vec![]));
+        let files = Arc::new(Mutex::new(vec![]));
+        let connections = Arc::new(Mutex::new(vec![]));
 
-        let received = batches.to_owned();
+        let (received, read, accepted) =
+            (batches.to_owned(), files.to_owned(), connections.to_owned());
         thread::spawn(move || {
             while let Ok((stream, _)) = listener.accept() {
                 let (outcomes, received) = (outcomes.to_owned(), received.to_owned());
+                let read = read.to_owned();
+                let connection = stream.try_clone().expect("to clone a connection");
+                accepted.lock().expect("the connections").push(connection);
                 thread::spawn(move || {
+                    let connection = stream.try_clone().expect("to clone a connection");
                     stream.set_nonblocking(true).expect("a non-blocking socket");
                     let stream = mio::net::UnixStream::from_std(stream);
                     let mut channel = Channel::<Response, Request>::new(stream, 16_384, 163_840);
@@ -442,12 +454,14 @@ impl FakeSozu {
                         };
                         let outcome = outcomes.lock().expect("the outcomes").pop_front();
                         let Outcome::Answer(status, message) = outcome.unwrap_or(LOADED) else {
+                            let _ = connection.shutdown(Shutdown::Both);
                             return;
                         };
                         received
                             .lock()
                             .expect("the batches")
                             .push(read_batch(Path::new(&path)));
+                        read.lock().expect("the files").push(PathBuf::from(path));
                         let answer = Response {
                             status: status as i32,
                             message: message.to_owned(),
@@ -459,7 +473,26 @@ impl FakeSozu {
             }
         });
 
-        Self { directory, batches }
+        Self {
+            directory,
+            batches,
+            files,
+            connections,
+        }
+    }
+
+    /// Close the connections, as the kernel does for a Sōzu that stops, and go on as the
+    /// next one.
+    fn restart(&self) {
+        for connection in self.connections.lock().expect("the connections").drain(..) {
+            let _ = connection.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// The batch files received that are still there.
+    fn files_left(&self) -> usize {
+        let files = self.files.lock().expect("the files");
+        files.iter().filter(|file| file.exists()).count()
     }
 
     fn configuration(&self) -> PathBuf {
@@ -471,7 +504,8 @@ impl FakeSozu {
     }
 }
 
-/// The identifiers of the clusters that a batch file adds.
+/// The identifiers of the clusters that a batch file adds, and what it does to backends
+/// and frontends.
 fn read_batch(path: &Path) -> Vec<String> {
     let batch = fs::read_to_string(path).expect("the batch file");
     batch
@@ -480,6 +514,11 @@ fn read_batch(path: &Path) -> Vec<String> {
             let record: WorkerRequest = serde_json::from_str(record).expect("a record");
             match record.content.request_type {
                 Some(RequestType::AddCluster(cluster)) => cluster.cluster_id,
+                Some(RequestType::AddBackend(add)) => format!("+backend {}", add.backend_id),
+                Some(RequestType::RemoveBackend(remove)) => {
+                    format!("-backend {}", remove.backend_id)
+                }
+                Some(RequestType::AddTcpFrontend(front)) => format!("+front {}", front.cluster_id),
                 other => panic!("the tests only publish clusters, got {other:?}"),
             }
         })
@@ -518,6 +557,35 @@ async fn run_with_retries(
     max_wait_time: u64,
     max_retries: u32,
 ) -> Result<(), messaging::Error> {
+    run_as(
+        broker,
+        sozu,
+        max_requests,
+        max_wait_time,
+        max_retries,
+        false,
+    )
+    .await
+}
+
+/// Consume the topic with `deduplicate = true` while `scenario` goes on.
+async fn run_deduplicating(broker: &Broker, sozu: &FakeSozu, scenario: impl Future<Output = ()>) {
+    tokio::select! {
+        outcome = run_as(broker, sozu, 100, 1, 1, true) => {
+            panic!("the connector must keep consuming, it ended with {outcome:?}")
+        }
+        () = scenario => {}
+    }
+}
+
+async fn run_as(
+    broker: &Broker,
+    sozu: &FakeSozu,
+    max_requests: u64,
+    max_wait_time: u64,
+    max_retries: u32,
+    deduplicate: bool,
+) -> Result<(), messaging::Error> {
     let sozu_config: Config =
         sozu_client::config::try_from(&sozu.configuration()).expect("a configuration of Sōzu");
     let config = ConnectorConfiguration {
@@ -543,7 +611,7 @@ async fn run_with_retries(
                 max_wait_time,
             },
             configuration: sozu.configuration(),
-            deduplicate: false,
+            deduplicate,
         },
         sentry: None,
     };
@@ -744,6 +812,98 @@ async fn each_batch_is_acknowledged_once_loaded() {
         [vec!["a", "b"], vec!["c", "d"], vec!["e"]],
         "only what was not acknowledged must come again, in order"
     );
+}
+
+/// A batch file may hold private keys, and the connector left each one in its directory
+/// until it stopped.
+///
+/// TO SEE THIS RED: remove no file in `PulsarConnector::recreate_batch_file`
+/// (`crates/connectors/pulsar/src/svc/messaging/connector.rs`).
+#[tokio::test]
+async fn a_batch_file_goes_once_it_is_loaded() {
+    let broker = Broker::start(["a", "b", "c"].map(add_cluster).to_vec()).await;
+    let sozu = FakeSozu::start(&[]);
+
+    run_until(&broker, &sozu, 1, 1, || {
+        broker.acknowledged().len() == 3 && sozu.files_left() == 0
+    })
+    .await;
+    assert_eq!(sozu.batches(), [["a"], ["b"], ["c"]]);
+}
+
+fn add_front(cluster_id: &str) -> Vec<u8> {
+    Request::from(RequestType::AddTcpFrontend(RequestTcpFrontend {
+        cluster_id: cluster_id.to_owned(),
+        address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+        ..Default::default()
+    }))
+    .encode_to_vec()
+}
+
+/// What Sōzu received before the connector started: the state that deduplicates knows
+/// nothing of it. A backend removed or added there was left out of the batch, and Sōzu
+/// kept sending requests to a machine that was gone.
+///
+/// TO SEE THIS RED: in `PulsarConnector::is_redundant`, take any error of the state for a
+/// redundant request.
+#[tokio::test]
+async fn a_change_to_what_an_earlier_run_sent_reaches_sozu() {
+    let address = SocketAddress::new_v4(127, 0, 0, 1, 1026);
+    let changes = [
+        RequestType::RemoveBackend(RemoveBackend {
+            cluster_id: String::from("a"),
+            backend_id: String::from("old"),
+            address,
+        }),
+        RequestType::AddBackend(AddBackend {
+            cluster_id: String::from("a"),
+            backend_id: String::from("new"),
+            address,
+            ..Default::default()
+        }),
+    ];
+    let mut messages: Vec<_> = changes
+        .map(|change| Request::from(change).encode_to_vec())
+        .into();
+    messages.extend([add_front("a"), add_front("a")]);
+    let broker = Broker::start(messages).await;
+    let sozu = FakeSozu::start(&[]);
+
+    run_deduplicating(
+        &broker,
+        &sozu,
+        wait_for(|| broker.acknowledged().len() == 4),
+    )
+    .await;
+
+    assert_eq!(
+        sozu.batches(),
+        [["-backend old", "+backend new", "+front a"]],
+        "only the second frontend is redundant"
+    );
+}
+
+/// Sōzu starts again without a saved state, and the publisher sends its configuration
+/// again. The connector left it out, since the Sōzu before had it.
+///
+/// TO SEE THIS RED: in `PulsarConnector::is_redundant`, leave the lifeline out.
+#[tokio::test]
+async fn a_restarted_sozu_receives_again_what_the_previous_one_had() {
+    let broker = Broker::start(vec![add_front("a")]).await;
+    let sozu = FakeSozu::start(&[]);
+
+    run_deduplicating(&broker, &sozu, async {
+        wait_for(|| broker.acknowledged().len() == 1).await;
+        sozu.restart();
+        // The second is redundant for the Sōzu that received the first.
+        for acknowledged in 2..=3 {
+            broker.publish(add_front("a")).await;
+            wait_for(|| broker.acknowledged().len() == acknowledged).await;
+        }
+    })
+    .await;
+
+    assert_eq!(sozu.batches(), [["+front a"], ["+front a"]]);
 }
 
 /// Neither message goes to Sōzu, and neither may stay at the head of the topic.

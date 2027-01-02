@@ -5,23 +5,13 @@
 //! waits for the events and gives them to the worker is the harness
 //! (`crates/testing/sim/src/worker.rs`).
 
-use std::{
-    convert::Infallible,
-    io::{self, ErrorKind},
-    net::SocketAddr,
-    os::fd::RawFd,
-};
+use std::{io, os::fd::RawFd};
 
 use sozu_command_lib::scm_socket::{Listeners, ScmSocketError};
-use sozu_proto::{
-    Interest, Token,
-    runtime::{Handoff, Runtime, WorkerNetwork},
-    socket::ServerBindError,
-    udp::{UdpNetwork, UdpProbeNetwork},
-};
+use sozu_proto::runtime::{Handoff, Runtime, WorkerNetwork};
 
 use crate::{
-    net::{SimListener, SimNetwork},
+    net::{SimListener, SimNetwork, SimUdp},
     socket::Socket,
 };
 
@@ -67,86 +57,15 @@ impl WorkerNetwork for SimNetwork {
         unreachable!("no worker takes over from this one")
     }
 
-    fn datagram_fd(&self, datagram: &Infallible) -> RawFd {
-        match *datagram {}
+    fn datagram_fd(&self, _datagram: &SimUdp) -> RawFd {
+        unreachable!("no worker takes over from this one")
     }
 
     unsafe fn listener_from_fd(&self, fd: RawFd) -> SimListener {
         unreachable!("this worker was given no socket, and not {fd}")
     }
 
-    unsafe fn datagram_from_fd(&self, fd: RawFd) -> Infallible {
+    unsafe fn datagram_from_fd(&self, fd: RawFd) -> SimUdp {
         unreachable!("this worker was given no socket, and not {fd}")
-    }
-}
-
-/// This network carries no datagram, so it has no socket for them.
-impl UdpProbeNetwork for SimNetwork {
-    type Datagram = Infallible;
-
-    fn connect_datagram(&self, _address: SocketAddr) -> io::Result<Infallible> {
-        Err(ErrorKind::Unsupported.into())
-    }
-
-    fn register_datagram(&self, socket: &mut Infallible, _token: Token) -> io::Result<()> {
-        match *socket {}
-    }
-
-    fn deregister_datagram(&self, socket: &mut Infallible) -> io::Result<()> {
-        match *socket {}
-    }
-
-    fn send(&self, socket: &Infallible, _payload: &[u8]) -> io::Result<usize> {
-        match *socket {}
-    }
-
-    fn recv(&self, socket: &Infallible, _buffer: &mut [u8]) -> io::Result<usize> {
-        match *socket {}
-    }
-}
-
-impl UdpNetwork for SimNetwork {
-    fn bind_datagram(
-        &self,
-        _address: SocketAddr,
-        _interface: Option<&str>,
-    ) -> Result<Infallible, ServerBindError> {
-        Err(ServerBindError::SocketCreationError(
-            ErrorKind::Unsupported.into(),
-        ))
-    }
-
-    fn datagram_address(&self, socket: &Infallible) -> io::Result<SocketAddr> {
-        match *socket {}
-    }
-
-    fn reregister_datagram(
-        &self,
-        socket: &mut Infallible,
-        _token: Token,
-        _interest: Interest,
-    ) -> io::Result<()> {
-        match *socket {}
-    }
-
-    fn send_to(
-        &self,
-        socket: &Infallible,
-        _payload: &[u8],
-        _address: SocketAddr,
-    ) -> io::Result<usize> {
-        match *socket {}
-    }
-
-    fn recv_from(
-        &self,
-        socket: &Infallible,
-        _buffer: &mut [u8],
-    ) -> io::Result<(usize, SocketAddr)> {
-        match *socket {}
-    }
-
-    fn try_clone(&self) -> io::Result<Self> {
-        Ok(self.clone())
     }
 }

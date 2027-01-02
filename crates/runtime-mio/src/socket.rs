@@ -134,6 +134,9 @@ pub trait SocketHandler {
     /// found. For a caller that reads without an event: a handler that remembers
     /// an empty socket until the next event would answer from that memory.
     fn forget_empty_socket(&mut self) {}
+    /// Name `session` in the log lines of this handler from now on, and answer it to
+    /// [`Self::session_ulid`]. Nothing to do for a handler that names no session.
+    fn rename_session(&mut self, _session: Ulid) {}
     /// Give up on what this handler still holds for its peer: from then on
     /// [`Self::socket_wants_write`] reports nothing to flush. Nothing to do
     /// for a handler that keeps nothing back.
@@ -380,6 +383,7 @@ macro_rules! transport_over_socket {
                 time::Duration,
             };
 
+            use rusty_ulid::Ulid;
             #[cfg(all(target_os = "linux", feature = "splice"))]
             use $crate::splice;
             #[cfg(all(target_os = "linux", feature = "splice"))]
@@ -413,6 +417,10 @@ macro_rules! transport_over_socket {
 
                 fn forget_empty_socket(&mut self) {
                     SocketHandler::forget_empty_socket(&mut (*self)$(.$field)?)
+                }
+
+                fn rename_session(&mut self, session: Ulid) {
+                    SocketHandler::rename_session(&mut (*self)$(.$field)?, session)
                 }
 
                 fn discard_pending(&mut self) {
@@ -778,6 +786,10 @@ impl SocketHandler for SessionTcpStream {
         Some(self.session_ulid)
     }
 
+    fn rename_session(&mut self, session: Ulid) {
+        self.session_ulid = session;
+    }
+
     fn bytes_sent(&self) -> Option<usize> {
         Some(self.bytes_sent)
     }
@@ -1022,6 +1034,23 @@ fn bind_to_device(
     }
 }
 
+/// Why the listener `address` got no socket, with the remedy when the system forbids it.
+fn refused_bind(
+    address: SocketAddr,
+    protocol: &'static str,
+    error: std::io::Error,
+) -> ServerBindError {
+    if error.kind() == ErrorKind::PermissionDenied {
+        ServerBindError::BindDenied {
+            address,
+            protocol,
+            error,
+        }
+    } else {
+        ServerBindError::BindError(error)
+    }
+}
+
 pub fn server_bind(
     addr: SocketAddr,
     interface: Option<&str>,
@@ -1041,7 +1070,7 @@ pub fn server_bind(
         .map_err(ServerBindError::SetReusePort)?;
 
     sock.bind(&addr.into())
-        .map_err(ServerBindError::BindError)?;
+        .map_err(|error| refused_bind(addr, "tcp", error))?;
 
     sock.set_nonblocking(true)
         .map_err(ServerBindError::SetNonBlocking)?;
@@ -1120,7 +1149,7 @@ pub fn udp_bind(addr: SocketAddr, interface: Option<&str>) -> Result<UdpSocket, 
         .map_err(ServerBindError::SetReusePort)?;
 
     sock.bind(&addr.into())
-        .map_err(ServerBindError::BindError)?;
+        .map_err(|error| refused_bind(addr, "udp", error))?;
 
     sock.set_nonblocking(true)
         .map_err(ServerBindError::SetNonBlocking)?;

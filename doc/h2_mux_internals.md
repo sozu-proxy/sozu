@@ -393,7 +393,7 @@ serves that case, and it is worth being exact about its direction: `flag` is
 one event. It is still the right thing on replay, because `0` is not "no limit"
 and not a protection level anyone tuned — the whole difference between the
 stated value and the clamped one is that one event, against an unbound
-listener.
+listener. A replayed `h2_stream_read_grace_seconds` above its maximum is lowered to it.
 
 The rejection lives on the command-plane paths, not in listener construction:
 `HttpListener::new` / `HttpsListener::try_new` still accept an out-of-range
@@ -512,7 +512,8 @@ optional uint32 h2_stream_shrink_ratio = 21;
 That is an excerpt, not the full set: the same messages also carry the
 lifetime RST_STREAM caps, `h2_max_header_list_size`,
 `h2_max_header_table_size`, `h2_max_header_fields`,
-`h2_stream_idle_timeout_seconds`, `h2_graceful_shutdown_deadline_seconds`,
+`h2_stream_idle_timeout_seconds`, `h2_stream_read_grace_seconds`,
+`h2_graceful_shutdown_deadline_seconds`,
 `h2_max_window_update_stream0_per_window` and `h2_stream_refusal_percent`. `doc/configure.md` is the
 user-facing reference for all of them.
 
@@ -671,7 +672,7 @@ must be attributed proportionally.
 
 A **free function**, not a method:
 
-```rust crates/proto/src/protocol/mux/h2.rs:479-487
+```rust crates/proto/src/protocol/mux/h2.rs:482-490
 fn distribute_overhead(
     metrics: &mut SessionMetrics,
     overhead_bin: &mut usize,
@@ -748,7 +749,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust crates/proto/src/protocol/mux/h2.rs:5451-5464
+```rust crates/proto/src/protocol/mux/h2.rs:5693-5706
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -774,7 +775,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust crates/proto/src/protocol/mux/h2.rs:5502-5508
+```rust crates/proto/src/protocol/mux/h2.rs:5744-5750
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -814,7 +815,7 @@ taken at the top of `H2WritePhase::Flush`'s post-flush tail
 (`ConnectionH2::poll_write_target`, `crates/proto/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
 out of it:
 
-```rust crates/proto/src/protocol/mux/h2.rs:4041-4042
+```rust crates/proto/src/protocol/mux/h2.rs:4304-4305
                         let (client_rtt, server_rtt) =
                             self.snapshot_rtts(endpoint, stream.linked_token());
 ```
@@ -1186,7 +1187,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/proto/src/protocol/mux/h2.rs:10273-10277
+```rust crates/proto/src/protocol/mux/h2.rs:10675-10679
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1205,7 +1206,7 @@ from `protocol::mux` together with `H2ReadTarget` and `H2ReadOutcome`:
 
 1. `poll_read_target(context, endpoint)` runs the pass prelude — the
    `context.now` mirror, `prune_inactive_streams_while_closing`,
-   `cancel_timed_out_streams`, the RFC 9113 §6.5 SETTINGS-ACK deadline — and
+   `judge_streams`, the RFC 9113 §6.5 SETTINGS-ACK deadline — and
    then names the buffer that needs bytes. It answers
    `H2ReadTarget::Done(result)` when the pass ended with no read owed,
    `H2ReadTarget::Skip(stream_id)` when the frame in flight carries a
@@ -1280,7 +1281,7 @@ borrowed view of live storage and is told the byte count afterwards.
 | `Frame(header)` | inline `handle_frame()` logic |
 | `ContinuationFrame(headers)` | inline continuation assembly |
 | `ClientPreface` / `ServerSettings` | handshake validation |
-| `Discard` | skips payload bytes: a refused stream's HEADERS payload (HPACK still decoded), or the unread rest of a DATA payload whose stream was removed mid-frame, read in pieces and credited to the connection window (`skip_orphaned_data_payload`, #1597). Its write pass withdraws WRITABLE once the control frames are flushed, since nothing else can be written meanwhile, and the end of the discard raises it again; left armed it spun the Mux loop to `MAX_LOOP_ITERATIONS` whenever the payload arrived in a later segment |
+| `Discard` | skips payload bytes: a refused stream's HEADERS payload (HPACK still decoded), or the unread rest of a DATA payload whose stream was removed mid-frame, read in pieces and credited to the connection window (`skip_orphaned_data_payload`, #1597). The other streams are written meanwhile, as between two frames. The final GOAWAY of a drain alone waits for the end of the discard, which raises WRITABLE for it |
 
 ### handle_header_state()
 
@@ -1376,7 +1377,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/proto/src/protocol/mux/h2.rs:10461-10465
+```rust crates/proto/src/protocol/mux/h2.rs:10866-10870
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1903,7 +1904,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/proto/src/protocol/mux/h2.rs:9738
+```rust crates/proto/src/protocol/mux/h2.rs:10075
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2086,7 +2087,7 @@ and `tracestate` headers are extracted from inbound requests:
 At access log emission time (`Stream::generate_access_log`, in
 `crates/proto/src/protocol/mux/stream.rs`):
 
-```rust crates/proto/src/protocol/mux/stream.rs:927-930
+```rust crates/proto/src/protocol/mux/stream.rs:972-975
 #[cfg(feature = "opentelemetry")]
 otel: context.otel.as_ref(),
 #[cfg(not(feature = "opentelemetry"))]
@@ -2160,7 +2161,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/proto/src/protocol/mux/h2.rs:8192-8194
+```rust crates/proto/src/protocol/mux/h2.rs:8526-8528
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2168,7 +2169,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/proto/src/protocol/mux/h2.rs:8206-8212
+```rust crates/proto/src/protocol/mux/h2.rs:8540-8546
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.

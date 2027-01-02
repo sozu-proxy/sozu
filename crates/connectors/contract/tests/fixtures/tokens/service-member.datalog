@@ -1,0 +1,11 @@
+// Service identity of the instance lb-03: to publish its observation, and nothing else.
+schema(1);
+lb_cluster("jardin");
+token_type("service");
+subject("member:lb-03");
+holder("member:lb-03");
+expires_at({expires_at});
+
+audience("admin:jardin");
+
+right("observation:publish", "observation");

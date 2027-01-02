@@ -8,6 +8,7 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_from_optional_overrides",
   "sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_from_optional_uses_defaults",
 ]
+core = true
 
 [[behaviour]]
 name = "A configured maximum of concurrent streams below one, or stream shrink ratio below two, is raised to that minimum"
@@ -15,19 +16,23 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_clamp_concurrent_streams",
   "sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_clamp_shrink_ratio",
 ]
+core = true
 
 [[behaviour]]
 name = "The limit a listener sets on the size of a header list is announced to the client in SETTINGS, and enforced"
 tests = []
 gap = "The initial state enforced the configured limit and announced 65536 whatever it was. `the_header_list_limit_of_the_listener_is_announced_in_settings` and `test_h2_hpack_header_list_limit_is_announced` came with the fix."
+core = true
 
 [[behaviour]]
 name = "A SETTINGS frame is read as its list of settings, in order"
 tests = ["sozu_lib::protocol::mux::parser::tests::test_parse_settings_frame_with_values"]
+core = true
 
 [[behaviour]]
 name = "SETTINGS a client sends in the middle of a connection are acknowledged, and the connection goes on serving requests"
 tests = ["sozu_e2e::tests::h2_tests::test_h2_settings_change_mid_connection"]
+runtimes = ["window_that_settings_open"]
 
 [[behaviour]]
 name = "A SETTINGS acknowledgement is accepted when empty, and ends the connection with GOAWAY(FRAME_SIZE_ERROR) when it carries a payload"
@@ -36,6 +41,7 @@ tests = [
   "sozu_lib::protocol::mux::parser::tests::test_settings_ack_empty_accepted",
   "sozu_lib::protocol::mux::parser::tests::test_settings_ack_with_payload_rejected",
 ]
+core = true
 
 [[behaviour]]
 name = "A SETTINGS frame whose payload is not a multiple of six octets ends the connection with FRAME_SIZE_ERROR"
@@ -43,6 +49,7 @@ tests = [
   "sozu_e2e::tests::h2_security_tests::test_h2_invalid_settings_frame_length",
   "sozu_lib::protocol::mux::parser::tests::test_settings_payload_not_multiple_of_6_rejected",
 ]
+core = true
 
 [[behaviour]]
 name = "A SETTINGS frame may hold 64 entries, and one more ends the connection with FRAME_SIZE_ERROR"
@@ -51,18 +58,22 @@ tests = [
   "sozu_lib::protocol::mux::parser::tests::test_settings_frame_at_cap_accepted",
   "sozu_lib::protocol::mux::parser::tests::test_settings_frame_over_cap_rejected",
 ]
+core = true
 
 [[behaviour]]
 name = "A SETTINGS entry with an unknown identifier is ignored, and counts as a glitch"
 tests = []
 gap = "No test of the initial state. `mux::h2::tests::an_unknown_setting_is_ignored_and_counts_as_a_glitch` proves it since."
+core = true
 
 [[behaviour]]
 name = "The header table size a peer asks for is capped at the configured h2_max_header_table_size"
 tests = []
 gap = "No test of the initial state. `mux::h2::tests::the_header_table_that_a_peer_asks_for_is_capped` proves it since."
+core = true
 
 [[behaviour]]
 name = "SETTINGS that a client sends while its socket is full do not cut a response whose backend has already closed"
 tests = []
 gap = "No test of the initial state. `mux::tests::settings_do_not_cut_the_response_of_a_backend_that_hung_up` proves it since."
+runtimes = ["settings_behind_a_large_answer"]

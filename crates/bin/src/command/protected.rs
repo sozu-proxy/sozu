@@ -1770,7 +1770,7 @@ impl Gatherer for WorkerBootstrapTask {
 
     fn on_message(
         &mut self,
-        _server: &mut Server,
+        server: &mut Server,
         _client: &mut OptionalClient,
         worker_id: WorkerId,
         message: WorkerResponse,
@@ -1787,6 +1787,9 @@ impl Gatherer for WorkerBootstrapTask {
         }
         let (phase, cluster, version) = self.awaited();
         self.verdict = Some(is_exact_reply(&message, phase, cluster, version));
+        if message.is_failure() {
+            server.note_start_refusal(worker_id, message.message);
+        }
     }
 }
 

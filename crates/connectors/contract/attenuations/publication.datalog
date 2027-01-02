@@ -1,0 +1,6 @@
+// An instance adds this block to each observation that it publishes to the admin.
+check if service_audience({audience});
+check if operation({operation});
+check if resource({kind}, {id});
+check if request_digest({request_digest});
+check if time($t), $t < {deadline};

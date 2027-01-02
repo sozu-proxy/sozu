@@ -30,7 +30,7 @@ use super::{
     },
     interim_response_tests::{
         BUDGET, GET, POST, RawFrame, TlsStream, accept, body_of, finish_stopped, frames_until,
-        receive, request, setup,
+        receive, request, send, setup,
     },
     silent_connection_tests::{await_metric, query_metric},
     tests::create_local_address,
@@ -130,6 +130,56 @@ fn test_a_drain_greets_a_client_before_it_says_goodbye() {
             2,
             "H2: a soft stop before the SETTINGS of the client",
             try_a_drain_greets_a_client_before_it_says_goodbye
+        ),
+        State::Success
+    );
+}
+
+/// The connection is open, and its first request on its way: this client gets its
+/// answer. It used to be told at once that no request of it was taken, which is right
+/// for a client that had one answered before, and leaves this one without a page.
+///
+/// TO SEE THIS RED: in `ConnectionH2::awaits_first_stream`
+/// (`crates/proto/src/protocol/mux/h2.rs`), answer `false`.
+fn try_a_drain_waits_for_the_first_request_of_a_client() -> State {
+    let (mut worker, mut backend, front) = setup("H2-DRAIN-FIRST-REQUEST");
+    let mut tls = raw_h2_connection(front);
+    h2_handshake(&mut tls);
+
+    worker.soft_stop();
+    thread::sleep(SEVERAL_PASSES);
+    write(
+        &mut tls,
+        &H2Frame::headers(1, request(GET, "/first"), true, true).encode(),
+    );
+    let asked = accept(&mut backend, 0) && receive(&mut backend, 0, "/first", BUDGET);
+    let answer = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
+    send(&mut backend, 0, answer);
+    let (frames, ended) = read_the_end(&mut tls);
+    println!("the client received {frames:?}, end: {ended:?}");
+    drop(tls);
+    finish_stopped(
+        worker,
+        "a drain before the first request of a client",
+        &[
+            ("the backend got the request", asked),
+            (
+                "the client has the answer",
+                body_of(&frames, 1) == "pong" && is_ended(&frames, 1),
+            ),
+            ("both GOAWAY", goaways(&frames) == [ANNOUNCED, (1, 0)]),
+            ("the end", ended.is_some_and(|after| after < AT_ONCE)),
+        ],
+    )
+}
+
+#[test]
+fn test_a_drain_waits_for_the_first_request_of_a_client() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2->H1: a soft stop before the first request of a client",
+            try_a_drain_waits_for_the_first_request_of_a_client
         ),
         State::Success
     );

@@ -1,0 +1,81 @@
+// Biscuit schema of the connectors of Sōzu, version 1. Checks that every service makes.
+//
+// AUTHORITY facts, which the issuer writes in the first block and signs:
+//   schema, lb_cluster, token_type, subject, holder, expires_at, audience, right,
+//   mandate, mandate_revision, account_expires_at, proved_at,
+//   only_backend_cluster(id)  optional, one for each backend cluster that the token is kept to
+// One `lb_cluster` only, except in an account or a client token, which can name several clusters of
+// load balancers. Such a token is then good for the instances and the admins that it names, in each.
+// AMBIENT facts, which the service writes from its identity, the connection, the route and the
+// validated parameters, never from the token:
+//   service_audience, service_lb_cluster, time, latest_expiry, presenter, operation,
+//   resource(type, id)   the target of the request, which the attenuations look at
+//   affects(type)        the type on which the right is due: one evaluation for each type touched
+//   right_due(text)      the action and this type in one text, `config:read:backend`, for the holder
+//                        who keeps a token to some operations. No policy reads it
+//   backend_cluster(id)  the backend cluster that the target depends on, one for each evaluation
+//   named_backend_clusters(n)  how many the request names, over its evaluations
+//   backend_cluster_limits(n)  how many backend clusters the token is kept to, 0 when it is to none
+//   attenuation_blocks, request_revision, idempotency_key, request_digest,
+//   revocation_list,
+//   privileged_action(a) a privileged action that the configuration opens, one fact for each
+//   recent_proof         five minutes ago: a proof of identity made since then is recent
+//   latest_proof         now, and some seconds more for the clocks: no proof is made later
+//   granted_right, granted_audience, granted_digest, granted_until, signed_digest, long_grant
+//                        at the issuer only
+// Two values of `expires_at`, of `account_expires_at` or of `proved_at` make a malformed token, which
+// is refused before these rules: a `check if` would take the better of the two.
+// No rule says `trusting previous`: a fact of an added block stays invisible here.
+//
+// `// @id name` gives the code of the refusal. The order of the lines means nothing.
+
+// @id schema
+check if schema(1);
+
+// @id lb-cluster
+check if lb_cluster($c), service_lb_cluster($c);
+
+// @id token-type
+check if token_type($k), accepted_type($k);
+
+// @id audience
+check if audience($a), service_audience($a);
+
+// The holder that the authority names is the one that the connection authenticated (mTLS).
+// @id holder
+check if holder($p), presenter($p);
+
+// @id expired
+check if expires_at($e), time($t), $t < $e;
+
+// Only a session says when the operator proved who they are, and when their account ends.
+// @id session-facts
+reject if token_type($k), $k !== "session", proved_at($p)
+       or token_type($k), $k !== "session", account_expires_at($e);
+
+// Bounds the life that is left, even if the issuer got it wrong.
+// @id lifetime
+check if token_type($k), expires_at($e), latest_expiry($k, $l), $e <= $l;
+
+// Without a proof of possession: reads only, and not for long.
+// @id bearer
+check if holder($p), presenter($p), $p !== "bearer"
+      or operation($a), action($a, "read", $s), expires_at($e), latest_expiry("bearer", $l), $e <= $l;
+
+// @id action-known
+check if operation($a), action($a, $class, $scope);
+
+// A stale revocation list: reads only. None: nothing, except to receive one.
+// @id revocation-list
+check if revocation_list("fresh")
+      or revocation_list("stale"), operation($a), action($a, "read", $s)
+      or operation("revocation:publish");
+
+// A token can be kept to some backend clusters: each one that the request names is then one of them.
+// A request that names none passes only if it is on the list of the service, which holds what every
+// backend cluster shares and what shows none of them. An object without a backend cluster is named
+// by the empty string, so it is refused.
+// @id backend-cluster
+check if backend_cluster_limits(0)
+      or backend_cluster($c), only_backend_cluster($c)
+      or named_backend_clusters(0), operation($a), affects($kind), without_backend_cluster($a, $kind);

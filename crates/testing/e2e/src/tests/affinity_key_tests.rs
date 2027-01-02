@@ -710,20 +710,19 @@ fn read_one_response(stream: &mut TcpStream) -> Option<String> {
     }
 }
 
-/// Connection reuse keeps priority over the key (#524): the key is read only
-/// when Sōzu dials a NEW backend connection. Two header values that `HRW`
-/// sends to two different backends, sent one after the other on ONE H1
-/// keep-alive client connection, both reach the backend the first one chose,
-/// because the second request reuses that session's keep-alive backend
-/// connection. This is the behaviour an upstream proxy or CDN multiplexing
-/// tenants over warm connections gets: tenants follow the connection.
+/// The key names the backend of each request, not of a client connection
+/// (#524, #124): Sōzu selects a backend for every request, then looks for an
+/// open connection to that one. Two header values that `HRW` sends to two
+/// different backends, sent one after the other on ONE H1 keep-alive client
+/// connection, reach each its own backend. An upstream proxy or a CDN that
+/// multiplexes tenants over warm connections gets the same: no tenant follows
+/// the connection of another.
 ///
-/// TO SEE THIS RED: in `Router::decide_after_gate`
-/// (`crates/proto/src/protocol/mux/router.rs`) never attach to a reusable connection
-/// (`reuse_token.filter(|_| false)`); the second request then dials, and
-/// reaches its own predicted backend. The H2 test below turns red the same
-/// way.
-fn try_h1_keep_alive_connection_keeps_its_backend_whatever_the_key() -> State {
+/// TO SEE THIS RED: in `Mux::connect_to_backend`
+/// (`crates/proto/src/protocol/mux/mod.rs`), take the connection of the session
+/// before the selection, whatever its backend. The second request then reaches
+/// the backend of the first, and the H2 test below turns red the same way.
+fn try_h1_keep_alive_connection_follows_the_key_of_each_request() -> State {
     let (worker, backends, addresses, front_port) = setup_http_worker(
         "AFFINITY-H1-REUSE",
         false,
@@ -750,12 +749,12 @@ fn try_h1_keep_alive_connection_keeps_its_backend_whatever_the_key() -> State {
         reached.push(read_one_response(&mut stream));
     }
     drop(stream);
-    let want = Some(format!("pong{first_backend}"));
-    let followed = reached.iter().all(|body| *body == want);
+    let want = [first_backend, second_backend].map(|backend| Some(format!("pong{backend}")));
+    let followed = reached == want;
     if !followed {
         println!(
-            "one keep-alive connection: predicted {want:?} for both {first} (backend {first_backend}) \
-             and {second} (backend {second_backend}), reached {reached:?}"
+            "one keep-alive connection: predicted {want:?} for {first} then {second}, \
+             reached {reached:?}"
         );
     }
     let stopped = stop(worker, backends);
@@ -767,21 +766,20 @@ fn try_h1_keep_alive_connection_keeps_its_backend_whatever_the_key() -> State {
 }
 
 #[test]
-fn test_h1_keep_alive_connection_keeps_its_backend_whatever_the_key() {
+fn test_h1_keep_alive_connection_follows_the_key_of_each_request() {
     assert_eq!(
         repeat_until_error_or(
             1,
-            "H1 keep-alive: a reused backend connection wins over the key",
-            try_h1_keep_alive_connection_keeps_its_backend_whatever_the_key,
+            "H1 keep-alive: each request goes to the backend of its key",
+            try_h1_keep_alive_connection_follows_the_key_of_each_request,
         ),
         State::Success
     );
 }
 
 /// The same property over H2: two header values sent as two streams of ONE
-/// H2 client connection share its session's backend connection, so both
-/// reach the backend the first stream chose.
-fn try_h2_connection_keeps_its_backend_whatever_the_key() -> State {
+/// H2 client connection reach each its own backend.
+fn try_h2_connection_follows_the_key_of_each_request() -> State {
     let (worker, backends, addresses, front_port) = setup_http_worker(
         "AFFINITY-H2-REUSE",
         true,
@@ -808,12 +806,11 @@ fn try_h2_connection_keeps_its_backend_whatever_the_key() -> State {
             .into_iter()
             .map(|answer| answer.map(|(_, body)| body))
             .collect();
-    let want = Some(format!("pong{first_backend}"));
-    let followed = reached.iter().all(|body| *body == want);
+    let want = [first_backend, second_backend].map(|backend| Some(format!("pong{backend}")));
+    let followed = reached == want;
     if !followed {
         println!(
-            "one H2 connection: predicted {want:?} for both {first} (backend {first_backend}) \
-             and {second} (backend {second_backend}), reached {reached:?}"
+            "one H2 connection: predicted {want:?} for {first} then {second}, reached {reached:?}"
         );
     }
     let stopped = stop(worker, backends);
@@ -825,12 +822,12 @@ fn try_h2_connection_keeps_its_backend_whatever_the_key() -> State {
 }
 
 #[test]
-fn test_h2_connection_keeps_its_backend_whatever_the_key() {
+fn test_h2_connection_follows_the_key_of_each_request() {
     assert_eq!(
         repeat_until_error_or(
             1,
-            "H2: a reused backend connection wins over the key",
-            try_h2_connection_keeps_its_backend_whatever_the_key,
+            "H2: each request goes to the backend of its key",
+            try_h2_connection_follows_the_key_of_each_request,
         ),
         State::Success
     );

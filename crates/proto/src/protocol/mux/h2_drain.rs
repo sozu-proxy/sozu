@@ -141,6 +141,17 @@ impl H2DrainState {
         state
     }
 
+    /// Take the budget of another listener. Only while no drain has begun: an armed
+    /// budget is never moved (LIFECYCLE.md §8.3).
+    pub(super) fn set_deadline(&mut self, graceful_shutdown_deadline: Option<Duration>) {
+        debug_assert!(
+            !self.draining && self.started_at.is_none(),
+            "the budget of a drain that began does not change"
+        );
+        self.graceful_shutdown_deadline = graceful_shutdown_deadline;
+        self.debug_assert_invariants();
+    }
+
     // ---- accessors -----------------------------------------------------
 
     pub(super) fn draining(&self) -> bool {
@@ -475,5 +486,16 @@ mod tests {
         drain.__test_arm_draining(at);
         assert!(drain.draining());
         assert_eq!(drain.__test_started_at(), Some(at));
+    }
+
+    #[test]
+    fn a_drain_has_the_budget_that_was_set_last() {
+        let now = Instant::now();
+        let mut drain = H2DrainState::new(None);
+        drain.set_deadline(Some(Duration::from_secs(3)));
+        assert!(!drain.draining(), "a budget begins no drain");
+        drain.begin_graceful_drain(now);
+        assert!(!drain.deadline_elapsed(now + Duration::from_secs(2)));
+        assert!(drain.deadline_elapsed(now + Duration::from_secs(3)));
     }
 }

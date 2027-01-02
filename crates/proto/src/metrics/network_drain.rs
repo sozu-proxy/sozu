@@ -94,6 +94,18 @@ fn is_due(metric: &StoredMetricValue, now: Instant, interval: Option<Duration>) 
         && interval.is_none_or(|interval| now.duration_since(metric.last_sent) > interval)
 }
 
+/// How long the counters and the gauges of a cluster or of a backend stay without a change.
+const RETENTION: Duration = Duration::from_secs(600);
+
+/// Whether a stored metric of a cluster or of a backend can be forgotten. A gauge that is
+/// not zero cannot: sessions count in it, such as the connections of a backend, and each
+/// one takes itself off when it ends, however long it was quiet.
+fn is_forgotten(metric: &StoredMetricValue, now: Instant) -> bool {
+    !metric.updated
+        && now.duration_since(metric.last_sent) >= RETENTION
+        && !matches!(metric.data, MetricValue::Gauge(value) if value > 0)
+}
+
 impl NetworkDrain {
     pub fn new(prefix: String, socket: Box<dyn StatsdSocket>) -> Self {
         NetworkDrain {
@@ -283,33 +295,10 @@ impl NetworkDrain {
         let now = clock::now();
         let mut send_count = 0;
 
-        // remove metrics that were not touched in the last 10mn
-        let cluster_before = self.cluster_metrics.len();
-        let backend_before = self.backend_metrics.len();
-        self.cluster_metrics.retain(|_, ref value| {
-            value.updated || now.duration_since(value.last_sent) < Duration::new(600, 00)
-        });
-        self.backend_metrics.retain(|_, ref value| {
-            value.updated || now.duration_since(value.last_sent) < Duration::new(600, 00)
-        });
-        // Staleness pruning is a pure shrink: `retain` only drops entries.
-        // Every surviving entry is either freshly updated or within the
-        // 10-minute window — never both stale AND not updated.
-        debug_assert!(
-            self.cluster_metrics.len() <= cluster_before
-                && self.backend_metrics.len() <= backend_before,
-            "staleness retain can only shrink the metric maps, never grow them"
-        );
-        debug_assert!(
-            self.cluster_metrics
-                .values()
-                .all(|v| v.updated || now.duration_since(v.last_sent) < Duration::new(600, 0))
-                && self
-                    .backend_metrics
-                    .values()
-                    .all(|v| v.updated || now.duration_since(v.last_sent) < Duration::new(600, 0)),
-            "every surviving entry must be updated or within the 10-minute window"
-        );
+        self.cluster_metrics
+            .retain(|_, metric| !is_forgotten(metric, now));
+        self.backend_metrics
+            .retain(|_, metric| !is_forgotten(metric, now));
 
         if !self.is_writable {
             return;
@@ -969,6 +958,49 @@ mod tests {
         drain.flush();
         assert_eq!(received(), "test.x.live:0|g");
         assert!(!drain.has_pending());
+    }
+
+    /// Two clients keep their connection to a backend for more than ten minutes, then a third
+    /// one comes and all leave. The gauge is right all along, and forgotten once it is zero.
+    ///
+    /// TO SEE THIS RED: in `is_forgotten`, take a gauge that is not zero like any other.
+    #[test]
+    fn a_gauge_that_sessions_still_count_in_is_not_forgotten() {
+        use crate::metrics::Subscriber;
+
+        let mut drain = loopback_drain();
+        let ten_minutes_later = |drain: &mut NetworkDrain| {
+            drain.send_last_metrics();
+            let backends = drain.backend_metrics.values_mut();
+            for metric in backends.chain(drain.cluster_metrics.values_mut()) {
+                let earlier = metric.last_sent.checked_sub(super::RETENTION);
+                metric.last_sent = earlier.expect("a machine that runs for ten minutes");
+            }
+            drain.send_metrics();
+        };
+        let connections = |drain: &mut NetworkDrain, change: i64| {
+            let change = MetricValue::GaugeAdd(change);
+            drain.receive_metric("connections", Some("a"), Some("b"), change);
+        };
+        let held = |drain: &NetworkDrain| -> Vec<String> {
+            let metrics = drain.backend_metrics.values();
+            metrics.map(|metric| format!("{:?}", metric.data)).collect()
+        };
+        connections(&mut drain, 1);
+        connections(&mut drain, 1);
+        drain.receive_metric("requests", Some("a"), None, MetricValue::Count(1));
+
+        ten_minutes_later(&mut drain);
+        assert_eq!(held(&drain), ["Gauge(2)"]);
+        assert!(drain.cluster_metrics.is_empty(), "a counter starts again");
+        connections(&mut drain, 1);
+        assert_eq!(held(&drain), ["Gauge(3)"]);
+
+        for _ in 0..3 {
+            connections(&mut drain, -1);
+        }
+        ten_minutes_later(&mut drain);
+        assert!(drain.backend_metrics.is_empty());
     }
 
     /// A collector out of reach costs the samples of the timings, and nothing else: each

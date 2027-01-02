@@ -1358,7 +1358,7 @@ mod tests {
         begin_legacy_main_process, begin_new_main_process, fork_main_into_new_main,
         receive_upgrade_transfer, send_upgrade_transfer,
     };
-    use crate::command::upgrade::{UpgradeHandshake, tests::sample_upgrade_data};
+    use crate::command::upgrade::{UpgradeData, UpgradeHandshake, tests::sample_upgrade_data};
     #[cfg(target_os = "linux")]
     use crate::util::open_pidfd;
     use sozu_command_lib::{
@@ -1370,10 +1370,19 @@ mod tests {
         },
     };
 
+    /// The launch asserts that none of the descriptors it opens is the command socket. So the
+    /// test holds that socket, as a main process does: a number that nobody holds is free, and
+    /// the launch can get it, depending on the tests that run beside this one.
+    ///
+    /// TO SEE THIS RED: keep the `command_socket_fd` of `sample_upgrade_data`, and run this test
+    /// alone from a shell that holds the descriptors 3 to 7.
     #[test]
     fn a_new_main_that_cannot_be_executed_is_an_error_of_the_launch() {
+        let (command_socket, _peer) = StdUnixStream::pair().expect("a command socket");
+        let mut snapshot = sample_upgrade_data().into_snapshot().expect("a snapshot");
+        snapshot.command_socket_fd = command_socket.as_raw_fd();
         let launch =
-            fork_main_into_new_main("/nonexistent/sozu".to_owned(), &sample_upgrade_data());
+            fork_main_into_new_main("/nonexistent/sozu".to_owned(), &UpgradeData::new(snapshot));
         match launch.map(|new_main| new_main.pid) {
             Err(UpgradeError::LaunchNewMain {
                 executable_path,

@@ -7,10 +7,11 @@ Sōzu exposes the following metrics for monitoring:
 | `sozu.http.requests` | counter | Total HTTP request count |
 | `sozu.http.errors` | counter | Requests that got no complete answer, such as a reset HTTP/2 stream. The answers Sōzu makes itself count in `sozu.http.<status>.errors`, and every response in `sozu.http.status.<n>xx` |
 | `sozu.client.connections` | gauge | Active frontend connections |
-| `sozu.backend.connections` | gauge | Active backend connections |
+| `sozu.backend.connections` | gauge | Open backend connections, those at rest included |
+| `sozu.backend.pool.idle` | gauge | Backend connections at rest: open, and waiting for the request of any client. Subtract it from `sozu.backend.connections` to have those in use |
 | `sozu.buffer.in_use` | gauge | Buffers in use from the buffer pool |
-| `sozu.slab.entries` | gauge | Slab allocator usage (session slots), listener slots included |
-| `sozu.slab.listener_entries` | gauge | Slab slots held by listeners; not charged to the accept gate, so subtract them from `sozu.slab.entries` before comparing it with connections |
+| `sozu.slab.entries` | gauge | Slab allocator usage (session slots), the slots of listeners, of UDP flows and of backend connections at rest included |
+| `sozu.slab.listener_entries` | gauge | Slab slots held by listeners; not charged to the accept gate, no more than the UDP flows (`sozu.udp.active_flows`) and the backend connections at rest (`sozu.backend.pool.idle`), so subtract the three from `sozu.slab.entries` before comparing it with connections |
 | `sozu.zombies` | counter | Zombie sessions detected and removed (indicates bugs: should not grow) |
 | `health_check.success` | counter | Passed health-check probes: an accepted HTTP status, or an established connection in `TCP` mode, with its TLS handshake when `tls = true`. Not labelled by cluster or backend. |
 | `health_check.failure` | counter | Failed health-check probes (connect error, timeout, HTTP status not accepted, TLS handshake or certificate refused). |

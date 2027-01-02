@@ -4,11 +4,14 @@ note = "Real clients and servers through Sōzu, each in its container."
 [[behaviour]]
 name = "Kafka, MongoDB, MySQL, PostgreSQL, Pulsar, RabbitMQ and Redis work through a TCP frontend"
 tests = ["sozu_e2e::tests::real_services_tcp::*::round_trip_and_reconnect_via_sozu"]
+one_runtime = "Real programs, each in its container, only know real sockets."
 
 [[behaviour]]
 name = "CoreDNS works through a UDP frontend"
 tests = ["sozu_e2e::tests::real_services_udp::*"]
+one_runtime = "A real program, in its container, only knows real sockets."
 
 [[behaviour]]
 name = "gRPC calls and streams work over HTTPS and over TCP"
 tests = ["sozu_e2e::tests::grpc_tests::*"]
+one_runtime = "Real programs, each in its container, only know real sockets."

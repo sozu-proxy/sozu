@@ -1392,8 +1392,9 @@ fn list_workers(server: &mut Server, client: &mut ClientSession) {
         .collect();
 
     debug!("workers: {:?}", vec);
+    let missing = Some(server.missing_workers());
     client.finish_ok_with_content(
-        ContentType::Workers(WorkerInfos { vec }).into(),
+        ContentType::Workers(WorkerInfos { vec, missing }).into(),
         "Successfully listed workers",
     );
 }
@@ -1552,17 +1553,32 @@ pub(crate) fn new_state_file(path: &Path) -> Result<NamedTempFile, SaveStateErro
         .map_err(|error| SaveStateError::Create(path.to_owned(), error))
 }
 
+/// The longest logging filter that the main process takes. `execve(2)` refuses a longer
+/// variable than 128 KiB (`MAX_ARG_STRLEN`), so no worker would start with one.
+const MAX_LOGGING_FILTER_BYTES: usize = 64 * 1024;
+
+/// Why `filter` cannot be the `RUST_LOG` of the workers to come. `env::set_var` panics
+/// on a NUL.
+fn refusal_of_environment(filter: &str) -> Option<String> {
+    if filter.contains('\0') {
+        return Some("a filter holds no NUL character".to_owned());
+    }
+    (filter.len() > MAX_LOGGING_FILTER_BYTES)
+        .then(|| format!("a filter takes {MAX_LOGGING_FILTER_BYTES} bytes at most"))
+}
+
 /// change logging level on the main process, and on all workers
 fn set_logging_level(server: &mut Server, client: &mut ClientSession, logging_filter: String) {
     debug!("Changing main process log level to {}", logging_filter);
     let (directives, errors) = logging::parse_logging_spec(&logging_filter);
-    if !errors.is_empty() {
+    let refusals: Vec<String> = errors
+        .iter()
+        .map(logging::LogSpecParseError::to_string)
+        .chain(refusal_of_environment(&logging_filter))
+        .collect();
+    if !refusals.is_empty() {
         let (verb, counter) = audit_verb!("logging_level_changed");
-        let reason = errors
-            .iter()
-            .map(logging::LogSpecParseError::to_string)
-            .collect::<Vec<String>>()
-            .join("; ");
+        let reason = refusals.join("; ");
         audit_emit_inline(
             server,
             client,
@@ -7312,7 +7328,7 @@ fn load_state_from(
             if let Err(reason) = validate_h2_knob_floors(request_type) {
                 warn!(
                     "load_state: keeping a listener whose H2 knob is out of range — \
-                     the workers clamp it to the floor: {}. Correct it with \
+                     the workers clamp it to the nearest allowed value: {}. Correct it with \
                      `sozu listener http|https update` (or in the configuration \
                      file) and save the state again.",
                     reason
@@ -7658,7 +7674,7 @@ impl GatheringTask for StatusTask {
 
     fn on_finish(
         mut self: Box<Self>,
-        _server: &mut Server,
+        server: &mut Server,
         client: &mut OptionalClient,
         _timed_out: bool,
     ) {
@@ -7688,12 +7704,14 @@ impl GatheringTask for StatusTask {
 
         let worker_info_vec = WorkerInfos {
             vec: self.worker_infos.into_values().collect(),
+            missing: Some(server.missing_workers()),
+        };
+        let message = match server.explain_missing_workers() {
+            Some(missing) => format!("Collected the status of workers. {missing}"),
+            None => "Successfully collected the status of workers".to_owned(),
         };
 
-        client.finish_ok_with_content(
-            ContentType::Workers(worker_info_vec).into(),
-            "Successfully collected the status of workers",
-        );
+        client.finish_ok_with_content(ContentType::Workers(worker_info_vec).into(), message);
     }
 }
 
@@ -8065,6 +8083,7 @@ fn format_patch_diff_http(
         h2_max_header_list_size,
         h2_max_header_table_size,
         h2_stream_idle_timeout_seconds,
+        h2_stream_read_grace_seconds,
         h2_graceful_shutdown_deadline_seconds,
         h2_max_window_update_stream0_per_window,
         sozu_id_header,
@@ -8168,6 +8187,7 @@ fn format_patch_diff_http(
     diff_opt_copy!(h2_max_header_fields);
     diff_opt_copy!(h2_stream_refusal_percent);
     diff_opt_copy!(h2_stream_idle_timeout_seconds);
+    diff_opt_copy!(h2_stream_read_grace_seconds);
     diff_opt_copy!(h2_graceful_shutdown_deadline_seconds);
     diff_opt_copy!(drain_timeout_seconds);
     diff_opt_copy!(h2_max_window_update_stream0_per_window);
@@ -8239,6 +8259,7 @@ fn format_patch_diff_https(
         h2_max_header_list_size,
         h2_max_header_table_size,
         h2_stream_idle_timeout_seconds,
+        h2_stream_read_grace_seconds,
         h2_graceful_shutdown_deadline_seconds,
         h2_max_window_update_stream0_per_window,
         sozu_id_header,
@@ -8367,6 +8388,7 @@ fn format_patch_diff_https(
     diff_opt_copy!(h2_max_header_fields);
     diff_opt_copy!(h2_stream_refusal_percent);
     diff_opt_copy!(h2_stream_idle_timeout_seconds);
+    diff_opt_copy!(h2_stream_read_grace_seconds);
     diff_opt_copy!(h2_graceful_shutdown_deadline_seconds);
     diff_opt_copy!(drain_timeout_seconds);
     diff_opt_copy!(h2_max_window_update_stream0_per_window);
@@ -9818,6 +9840,29 @@ mod listener_validation_tests {
             validate_request(&RequestType::AddHttpListener(http), RequestOrigin::Authored).is_ok(),
             "H2 knobs at their documented minimum must be accepted"
         );
+    }
+
+    /// A listener that is added with a longer read of its late streams than their deadline is
+    /// refused, and one of a saved state is kept: the workers lower that time.
+    ///
+    /// To SEE THIS RED: drop `validate_h2_stream_read_grace` from
+    /// `validate_h2_flood_knobs_http_listener` or `validate_h2_flood_knobs_https_listener`
+    /// (`crates/command/src/state.rs`).
+    #[test]
+    fn a_listener_whose_h2_stream_read_grace_is_too_long_is_refused_unless_it_is_replayed() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8087);
+        let http = ListenerBuilder::new_http(address).to_http(None);
+        let https = ListenerBuilder::new_https(address).to_tls(None);
+        let (mut http, mut https) = (http.expect("a listener"), https.expect("a listener"));
+        http.h2_stream_read_grace_seconds = Some(31);
+        https.h2_stream_read_grace_seconds = Some(31);
+        for add in [
+            RequestType::AddHttpListener(http),
+            RequestType::AddHttpsListener(https),
+        ] {
+            assert!(validate_request(&add, RequestOrigin::Authored).is_err());
+            assert!(validate_request(&add, RequestOrigin::Replayed).is_ok());
+        }
     }
 
     /// The rollback of a listener add removes that very listener: with an

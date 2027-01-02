@@ -1,0 +1,50 @@
+// Authorizer of the `admin` connector, version 1. Comes after common.datalog.
+
+accepted_type("session");
+accepted_type("service");
+
+action("member:read", "read", "ordinary");
+action("member:enroll", "write", "ordinary");
+action("desired:read", "read", "ordinary");
+action("desired:write", "write", "ordinary");
+action("reconciliation:read", "read", "ordinary");
+action("reconciliation:start", "write", "ordinary");
+action("reconciliation:cancel", "write", "ordinary");
+action("observation:publish", "write", "ordinary");
+action("mandate:grant", "write", "ordinary");
+action("mandate:revoke", "write", "ordinary");
+action("audit:read", "read", "ordinary");
+
+// No route has these two as its own action. The admin evaluates them beside the one of the route,
+// once for each type whose content it shows: `desired:read` would go around the rights by type
+// otherwise.
+action("config:read", "read", "ordinary");
+action("certificate:read", "read", "ordinary");
+
+// The same when a revision is published: once for each type that it changes or removes. Otherwise
+// `desired:write` would prepare a change that its author cannot make on an instance.
+action("config:apply", "write", "ordinary");
+action("config:delete", "write", "ordinary");
+action("certificate:apply", "write", "ordinary");
+
+// without_backend_cluster(action, type): what a token kept to some backend clusters does though the
+// request names none. The content of an answer or of a revision is another question, which names
+// its backend clusters. To start or cancel a reconciliation, and to grant or revoke a mandate, is
+// about backend clusters, which the admin names.
+without_backend_cluster("member:read", "member");
+without_backend_cluster("desired:read", "desired-revision");
+without_backend_cluster("desired:write", "desired-revision");
+without_backend_cluster("reconciliation:read", "reconciliation");
+without_backend_cluster("config:read", "listener");
+without_backend_cluster("config:read", "limit");
+
+// An instance publishes under its own identity only, and does nothing else here.
+// @id own-observation
+allow if operation("observation:publish"), token_type("service"),
+         resource("observation", $m), subject($s), $s === "member:" + $m,
+         right("observation:publish", "observation");
+
+// All the rest belongs to the session of an operator.
+// @id right
+allow if token_type("session"), operation($a), $a !== "observation:publish",
+         affects($kind), right($a, $kind);

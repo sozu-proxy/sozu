@@ -62,7 +62,15 @@ pub fn all() -> Vec<Conversation> {
                 ],
             ]
             .concat(),
-        ),
+        )
+        .is_logged(&[
+            "http from CLIENT:PORT to BACKEND",
+            "WS from CLIENT:PORT to BACKEND",
+        ])
+        .ends_with_counts(&[
+            ("http.backend.unsolicited_upgrade", 0),
+            ("http.infinite_loop.error", 0),
+        ]),
         http(
             "tunnel_that_its_backend_ends",
             [
@@ -130,7 +138,9 @@ pub fn all() -> Vec<Conversation> {
                 still_serves(1),
             ]
             .concat(),
-        ),
+        )
+        .is_logged(&["GET served / 502", "GET served / 200"])
+        .ends_with_counts(&[("http.backend.unsolicited_upgrade", 1)]),
         http(
             "switch_nobody_asked_for_in_pieces",
             [
@@ -144,7 +154,8 @@ pub fn all() -> Vec<Conversation> {
                 refused(),
             ]
             .concat(),
-        ),
+        )
+        .ends_with_counts(&[("http.backend.unsolicited_upgrade", 1)]),
         http(
             "switch_nobody_asked_for_and_a_pipelined_request",
             [
@@ -184,7 +195,8 @@ pub fn all() -> Vec<Conversation> {
                 refused(),
             ]
             .concat(),
-        ),
+        )
+        .ends_with_counts(&[("http.backend.unsolicited_upgrade", 1)]),
         http(
             "tunnel_beside_a_kept_connection",
             [
@@ -194,10 +206,11 @@ pub fn all() -> Vec<Conversation> {
                     backend(1).hears_head("GET /chat HTTP/1.1\r\n"),
                     backend(1).sends(SWITCHES),
                     client(0).hears_head("HTTP/1.1 101 Switching Protocols\r\n"),
-                    backend(0).hears_the_end(),
                     client(0).sends("hello"),
                     backend(1).hears("hello"),
                 ],
+                // The tunnel keeps nothing but its own.
+                exchange(client(1), backend(0)),
             ]
             .concat(),
         )
@@ -207,8 +220,9 @@ pub fn all() -> Vec<Conversation> {
             [
                 vec![
                     client(0).sends(
-                        "GET /h2c HTTP/1.1\r\nHost: served\r\nConnection: Upgrade, HTTP2-Settings\r\n\
-                         Upgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+                        "GET /h2c HTTP/1.1\r\nHost: served\r\n\
+                         Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\
+                         HTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
                     ),
                     backend(0).hears_head_with(
                         "GET /h2c HTTP/1.1\r\n",
@@ -235,6 +249,7 @@ pub fn all() -> Vec<Conversation> {
                 still_serves(1),
             ]
             .concat(),
-        ),
+        )
+        .ends_with_counts(&[("http.backend.unsolicited_upgrade", 0)]),
     ]
 }

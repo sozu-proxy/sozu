@@ -400,9 +400,11 @@ message Request {
 }
 
 // Selects the sessions `Request.close_sessions` closes: those with a backend
-// connection to `cluster_id`, narrowed to one backend when `backend_id`, or
-// `address`, or both are set (a backend matches only if every set field
-// matches).
+// connection to `cluster_id`, and those that wait for their next request and
+// whose last one this cluster answered. Narrowed to one backend when
+// `backend_id`, or `address`, or both are set (a backend matches only if every
+// set field matches). The backend connections at rest, which no session holds,
+// close with them, and `ClosedSessions` does not count them.
 message CloseSessions {
     required string cluster_id = 1;
     optional string backend_id = 2;
@@ -593,8 +595,9 @@ message UpdateHttpListenerConfig {
     // Serve cleartext HTTP/2 to clients that open with the connection preface
     // (prior knowledge) — see HttpListenerConfig. Affects new connections only.
     optional bool h2c_prior_knowledge               = 44;
-    // Soft-stop drain of upgraded (WebSocket) sessions, in seconds — see
-    // HttpListenerConfig. 0 restores the immediate close.
+    // Soft-stop drain of upgraded (WebSocket) sessions and of the HTTP/1.1
+    // connections between two requests, in seconds — see HttpListenerConfig.
+    // 0 closes them at once.
     optional uint32 drain_timeout_seconds           = 45;
     // Replaces the peers allowed to send a PROXY protocol header — see
     // HttpListenerConfig. An empty list lets any peer send one again.
@@ -604,6 +607,9 @@ message UpdateHttpListenerConfig {
     // — see HttpListenerConfig. Reaches the next HTTP/1.1 connection and the
     // next HTTP/2 stream.
     optional bool elide_client_forwarding_headers   = 47;
+    // How long a stream past its deadlines may stay until what its peer sent is
+    // read, in seconds — see HttpListenerConfig. Affects new connections only.
+    optional uint32 h2_stream_read_grace_seconds    = 48;
 }
 
 // Partial-update patch for a running HTTPS listener.
@@ -721,8 +727,9 @@ message UpdateHttpsListenerConfig {
     // This is how a CRL or CA bundle is refreshed without recreating the
     // listener. Only new handshakes see the new policy.
     optional ClientAuthPolicy client_auth_policy    = 45;
-    // Soft-stop drain of upgraded (WebSocket) sessions, in seconds — see
-    // HttpsListenerConfig. 0 restores the immediate close.
+    // Soft-stop drain of upgraded (WebSocket) sessions and of the HTTP/1.1
+    // connections between two requests, in seconds — see HttpsListenerConfig.
+    // 0 closes them at once.
     optional uint32 drain_timeout_seconds           = 46;
     // Replaces the peers allowed to send a PROXY protocol header — see
     // HttpListenerConfig. An empty list lets any peer send one again.
@@ -732,6 +739,9 @@ message UpdateHttpsListenerConfig {
     // — see HttpListenerConfig. Reaches the next HTTP/1.1 connection and the
     // next HTTP/2 stream.
     optional bool elide_client_forwarding_headers   = 48;
+    // How long a stream past its deadlines may stay until what its peer sent is
+    // read, in seconds — see HttpListenerConfig. Affects new connections only.
+    optional uint32 h2_stream_read_grace_seconds    = 49;
 }
 
 // The peers allowed to send a PROXY protocol header to a listener, as carried
@@ -966,8 +976,11 @@ message HttpListenerConfig {
     // keep forwarding, counted from the soft stop: the session closes when
     // either peer closes it, or when this deadline elapses. Absent or 0: the
     // session closes on the first pass of the soft stop, as it always has.
-    // HTTP/1.x and HTTP/2 sessions are not affected: they drain under their
-    // own rules (h2_graceful_shutdown_deadline_seconds for HTTP/2).
+    // An HTTP/1.1 connection between two requests stays open as long, for its
+    // client to send the next one. Absent, it has 5 seconds; 0 closes it on
+    // the first pass. Not affected: a client that has just connected, which
+    // has two seconds to send its first request, a request under way, and an
+    // HTTP/2 connection (h2_graceful_shutdown_deadline_seconds).
     optional uint32 drain_timeout_seconds = 39;
     // The peers allowed to send this listener a PROXY protocol header, each
     // an IP address (`192.0.2.7`, `2001:db8::7`) or a network in CIDR notation
@@ -995,6 +1008,12 @@ message HttpListenerConfig {
     // these headers, leave it off so the backend keeps receiving them.
     // Default: false.
     optional bool elide_client_forwarding_headers = 41 [default = false];
+    // How long an HTTP/2 stream past `h2_stream_idle_timeout_seconds` may stay
+    // until what its peer already sent is read, in seconds. A worker that was held
+    // up may have it unread. 0 judges the stream at once. At most
+    // `h2_stream_idle_timeout_seconds`, or 30 when that one is absent.
+    // Default: 1.
+    optional uint32 h2_stream_read_grace_seconds = 42;
 }
 
 // details of an HTTPS listener
@@ -1199,8 +1218,11 @@ message HttpsListenerConfig {
     // keep forwarding, counted from the soft stop: the session closes when
     // either peer closes it, or when this deadline elapses. Absent or 0: the
     // session closes on the first pass of the soft stop, as it always has.
-    // HTTP/1.x and HTTP/2 sessions are not affected: they drain under their
-    // own rules (h2_graceful_shutdown_deadline_seconds for HTTP/2).
+    // An HTTP/1.1 connection between two requests stays open as long, for its
+    // client to send the next one. Absent, it has 5 seconds; 0 closes it on
+    // the first pass. Not affected: a client that has just connected, which
+    // has two seconds to send its first request, a request under way, and an
+    // HTTP/2 connection (h2_graceful_shutdown_deadline_seconds).
     optional uint32 drain_timeout_seconds = 54;
     // The peers allowed to send this listener a PROXY protocol header — see
     // HttpListenerConfig. Only read when `expect_proxy` is set. Empty: any
@@ -1209,6 +1231,9 @@ message HttpsListenerConfig {
     // Remove the forwarding headers a client sends instead of trusting them
     // — see HttpListenerConfig. Default: false.
     optional bool elide_client_forwarding_headers = 56 [default = false];
+    // How long an HTTP/2 stream past its deadlines may stay until what its peer
+    // sent is read, in seconds — see HttpListenerConfig. Default: 1.
+    optional uint32 h2_stream_read_grace_seconds = 57;
 }
 
 // details of an TCP listener
@@ -1941,9 +1966,10 @@ message Cluster {
     // when a frontend sets `required_auth = true` — those requests are
     // rejected with a 401.
     repeated string authorized_hashes = 11;
-    // Realm string emitted in `WWW-Authenticate: Basic realm="…"` when an
-    // unauthenticated request is rejected. Treated as an opaque value (no
-    // template substitution). Defaults to a generic realm if unset.
+    // Value of the `WWW-Authenticate` header of the 401 that an unauthenticated
+    // request gets, whole: `Basic realm="staff"`, not the realm alone. Treated
+    // as an opaque value (no template substitution). There is no default: when
+    // it is unset, the answer has no such header, and a browser does not prompt.
     optional string www_authenticate = 12;
     // Per-cluster override for the global `max_connections_per_ip`.
     // `None` (field absent) inherits the global default. `Some(0)` is
@@ -2326,17 +2352,19 @@ message AddBackend {
     optional string unix_path = 7;
     // The most connections each worker keeps open to this backend at once
     // (sozu-proxy/sozu#1984). A backend at its cap is left out of every
-    // selection until one of its connections closes; when every backend the
-    // selection could use is at its cap, nothing is selected: HTTP answers
-    // `503`, TCP closes the client connection. That is not a health event:
-    // the backend stays up and its retry policy is untouched. Same
-    // three-state semantics as `Cluster.max_connections_per_ip`: `None`
+    // selection until one of its connections closes, except for an HTTP request
+    // that can go on a connection already open: one at rest, or an HTTP/2 one of
+    // its client. When every backend the selection could use is at its cap,
+    // nothing is selected: HTTP answers `503`, TCP closes the client
+    // connection. That is not a health event: the backend stays up and its
+    // retry policy is untouched. Same three-state semantics as
+    // `Cluster.max_connections_per_ip`: `None`
     // (field absent) inherits the cluster's `max_connections_per_backend`,
     // `Some(0)` is explicitly unlimited for this backend, `Some(n > 0)` caps
     // it at `n`. Counted per worker, so the bound across the proxy is
     // `worker_count * n`. Caps connections, not requests: an HTTP/2 backend
-    // connection carrying many streams, or an idle keep-alive connection a
-    // client session holds for reuse, counts once. Not applied to UDP, whose
+    // connection carrying many streams, or a connection at rest, which waits for
+    // the request of any client, counts once. Not applied to UDP, whose
     // flows open no backend connection.
     optional uint32 max_connections = 8;
 }
@@ -2712,6 +2740,9 @@ enum ResponseStatus {
 // A list of worker infos
 message WorkerInfos {
     repeated WorkerInfo vec = 1;
+    // how many of the workers that the configuration asks for (`worker_count`) are
+    // not there: they ended, and none could take their place so far
+    optional uint32 missing = 2;
 }
 
 // Information about a worker with id, pid, runstate

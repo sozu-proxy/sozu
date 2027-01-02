@@ -169,6 +169,12 @@ A check fails when:
   response as well, and answers `502`. Built with the `tolerant-http1-parser`
   feature, Sōzu accepts it in both cases
 
+In every mode, Sōzu reads the connection once more before it judges a check that is
+out of time: when the worker itself was held up, on a machine short of CPU for
+instance, an answer that already waits there counts, even if it came after `timeout`:
+Sōzu cannot tell when it arrived. It asks for nothing then: a check whose request had
+not left fails.
+
 ### Effect on load balancing
 
 Unhealthy backends are skipped during backend selection. They remain registered
@@ -1047,6 +1053,8 @@ Health state transitions emit events that can be consumed by subscribers (via
   (proto tag 29). Pairs with `NoAvailableBackends` so subscribers track all-down
   and recovery without polling
 
+The probes of `[clusters.<id>.udp.health]` emit the first two as well.
+
 The first two events include the `cluster_id`, `backend_id`, and backend
 `address`. The cluster-availability events carry only `cluster_id` (backend
 identity is moot — the event is about the cluster as a whole).
@@ -1080,7 +1088,8 @@ socket, as a richer `BackendEvent` (`crates/command/src/command.proto`) carrying
 `SubscribeEvents` is unaffected and still delivers the plain `Event`.
 
 **The consumer contract**, which `sozu top` (#2005) and the Pulsar exporter
-(#2004) both follow:
+(#2004) both follow. For a program in Rust, the module `events` of
+[`sozu-client`](../crates/client/README.md#events) reads the socket this way:
 
 - *At-most-once.* A reader that stops draining loses events rather than
   stalling the main process; the loss is counted in `events_socket.dropped`.
@@ -1133,9 +1142,10 @@ the bus — is diagrammed in [architecture.md](architecture.md#events).
   episode. Traffic resumes from the first selection after a probe marks one
   backend UP again. A healthy backup still serves, since that is not the
   regime; with `shard_mode = "STRICT"` the fail-open inside the client's shard
-  is skipped too. Connections already open keep their backend (a keep-alive
-  backend connection of the same client connection, an admitted UDP flow):
-  health checks steer new selections only.
+  is skipped too. Each HTTP request is a new selection, also on a client
+  connection that stays open. What has its backend already keeps it: a request in
+  flight, a WebSocket or TCP session, an admitted UDP flow, and a client that
+  authenticated its backend connection with NTLM or Negotiate.
 
   ```toml
   [clusters.vault]

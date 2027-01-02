@@ -130,8 +130,18 @@ fn only_certificates(path: &str, mut certificate: String) -> String {
     certificate
 }
 
+/// Warn of a key of the file that does nothing, which `message` names. The file
+/// loads, as it did before the warning: only a major version may refuse one that
+/// loaded, and the next one is to (`RELEASE.md`), so the warning says it.
+fn warn_before_refusal(message: fmt::Arguments) {
+    warn!(
+        "{}. The next major version of Sōzu will refuse such a file",
+        message
+    );
+}
+
 /// Warn, in one line, of the `keys` of `place` that are set and do nothing
-/// there. `reason` ends the line.
+/// there, for that `reason`.
 fn warn_of_idle_keys(place: fmt::Arguments, keys: &[(&str, bool)], reason: &str) {
     let idle: Vec<&str> = keys
         .iter()
@@ -143,13 +153,13 @@ fn warn_of_idle_keys(place: fmt::Arguments, keys: &[(&str, bool)], reason: &str)
         1 => "has",
         _ => "have",
     };
-    warn!(
+    warn_before_refusal(format_args!(
         "{}: {} {} no effect, {}",
         place,
         idle.join(", "),
         verb,
         reason
-    );
+    ));
 }
 
 /// Authoritative list of default cipher suites for all rustls-based TLS providers.
@@ -278,6 +288,10 @@ pub const DEFAULT_SNI_PREREAD_MAX_BYTES: u32 = 16384;
 /// trips instead of ever reaching a routing decision. See
 /// `ConfigError::SniPrereadMaxBytesTooSmall`.
 pub const MIN_SNI_PREREAD_MAX_BYTES: u32 = 5;
+
+/// how long a soft stop leaves an idle HTTP/1.1 connection open when its
+/// listener does not set `drain_timeout_seconds` (5 seconds)
+pub const DEFAULT_IDLE_DRAIN_TIMEOUT: u32 = 5;
 
 /// maximum time to receive the head of an HTTP/1.1 request (10 seconds)
 pub const DEFAULT_REQUEST_TIMEOUT: u32 = 10;
@@ -905,6 +919,19 @@ pub enum ConfigError {
         value: u64,
         minimum: u64,
     },
+    /// `h2_stream_read_grace_seconds` is longer than the deadline it comes after.
+    #[error(
+        "listener {address} sets h2_stream_read_grace_seconds = {value}, but it is at most \
+         {maximum} here: h2_stream_idle_timeout_seconds, or 30 when that is unset. It is the time \
+         to read what a client sent before that deadline, and a longer one would keep the streams \
+         of a silent client for more than twice the deadline. Lower it, or raise \
+         h2_stream_idle_timeout_seconds."
+    )]
+    H2StreamReadGraceTooLong {
+        address: String,
+        value: u32,
+        maximum: u32,
+    },
     /// `redirect = "<value>"` on a frontend used a value the parser doesn't
     /// recognise. [`parse_redirect_policy`] holds the accepted values.
     #[error(
@@ -1369,6 +1396,11 @@ pub struct ListenerBuilder {
     /// connect to the backends on top (46.5 with the default timeouts); an
     /// explicit value wins, `0` meaning 1.
     pub h2_stream_idle_timeout_seconds: Option<u32>,
+    /// How long an H2 stream past `h2_stream_idle_timeout_seconds` may stay until
+    /// what its peer already sent is read, in seconds: a worker that was held up may
+    /// have it unread. `0` judges the stream at once. At most
+    /// `h2_stream_idle_timeout_seconds`, or 30 when that one is unset. Default: 1.
+    pub h2_stream_read_grace_seconds: Option<u32>,
     /// Maximum wall-clock seconds to wait for in-flight H2 streams after
     /// `GOAWAY(NO_ERROR)` has been sent during soft-stop. Once the deadline
     /// elapses the connection is forcibly closed with a final GOAWAY. Set to
@@ -1490,6 +1522,15 @@ pub fn default_sticky_name() -> String {
     DEFAULT_STICKY_NAME.to_string()
 }
 
+/// The `h2_stream_read_grace_seconds` of a listener that does not set it.
+pub const DEFAULT_H2_STREAM_READ_GRACE_SECONDS: u32 = 1;
+
+/// The most that `h2_stream_read_grace_seconds` can be: the deadline it comes after, as
+/// the listener applies it (`0` acts as 1), or its floor of 30 when it is unset.
+pub fn h2_stream_read_grace_maximum(h2_stream_idle_timeout_seconds: Option<u32>) -> u32 {
+    h2_stream_idle_timeout_seconds.map_or(30, |seconds| seconds.max(1))
+}
+
 impl ListenerBuilder {
     /// starts building an HTTP Listener with config values for timeouts,
     /// or defaults if no config is provided
@@ -1569,6 +1610,7 @@ impl ListenerBuilder {
             h2_max_header_fields: None,
             h2_stream_refusal_percent: None,
             h2_stream_idle_timeout_seconds: None,
+            h2_stream_read_grace_seconds: None,
             h2_graceful_shutdown_deadline_seconds: None,
             drain_timeout_seconds: None,
             proxy_protocol_trusted_sources: None,
@@ -1934,7 +1976,15 @@ impl ListenerBuilder {
             };
         }
         crate::for_each_h2_knob_floor!(require_at_least, self);
-        Ok(())
+        let maximum = h2_stream_read_grace_maximum(self.h2_stream_idle_timeout_seconds);
+        match self.h2_stream_read_grace_seconds {
+            Some(value) if value > maximum => Err(ConfigError::H2StreamReadGraceTooLong {
+                address: self.address.to_string(),
+                value,
+                maximum,
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// Reject mTLS fields on a non-HTTPS listener. Client auth is an
@@ -2022,6 +2072,7 @@ impl ListenerBuilder {
             h2_max_header_fields: self.h2_max_header_fields,
             h2_stream_refusal_percent: self.h2_stream_refusal_percent,
             h2_stream_idle_timeout_seconds: self.h2_stream_idle_timeout_seconds,
+            h2_stream_read_grace_seconds: self.h2_stream_read_grace_seconds,
             h2_graceful_shutdown_deadline_seconds: self.h2_graceful_shutdown_deadline_seconds,
             drain_timeout_seconds: self.drain_timeout_seconds,
             proxy_protocol_trusted_sources,
@@ -2068,11 +2119,11 @@ impl ListenerBuilder {
         let cipher_list = self.cipher_list.clone().unwrap_or(default_cipher_list);
 
         if self.cipher_suites.is_some() {
-            warn!(
+            warn_before_refusal(format_args!(
                 "HTTPS listener {}: cipher_suites has no effect, cipher_list alone chooses the \
                  suites of TLS 1.2 and TLS 1.3: name them there",
                 self.address
-            );
+            ));
         }
         let cipher_suites = self
             .cipher_suites
@@ -2291,6 +2342,7 @@ impl ListenerBuilder {
             strict_sni_binding: self.strict_sni_binding,
             disable_http11: self.disable_http11,
             h2_stream_idle_timeout_seconds: self.h2_stream_idle_timeout_seconds,
+            h2_stream_read_grace_seconds: self.h2_stream_read_grace_seconds,
             h2_graceful_shutdown_deadline_seconds: self.h2_graceful_shutdown_deadline_seconds,
             drain_timeout_seconds: self.drain_timeout_seconds,
             proxy_protocol_trusted_sources,
@@ -2464,11 +2516,11 @@ impl ListenerBuilder {
         // Warned about and not refused, unlike the two keys above: files that
         // set it have always been loaded.
         if self.expect_proxy == Some(true) {
-            warn!(
+            warn_before_refusal(format_args!(
                 "UDP listener {}: expect_proxy = true is ignored, a UDP listener reads no PROXY \
                      protocol header. One sent by a client reaches the backend as payload",
                 self.address
-            );
+            ));
         }
 
         let mut max_rx_datagram_size = self
@@ -3069,11 +3121,11 @@ impl FileClusterFrontendConfig {
         }
 
         if !self.tls_versions.is_empty() {
-            warn!(
+            warn_before_refusal(format_args!(
                 "TCP frontend {}: tls_versions has no effect, the client and the backend \
                  choose the TLS version of a TCP connection",
                 self.address
-            );
+            ));
         }
         warn_of_idle_keys(
             format_args!("TCP frontend {}", self.address),
@@ -3208,11 +3260,11 @@ impl FileClusterFrontendConfig {
         };
 
         if !self.tls_versions.is_empty() {
-            warn!(
+            warn_before_refusal(format_args!(
                 "frontend {}/{} on {}: tls_versions has no effect on a frontend, the TLS \
                  versions are those of its HTTPS listener: set tls_versions there",
                 clusters, hostname, self.address
-            );
+            ));
         }
 
         let key_opt = match self.key.as_ref() {
@@ -4884,9 +4936,10 @@ pub struct FileClusterConfig {
     /// Empty list disables auth even when a frontend sets
     /// `required_auth = true` — such requests are rejected with 401.
     pub authorized_hashes: Option<Vec<String>>,
-    /// Realm string emitted in `WWW-Authenticate: Basic realm="…"` when
-    /// an unauthenticated request is rejected. Treated as an opaque
-    /// value (no template substitution).
+    /// Value of the `WWW-Authenticate` header of the 401 that an
+    /// unauthenticated request gets, whole: `Basic realm="staff"`, not the
+    /// realm alone. Treated as an opaque value (no template substitution).
+    /// When it is unset, the answer has no such header.
     pub www_authenticate: Option<String>,
     /// Override the global per-(cluster, source-IP) connection limit for
     /// this cluster. `None` (field absent) inherits the global default
@@ -6453,11 +6506,11 @@ impl FileConfig {
             } else {
                 ""
             };
-            warn!(
+            warn_before_refusal(format_args!(
                 "{}: the top-level key {:?} is unknown, it has no effect and neither has what is \
                  written under it{}",
                 path, key, elsewhere
-            );
+            ));
         }
         // Only the text tells a root `hsts` opened by a table header, the
         // one that takes the listener keys written after it, from one
@@ -6907,12 +6960,12 @@ impl ConfigBuilder {
         // `HttpFrontendConfig::generate_requests` then asks for
         // an HTTP frontend, which no HTTPS listener takes.
         if frontend.certificate.is_some() && frontend.key.is_none() {
-            warn!(
+            warn_before_refusal(format_args!(
                 "{}: its certificate has no key, so no worker serves it: set \
                  key beside certificate, on the frontend or on its listener, to \
                  a file that can be read",
                 place
-            );
+            ));
         }
         Ok(())
     }
@@ -8891,6 +8944,43 @@ mod tests {
         }
     }
 
+    /// The read of late streams lasts no longer than the deadline it comes after, for both
+    /// listeners. To SEE THIS RED: leave it out of `validate_h2_thresholds`, or `max(1)` or the
+    /// 30 out of `h2_stream_read_grace_maximum`.
+    #[test]
+    fn h2_stream_read_grace_is_at_most_the_deadline_it_comes_after() {
+        for (idle, maximum) in [(None, 30), (Some(10), 10), (Some(0), 1)] {
+            for (grace, is_accepted) in [(0, true), (maximum, true), (maximum + 1, false)] {
+                let address = SocketAddress::new_v4(127, 0, 0, 1, 8443);
+                let mut http = ListenerBuilder::new_http(address);
+                let mut https = ListenerBuilder::new_https(address);
+                for listener in [&mut http, &mut https] {
+                    listener.h2_stream_idle_timeout_seconds = idle;
+                    listener.h2_stream_read_grace_seconds = Some(grace);
+                }
+                let http = http.to_http(None);
+                let https = https.to_tls(None);
+                let kept = http.as_ref().map(|http| http.h2_stream_read_grace_seconds);
+                assert_eq!(kept.ok(), is_accepted.then_some(Some(grace)));
+                let kept = https
+                    .as_ref()
+                    .map(|https| https.h2_stream_read_grace_seconds);
+                assert_eq!(kept.ok(), is_accepted.then_some(Some(grace)));
+                for error in [http.err(), https.err()].into_iter().flatten() {
+                    let ConfigError::H2StreamReadGraceTooLong {
+                        value,
+                        maximum: at_most,
+                        ..
+                    } = error
+                    else {
+                        panic!("expected H2StreamReadGraceTooLong, got {error:?}")
+                    };
+                    assert_eq!((value, at_most), (grace, maximum), "{idle:?}");
+                }
+            }
+        }
+    }
+
     /// The boundary itself must load: every documented minimum is an accepted
     /// value, not a rejected one.
     #[test]
@@ -10150,10 +10240,11 @@ mod tests {
 
     /// A UDP listener reads no PROXY protocol header. `expect_proxy = true`
     /// on it was dropped without a word, while the documentation said that the
-    /// file is refused: it is now warned about, and the file still loads.
+    /// file is refused: it is now warned about, and the file still loads. The
+    /// next major version is to refuse it, and the warning says so.
     ///
-    /// To SEE THIS RED: remove the `warn!` about `expect_proxy` from
-    /// `ListenerBuilder::to_udp`.
+    /// TO SEE THIS RED: remove the warning about `expect_proxy` from
+    /// `ListenerBuilder::to_udp`, or use `warn!` for it.
     #[test]
     fn expect_proxy_on_a_udp_listener_is_warned_about() {
         let warnings_about = |expect_proxy: Option<bool>| {
@@ -10167,10 +10258,14 @@ mod tests {
             });
             logs.lines()
                 .filter(|line| line.contains("WARN") && line.contains("expect_proxy"))
-                .map(|line| line.contains("127.0.0.1:5353"))
+                .map(|line| line.contains("127.0.0.1:5353") && line.contains(REFUSED_LATER))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(warnings_about(Some(true)), [true], "the listener is named");
+        assert_eq!(
+            warnings_about(Some(true)),
+            [true],
+            "the listener is named, and what comes next"
+        );
         assert!(warnings_about(Some(false)).is_empty());
         assert!(warnings_about(None).is_empty());
     }
@@ -15805,12 +15900,17 @@ backends = []
         }
     }
 
+    /// How every warning about a key that does nothing ends. The next major version
+    /// is to do what it says: this text then goes, and so do the warnings.
+    const REFUSED_LATER: &str = ". The next major version of Sōzu will refuse such a file";
+
     /// The TLS settings that load and do nothing are said to, once each, with
     /// the listener or the frontend that holds them. They change nothing to
     /// the listener, and a file without them says nothing.
     ///
-    /// TO SEE THIS RED: remove the `warn!` of `cipher_suites` and the two of
-    /// `tls_versions`. Measured: no warning, where three are expected.
+    /// TO SEE THIS RED: remove the warning of `cipher_suites` and the two of
+    /// `tls_versions`. Measured: no warning, where three are expected. Or use
+    /// `warn!` for one of them.
     #[test]
     fn a_tls_setting_without_effect_is_told() {
         let load = |suites: &str, versions: &str| {
@@ -15861,6 +15961,7 @@ address = "127.0.0.1:9443"
         assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
         for (warning, expected) in warnings.iter().zip(expected) {
             assert!(warning.starts_with(expected), "{warning}");
+            assert!(warning.ends_with(REFUSED_LATER), "{warning}");
         }
 
         let [listener] = config.https_listeners.as_slice() else {
@@ -15881,10 +15982,11 @@ address = "127.0.0.1:9443"
 
     /// The keys of HTTP on a TCP cluster and on its frontends, those of TCP on
     /// an HTTP or a UDP one: they load, and nothing reads them there. Each is
-    /// told, in one line per cluster or frontend.
+    /// told, in one line per cluster or frontend, which says that the next major
+    /// version refuses the file.
     ///
-    /// TO SEE THIS RED: in `warn_of_idle_keys`, return at once, or drop the
-    /// filter; or take any key out of a list.
+    /// TO SEE THIS RED: in `warn_of_idle_keys`, return at once, drop the filter,
+    /// or use `warn!`; or take any key out of a list.
     #[test]
     fn a_key_that_nothing_reads_is_told() {
         let (_, warnings) = warnings_of(
@@ -15964,6 +16066,7 @@ hostname = "web.test"
                  address of the client in the forwarding headers",
                 "cluster web: udp has no effect, an HTTP cluster relays no datagram",
             ]
+            .map(|warning| format!("{warning}{REFUSED_LATER}"))
         );
     }
 
@@ -16096,7 +16199,9 @@ hostname = "app.test"
             let (config, warnings) = warnings_of(&toml);
             let expected: Vec<String> = expected
                 .iter()
-                .map(|warning| format!("frontend app/app.test on 127.0.0.1:8443: {warning}"))
+                .map(|warning| {
+                    format!("frontend app/app.test on 127.0.0.1:8443: {warning}{REFUSED_LATER}")
+                })
                 .collect();
             assert_eq!(warnings, expected, "{toml}");
 
@@ -16142,9 +16247,9 @@ backends = []
     }
 
     /// The file at the top level takes any key, and says which ones it does not
-    /// know. The table of a listener written without its prefix is one of them:
-    /// it takes the keys written after it away from the listener,
-    /// `client_auth` included.
+    /// know, and that the next major version refuses it. The table of a listener
+    /// written without its prefix is one of them: it takes the keys written after
+    /// it away from the listener, `client_auth` included.
     ///
     /// TO SEE THIS RED: in `FileConfig::load_from_path`, drop the loop on
     /// `unknown_top_level_keys`, or its hint.
@@ -16156,6 +16261,7 @@ backends = []
             let prefix = format!("{path}: the top-level key ");
             let warnings = warnings.iter().map(|warning| {
                 let told = warning.strip_prefix(&prefix);
+                let told = told.and_then(|told| told.strip_suffix(REFUSED_LATER));
                 told.unwrap_or_else(|| panic!("{warning}")).to_owned()
             });
             warnings.collect::<Vec<_>>()

@@ -128,11 +128,12 @@ fn replacement(proxy: ListenerType, frontend: RequestHttpFrontend, current: &str
     }
 }
 
-/// Send `order` and wait for the answer of the worker. `true` when it is `Ok`.
+/// Send `order` and wait for the answer of the worker, which the events that it publishes
+/// can precede: a removed backend whose last connection closes is one. `true` when it is `Ok`.
 pub(super) fn accepted(worker: &mut Worker, order: RequestType) -> bool {
     worker.send_proxy_request_type(order);
-    worker
-        .read_proxy_response()
+    std::iter::from_fn(|| worker.read_proxy_response())
+        .find(|response| response.status != ResponseStatus::Processing as i32)
         .is_some_and(|response| response.status == ResponseStatus::Ok as i32)
 }
 

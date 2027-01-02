@@ -379,7 +379,7 @@ pub enum RequestUnit {
     /// `Requests` ties every backend, [`LeastLoaded`] sends every connection
     /// to the first candidate and [`PowerOfTwo`] degrades to a uniform draw.
     /// One TCP session being one request, `Requests` reads
-    /// `Backend::active_connections` instead, as `Connections` does.
+    /// `Backend::connections_in_use` instead, as `Connections` does.
     Session,
     /// One UDP flow. The UDP proxy opens no connection, counts no request and
     /// measures no connect time, so none of the three metrics says anything
@@ -457,15 +457,15 @@ impl<'a> Candidates<'a> {
     }
 
     /// What `LoadMetric::Connections` counts on one backend for this
-    /// selection: its connections, and its UDP flows too when the selection
-    /// is for a flow. A TCP or HTTP selection never reads the flows, so it
+    /// selection: its connections in use, and its UDP flows too when the
+    /// selection is for a flow. A connection at rest is no load. A TCP or HTTP selection never reads the flows, so it
     /// picks the same backend whether or not the cluster serves UDP as well.
     pub fn connections(&self) -> fn(&Backend) -> usize {
         match self.unit {
-            RequestUnit::Request | RequestUnit::Session => |backend| backend.active_connections,
+            RequestUnit::Request | RequestUnit::Session => Backend::connections_in_use,
             RequestUnit::Flow => |backend| {
                 backend
-                    .active_connections
+                    .connections_in_use()
                     .saturating_add(backend.active_flows)
             },
         }
@@ -1764,6 +1764,8 @@ mod test {
             status: BackendStatus::Normal,
             retry_policy: RetryPolicyWrapper::ExponentialBackoff(ExponentialBackoffPolicy::new(1)),
             active_connections: connections.unwrap_or(0),
+            idle_connections: 0,
+            dial_generation: 0,
             active_requests: 0,
             active_flows: 0,
             failures: 0,
@@ -2614,6 +2616,42 @@ mod test {
                 "power-of-two must keep the lighter of the two sampled backends (call {call} \
                  picked backend {picked}, which carries 7 connections against 1)"
             );
+        }
+    }
+
+    /// A backend that answered many clients a moment ago is no busier for the
+    /// connections it keeps at rest, whichever load metric is read.
+    ///
+    /// TO SEE THIS RED: read `active_connections` in [`Candidates::connections`],
+    /// or in `Backend::peak_ewma_connection` (`crates/proto/src/backends.rs`).
+    #[test]
+    fn connections_at_rest_weigh_nothing() {
+        let now = Instant::now();
+        for metric in [LoadMetric::Connections, LoadMetric::ConnectionTime] {
+            let backends = make_backends(2);
+            for (backend, open) in backends.iter().zip([7, 2]) {
+                let mut backend = backend.borrow_mut();
+                backend.active_connections = open;
+                backend.set_connection_time(Duration::from_millis(10), now);
+            }
+            let policies: [&mut dyn LoadBalancingAlgorithm; 2] = [
+                &mut LeastLoaded { metric },
+                &mut PowerOfTwo::with_seed(DEFAULT_HASH_SEED, metric),
+            ];
+            for policy in policies {
+                let mut pick = || {
+                    let picked = pick_at(policy, None, &backends, now);
+                    addr_index(chosen_addr(&picked.expect("two backends")))
+                };
+                assert_eq!(pick(), 1, "{metric:?}: seven in use against two");
+                for _ in 0..6 {
+                    backends[0].borrow_mut().rest_connection();
+                }
+                assert_eq!(pick(), 0, "{metric:?}: one in use against two");
+                for _ in 0..6 {
+                    backends[0].borrow_mut().resume_connection();
+                }
+            }
         }
     }
 

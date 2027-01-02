@@ -72,7 +72,14 @@ Entry point: `begin_main_process` (`crates/bin/src/command/mod.rs`), called from
    `SPAWN_RETRY_MAX_INTERVAL` (thirty seconds). The workers that were launched
    together make one pause. The first worker that is ready ends it
    (`Server::mark_worker_ready`), and the count starts again. A worker that ends
-   after it was ready is replaced at once.
+   after it was ready is replaced at once. With `worker_automatic_restart`, the
+   main process never gives up.
+
+   A worker that cannot start, for instance because it cannot apply its initial state, answers its first
+   order with the reason, then exits (`refuse_to_start`, `crates/proto/src/server.rs`).
+   The main process logs this reason, gives it to the client that waits for the
+   worker, and to `sozu status` with the number of missing workers and the time left
+   until the next launch (`Server::explain_missing_workers`).
 5. Enters the master event loop via `CommandHub::run`
    (`crates/bin/src/command/server.rs`).
 
@@ -116,10 +123,13 @@ turn:
   `WorkerSession::takes_orders` (`crates/bin/src/command/sessions.rs`) is false:
   neither a broadcast, nor an order for this worker, nor a phase of a protected
   health check change is sent to it, and nobody counts on its answer. A worker that
-  drains still takes them all. The stop of the whole service is the exception:
-  it also goes to a marked worker, unless its session is already `Stopped`, because
-  nothing proves yet that its process is gone. A stop for one worker, the last step of an
-  `upgrade --worker`, is not sent to a marked one.
+  drains still takes them all, but for an `ActivateListener` or a `DeactivateListener`
+  sent to all: it has closed its listening sockets and refuses both, which would fail an
+  order that the others apply. `Server::scatter_on` leaves it out when another worker
+  that does not drain gets the order, and asks everyone when all of them drain. The stop
+  of the whole service also goes to a marked worker, unless its session is already
+  `Stopped`, because nothing proves yet that its process is gone. A stop for one worker,
+  the last step of an `upgrade --worker`, is not sent to a marked one.
   When the marked worker closes its channel, the orders to stop that it left
   unanswered end with `Ok`, and any other with a failure. An order that was already
   written to the worker, or waited in its queue, when the main read the `Ok` thus still
@@ -264,7 +274,9 @@ to acknowledge its hard stop, once the wait confirms the child's identity.
 Exit reconciliation takes at most one additional `worker_timeout` (at least
 one second). If exit remains unproven, the stop reports failure to the waiting
 clients or logs it for `SIGTERM` alone. The main stays in `WorkersStopping`
-and retains the child. A new hard stop can retry the check.
+and retains the child. A new hard stop can retry the check. An upgrade is refused.
+Every worker that the main can reach was told to leave and stops listening. One whose
+exit is unproven can hold its own listening sockets until its process ends.
 
 `StopTask::on_finish` uses the same exit-check deadline for ordinary
 `Stopped` sessions with a waitable child or pidfd. Before replying,
@@ -588,6 +600,8 @@ listener keeps them (`https_listener_readdition_restores_frontend_certificate_an
 which has no inverse for a certificate. A worker that starts from such a state holds them
 until the listener comes back (`ConfigState::waits_for_its_listener`,
 `crates/command/src/state.rs`). Any other order of its initial state that fails stops it.
+Meanwhile they are in the state only, so an order that removes or replaces one of them ends
+there, without a word to the proxies (`ConfigState::changes_what_waits_for_its_listener`).
 `compute_rollback` covers the four listener
 adds (inverted to `RemoveListener` on the same address, interface and proxy type) and all
 four frontend adds — HTTP, HTTPS, TCP and UDP — each inverted to its
@@ -1056,7 +1070,20 @@ asks for the upgrade of this worker before the barrier is answered takes the
 recovery over, with a whole `worker_timeout` (`GatheringTask::give_recovery_to`):
 the upgrade goes on from the sockets that came late. While the worker is being asked
 to listen again, its upgrade is refused, as during any other one. A supervisor that
-is told to stop leaves such a worker as it is.
+is told to stop has no worker listen again.
+
+A listening socket in a message that nobody reads stays open: the kernel completes the
+connections of new clients, and nobody accepts them. Two kinds of workers have nobody left
+to read what they sent: every worker of a supervisor that stops, which upgrades none again
+even if it has to stay (§1.3), and a dead worker whose upgrade was given up, whose session
+stays until its exit is proven or the stop is over. Each sweep of the tasks closes the
+supervisor's end of their SCM sockets (`Server::close_abandoned_handoffs`,
+`crates/bin/src/command/server/workers.rs`), and the kernel closes the unread messages with
+the last copy of it. Two other processes can hold one for a moment: a child that has not
+called `exec` yet, and a main that was replaced and has not exited yet. A worker that
+reaches the order later cannot send: it keeps its sockets, and closes them when it reads
+the stop. The end stays open while the supervisor gives a replacement its own sockets
+(`Server::listener_forwards`), and closes at the sweep that follows.
 
 After a successful legacy acknowledgment or ordered `Status` reply, the
 supervisor receives exactly one legacy frame and requires the complete protocol

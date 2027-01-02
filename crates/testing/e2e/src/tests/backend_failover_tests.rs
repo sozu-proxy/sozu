@@ -22,8 +22,9 @@ use sozu_command_lib::{
     config::{FileConfig, ListenerBuilder},
     proto::command::{
         ActivateListener, AddCertificate, CertificateAndKey, Cluster, ListenerType,
-        QueryMetricsOptions, RequestHttpFrontend, ResponseStatus, ServerConfig, SocketAddress,
-        WorkerResponse, filtered_metrics, request::RequestType, response_content::ContentType,
+        LoadBalancingAlgorithms, QueryMetricsOptions, RequestHttpFrontend, ResponseStatus,
+        ServerConfig, SocketAddress, WorkerResponse, filtered_metrics, request::RequestType,
+        response_content::ContentType,
     },
     scm_socket::Listeners,
     state::ConfigState,
@@ -709,8 +710,9 @@ fn get_twice(frontend: Frontend, front_address: SocketAddr, path: &str) -> Vec<u
 /// one. The replay must go on to the healthy one, as any request that no
 /// backend took, not be answered `502` at the first refusal.
 ///
-/// Round robin picks the backends in their order: the first request goes to
-/// the first one, and the replay is dialled to the second.
+/// Nothing is in progress at either request, so the least loaded backend is the
+/// first one, which then has the connection of the first request at rest. The
+/// replay leaves that one out, and is dialled to the second.
 fn try_a_replayed_request_survives_refused_backends(frontend: Frontend) -> State {
     let front_address = create_local_address();
     let mut worker = start_worker(
@@ -723,7 +725,10 @@ fn try_a_replayed_request_survives_refused_backends(frontend: Frontend) -> State
         &mut worker,
         frontend,
         front_address,
-        Worker::default_cluster("cluster_0"),
+        Cluster {
+            load_balancing: LoadBalancingAlgorithms::LeastLoaded as i32,
+            ..Worker::default_cluster("cluster_0")
+        },
         "/",
         &[
             Behaviour::StopsAtSecondRequest,

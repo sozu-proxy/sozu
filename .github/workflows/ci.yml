@@ -372,6 +372,7 @@ jobs:
           cargo test -p sozu --locked ${{ matrix.flags }} --test main_upgrade_transfer_rejection_e2e -- --ignored
           cargo test -p sozu --locked ${{ matrix.flags }} --test main_upgrade_notify_e2e -- --ignored
           cargo test -p sozu --locked ${{ matrix.flags }} --test soft_stop_waits_for_drain_e2e -- --ignored
+          cargo test -p sozu --locked ${{ matrix.flags }} --test idle_connections_soft_stop_e2e -- --ignored
           cargo test -p sozu --locked ${{ matrix.flags }} --test upgrade_pid_file_failure_e2e -- --ignored
           cargo test -p sozu --locked ${{ matrix.flags }} --test command_socket_mode_e2e -- --ignored
           cargo test -p sozu --locked ${{ matrix.flags }} --test broken_stdout_e2e -- --ignored
@@ -918,20 +919,21 @@ jobs:
     steps: *proc-observer-steps
 
   # ┌──────────────────────────────────────────────────────────────┐
-  # │ Group B‴ — the crates that had their own repository:          │
-  # │   sozu-client, the three companion connectors, poule and kawa │
+  # │ Group B‴ — the crates beside the proxy:                       │
+  # │   sozu-client, the four companion connectors, poule and kawa  │
   # └──────────────────────────────────────────────────────────────┘
-  # None of these five packages was named by any job until this one
-  # (sozu#2003). `default-members` leaves out `sozu-client` and the three
-  # connectors (`Cargo.toml`), so the root `cargo build` and `cargo clippy`
-  # steps of `pipeline` never compiled them; and its test steps name only
-  # `-p sozu-command-lib`, `-p sozu-lib`, `-p sozu` and `-p sozu-e2e`, with
-  # no `cargo test --workspace` anywhere, so `poule`'s own tests
-  # (`crates/poule/test/{test,buffer}.rs`) never ran either. A `sozu-command-lib`
-  # change or a dependency bump could therefore break a connector with every
-  # job green — the same shape of gap that was closed for `sozu-command-lib`
-  # itself (sozu#1539, see `Test sozu-command-lib` above) and, before that,
-  # package by package for whatever crate the fix at hand was about.
+  # No job named `sozu-client`, `poule` and the connectors for pki,
+  # Prometheus and Pulsar until this one (sozu#2003). `default-members`
+  # leaves out `sozu-client` and the connectors (`Cargo.toml`), so the root
+  # `cargo build` and `cargo clippy` steps of `pipeline` never compiled them;
+  # and its test steps name only `-p sozu-command-lib`, `-p sozu-lib`,
+  # `-p sozu` and `-p sozu-e2e`, with no `cargo test --workspace` anywhere,
+  # so `poule`'s own tests (`crates/poule/test/{test,buffer}.rs`) never ran
+  # either. A `sozu-command-lib` change or a dependency bump could therefore
+  # break a connector with every job green — the same shape of gap that was
+  # closed for `sozu-command-lib` itself (sozu#1539, see
+  # `Test sozu-command-lib` above) and, before that, package by package for
+  # whatever crate the fix at hand was about.
   #
   # Pointing the gate at them turned up two things, both fixed in the commits
   # that precede this job: six `clippy::result_large_err` errors across three
@@ -943,8 +945,12 @@ jobs:
   # own steps, at the end of the job, which run what the CI of its repository
   # ran, plus clippy and the tests without its default features.
   #
+  # `sozu-connector-contract` joined them as what the `http` and `admin`
+  # connectors will share, then `sozu-connector-issuer`, which signs what
+  # they accept. Neither links any of the other crates.
+  #
   # It is its own job rather than a `pipeline` step because nothing in these
-  # six crates varies by crypto provider or by the cells' feature flags, so
+  # nine crates varies by crypto provider or by the cells' feature flags, so
   # nine cells would re-run one identical result nine times. The flags are
   # not merely redundant but rejected: `cargo clippy -p sozu-pki-connector
   # --no-default-features --features crypto-ring,opentelemetry,splice,simd`
@@ -972,18 +978,21 @@ jobs:
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 20
     env:
-      # Every package here is reached through `sozu-command-lib`, whose
-      # `build.rs` runs `prost-build`: no Rust file compiles before `protoc`
-      # succeeds. `cmake` is a fallback of `aws-lc-sys`, which all three
-      # connectors reach — the pulsar one through `magnetar`'s
-      # `crypto-aws-lc-rs`, the other two through the TLS of their Sentry
-      # client. `sozu-client` alone would need `protoc` only, and `poule`
-      # neither.
+      # Every package here but the contract, the issuer and `poule` is reached
+      # through `sozu-command-lib`, whose `build.rs` runs `prost-build`: no Rust
+      # file compiles before `protoc` succeeds. `cmake` is a fallback of `aws-lc-sys`, which all
+      # the connectors reach — the pulsar one through `magnetar`'s
+      # `crypto-aws-lc-rs`, the issuer to sign certificates, the other three
+      # through the TLS of their Sentry client. `sozu-client` alone would need
+      # `protoc` only, and the two others neither.
       PACKAGES: >-
         -p sozu-client
         -p sozu-prometheus-connector
         -p sozu-pki-connector
         -p sozu-pulsar-connector
+        -p sozu-acme-connector
+        -p sozu-connector-contract
+        -p sozu-connector-issuer
         -p poule
     steps:
       # The self-hosted image carries these and a job there has no `sudo`, so
@@ -1029,7 +1038,7 @@ jobs:
       # `test_unpooled_client_failure_preserves_response`,
       # `test_unpooled_connect_retry_uses_its_deadline` and
       # `test_unpooled_timeout_discards_the_ambiguous_connection`. The
-      # connectors and `poule` declare no features at all, so over this
+      # connectors, their contract and `poule` declare no features at all, so over this
       # package set `--all-features` is exactly "the default cell plus
       # `unpooled`" and costs one extra check of one crate.
       - name: Lint and test (--all-features)
@@ -1045,29 +1054,39 @@ jobs:
       # without the others. It also compiles `sozu-lib`, which the crates above do
       # not reach.
       #
+      # `sozu connector acme`, `sozu connector issuer` and `sozu connector token` are
+      # not in the default: no other step of a pull request runs their tests in `sozu`.
+      #
       # Hence `--no-default-features`: on top of the default, every line below
       # would be the build with the four. `$base` is the rest of the default.
       #
       # Each feature is linted alone: with the others beside it, a `#[cfg]`
       # that forgets one of them still compiles. The first iteration has none of
-      # the four, as the packages with ring or OpenSSL: no other job of a pull
+      # them, as the packages with ring or OpenSSL: no other job of a pull
       # request lints `sozu` that way. In `crates/bin/tests/`, the features change the
-      # three targets named here only: the cells of the matrix run all of that
-      # directory with the four, or with none.
+      # four targets named here only: the cells of the matrix run all of that
+      # directory with the four, or with none. `connector_issuer` is the fifth,
+      # and holds nothing without `connector-http` or `connector-admin`.
       #
       # The tests run with one connector and one exporter too:
       # `a_service_needs_its_own_feature` can only fail in a build that has one
       # of a kind and not the other, and so can
       # `a_service_logs_to_the_configured_targets_even_with_json` when a `#[cfg]`
-      # forgets a feature.
+      # forgets a feature. `connector-http` and `connector-admin` each add
+      # `sozu connector issuer` and `sozu connector token`, so their tests run with each
+      # alone: a `#[cfg]` that names one of them only can pass clippy.
       - name: Lint and test the connector and exporter commands of sozu
         run: |
           base=jemallocator,simd,crypto-aws-lc-rs
-          for features in "" connector-pki connector-pulsar exporter-prometheus exporter-pulsar connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar; do
+          all=connector-acme,connector-admin,connector-http,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar
+          for features in "" connector-acme connector-admin connector-http connector-pki connector-pulsar exporter-prometheus exporter-pulsar "$all"; do
             cargo clippy --locked --all-targets -p sozu --no-default-features --features "$base,$features" -- -D warnings
           done
           cargo test --locked -p sozu --no-default-features --features "$base,connector-pki,exporter-prometheus" --lib --test documented_commands --verbose
-          cargo test --locked -p sozu --no-default-features --features "$base,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar" --lib --test documented_commands --test connector_pki_log_target --test exporter_prometheus_log_target --verbose
+          for feature in connector-http connector-admin; do
+            cargo test --locked -p sozu --no-default-features --features "$base,$feature" --test documented_commands --test connector_issuer --verbose
+          done
+          cargo test --locked -p sozu --no-default-features --features "$base,$all" --lib --test documented_commands --test connector_acme_log_target --test connector_issuer --test connector_pki_log_target --test exporter_prometheus_log_target --verbose
 
       # The third set is that of the `sozu` binary.
       - name: Lint kawa
@@ -1467,6 +1486,11 @@ jobs:
         with:
           components: clippy
 
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
       - name: Cache cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
@@ -1478,12 +1502,19 @@ jobs:
       - name: Clippy
         run: cargo clippy -p sozu-sim -p sozu-runtime-moonpool -p sozu-differential --all-targets --locked -- -D warnings
 
+      # Most programs play on one thread, so they run side by side: one after the
+      # other, they made this job the last one of a merge group. Those that play
+      # Sōzu on mio wait in real time, so they still take turns.
       # The lines dropped are those Sōzu logs, 10 MB of them for the H2 core.
       - name: Every simulation (debug, asserts live)
         run: |
           set -o pipefail
-          cargo test -p sozu-sim -p sozu-runtime-moonpool -p sozu-differential --locked \
-            | grep -a -v -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z '
+          packages=(-p sozu-sim -p sozu-runtime-moonpool -p sozu-differential)
+          python3 .github/scripts/test_side_by_side.py \
+            --in-turn crates/runtime-moonpool --in-turn crates/testing/differential \
+            -- "${packages[@]}" --locked \
+            | grep --line-buffered -a -v -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z '
+          cargo test "${packages[@]}" --locked --doc
 
       # The HTTP/1 parser of `kawa` is chosen in part when it is compiled. The step
       # above walks the strict one with its scalar scan, that of a processor
@@ -1493,20 +1524,20 @@ jobs:
         env:
           KAWA_REQUIRE_SIMD: '1'
         run: |
-          cargo test -p sozu-sim --locked --features simd \
-            --test kawa_h1_walk --test kawa_h2_walk
+          python3 .github/scripts/test_side_by_side.py -- -p sozu-sim --locked \
+            --features simd --test kawa_h1_walk --test kawa_h2_walk
 
       - name: The HTTP/1 of kawa with its tolerant parser
         run: |
-          cargo test -p sozu-sim --locked --features tolerant-http1-parser \
-            --test kawa_h1_walk --test kawa_h2_walk
+          python3 .github/scripts/test_side_by_side.py -- -p sozu-sim --locked \
+            --features tolerant-http1-parser --test kawa_h1_walk --test kawa_h2_walk
 
       - name: The HTTP/1 of kawa with its vector scan and its tolerant parser
         env:
           KAWA_REQUIRE_SIMD: '1'
         run: |
-          cargo test -p sozu-sim --locked --features simd,tolerant-http1-parser \
-            --test kawa_h1_walk --test kawa_h2_walk
+          python3 .github/scripts/test_side_by_side.py -- -p sozu-sim --locked \
+            --features simd,tolerant-http1-parser --test kawa_h1_walk --test kawa_h2_walk
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group C⁗ — in-tree connectors                                 │
@@ -1751,8 +1782,9 @@ jobs:
   # script also reads what the result allows. It loads nothing in the kernel, which has no
   # SELinux on these runners: RELEASE.md has the trial of a running Sōzu.
   #
-  # The images follow their tag on purpose: a change of the policy of the distribution is
-  # what this job must see. GitHub-hosted because it needs Docker.
+  # The images follow their tag on purpose: each run uses the policy that the distribution
+  # has that day. Nothing runs it for a change of that policy alone. GitHub-hosted because
+  # it needs Docker.
   #
   # It runs only when `os-build/` changes, on a pull request and in the merge queue alike:
   # it needs the mirrors of the distributions, and no other merge should.

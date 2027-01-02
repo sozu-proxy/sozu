@@ -71,6 +71,7 @@ use crate::{
     server::{SessionManager, TIMER},
     socket::ServerBindError,
     sozu_command::{ready::Ready, state::ClusterId},
+    turn::{EVENTS_PER_TURN, Heard},
 };
 
 mod health;
@@ -170,11 +171,31 @@ struct Unread {
     listener: bool,
     /// The sockets of flows, each once, the one that waited longest first.
     upstreams: VecDeque<Token>,
+    /// Up to when their datagrams were read, each time that a flow was due.
+    heard: Heard,
 }
 
 impl Unread {
     fn is_empty(&self) -> bool {
         !self.listener && self.upstreams.is_empty()
+    }
+
+    /// A pass is over. One that leaves nothing has read what flows were due for.
+    fn end_pass(&mut self) {
+        if self.is_empty() && self.heard.is_behind() {
+            self.heard = Heard::as_of(clock::now());
+        }
+    }
+
+    /// The date by which to judge a flow that is due. One that is due later may look silent
+    /// for a datagram that is still to read. The worker reads as fast as it can, so this
+    /// is over soon after it was held up. With clients that never let it catch up, it
+    /// judges the flows anyway, after the time that [`Heard`] gives.
+    fn read_until(&mut self, now: Instant) -> Option<Instant> {
+        if self.is_empty() {
+            return Some(now);
+        }
+        self.heard.serve(now, now, EVENTS_PER_TURN, usize::MAX)
     }
 
     fn push_upstream(&mut self, token: Token) {
@@ -643,7 +664,6 @@ impl<S> UdpListener<S> {
 /// implement `ProxyConfiguration` / `L7Proxy`; the server drives it through the
 /// inherent [`notify`](Self::notify) plus the activate/give-back helpers.
 pub struct UdpProxy<N: UdpNetwork> {
-    fronts: HashMap<ClusterId, Token>,
     backends: Rc<RefCell<BackendMap>>,
     listeners: HashMap<Token, Rc<RefCell<UdpListener<N::Datagram>>>>,
     /// The built listener session per listener token. The server inserts the
@@ -685,8 +705,8 @@ pub struct UdpProxy<N: UdpNetwork> {
     /// [`crate::load_balancing::DEFAULT_HASH_SEED`]).
     hash_seed: u64,
     /// Global `max_connections` (from `ServerConfig`). Used to clamp a UDP
-    /// listener's auto `max_flows` so a single listener cannot inflate the
-    /// shared `SessionManager` slab and starve HTTP/TCP.
+    /// listener's auto `max_flows`, so that a single listener cannot take most of
+    /// the file descriptors of the worker.
     max_connections: usize,
     /// Global `buffer_size` (from `ServerConfig`). Used to clamp a listener's
     /// `max_rx_datagram_size` so a hostile `AddUdpListener` cannot allocate a
@@ -727,7 +747,6 @@ impl<N: UdpNetwork> UdpProxy<N> {
             cluster_udp_config: HashMap::new(),
             cluster_flow_limits: HashMap::new(),
             subnet_prefixes,
-            fronts: HashMap::new(),
             network,
             sessions,
             pool,
@@ -755,9 +774,19 @@ impl<N: UdpNetwork> UdpProxy<N> {
         }
     }
 
+    /// When the first UDP health probe in flight has to be judged.
+    pub fn next_health_deadline(&self) -> Option<Instant> {
+        self.health.next_deadline()
+    }
+
     /// Record the readiness of a UDP health-probe socket.
     pub fn health_ready(&mut self, token: Token) {
         self.health.ready(token);
+    }
+
+    /// Number of probes in flight, each with its socket.
+    pub(crate) fn health_in_flight_len(&self) -> usize {
+        self.health.in_flight_len()
     }
 
     /// Whether `token` is a UDP health-probe socket this proxy owns.
@@ -812,8 +841,8 @@ impl<N: UdpNetwork> UdpProxy<N> {
     /// Add one listener and restore the route retained in the worker state
     /// when no live sibling can provide it.
     ///
-    /// Any replay failure removes only the newly inserted listener, its flow
-    /// manager, and the global frontend-token entry created for it.
+    /// Any replay failure removes only the newly inserted listener and its flow
+    /// manager.
     pub(crate) fn add_listener_with_retained_frontends(
         &mut self,
         config: UdpListenerConfig,
@@ -846,8 +875,6 @@ impl<N: UdpNetwork> UdpProxy<N> {
             session.borrow_mut().close_all_flows(clock::now());
         }
         self.managers.remove(&token);
-        self.fronts
-            .retain(|_, listener_token| *listener_token != token);
     }
 
     /// A UDP frontend names its listener by address alone, so a listener
@@ -893,17 +920,12 @@ impl<N: UdpNetwork> UdpProxy<N> {
 
     pub fn remove_listener(&mut self, address: &ListenerKey) -> SessionIsToBeClosed {
         let len = self.listeners.len();
-        let mut removed_tokens = Vec::new();
-        self.listeners.retain(|token, l| {
-            if l.borrow().is(address) {
-                removed_tokens.push(*token);
-                false
-            } else {
-                true
-            }
-        });
+        let removed: Vec<_> = self
+            .listeners
+            .extract_if(|_, listener| listener.borrow().is(address))
+            .collect();
         let now = clock::now();
-        for token in removed_tokens {
+        for (token, listener) in removed {
             self.cluster_for_listener.remove(&token);
             // Drive per-flow teardown THROUGH the manager (emits FlowEvicted +
             // CloseFlow per flow) BEFORE dropping the manager, so the
@@ -914,6 +936,19 @@ impl<N: UdpNetwork> UdpProxy<N> {
                 session.borrow_mut().close_all_flows(now);
             }
             self.managers.remove(&token);
+            // Closing the socket is not enough. During an upgrade another worker has
+            // it too, and epoll would go on watching it here for as long, under a
+            // token that the next listener or session is given.
+            if let Some(mut socket) = listener.borrow_mut().socket.take()
+                && let Err(error) = self.network.deregister_datagram(&mut socket)
+            {
+                error!(
+                    "{} could not deregister the UDP socket of {}, which is removed: {}",
+                    log_module_context!(),
+                    address,
+                    error
+                );
+            }
         }
         self.listeners.len() < len
     }
@@ -1252,7 +1287,6 @@ impl<N: UdpNetwork> UdpProxy<N> {
         for token in self.listener_tokens_at(address)? {
             {
                 let mut listener = self.listeners[&token].borrow_mut();
-                self.fronts.insert(cluster_id.clone(), listener.token);
                 listener.set_tags(address.to_string(), Some(front.tags.clone()));
                 listener.cluster_id = Some(cluster_id.clone());
             }
@@ -1280,9 +1314,7 @@ impl<N: UdpNetwork> UdpProxy<N> {
             {
                 let mut listener = self.listeners[&token].borrow_mut();
                 listener.set_tags(address.to_string(), None);
-                if let Some(cluster_id) = listener.cluster_id.take() {
-                    self.fronts.remove(&cluster_id);
-                }
+                listener.cluster_id = None;
             }
             self.cluster_for_listener.remove(&token);
             // Drop the routing in the manager — new datagrams now have no backend.
@@ -1487,9 +1519,14 @@ impl<N: UdpNetwork> UdpProxy<N> {
                     session.borrow_mut().close_all_flows(now);
                 }
                 self.listener_sessions.clear();
-                let listeners = std::mem::take(&mut self.listeners);
-                for l in listeners.values() {
-                    l.borrow_mut()
+                // The listeners stay, for the orders that name them until the
+                // worker leaves. Their sockets do not, nor does one parked by a
+                // failed activation, which is bound too.
+                for listener in self.listeners.values() {
+                    let mut listener = listener.borrow_mut();
+                    listener.active = false;
+                    listener.parked_socket = None;
+                    listener
                         .socket
                         .take()
                         .map(|mut sock| self.network.deregister_datagram(&mut sock));
@@ -1590,12 +1627,15 @@ const DEFAULT_AUTO_MAX_FLOWS: usize = 1024;
 /// flow). Falls back to a conservative constant when the limit can't be read.
 ///
 /// The auto derivation is clamped to `slab_headroom` (the global
-/// `max_connections`): every admitted flow consumes one shared `SessionManager`
-/// slab slot, so an unclamped ~70%-of-RLIMIT value on a host with a very large
-/// fd limit could try to inflate the slab to hundreds of thousands of entries
-/// and starve HTTP/TCP. An *explicitly configured* `max_flows` is honoured as-is
-/// (the operator opted in); only the auto value is capped. A `slab_headroom` of
-/// 0 (no connection budget configured) disables the clamp.
+/// `max_connections`): every admitted flow consumes one descriptor and one slot
+/// of the shared `SessionManager` slab, so an unclamped ~70%-of-RLIMIT value on a
+/// host with a very large fd limit could inflate the slab to hundreds of
+/// thousands of entries. These slots are not charged to the accept gate
+/// (`SessionManager::insert_flow_slot`). The descriptors are shared with HTTP and
+/// TCP, and the cap is that of one listener. An *explicitly configured*
+/// `max_flows` is honoured as-is (the operator opted in); only the auto value is
+/// capped. A `slab_headroom` of 0 (no connection budget configured) disables the
+/// clamp.
 fn effective_max_flows(configured: u32, slab_headroom: usize) -> usize {
     if configured != 0 {
         return configured as usize;
@@ -2036,41 +2076,35 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
         // `update_readiness`. The flow-table cap (`max_flows`) already bounds
         // how many upstream sockets/slots can exist, so the slab cannot grow
         // unbounded here.
-        let upstream_token = {
-            let mut s = self.sessions.borrow_mut();
-            // The listener token indexes a slab slot this session does not
-            // own: `RemoveListener` frees it (`server.rs`'s `slab.try_remove`)
-            // without this session ever being told. A deactivate does NOT —
-            // it re-arms the slot with the inert `ListenSession` placeholder
-            // (`Worker::reserve_listen_token`) — so `RemoveListener` is the
-            // only path that empties the key under us. Indexing a freed key
-            // panics the whole worker, so read it fallibly and shed the flow
-            // instead — an upstream socket registered under a slot nothing
-            // can demux back is unusable anyway.
-            let Some(listener_session) = s.slab.get(self.listener_token.0).cloned() else {
-                drop(s);
-                error!(
-                    "{} listener token {:?} is no longer in the slab; shedding flow {}",
-                    log_context!(self),
-                    self.listener_token,
-                    flow
-                );
-                // No `udp.flows.shed`: that counter documents new flows
-                // dropped at the `max_flows` cap or under fd pressure
-                // (doc/configure.md), which this is not. Same choice as the
-                // registration-failure path just below, which also aborts
-                // without touching it. Like it, abort the flow the manager
-                // already counted so its `max_flows` slot frees now
-                // (FlowEvicted balances the gauge).
-                self.manager
-                    .borrow_mut()
-                    .abort_flow(flow, now, CloseReason::Aborted);
-                return;
-            };
-            let entry = s.slab.vacant_entry();
-            let token = Token(entry.key());
-            entry.insert(listener_session);
-            token
+        //
+        // The listener token indexes a slab slot this session does not own:
+        // `RemoveListener` frees it (`SessionManager::remove_listener_slot`)
+        // without this session ever being told. A deactivate does NOT: it
+        // re-arms the slot with the inert `ListenSession` placeholder
+        // (`Worker::reserve_listen_token`), so `RemoveListener` is the only path
+        // that empties the key under us. The flow is then shed: an upstream
+        // socket registered under a slot nothing can demux back is unusable.
+        let flow_slot = self
+            .sessions
+            .borrow_mut()
+            .insert_flow_slot(self.listener_token);
+        let Some(upstream_token) = flow_slot else {
+            error!(
+                "{} listener token {:?} is no longer in the slab; shedding flow {}",
+                log_context!(self),
+                self.listener_token,
+                flow
+            );
+            // No `udp.flows.shed`: that counter documents new flows dropped at
+            // the `max_flows` cap or under fd pressure (doc/configure.md), which
+            // this is not. Same choice as the registration-failure path just
+            // below, which also aborts without touching it. Like it, abort the
+            // flow the manager already counted so its `max_flows` slot frees now
+            // (FlowEvicted balances the gauge).
+            self.manager
+                .borrow_mut()
+                .abort_flow(flow, now, CloseReason::Aborted);
+            return;
         };
         if let Err(e) = self.network.register_datagram(&mut socket, upstream_token) {
             error!(
@@ -2078,7 +2112,7 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
                 log_context!(self),
                 e
             );
-            self.sessions.borrow_mut().slab.try_remove(upstream_token.0);
+            self.sessions.borrow_mut().remove_flow_slot(upstream_token);
             // The flow is Established in the manager but has no usable upstream
             // socket: abort it so its `max_flows` slot frees now (FlowEvicted
             // balances the gauge) rather than squatting until idle timeout.
@@ -2419,7 +2453,11 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
     /// `TIMER`, keyed by the **listener token**: when it fires, the run loop
     /// calls `Worker::timeout(listener_token)` → `session.timeout(token)` →
     /// `manager.handle_timeout(now)`.
-    fn arm_timer(&mut self, deadline: Instant, now: Instant) {
+    fn arm_timer(&mut self, mut deadline: Instant, now: Instant) {
+        if !self.unread.is_empty() {
+            // It can have elapsed long ago, and the wheel would give each tick since.
+            deadline = deadline.max(clock::now());
+        }
         let delay = deadline.saturating_duration_since(now);
         TIMER.with(|timer| {
             let mut timer = timer.borrow_mut();
@@ -2454,7 +2492,7 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
             }
             self.upstream_to_flow.remove(&token);
             self.unread.forget_upstream(token);
-            self.sessions.borrow_mut().slab.try_remove(token.0);
+            self.sessions.borrow_mut().remove_flow_slot(token);
             // On close, all per-flow maps drop the flow together: neither
             // direction of the upstream-token map may still reference it.
             debug_assert!(
@@ -2625,6 +2663,7 @@ impl<N: UdpNetwork + 'static> ProxySession for UdpListenerSession<N> {
         if !std::mem::take(&mut self.has_event) {
             self.read_on(clock::now());
         }
+        self.unread.end_pass();
         // Never close the listener session here — it lives for the listener's
         // lifetime.
         false
@@ -2635,7 +2674,20 @@ impl<N: UdpNetwork + 'static> ProxySession for UdpListenerSession<N> {
     }
 
     fn timeout(&mut self, token: Token) -> SessionIsToBeClosed {
-        self.timeout_at(token, clock::now())
+        let now = clock::now();
+        if token != self.listener_token {
+            return false;
+        }
+        // One timeout stands for the deadlines of all the flows. The datagram that puts
+        // off another may still wait in a socket.
+        let heard_until = TIMER.with_borrow(|timer| timer.polled_at()).unwrap_or(now);
+        if let Some(read_until) = self.unread.read_until(now) {
+            return self.timeout_at(token, heard_until.min(read_until));
+        }
+        // The manager still has a deadline armed, and this stands for it.
+        self.timer_handle = None;
+        self.arm_timer(now, now);
+        false
     }
 
     fn close(&mut self) {
@@ -4253,8 +4305,58 @@ mod tests {
         }
     }
 
-    /// Whatever ends a flow, the backend it was given stops counting it.
-    /// Three clients hold a flow each over two backends, then one event of the
+    /// Anyone can open a UDP flow, and nothing proves the source address of a
+    /// datagram. So the flows of the UDP listeners must not close the accept gate
+    /// to the clients of the HTTP, HTTPS and TCP listeners, whatever their
+    /// number, and each gives its slab slot back when it ends.
+    ///
+    /// To SEE THIS RED: in `SessionManager::insert_flow_slot`, do not count the
+    /// slot in `flow_slots`. `check_limits` then answers that there is no room.
+    #[test]
+    fn udp_flows_leave_the_accept_gate_open() {
+        const CLUSTER: &str = "udp-accept-gate";
+
+        let (mut proxy, session) = loopback_listener_session();
+        route_to(
+            &mut proxy,
+            &session,
+            least_loaded_cluster(CLUSTER, Default::default()),
+        );
+        let _backend = add_loopback_backend(&session, CLUSTER, "backend-0");
+        let sessions = session.borrow().sessions.clone();
+        sessions.borrow_mut().max_connections = 1;
+        let gate = sessions.borrow().accept_slab_threshold();
+        let (slab_len, session_slots) = {
+            let sessions = sessions.borrow();
+            (sessions.slab.len(), sessions.session_slots())
+        };
+
+        let clients: Vec<_> = (0..gate).map(|_| loopback_client()).collect();
+        for client in &clients {
+            send_through(&session, client);
+        }
+
+        assert_eq!(
+            sessions.borrow().slab.len(),
+            slab_len + gate,
+            "precondition: each client holds a slab slot"
+        );
+        assert_eq!(sessions.borrow().flow_slots(), gate);
+        assert_eq!(sessions.borrow().session_slots(), session_slots);
+        assert!(
+            sessions.borrow_mut().check_limits(),
+            "a worker that serves no connection must admit one, whatever its UDP flows"
+        );
+
+        session.borrow_mut().close_all_flows(Instant::now());
+
+        assert_eq!(sessions.borrow().flow_slots(), 0);
+        assert_eq!(sessions.borrow().slab.len(), slab_len);
+        assert_eq!(sessions.borrow().session_slots(), session_slots);
+    }
+
+    /// Whatever ends a flow, the backend it was given stops counting it, and its
+    /// slab slot is given back. Three clients hold a flow each over two backends, then one event of the
     /// control plane or of the clock ends them all.
     #[test]
     fn every_end_of_a_flow_takes_it_off_its_backend() {
@@ -4307,10 +4409,13 @@ mod tests {
                 send_through(&session, client);
             }
             assert_eq!(counted_flows(&session, CLUSTER), [2, 1], "before {ending}");
+            let sessions = session.borrow().sessions.clone();
+            assert_eq!(sessions.borrow().flow_slots(), 3, "before {ending}");
 
             end(&mut proxy, &session);
 
             assert_eq!(counted_flows(&session, CLUSTER), [0, 0], "after {ending}");
+            assert_eq!(sessions.borrow().flow_slots(), 0, "after {ending}");
             assert_eq!(
                 session.borrow().manager.borrow().flow_count(),
                 0,
@@ -4675,6 +4780,150 @@ mod tests {
                 upstream,
                 "a conversation must keep its flow when a newcomer is refused"
             );
+        }
+    }
+
+    /// A listener has one timeout for all its flows. When a worker that was held up
+    /// delivers that of the first, the datagrams of the others may not be read yet.
+    ///
+    /// To SEE THIS RED: judge the flows by `clock::now()` in `UdpListenerSession::timeout`.
+    #[test]
+    fn a_flow_is_not_judged_past_what_the_worker_has_heard() {
+        const APART: Duration = Duration::from_secs(10);
+        let start = Instant::now();
+        let clock = clock::GivenClock::new(start, std::time::SystemTime::now());
+        TIMER.set(crate::timer::Builder::default().build_at(start));
+        let (_proxy, session) = loopback_listener_session();
+        let backend = loopback_backend(&session, "udp-held-up", 4);
+        let flows = || session.borrow().manager.borrow().flow_count();
+
+        query_through(&session, &loopback_client(), &backend, b"first");
+        clock.advance(APART);
+        query_through(&session, &loopback_client(), &backend, b"second");
+        assert_eq!(flows(), 2);
+
+        let deadline = session.borrow().manager.borrow().poll_timeout();
+        let heard_until = deadline.expect("a flow has a deadline") + APART / 2;
+        clock.advance(Duration::from_secs(3600));
+        for left in [1, 0] {
+            let token = session.borrow().listener_token;
+            let heard_until = heard_until + APART * (1 - left as u32);
+            let due = TIMER.with_borrow_mut(|timer| timer.poll_at(heard_until));
+            assert_eq!(due, Some(token));
+            session.borrow_mut().timeout(token);
+            assert_eq!(flows(), left);
+        }
+    }
+
+    /// A pass reads a bounded number of datagrams, so the one that puts the deadline of a
+    /// flow off can still wait behind those of another client. The flows are judged once
+    /// it is read, and after a second if the others never stop. The time that the listener
+    /// was behind before a flow was due does not count.
+    ///
+    /// To SEE THIS RED: do not ask `Unread::read_until` in `UdpListenerSession::timeout`,
+    /// or do not judge by its date, or give it an `Unread` that is always empty or never,
+    /// or arm the timer of a listener with datagrams left for a date that elapsed, or do
+    /// not tell its `Unread` that a pass is over.
+    #[test]
+    fn a_flow_is_not_judged_before_the_datagrams_of_its_listener_are_read() {
+        /// Two ticks of the timer.
+        const RETRY: Duration = Duration::from_millis(200);
+        let start = Instant::now();
+        for catches_up in [true, false] {
+            let clock = clock::GivenClock::new(start, std::time::SystemTime::now());
+            TIMER.set(crate::timer::Builder::default().build_at(start));
+            let (_proxy, session, backend) = loopback_listener_session_with_a_backend();
+            let (address, listener) = {
+                let session = session.borrow();
+                (session.address, session.listener_token)
+            };
+            let flows = || session.borrow().manager.borrow().flow_count();
+            let [noisy, quiet] = std::array::from_fn(|_| loopback_client());
+            let send = |client: &std::net::UdpSocket| {
+                let sent = client.send_to(b"query", address);
+                sent.expect("the client must reach the listener");
+            };
+            send(&noisy);
+            send(&quiet);
+            assert!(!give_event(&session, listener, Ready::READABLE));
+            assert_eq!((flows(), datagrams_on(&backend)), (2, 2));
+
+            // The worker has more to read than one pass takes for a while, and is held up.
+            // The quiet one speaks behind the other.
+            let fall_behind = || {
+                (0..2 * DATAGRAMS_PER_PASS).for_each(|_| send(&noisy));
+                assert!(give_event(&session, listener, Ready::READABLE));
+                for _ in 0..3 {
+                    (0..DATAGRAMS_PER_PASS).for_each(|_| send(&noisy));
+                    clock.advance(Duration::from_secs(1));
+                    assert!(run_again(&session));
+                }
+                send(&quiet);
+                clock.advance(Duration::from_secs(3600));
+                assert!(run_again(&session));
+            };
+            fall_behind();
+            // What a worker does with the timeouts that are due.
+            let fire = || {
+                let due = || TIMER.with_borrow_mut(|timer| timer.poll_at(clock::now()));
+                let mut fired = 0;
+                while let Some(token) = due() {
+                    session.borrow_mut().timeout(token);
+                    fired += 1;
+                }
+                assert!(fired <= 2, "one hold-up fires {fired} timeouts");
+            };
+            fire();
+            assert_eq!(flows(), 2, "a flow is judged unread");
+
+            if catches_up {
+                assert!(!run_again(&session));
+                clock.advance(RETRY);
+                fire();
+                assert_eq!(flows(), 2, "its datagram is read");
+
+                for _ in 0..3 {
+                    clock.advance(Duration::from_secs(1));
+                    send(&noisy);
+                    assert!(!give_event(&session, listener, Ready::READABLE));
+                }
+                fall_behind();
+                fire();
+                assert_eq!(flows(), 2, "a flow is judged unread, the second time");
+
+                // The quiet one says no more. The others leave something at each date it
+                // could be judged, and nothing in between.
+                assert!(!run_again(&session));
+                clock.advance(Duration::from_secs(3600));
+                let is_cut = (0..30).any(|_| {
+                    (0..2 * DATAGRAMS_PER_PASS).for_each(|_| send(&noisy));
+                    assert!(give_event(&session, listener, Ready::READABLE));
+                    fire();
+                    while run_again(&session) {}
+                    clock.advance(RETRY);
+                    flows() == 1
+                });
+                assert!(
+                    is_cut,
+                    "a silent flow stays with a listener that catches up"
+                );
+
+                send(&quiet);
+                assert!(!give_event(&session, listener, Ready::READABLE));
+                assert_eq!(flows(), 2);
+                fall_behind();
+                fire();
+                clock.advance(Duration::from_secs(3600));
+                fire();
+                assert_eq!(flows(), 2, "a flow is judged unread, after others were");
+            } else {
+                let retries = (1..10).find(|_| {
+                    clock.advance(RETRY);
+                    fire();
+                    flows() == 1
+                });
+                assert_eq!(retries, Some(5), "the silent flows stay for a second");
+            }
         }
     }
 
@@ -5373,6 +5622,43 @@ mod activation_abandon_tests {
         );
     }
 
+    /// A soft stop keeps the listener, and must still close a socket that a failed
+    /// activation left parked on it: it is bound, so the kernel would go on queueing
+    /// datagrams that this worker never reads.
+    ///
+    /// To SEE THIS RED: in the `SoftStop` arm of `UdpProxy::notify`, delete
+    /// `listener.parked_socket = None;`. The address is then still in use.
+    #[test]
+    fn a_soft_stop_closes_a_parked_socket() {
+        use sozu_command::proto::command::SoftStop;
+
+        let (mut proxy, address, key) = proxy_with_a_listener();
+        let inherited =
+            udp_bind(address.into(), None).expect("could not bind the inherited socket");
+        proxy
+            .activate_listener(&key, Some(inherited))
+            .expect("could not activate the listener on the inherited socket");
+        proxy
+            .abandon_activation(&key)
+            .expect("an active listener can be taken back");
+        assert!(
+            StdUdpSocket::bind(SocketAddr::from(address)).is_err(),
+            "the parked socket must hold the address before the stop"
+        );
+
+        proxy.notify(WorkerRequest {
+            id: "test-soft-stop".to_owned(),
+            content: RequestType::SoftStop(SoftStop {}).into(),
+        });
+
+        assert!(
+            proxy.listeners.contains_key(&Token(0)),
+            "a soft stop must keep the listener"
+        );
+        StdUdpSocket::bind(SocketAddr::from(address))
+            .expect("a soft stop must close the parked socket");
+    }
+
     /// An inherited socket has already left the SCM table, so an abandoned
     /// activation keeps it, with the datagrams queued on it, for the retry
     /// (sozu#1342): closing it would lose both.
@@ -5788,6 +6074,21 @@ mod network_tests {
         );
         drop(socket);
         assert!(wires.with(0, |wire| wire.closed && wire.watched.is_none()));
+        assert_eq!(session.borrow().upstream_sockets.len(), 0);
+    }
+
+    /// The same when it is removed. Another worker may have its socket too, and closing it
+    /// here would leave it watched.
+    ///
+    /// To SEE THIS RED: in `UdpProxy::remove_listener`, drop the call to
+    /// `deregister_datagram`.
+    #[test]
+    fn a_listener_that_is_removed_leaves_no_socket() {
+        let (wires, mut proxy, _, session) = one_flow();
+        assert!(proxy.remove_listener(&LISTENER.into()));
+        for socket in 0..2 {
+            assert!(wires.with(socket, |wire| wire.closed && wire.watched.is_none()));
+        }
         assert_eq!(session.borrow().upstream_sockets.len(), 0);
     }
 }

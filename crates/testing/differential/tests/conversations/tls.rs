@@ -172,7 +172,7 @@ fn identities() -> Vec<Conversation> {
             [
                 served(known(), backend(0)),
                 vec![client(1).greets(Offer::to("served"))],
-                exchange(client(1), backend(1)),
+                exchange(client(1), backend(0)),
             ]
             .concat(),
         )
@@ -459,7 +459,7 @@ fn sessions() -> Vec<Conversation> {
                     client(0).says_nonsense(),
                     client(0).hears_the_alert(AlertDescription::BadRecordMac),
                 ],
-                still_serves(1),
+                still_serves(0),
             ]
             .concat(),
         ),
@@ -511,6 +511,7 @@ fn tunnels() -> Vec<Conversation> {
                 still_serves(1),
             ]
             .concat(),
-        ),
+        )
+        .ends_with_counts(&[("http.backend.unsolicited_upgrade", 1)]),
     ]
 }

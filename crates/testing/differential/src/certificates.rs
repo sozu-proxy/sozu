@@ -2,7 +2,9 @@
 
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use sozu_command_lib::proto::command::CertificateAndKey;
-use sozu_sim::tls;
+use sozu_sim::tls::{self, TlsServer};
+
+use crate::orders::PROBED_NAME;
 
 /// One that the worker is given.
 #[derive(Clone, Copy, Debug)]
@@ -27,6 +29,19 @@ pub const OTHER: Certificate = Certificate {
     key: tls::KEY,
 };
 
+/// The one that a backend shows to a probe, whose signatures all have one length.
+pub(crate) const PROBED: Certificate = Certificate {
+    name: PROBED_NAME,
+    certificate: include_str!("../../e2e/assets/health_tls/app.pem"),
+    key: include_str!("../../e2e/assets/health_tls/key.pem"),
+};
+
+/// One that somebody else signed, for the same name.
+pub(crate) const STRANGER: Certificate = Certificate {
+    certificate: include_str!("../../e2e/assets/health_tls/stranger.pem"),
+    ..PROBED
+};
+
 impl Certificate {
     /// Whose certificate `shown` is: a worker makes one of its own for a name that it does
     /// not know.
@@ -39,6 +54,11 @@ impl Certificate {
             .iter()
             .find(is_it)
             .map_or("nobody", |its| its.name)
+    }
+
+    /// A server that shows it.
+    pub(crate) fn server(self) -> TlsServer {
+        TlsServer::new(self.certificate, self.key)
     }
 
     pub fn with_its_key(self) -> CertificateAndKey {

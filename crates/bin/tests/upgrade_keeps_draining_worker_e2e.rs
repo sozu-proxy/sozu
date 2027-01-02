@@ -13,7 +13,9 @@
 //! Spawns the real `sozu` binary (`CARGO_BIN_EXE_sozu`) with one worker, an
 //! HTTP listener and an in-test backend that holds `/slow` behind an explicit
 //! barrier. Client A starts `upgrade --worker 0`; client B upgrades the main
-//! once worker 1 replaces worker 0. Releasing the backend must complete both
+//! once worker 1 replaces worker 0. In between, a frontend is added and the listener is
+//! deactivated and activated again: a worker that drains must not make an order fail
+//! that the other one applies. Releasing the backend must complete both
 //! the HTTP request and client A's original command connection, and a fresh
 //! client C must still query the new main.
 //!
@@ -229,6 +231,25 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "drain-backen
         );
         thread::sleep(Duration::from_millis(50));
     }
+    // The orders of a client are answered as if worker 0 were not there: it applies what
+    // still concerns it, and nobody asks it to close or to open a listening socket.
+    let front = format!("127.0.0.1:{front_port}");
+    let orders: [&[&str]; 3] = [
+        &[
+            "frontend",
+            "http",
+            "add",
+            "-a",
+            &front,
+            "--hostname",
+            "late.test",
+            "id",
+            "drain",
+        ],
+        &["listener", "http", "deactivate", "-a", &front],
+        &["listener", "http", "activate", "-a", &front],
+    ];
+    let orders_during_the_drain = orders.map(|order| (order, sozu(&config_path, order)));
     let client_a_pending_before_main_upgrade = worker_upgrade
         .try_wait()
         .expect("observe pending worker-upgrade client")
@@ -268,6 +289,14 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "drain-backen
     let command_c = sozu(&config_path, &["--json", "status"]);
     stop(&config_path, &pid_file, &mut master);
 
+    for (order, output) in &orders_during_the_drain {
+        assert!(
+            output.status.success(),
+            "{order:?} failed while worker 0 drained: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     assert!(
         main_upgrade.status.success(),
         "main upgrade failed: {}",

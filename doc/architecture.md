@@ -133,7 +133,8 @@ Each `Stream` transitions through states as it processes a request/response pair
 
 - **Idle**: Stream allocated but no request yet. In H2, streams in this state can be
   recycled from a previous request.
-- **Link**: Request headers fully parsed, waiting for the `Router` to connect to a backend.
+- **Link**: Request headers fully parsed, waiting for a backend and for a connection to it: one
+  of the session, one at rest in the worker, or a new one.
 - **Linked(Token)**: Connected to a backend identified by `Token`. Data flows bidirectionally.
 - **Unlinked**: Backend disconnected and the request cannot be retried. A default error
   response (502/503/504) is generated.
@@ -399,8 +400,12 @@ crates/proto/src/protocol/mux/
 │                            and the MUX-PKAWA log lines
 ├── connection.rs            Connection enum dispatching H1/H2, plus the two
 │                            Endpoint adaptors
-├── router.rs                Backend connection map, reuse strategy, and
+├── router.rs                The backend connections of a session, and
 │                            Router::plan_connect's routing decision
+├── idle_pool.rs             Which backend connection at rest serves or closes: a
+│                            sans-io core
+├── idle_backends.rs         The backend connections at rest of a worker, which its
+│                            sessions share: sockets, slab entries, counts
 ├── stream.rs                Stream / StreamState / StreamParts, the front/back kawa
 │                            pair, bidirectional end-of-stream flags, replay capture
 ├── buffer_source.rs         BufferSource trait and PoolBufferSource: where the core
@@ -504,13 +509,14 @@ events socket, and it does so as a richer `BackendEvent`.
 
 ### Where a backend transition comes from
 
-Three places in a worker observe a transition, and each is a choke point that
+Four places in a worker observe a transition, and each is a choke point that
 already emits the matching metric:
 
 | Source | Symbol | Emits |
 |---|---|---|
 | Passive detection — connect and response failures seen on the data path | `publish_passive_outcome` (`crates/proto/src/backends.rs`) | `BACKEND_DOWN`, `BACKEND_UP` |
 | Active health checks — the probe scheduler | `HealthChecker::record_check_result` (`crates/proto/src/health_check.rs`) | `HEALTH_CHECK_HEALTHY`, `HEALTH_CHECK_UNHEALTHY` |
+| Active health checks of a UDP cluster (`udp.health`) | `UdpHealthChecker::record` (`crates/proto/src/udp/health.rs`) | `HEALTH_CHECK_HEALTHY`, `HEALTH_CHECK_UNHEALTHY` |
 | Cluster availability rollup | `BackendMap::record_cluster_availability` (`crates/proto/src/backends.rs`) | `NO_AVAILABLE_BACKENDS`, `CLUSTER_RECOVERED` |
 
 Detection is **per worker**: each worker runs its own health checker and its own
@@ -526,6 +532,7 @@ WORKER (one per process, single-threaded mio loop)
 │
 ├── publish_passive_outcome ─┐
 ├── record_check_result ─────┼──▶ push_event (crates/proto/src/server.rs)
+├── UdpHealthChecker::record ┤           │
 └── record_cluster_availability ┘        │
                                          ▼
                                 QUEUE (thread-local VecDeque)

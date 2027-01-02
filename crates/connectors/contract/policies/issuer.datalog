@@ -1,0 +1,85 @@
+// Authorizer of the issuer, version 1. Comes after common.datalog.
+// The issuer is no connector: it listens on a Unix socket and serves the admin only.
+
+accepted_type("session");
+accepted_type("account");
+
+action("account:prove", "write", "ordinary");
+action("mandate:grant", "write", "ordinary");
+action("mandate:revoke", "write", "ordinary");
+action("member:enroll", "write", "ordinary");
+
+// No `without_backend_cluster` here. A token kept to some backend clusters signs only what is kept to
+// some of these: the issuer names, as `backend_cluster`, those that the session or the mandate to sign
+// is kept to. It names those of a mandate to revoke too. What is kept to none names none.
+
+// An account token can name several clusters of load balancers, and the admin of each as a holder. A
+// session is for one of them, and goes to the admin that will hold it. This does not keep an admin that
+// was taken over from showing the same token to the other one, as its operator does.
+// @id own-admin
+reject if presenter($p), $p.starts_with("admin:"), service_lb_cluster($c), $p !== "admin:" + $c;
+
+// A narrowed token makes no other token: its checks are about the request that shows it, and the new
+// signature would lose them. So the issuer reads whole tokens only.
+// @id whole-token
+check if attenuation_blocks(0);
+
+// An account token proves an identity and does nothing else. It alone proves one: a session, which
+// the admin keeps, cannot give itself a recent proof.
+// @id account-use
+check if token_type("session"), operation($a), $a !== "account:prove"
+      or token_type("account"), operation("account:prove");
+
+// At the sign-in, the issuer does not know yet who speaks: `*`. Later it names the account of the
+// session, and the token of someone else does not renew its proof.
+// @id own-account
+check if operation($a), $a !== "account:prove"
+      or resource("account", "*")
+      or resource("account", $id), subject($s), $s === "user:" + $id;
+
+// What is signed in the name of an account does not outlive it: it ends at the latest with the account
+// token that is shown, or with the account that the session names. The end of a session says nothing.
+// @id within-account-end
+check if operation($a), $a !== "account:prove", $a !== "mandate:grant"
+      or token_type("account"), granted_until($g), expires_at($e), $g <= $e
+      or granted_until($g), account_expires_at($e), $g <= $e;
+
+// To enrol an instance, or to grant a mandate that ends after `long_grant` (24 hours), takes a proof
+// of identity younger than `recent_proof` (five minutes).
+// @id recent-proof
+check if operation($a), $a !== "member:enroll", $a !== "mandate:grant"
+      or proved_at($p), recent_proof($r), $p >= $r, latest_proof($n), $p <= $n
+      or operation("mandate:grant"), granted_until($g), long_grant($l), $g <= $l;
+
+// What a mandate may hold, even when its author has more.
+grantable("config:apply");
+grantable("config:delete");
+grantable("certificate:apply");
+
+// A mandate holds no read, no privileged right and no right on the admin, and names instances only.
+// @id grant-bounds
+check if operation($a), $a !== "mandate:grant"
+      or granted_right($a, $kind), grantable($a), granted_audience($t), $t.starts_with("http:");
+
+// The number of a revision names one content only. `signed_digest` is the digest that the journal
+// of the issuer holds for this number, or "none" when it signed nothing for it yet.
+// @id revision-digest
+check if operation($a), $a !== "mandate:grant"
+      or granted_digest($d), signed_digest("none")
+      or granted_digest($d), signed_digest($d);
+
+// A mandate holds only what its author has. The issuer evaluates as many times as it takes for each
+// pair (action, type) and each instance asked for to pass at least once.
+// @id grant-within-own-rights
+allow if operation("mandate:grant"), right("mandate:grant", "mandate"),
+         granted_right($a, $kind), right($a, $kind),
+         granted_audience($t), audience($t);
+
+// The session that the issuer is about to sign has only operations of the account token. The issuer
+// evaluates once for each pair (action, type) that it will hold.
+// @id session-within-account
+allow if operation("account:prove"), right("account:prove", "account"),
+         granted_right($a, $kind), $a !== "account:prove", right($a, $kind);
+
+// @id right
+allow if operation($a), $a !== "mandate:grant", $a !== "account:prove", affects($kind), right($a, $kind);

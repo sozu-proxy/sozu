@@ -20,6 +20,7 @@ use std::{
     fmt,
     io::{self, ErrorKind, IoSlice, Read, Write},
     net::{Shutdown, SocketAddr},
+    rc::Rc,
     time::Duration,
 };
 
@@ -183,6 +184,12 @@ pub trait Transport {
     /// found: the caller reads without an event, and one may be on its way. Nothing
     /// to do for a connection that asks each time.
     fn forget_empty_socket(&mut self) {}
+
+    /// Name another session in the log lines from now on: a backend connection
+    /// serves one session after the other. Nothing else changes, neither the bytes
+    /// counted by [`Self::bytes_sent`] nor the answer of [`Self::was_reset`].
+    /// Nothing to do for a connection that names no session.
+    fn rename_session(&mut self, _session: Ulid) {}
 
     /// Give up on the bytes still held, for a session that closes without them:
     /// [`Self::socket_wants_write`] answers `false` from then on.
@@ -357,8 +364,9 @@ pub trait SpliceCalls {
 /// `SessionTcpStream`. A connection that logs
 /// nothing can stay what it is.
 pub trait HttpStream: Transport + fmt::Debug + Sized {
-    /// This connection, as the multiplexer has it.
-    type Named: Transport + fmt::Debug + AsRef<Self> + AsMut<Self> + Into<Self>;
+    /// This connection, as the multiplexer has it. It owns what it holds: the pool of the
+    /// worker (`IdleBackends`) keeps one for longer than its session.
+    type Named: Transport + fmt::Debug + AsRef<Self> + AsMut<Self> + Into<Self> + 'static;
 
     /// Name this connection after its `session`, and its other end after `peer`: an
     /// address that stays known when the connection does not tell it any more.
@@ -376,6 +384,10 @@ pub trait HttpsStream: HttpStream + Read + Write {
         + AsRef<FrontRustls<Self>>
         + AsMut<FrontRustls<Self>>;
 }
+
+/// Have a worker give a descriptor back, one that it keeps open for nobody in particular.
+/// `true` when it did: another one can be opened now.
+pub type MakeRoom = Rc<dyn Fn() -> bool>;
 
 /// The network, as a proxy sees it. It opens the connections to the backends, accepts
 /// those of the clients, and reports the events of every one it was asked to watch.
@@ -397,6 +409,16 @@ pub trait Network {
     /// A network that only dials names [`Infallible`](std::convert::Infallible), which
     /// has no value, and leaves out the calls from [`Self::listen`] on: they refuse.
     type Listener: fmt::Debug;
+
+    /// Call `make_room` when the process has no descriptor left for a connection or a
+    /// socket that this network has to open, then try once more. The handles cloned from
+    /// this one do the same.
+    ///
+    /// `make_room` closes a backend connection at rest (`IdleBackends::make_room`,
+    /// `crates/proto/src/protocol/mux/idle_backends.rs`), so nobody may hold a borrow of a
+    /// `Backend` or of the `SessionManager` while it opens something here. A network
+    /// without descriptors has nothing to do.
+    fn make_room_with(&mut self, _make_room: MakeRoom) {}
 
     /// Start to connect to `address`, or to the Unix socket `unix_path` when it
     /// is given, without waiting for the answer.
@@ -502,9 +524,14 @@ pub(crate) struct MemoryTransport {
     pub(crate) room: usize,
     /// What was written to the peer.
     pub(crate) sent: Vec<u8>,
+    /// Whether it counts that, as a TCP socket of the kernel does.
+    pub(crate) counts: bool,
     /// What went wrong. The next call is told, and it is forgotten, as in the
     /// kernel. A read takes what arrived first.
     pub(crate) error: std::cell::Cell<Option<ErrorKind>>,
+    /// Whether it was a `peek` that was told: [`Transport::was_reset`] stays `false`
+    /// then, since only the reads and the writes of a session look for a reset.
+    pub(crate) error_went_to_a_peek: std::cell::Cell<bool>,
     /// Whether the peer reset the connection: once a call was told the error, a
     /// write finds a broken pipe.
     pub(crate) reset: bool,
@@ -519,6 +546,11 @@ pub(crate) struct MemoryTransport {
 #[cfg(test)]
 impl Read for MemoryTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.arrived.is_empty()
+            && let Some(error) = self.error.take()
+        {
+            return Err(error.into());
+        }
         let size = self.peek(buf)?;
         self.arrived.drain(..size);
         Ok(size)
@@ -592,9 +624,13 @@ impl Transport for MemoryTransport {
         write_stream_vectored(self, bufs)
     }
 
-    /// Known once a call was told the error.
+    fn bytes_sent(&self) -> Option<usize> {
+        self.counts.then_some(self.sent.len())
+    }
+
+    /// Known once a read or a write was told the error.
     fn was_reset(&self) -> bool {
-        self.reset && self.error.get().is_none()
+        self.reset && self.error.get().is_none() && !self.error_went_to_a_peek.get()
     }
 
     fn protocol(&self) -> TransportProtocol {
@@ -621,6 +657,7 @@ impl Transport for MemoryTransport {
         if self.arrived.is_empty()
             && let Some(error) = self.error.take()
         {
+            self.error_went_to_a_peek.set(true);
             return Err(error.into());
         }
         if self.arrived.is_empty() && !self.ended {

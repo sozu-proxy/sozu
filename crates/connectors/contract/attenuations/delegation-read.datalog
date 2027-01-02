@@ -1,0 +1,6 @@
+// The admin adds this block to each read that it sends to an instance, except `GET /v1/state`, which
+// has delegation-state.datalog.
+check if service_audience({audience});
+check if operation({operation});
+check if resource({kind}, {id});
+check if time($t), $t < {deadline};

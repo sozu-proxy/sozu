@@ -19,7 +19,10 @@ use crate::{
     SUPERSEDED, UNDONE_BEHIND, UNDONE_LATE,
     files::reloaded,
     machine::{Event, Machine},
-    objects::{Undo, are_alike, label, object, rules, subject, touched, whole},
+    objects::{
+        Undo, active_listeners, are_alike, label, object, removes_a_frontend_of, rules, subject,
+        touched, whole,
+    },
 };
 
 /// The task that waits for the workers to stop, then for the end of their processes.
@@ -171,6 +174,10 @@ pub enum Kind {
     Status(BTreeMap<WorkerId, RunState>),
     /// Give more details in their metrics for a while, and say how many.
     Lease,
+    /// Say what they counted. The client gets the sum, or what each of them says.
+    Metrics {
+        is_merged: bool,
+    },
     Stop {
         is_hard: bool,
     },
@@ -178,13 +185,14 @@ pub enum Kind {
 
 impl Kind {
     /// The tasks that the main process hands over to the one that replaces it.
-    pub const HANDED_OVER: [&str; 6] = [
+    pub const HANDED_OVER: [&str; 7] = [
         "sozu::command::requests::WorkerTask",
         "sozu::command::requests::LoadStateTask",
         "sozu::command::requests::LoadStaticConfigTask",
         "sozu::command::requests::QueryClustersTask",
         "sozu::command::requests::StatusTask",
         "sozu::command::requests::SetMetricDetailTask",
+        "sozu::command::requests::QueryMetricsTask",
     ];
 
     /// The task of the main process that gathers the answers.
@@ -196,6 +204,7 @@ impl Kind {
             Kind::Hashes(_) => Kind::HANDED_OVER[3],
             Kind::Status(_) => Kind::HANDED_OVER[4],
             Kind::Lease => Kind::HANDED_OVER[5],
+            Kind::Metrics { .. } => Kind::HANDED_OVER[6],
             Kind::Stop { .. } => STOP_TASK,
         }
     }
@@ -301,11 +310,17 @@ impl History {
             }
             if let Some((_, undo)) = &mut subject
                 && are_alike(&was, &self.state)
-                && !matches!(verb, RequestType::ReplaceHttpFrontend(_))
+                && !matches!(
+                    verb,
+                    RequestType::ReplaceHttpFrontend(_) | RequestType::ReplaceHttpsFrontend(_)
+                )
             {
                 // It changed nothing: there is nothing to undo. The main process does
                 // not look at what a replacement changes, and undoes it all the same.
                 *undo = Undo::None;
+            }
+            if let RequestType::RemoveCluster(cluster) = verb {
+                self.forgets(cluster);
             }
             let index = match kind {
                 Kind::SavedState => self.entries.len() - first + 1,
@@ -338,6 +353,18 @@ impl History {
             is_of_start: false,
         });
         self.orders.len() - 1
+    }
+
+    /// The main process is told to remove `cluster`, for good. From now on, nothing puts back a
+    /// frontend that was removed from it before.
+    fn forgets(&mut self, cluster: &str) {
+        for entry in &mut self.entries {
+            if removes_a_frontend_of(entry.request(), cluster)
+                && let Some((_, undo)) = &mut entry.subject
+            {
+                *undo = Undo::None;
+            }
+        }
     }
 
     /// The main process sent the order `index`, and does not look at the answers.
@@ -494,10 +521,6 @@ impl History {
             }
             sometimes!(true, REFUSED_BY_ALL);
             machine.note(Event::Undone(entry.label.to_owned()));
-            let request = entry.request.request_type.as_ref();
-            if let Some(RequestType::ActivateListener(_)) = request {
-                machine.deactivations.set(machine.deactivations.get() + 1);
-            }
             // The object is as it was before, whatever the newer changes, which nobody
             // acknowledged either, made of it.
             let undone = entry.object();
@@ -507,6 +530,9 @@ impl History {
                 .for_each(|entry| entry.is_undone = true);
             let was = std::mem::take(&mut self.state);
             self.replay();
+            if !active_listeners(&was).is_subset(&active_listeners(&self.state)) {
+                machine.deactivations.set(machine.deactivations.get() + 1);
+            }
             let (before, after) = (rules(&was), rules(&self.state));
             let mut from_the_first_back = after.iter().skip_while(|rule| before.contains(rule));
             sometimes!(
@@ -515,11 +541,17 @@ impl History {
             );
             // It may have been gone already: a cluster takes its frontends along.
             // A replacement by the same frontend is undone as long as this one is there.
-            let is_put_back = matches!(
-                &self.entries[older].request.request_type,
-                Some(RequestType::ReplaceHttpFrontend(replace))
-                    if self.state.http_fronts.contains_key(&replace.frontend.to_string())
-            );
+            let is_put_back = match self.entries[older].request() {
+                RequestType::ReplaceHttpFrontend(replace) => {
+                    let key = replace.frontend.to_string();
+                    self.state.http_fronts.contains_key(&key)
+                }
+                RequestType::ReplaceHttpsFrontend(replace) => {
+                    let key = replace.frontend.to_string();
+                    self.state.https_fronts.contains_key(&key)
+                }
+                _ => false,
+            };
             let is_undone = is_put_back || !are_alike(&was, &self.state);
             count += usize::from(own.contains(&older) && is_undone);
         }

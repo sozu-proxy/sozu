@@ -16,15 +16,15 @@ use sozu_sim::{campaign_seeds, env_u64, env_usize, seed_base};
 
 use crate::{Conversation, Record, Scenario, mio, moonpool};
 
-/// How many scenarios play at the same time. Most of them wait for a peer that pauses.
-const AT_ONCE: usize = 6;
-
 /// A sweep that finds so many failures stops there: they have one cause, and a worker that is
 /// stuck on real sockets takes twenty seconds to show it.
 const ENOUGH_FAILURES: usize = 10;
 
+/// How many conversations play at the same time. Most of them wait for a deadline.
+const CONVERSATIONS_AT_ONCE: usize = 16;
+
 /// How many seeds [`Campaign::tells_one_story`] plays again.
-const REPLAYED: usize = 20;
+const REPLAYED: usize = 100;
 
 /// The variable that has a test print its stories instead.
 const TELLS: &str = "SOZU_TELLS_ITS_STORIES";
@@ -63,20 +63,50 @@ impl Campaign {
             let verdict = judge(&both);
             return verdict.unwrap_or_else(|why| panic!("{}{why}", self.replay(seed)));
         }
+        self.play_all(|seed| compare(&(self.draw)(seed)));
+    }
+
+    /// Play every seed of the sweep on Moonpool alone, for what nobody could compare: real
+    /// sockets do not say what a network lost. The peers say what no right worker does.
+    ///
+    /// # Panics
+    ///
+    /// When the worker fails its peers on a seed: with what it did, and the command that
+    /// plays that seed again.
+    pub fn sweep_alone(&self) {
+        if let Some(seed) = env_u64(&self.variable("SEED")) {
+            let scenario = (self.draw)(seed);
+            println!("{scenario:#?}");
+            let record = moonpool::run(&scenario).0;
+            println!("== on Moonpool ==\n{record}");
+            let failures = record.failures.join("\n");
+            return assert!(failures.is_empty(), "{}{failures}", self.replay(seed));
+        }
+        self.play_all(|seed| {
+            let record = record("on Moonpool", || moonpool::run(&(self.draw)(seed)).0)?;
+            match record.failures.is_empty() {
+                true => Ok(()),
+                false => Err(record.failures.join("\n")),
+            }
+        });
+    }
+
+    /// `play` every seed of the sweep, and report those that fail.
+    fn play_all(&self, play: impl Fn(u64) -> Result<(), String> + Sync) {
         let count = env_usize(&self.variable("SEEDS")).unwrap_or(self.seeds);
         assert!(count > 0, "a sweep of no seed proves nothing");
         let seeds = campaign_seeds(seed_base(), count);
         println!("== {}: {count} seeds from {:#x} ==", self.test, seeds[0]);
-        report(at_once(&seeds, |seed| {
-            let compared = compare(&(self.draw)(*seed));
-            compared.map_err(|why| format!("{}{why}", self.replay(*seed)))
+        let width = (self.draw)(seeds[0]).at_once();
+        report(at_once(width, &seeds, |seed| {
+            play(*seed).map_err(|why| format!("{}{why}", self.replay(*seed)))
         }));
     }
 
     /// A seed that fails is worth something if it fails again: in another process, with other
-    /// addresses in memory and other hash keys, the worker on Moonpool is told the same
-    /// things at the same times, and does the same. `test` is the name of the test that
-    /// calls this, which plays the seeds again.
+    /// addresses in memory, other hash keys and other seeds before it, the worker on Moonpool
+    /// is told the same things at the same times, and does the same. `test` is the name of the
+    /// test that calls this, which plays the seeds again, from the last to the first.
     ///
     /// # Panics
     ///
@@ -86,24 +116,24 @@ impl Campaign {
             let (record, story) = moonpool::run(&(self.draw)(seed));
             format!("STORY {seed}: {story:?} {record:?}\n")
         };
-        let tell_all = || -> String {
-            let seeds = campaign_seeds(seed_base(), REPLAYED);
-            seeds.into_iter().map(tell).collect()
-        };
+        let mut seeds = campaign_seeds(seed_base(), REPLAYED);
         if env::var_os(TELLS).is_some() {
-            return print!("\n{}", tell_all());
+            seeds.reverse();
+            let stories: String = seeds.into_iter().map(tell).collect();
+            return print!("\n{stories}");
         }
         let mut other = Command::new(env::current_exe().expect("a test is a program"));
         other.args(["--exact", test, "--nocapture"]).env(TELLS, "1");
         let (mine, again) = thread::scope(|scope| {
             let again = scope.spawn(|| other.output().expect("a test runs twice"));
-            (tell_all(), again.join().expect("no panic"))
+            let mine: Vec<String> = seeds.into_iter().map(tell).collect();
+            (mine, again.join().expect("no panic"))
         });
         let again = String::from_utf8(again.stdout).expect("text");
         let again: Vec<&str> = again.lines().filter(|l| l.starts_with("STORY")).collect();
-        assert_eq!(again.len(), mine.lines().count());
-        for (mine, again) in mine.lines().zip(again) {
-            assert_eq!(mine, again);
+        assert_eq!(again.len(), mine.len());
+        for (mine, again) in mine.iter().zip(again.into_iter().rev()) {
+            assert_eq!(mine.trim_end(), again);
         }
     }
 
@@ -124,12 +154,16 @@ impl Campaign {
     }
 }
 
-/// `play` each of `items`, a few at a time, and give what is wrong.
-fn at_once<T: Sync>(items: &[T], play: impl Fn(&T) -> Result<(), String> + Sync) -> Vec<String> {
+/// `play` each of `items`, `width` at a time, and give what is wrong.
+fn at_once<T: Sync>(
+    width: usize,
+    items: &[T],
+    play: impl Fn(&T) -> Result<(), String> + Sync,
+) -> Vec<String> {
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
     thread::scope(|scope| {
-        for _ in 0..AT_ONCE {
+        for _ in 0..width.min(items.len()) {
             scope.spawn(|| {
                 while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Err(why) = play(item) else {
@@ -180,7 +214,7 @@ pub fn play_conversations(conversations: Vec<Conversation>) {
         "== {} conversations over {} networks ==",
         counts.0, counts.1
     );
-    report(at_once(&played, |conversation| {
+    report(at_once(CONVERSATIONS_AT_ONCE, &played, |conversation| {
         let name = conversation.name;
         let replay = |seed: u64| {
             format!(
@@ -277,6 +311,6 @@ mod tests {
             assert!(nightly.contains(&line), "no `{line}` in the workflow");
             found += 1;
         }
-        assert_eq!(found, 4);
+        assert_eq!(found, 9);
     }
 }

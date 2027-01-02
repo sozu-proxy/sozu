@@ -273,6 +273,9 @@ impl Listener {
 }
 
 impl listener::Model for Listener {
+    /// The machine of the worker runs nothing else.
+    const PROCESSES: usize = 1;
+
     fn open(backlog: usize) -> Self {
         let machines = Machines::new(4096, 4096);
         machines.network.kernel().set_backlog(backlog);
@@ -292,27 +295,35 @@ impl listener::Model for Listener {
 }
 
 impl listener::World for Listener {
-    fn register(&mut self) -> io::Result<()> {
+    fn register(&mut self, _process: usize) -> io::Result<()> {
         let network = self.machines.network.clone();
         network.register_listener(self.listener(), TOKEN)
     }
 
-    fn deregister(&mut self) -> io::Result<()> {
+    fn deregister(&mut self, _process: usize) -> io::Result<()> {
         let network = self.machines.network.clone();
         network.deregister_listener(self.listener())
     }
 
-    fn epoll_wait(&mut self, _expected: bool) -> Option<Ready> {
+    fn epoll_wait(&mut self, _process: usize, _expected: bool) -> Option<Ready> {
         self.machines.only_event()
     }
 
-    fn accept(&mut self) -> io::Result<usize> {
+    fn accept(&mut self, _process: usize) -> io::Result<usize> {
         let network = self.machines.network.clone();
         let (stream, peer) = Network::accept(&network, self.listener())?;
         assert_eq!(peer, network.kernel().connection(stream.id()).peer);
         let client = self.clients.iter().position(|(_, id)| *id == stream.id());
         self.accepted.push(stream);
         Ok(client.expect("a client that connected"))
+    }
+
+    fn close(&mut self, _process: usize) {
+        self.listener = None;
+    }
+
+    fn share(&mut self, _process: usize) {
+        unreachable!("one process has the listener from the start");
     }
 
     fn read(&mut self, client: usize, buf: &mut [u8]) -> io::Result<usize> {
@@ -359,10 +370,6 @@ impl listener::World for Listener {
     fn facts(&self, client: usize) -> (&'static str, usize) {
         let facts = Facts::of(self.machines.network.kernel(), self.clients[client].1);
         (facts.state, facts.unread)
-    }
-
-    fn close(&mut self) {
-        self.listener = None;
     }
 
     fn ending(&mut self, client: usize) -> Ending {

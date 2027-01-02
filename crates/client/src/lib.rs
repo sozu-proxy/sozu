@@ -2,6 +2,7 @@
 //!
 //! This library provides a client to interact with Sōzu.
 //! The client is able to do one-time request or send batches.
+//! It also reads the events that Sōzu publishes, see [`events`].
 
 use std::{future::Future, time::Duration};
 
@@ -26,6 +27,8 @@ use crate::{
 
 pub mod channel;
 pub mod config;
+pub mod events;
+pub mod lifeline;
 pub mod socket;
 pub mod transport;
 #[cfg(feature = "unpooled")]

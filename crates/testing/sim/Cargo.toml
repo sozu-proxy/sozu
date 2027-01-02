@@ -21,8 +21,9 @@ publish = false
 # `tests/main_process_simulation.rs` gives the errors and the descriptors of Linux.
 libc = { workspace = true }
 socket2 = { workspace = true }
-# The epoll of the machine, for `src/linux.rs`.
-mio = { workspace = true, features = ["os-poll", "net"] }
+# The epoll of the machine, for `src/linux.rs`. And `tests/main_process_simulation.rs` asks one
+# which sockets are still open.
+mio = { workspace = true, features = ["os-ext", "os-poll", "net"] }
 # The steps that `src/linux.rs` draws. And a request ULID is built from the clock
 # and from a random source: `tests/h2_simulation.rs` supplies both so the ids the core
 # mints are a pure function of the campaign seed, `StdRng::seed_from_u64` instead of the

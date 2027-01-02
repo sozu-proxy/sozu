@@ -28,18 +28,22 @@
 # spot the test list would hide.
 #
 # THE SECOND RUNTIME
-#   Sōzu runs on mio, and in tests on Moonpool too. A family says of each of its
-#   behaviours, or of none, whether it holds on both, by one of:
+#   Sōzu runs on mio, and in tests on Moonpool too. Every behaviour says whether
+#   it holds on both, by one of:
 #
 #     runtimes = ["tunnel"]          # these conversations show it: each is played
 #                                    # on both, and has to go the same way
+#     simulations = ["a_walk"]       # these simulations show it, with the main
+#                                    # process and its workers on Moonpool
 #     core = true                    # the runtime has no part in it: once the
-#                                    # bytes are there, the same code decides
-#     one_runtime = "why"            # Moonpool cannot play it, or not yet
+#                                    # bytes are there, the same code decides,
+#                                    # or no worker does it (the command line)
+#     one_runtime = "why"            # Moonpool cannot play it
 #
 #   The conversations are in `crates/testing/differential/tests/conversations/`.
 #   A name that is not there is an error, and so is a conversation that no
 #   behaviour names: deleting one, or the answer that names it, does not pass.
+#   The simulations are the files of `crates/testing/sim/tests/`.
 #
 # DECLARING A CHANGE
 #   A change that is meant is written down in one file per pull request,
@@ -144,6 +148,7 @@ from pathlib import Path
 
 LAYERS = ("unit", "e2e", "simulation")
 CONVERSATIONS = "crates/testing/differential/tests/conversations/"
+SIMULATIONS = "crates/testing/sim/tests/"
 # The name of a conversation is the first argument of the function that makes it.
 CONVERSATION = re.compile(r'(?<![.\w])\w+\(\s*"([a-z][a-z0-9_]*)",')
 # Jobs that follow a moving toolchain. They repeat what the pinned cells prove,
@@ -1374,9 +1379,18 @@ def missing_source_tests(tree, baseline, declared):
 # --------------------------------------------------------------------------
 
 
+# What the column of the second runtime shows for each answer.
+ON_MOONPOOL = {
+    "runtimes": "played",
+    "simulations": "simulated",
+    "core": "core",
+    "one_runtime": "no",
+}
+
+
 class Behaviour:
     def __init__(self, where, item):
-        answers = [key for key in ("runtimes", "core", "one_runtime") if key in item]
+        answers = [key for key in ON_MOONPOOL if key in item]
         unknown = set(item) - {"name", "tests", "fuzz", "gap", *answers}
         if unknown or not item.get("name") or "tests" not in item:
             raise ParityError(
@@ -1385,8 +1399,8 @@ class Behaviour:
             )
         if len(answers) > 1 or any(not item[key] for key in answers):
             raise ParityError(
-                f"{where}: « {item['name']} » takes one of `runtimes`, `core` and "
-                "`one_runtime`, and says something with it"
+                f"{where}: « {item['name']} » takes one of `runtimes`, `simulations`, `core` "
+                "and `one_runtime`, and says something with it"
             )
         self.where = where
         self.name = item["name"]
@@ -1395,11 +1409,10 @@ class Behaviour:
         self.fuzz = item.get("fuzz", [])
         self.gap = item.get("gap", "")
         self.runtimes = item.get("runtimes", [])
+        self.simulations = item.get("simulations", [])
         self.one_runtime = item.get("one_runtime", "")
-        # What the column of the second runtime shows, "" when nothing answers.
-        self.on_moonpool = {"runtimes": "played", "core": "core", "one_runtime": "no"}.get(
-            answers[0] if answers else "", ""
-        )
+        # What the column of the second runtime shows, "" when nothing answers, which is an error.
+        self.on_moonpool = ON_MOONPOOL[answers[0]] if answers else ""
 
 
 def load_behaviours(directory):
@@ -1471,13 +1484,17 @@ def check_runtimes(tree, families):
         for name in CONVERSATION.findall(tree.read(path) or "")
     }
     known = frozenset(unnamed)
+    simulated = {
+        path.removeprefix(SIMULATIONS).removesuffix(".rs")
+        for path in tree.files()
+        if path.startswith(SIMULATIONS) and path.endswith(".rs")
+    }
     for _, _, items in families:
-        answers = any(behaviour.on_moonpool for behaviour in items)
         for behaviour in items:
-            if answers and not behaviour.on_moonpool:
+            if not behaviour.on_moonpool:
                 errors.append(
                     f"{behaviour.where}: « {behaviour.name} » does not say whether it holds on "
-                    "both runtimes, unlike its family: add `runtimes`, `core` or `one_runtime`"
+                    "both runtimes: add `runtimes`, `simulations`, `core` or `one_runtime`"
                 )
             for name in behaviour.runtimes:
                 if name not in known:
@@ -1485,6 +1502,11 @@ def check_runtimes(tree, families):
                         f"{behaviour.where}: no conversation of {CONVERSATIONS} is called `{name}`"
                     )
             unnamed.difference_update(behaviour.runtimes)
+            errors += [
+                f"{behaviour.where}: no simulation of {SIMULATIONS} is called `{name}`"
+                for name in behaviour.simulations
+                if name not in simulated
+            ]
     errors += [
         f"{CONVERSATIONS}: no behaviour names the conversation `{name}` in its `runtimes`"
         for name in sorted(unnamed)
@@ -1522,21 +1544,21 @@ def render_matrix(baseline, families):
         "",
         "*Moonpool* says whether a behaviour holds on the second runtime of a worker, beside mio.",
         "*Played*: the conversations it names go the same way on both, down to the counters of the",
-        "worker (`crates/testing/differential/tests/conversations/`). *Core*: the runtime has no part",
-        "in it, since the same code decides once the bytes are there. *No*: Moonpool cannot play it, or",
-        "not yet, and the behaviour says why. A family with nothing in this column waits for its step",
-        "of the second runtime.",
+        "worker (`crates/testing/differential/tests/conversations/`). *Simulated*: the simulations it",
+        "names show it, with the main process and its workers on Moonpool (`crates/testing/sim/tests/`).",
+        "*Core*: the runtime has no part in it, since the same code decides once the bytes are there, or",
+        "since no worker does it, as for the command line. *No*: Moonpool cannot play it, and the",
+        "behaviour says why.",
         "",
-        "| Family | Behaviours | Unit | E2E | Simulation | Without a test | Moonpool: played | Core | No |",
-        "|---|--:|--:|--:|--:|--:|--:|--:|--:|",
+        "| Family | Behaviours | Unit | E2E | Simulation | Without a test "
+        "| Moonpool: played | Simulated | Core | No |",
+        "|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|",
     ]
     body = []
     on_moonpool = collections.Counter()
     for family, note, items in families:
         family_tests = {layer: set() for layer in LAYERS}
-        answers = collections.Counter(
-            behaviour.on_moonpool for behaviour in items if behaviour.on_moonpool
-        )
+        answers = collections.Counter(behaviour.on_moonpool for behaviour in items)
         on_moonpool.update(answers)
         rows = []
         for behaviour in items:
@@ -1551,13 +1573,15 @@ def render_matrix(baseline, families):
             if behaviour.runtimes:
                 # Without backquotes: `check_doc_citations.py` would look for a test of that name.
                 evidence.append(f"On both runtimes: {', '.join(behaviour.runtimes)}")
+            if behaviour.simulations:
+                evidence.append(f"On Moonpool: {', '.join(behaviour.simulations)}")
             if behaviour.one_runtime:
                 evidence.append(f"**On mio only:** {behaviour.one_runtime}")
             cells = [
                 behaviour.name + "<br>" + "<br>".join(f"<sub>{item}</sub>" for item in evidence),
                 *(str(counts[layer] or "") for layer in LAYERS),
                 str(len(behaviour.fuzz) or ""),
-                *([behaviour.on_moonpool] if answers else []),
+                behaviour.on_moonpool,
             ]
             rows.append("| " + " | ".join(cell.replace("|", "\\|") for cell in cells) + " |")
         anchor = re.sub(r"[^\w\- ]", "", family.lower()).replace(" ", "-")
@@ -1566,20 +1590,20 @@ def render_matrix(baseline, families):
             f"| [{family}](#{anchor}) | {len(items)} | "
             + " | ".join(str(len(family_tests[layer]) or "") for layer in LAYERS)
             + f" | {gaps or ''} | "
-            + " | ".join(str(answers[answer] or "") for answer in ("played", "core", "no"))
+            + " | ".join(str(answers[answer] or "") for answer in ON_MOONPOOL.values())
             + " |"
         )
         body += ["", f"## {family}", ""]
         if note:
             body += [note, ""]
-        columns = ["Unit", "E2E", "Simulation", "Fuzz", *(["Moonpool"] if answers else [])]
+        columns = ["Unit", "E2E", "Simulation", "Fuzz", "Moonpool"]
         body += [f"| Behaviour | {' | '.join(columns)} |", "|---" + "|--:" * len(columns) + "|"]
         body += rows
     lines.append(
         f"| **Distinct tests** | {sum(len(items) for _, _, items in families)} | "
         + " | ".join(str(totals[layer]) for layer in LAYERS)
         + " | | "
-        + " | ".join(str(on_moonpool[answer]) for answer in ("played", "core", "no"))
+        + " | ".join(str(on_moonpool[answer]) for answer in ON_MOONPOOL.values())
         + " |"
     )
     return "\n".join(lines + body) + "\n"
@@ -2430,7 +2454,7 @@ def self_test_commands():
         write(
             "ci/parity/behaviours/a.toml",
             'family = "A"\n[[behaviour]]\nname = "Works"\ntests = ["unit::*", "two::*", '
-            '"doc:unit::*", "crates/*"]\n',
+            '"doc:unit::*", "crates/*"]\ncore = true\n',
         )
         on_github = ("--repo", "o/r")
         tests = ("tests", *on_github, "--workflow", "CI", "--run-id", "1")
@@ -2446,16 +2470,20 @@ def self_test_commands():
         git("commit", "-q", "--no-gpg-sign", "-m", "parity")
         base = git("rev-parse", "HEAD")
         run("an unchanged tree passes", 0, "keeps every verdict", "source", "--base", base)
-        text = behaviours.read_text(encoding="utf-8")
+        text = behaviours.read_text(encoding="utf-8").replace("core = true\n", "")
         talks = f"{CONVERSATIONS}a.rs"
         write(talks, 'http(\n    "a_tunnel",\n    vec![client(0).sends("hello")],\n)')
+        write(f"{SIMULATIONS}a_walk.rs", "")
         second = '\n[[behaviour]]\nname = "Fails"\ntests = []\ngap = "none"\n'
         for what, code, needle, answer, other in (
             ("a conversation nobody names is reported", 1, "names the conversation `a_tunnel`", "", ""),
             ("a conversation that is named is played", 0, "OK", 'runtimes = ["a_tunnel"]', "core = true"),
             ("a reason answers too", 0, "OK", 'runtimes = ["a_tunnel"]', 'one_runtime = "why"'),
-            ("a family answers for all or for none", 1, "« Fails » does not say", 'runtimes = ["a_tunnel"]', ""),
+            ("every behaviour answers", 1, "« Fails » does not say", 'runtimes = ["a_tunnel"]', ""),
+            ("a family in which nothing answers is reported", 1, "« Works » does not say", "", ""),
             ("a conversation that is not there is reported", 1, "is called `hello`", 'runtimes = ["a_tunnel", "hello"]', "core = true"),
+            ("a simulation answers too", 0, "OK", 'runtimes = ["a_tunnel"]', 'simulations = ["a_walk"]'),
+            ("a simulation that is not there is reported", 1, "is called `a_run`", 'runtimes = ["a_tunnel"]', 'simulations = ["a_run"]'),
             ("two answers contradict each other", 2, "takes one of", 'runtimes = ["a_tunnel"]\ncore = true', "core = true"),
             ("an answer says something", 2, "takes one of", 'runtimes = ["a_tunnel"]', 'one_runtime = ""'),
         ):
@@ -2463,6 +2491,7 @@ def self_test_commands():
             run(what, code, needle, "matrix", "--write")
         git("checkout", "-q", "--", "ci", "doc")
         (root / talks).unlink()
+        (root / f"{SIMULATIONS}a_walk.rs").unlink()
         run("an unchanged run passes", 0, "8 tests pass", *tests)
         run("an unchanged short run passes", 0, "8 tests pass", *tests, "--short")
         running = {**jobs["jobs"][0], "status": "in_progress", "conclusion": None}

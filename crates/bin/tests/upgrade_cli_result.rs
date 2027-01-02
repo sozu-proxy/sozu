@@ -92,6 +92,7 @@ fn full_upgrade(failing_worker: Option<u32>) -> std::process::Output {
                             run_state: run_state as i32,
                         })
                         .collect(),
+                        missing: None,
                     })),
                 }),
             ))

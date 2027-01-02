@@ -6,7 +6,7 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use kawa::field::compare_no_case;
+use kawa::{field::compare_no_case, h1::connection::merge_connection_options_into_close};
 use sozu_command::logging::ansi_palette;
 
 use super::{GenericHttpStream, H2Error, Readiness, Stream, StreamState, h2::MetricEvent};
@@ -489,6 +489,11 @@ fn set_default_answer_with(
         context.keep_alive_frontend = false;
     }
     copy_default_answer_to_stream(rendered, kawa);
+    // The connection closes behind this answer (`ConnectionH1::handle_write`,
+    // `crates/proto/src/protocol/mux/h1.rs`), and a page of the operator may not say so.
+    if context.closes_after_grace && keep_alive {
+        merge_connection_options_into_close(kawa, false);
+    }
     if head_request {
         drop_default_answer_content(kawa);
     }
@@ -605,6 +610,8 @@ mod tests {
             request_has_trailers: false,
             response_has_two_framings: false,
             upgrade_closes_backend: false,
+            backend_may_close: false,
+            authenticates_connection: false,
             client_is_http10: false,
             sticky_session_found: None,
             method: None,
@@ -618,6 +625,7 @@ mod tests {
             #[cfg(feature = "opentelemetry")]
             otel: None,
             closing: false,
+            closes_after_grace: false,
             session_id,
             id: Ulid::generate(),
             backend_id: None,

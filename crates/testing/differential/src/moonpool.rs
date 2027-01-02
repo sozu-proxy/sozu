@@ -2,6 +2,7 @@
 
 use std::{
     cell::RefCell,
+    io::ErrorKind,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     panic::resume_unwind,
     pin::pin,
@@ -15,20 +16,23 @@ use std::{
     time::Duration,
 };
 
-use futures::future;
-use moonpool_core::{LocalNetworkProvider, LocalTimeProvider, Providers};
+use futures::future::{self, Either};
+use moonpool_core::{LocalNetworkProvider, LocalProviders, LocalTimeProvider, Providers};
 use moonpool_sim::{
     ChaosConfiguration, LatencyDistribution, NetworkConfiguration, SimProviders, SimWorld,
 };
 use moonpool_walk::Rng;
-use sozu_command_lib::proto::command::{Status, WorkerResponse, request::RequestType};
-use sozu_runtime_moonpool::{MainProcess, MoonpoolNetwork, MoonpoolWorker, Story};
+use sozu_command_lib::proto::command::{Event, Status, WorkerResponse, request::RequestType};
+use sozu_runtime_moonpool::{
+    DatagramNetwork, DatagramSocket, MainProcess, MoonpoolNetwork, MoonpoolWorker, Quality, Story,
+};
 
 use crate::{
     Places, Record, Scenario, World,
-    orders::{initial_state, server_config, set_logs},
-    play::{self, play},
-    scenario::LEAST_ROOM,
+    logs::AccessLog,
+    orders::{initial_state, server_config},
+    play::{self, Shared, Sites, play, play_losses},
+    scenario::{ROOMS, Traffic},
 };
 
 const WORKER: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
@@ -39,6 +43,10 @@ const PEERS: IpAddr = IpAddr::V4(CLIENTS);
 /// longer, but where a client goes silent: a connection that the worker forgets, and closes
 /// at that deadline, is stuck too.
 const PATIENCE: Duration = Duration::from_secs(50);
+
+/// The same where nothing waits for a deadline. A worker that missed an event wakes within a
+/// second all the same, and nobody would see it.
+const A_MOMENT: Duration = Duration::from_millis(200);
 
 /// How long the main process waits before it asks again whether the worker runs.
 const A_WHILE: Duration = Duration::from_millis(1);
@@ -51,7 +59,7 @@ pub fn run(scenario: &Scenario) -> (Record, Story) {
 }
 
 fn run_here(scenario: &Scenario) -> (Record, Story) {
-    set_logs("MOONPOOL");
+    let log = AccessLog::start("MOONPOOL");
     let mut rng = Rng::new(scenario.seed ^ 0x6d6f_6f6e);
     let room = Room::draw(&mut rng, scenario);
     let mut config = network(&mut rng, room.window);
@@ -59,16 +67,30 @@ fn run_here(scenario: &Scenario) -> (Record, Story) {
         config.accept_backlog_capacity = 1;
     }
     let world = SimWorld::new_with_network_config_and_seed(config, scenario.seed);
-    let places = Places {
+    let mut places = Places {
         front: SocketAddr::new(WORKER, 80),
         backend: SocketAddr::new(PEERS, 8080),
         nobody: SocketAddr::new(PEERS, 8081),
         clients: CLIENTS,
+        senders: None,
+        sites: Sites {
+            fronts: std::array::from_fn(|number| SocketAddr::new(WORKER, 81 + number as u16)),
+            backends: std::array::from_fn(|number| {
+                let its = Ipv4Addr::new(192, 0, 2, 11 + number as u8);
+                SocketAddr::new(its.into(), 9001 + number as u16)
+            }),
+            beside: 9000,
+        },
     };
+    if let Some(network) = scenario.network() {
+        places.are_on(network, WORKER);
+    }
     let peers = SimProviders::new(world.downgrade(), PEERS);
     let its = SimProviders::new(world.downgrade(), WORKER);
     let network = MoonpoolNetwork::new(its, room.sent, room.received);
-    network.arrive_in_two_parts([0.0, 0.3, 1.0][rng.below(3) as usize]);
+    let in_two_parts = [0.0, 0.3, 1.0][rng.below(3) as usize];
+    let whole = matches!(&scenario.traffic, Traffic::Written(its) if its.arrives_whole);
+    network.arrive_in_two_parts(if whole { 0.0 } else { in_two_parts });
     let world = Rc::new(RefCell::new(world));
     let reset: Rc<dyn Fn(_)> = {
         let world = Rc::clone(&world);
@@ -78,23 +100,46 @@ fn run_here(scenario: &Scenario) -> (Record, Story) {
                 .close_connection_abort(stream.connection_id());
         })
     };
+    // None is lost, and all take the same time: the others are for a run without its like on
+    // real sockets.
+    let most = [1, 100, 2_000][rng.below(3) as usize];
+    let quality = Quality::perfect(1 + rng.below(most));
+    let datagrams = DatagramNetwork::new(
+        SimProviders::new(world.borrow().downgrade(), PEERS),
+        quality,
+    );
+    network.exchange_datagrams(&datagrams, WORKER);
     let there = Rc::clone(&reset);
     network.reset_with(move |stream| there(stream));
 
     let state = initial_state(scenario, &places, false);
     let worker = MoonpoolWorker::new(network, server_config(scenario), state);
     let (worker, process) = worker.expect("a worker");
-    let peers = World::new(peers, places, reset, PATIENCE);
+    let patience = match &scenario.traffic {
+        Traffic::Changed(_) | Traffic::Flows(_) | Traffic::Losses(_) => A_MOMENT,
+        Traffic::Written(its) if !its.waits_for_a_deadline => A_MOMENT,
+        _ => PATIENCE,
+    };
+    let peers = World::new(peers, places, reset, patience, true);
+    // A probe leaves as the worker starts, and has to find who listens.
+    let starts = Shared::<bool>::default();
     let plays = async {
         let network = Providers::network(&peers.providers).clone();
-        let backends = LocalNetworkProvider::bind(&network, &places.backend.to_string()).await;
-        let backends = backends.expect("a free address");
+        let listener = async |at: SocketAddr| {
+            let listener = LocalNetworkProvider::bind(&network, &at.to_string()).await;
+            listener.expect("a free address")
+        };
+        let backends = listener(places.backend).await;
+        let [first, second, third] = places.sites.backends;
+        let sites = [
+            listener(first).await,
+            listener(second).await,
+            listener(third).await,
+        ];
         let nobody = places.nobody.to_string();
         let _full = match scenario.has_a_backend_that_never_accepts() {
             true => Some((
-                LocalNetworkProvider::bind(&network, &nobody)
-                    .await
-                    .expect("a free address"),
+                listener(places.nobody).await,
                 LocalNetworkProvider::connect(&network, &nobody)
                     .await
                     .expect("room for one"),
@@ -102,9 +147,57 @@ fn run_here(scenario: &Scenario) -> (Record, Story) {
             false => None,
         };
         let time = Providers::time(&peers.providers).clone();
-        play(&peers, scenario, backends, Main { process, time }).await
+        let start = || {
+            starts.change(|its| *its = true);
+            Main { process, time }
+        };
+        match &scenario.traffic {
+            Traffic::Losses(losses) => {
+                play_losses(&peers, &datagrams, scenario, losses, start).await
+            }
+            _ => play(&peers, &datagrams, scenario, backends, sites, start).await,
+        }
     };
-    drive(&world, future::join(plays, worker.run()))
+    let works = async {
+        starts.until(|its| *its).await;
+        worker.run().await
+    };
+    let carries = async {
+        datagrams.carry().await;
+        unreachable!("it never ends")
+    };
+    let run = pin!(future::join(plays, works));
+    let (record, story) = match drive(&world, future::select(run, pin!(carries))) {
+        Either::Left((done, _)) => done,
+        Either::Right((never, _)) => never,
+    };
+    (peers.judge(record, &log.end(), scenario), story)
+}
+
+impl<P: LocalProviders> play::Udp for DatagramNetwork<P> {
+    type Socket = DatagramSocket<P>;
+
+    fn open(&self, address: SocketAddr) -> Self::Socket {
+        self.bind(address).expect("a free address")
+    }
+}
+
+impl<P: LocalProviders> play::Datagrams for DatagramSocket<P> {
+    fn send(&self, payload: &[u8], to: SocketAddr) {
+        assert_eq!(self.send_to(payload, to).expect("room"), payload.len());
+    }
+
+    fn take(&self, buffer: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        let received = self.try_recv_from(buffer);
+        match received {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => None,
+            received => Some(received.expect("a bound socket")),
+        }
+    }
+
+    async fn wait(&self, buffer: &mut [u8]) -> (usize, SocketAddr) {
+        self.recv_from(buffer).await.expect("a bound socket")
+    }
 }
 
 /// How many bytes wait on their way at most.
@@ -122,7 +215,7 @@ impl Room {
     /// is just enough for what it leaves and a few bytes more: the next head finds no room.
     fn draw(rng: &mut Rng, scenario: &Scenario) -> Self {
         let mut room = Room {
-            sent: [87_040, 16_384, LEAST_ROOM][rng.below(3) as usize],
+            sent: ROOMS[rng.below(3) as usize],
             received: [131_072, 16_384, 4_096][rng.below(3) as usize],
             window: [65_536, 16_384, 2_000][rng.below(3) as usize],
         };
@@ -199,6 +292,10 @@ struct Main {
 impl play::Worker for Main {
     async fn ask(&mut self, order: RequestType) -> WorkerResponse {
         self.process.ask(order).await.expect("an answer")
+    }
+
+    fn news(&mut self) -> Vec<Event> {
+        self.process.news()
     }
 
     async fn gone(mut self) {
