@@ -546,3 +546,21 @@ moonpool = "0.9.0"
 commit = "1d08b8a58"
 issue = "https://github.com/sozu-proxy/sozu/pull/2333"
 note = "the core reset six streams silent for 30 s and let new ones in: the model still owed refusals for them"
+
+[[seed]]
+harness = "admission_walk"
+seed = "0xeb6164bc"
+steps = 600
+moonpool = "0.9.0"
+commit = "52f765e7c"
+issue = "https://github.com/sozu-proxy/sozu/pull/2341"
+note = "a worker that stopped refused a client, and kept an idle one that had sent half a request"
+
+[[seed]]
+harness = "admission_walk"
+seed = "0x4c583be"
+steps = 600
+moonpool = "0.9.0"
+commit = "52f765e7c"
+issue = "https://github.com/sozu-proxy/sozu/pull/2341"
+note = "a worker that stopped gave no buffer to a client, and kept one whose answer had just ended"

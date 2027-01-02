@@ -1780,6 +1780,11 @@ impl<R: Runtime> Worker<R> {
 
     /// Do what a session that just ran wants: see [`AfterRun`].
     fn settle(&mut self, session: SharedSession, after: AfterRun) {
+        // One that runs again is asked behind that run, and one that closes is not.
+        let stays = matches!(after, AfterRun::Wait | AfterRun::Resume);
+        if self.shutting_down.is_some() && stays && session.borrow().is_kept_idle() {
+            self.admission.left_idle_by_a_run();
+        }
         match after {
             AfterRun::Wait => {}
             AfterRun::Run => self.serve(session),
@@ -18762,6 +18767,154 @@ mod silent_connection_tests {
         server.create_sessions();
         assert!(!closed_by_the_worker(&mut client));
         assert_eq!(still_open(&server, &idle), 0);
+    }
+
+    /// An idle client sends half a request that lacks a buffer: the other one closes, and it
+    /// stays. Two more lack some in the same turn, new clients or requests, and have it
+    /// closed too. Otherwise the last of them is closed without a word, and the worker closes
+    /// the half request at the end of the turn all the same.
+    ///
+    /// To SEE THIS RED: in `Worker::settle`, do not call `Admission::left_idle_by_a_run`.
+    #[test]
+    fn a_stopping_worker_refuses_nobody_for_an_idle_client_with_half_a_request() {
+        for are_new in [true, false] {
+            let Stopped {
+                mut server,
+                idle,
+                others: (listen, address, _backends, mut half, mut others),
+                _backend,
+            } = stopped_with_idle_clients(
+                1,
+                BUFFERS_PER_SESSION,
+                None,
+                |server, listen, address| {
+                    let (proxied, proxied_address) = add_http_listener(server, |listener| {
+                        listener.with_expect_proxy(true);
+                    });
+                    let start = &PROXY_HEADER[..14];
+                    let others =
+                        [0; 2].map(|_| connect_and_send(server, proxied, proxied_address, start));
+                    // Its backend keeps no connection, so that its next request may need a new
+                    // one, and a buffer if that is over HTTP/2.
+                    let frontend = RequestHttpFrontend {
+                        address: address.into(),
+                        hostname: "closes.test".to_owned(),
+                        ..Default::default()
+                    };
+                    let closes = add_backend(server, Cluster::default(), frontend);
+                    let mut half = connect_new_session(server, listen, address);
+                    asks_again(server, &mut half, "closes.test");
+                    let token = backend_of(server, half.1);
+                    let (mut backend, _) = closes.accept().expect("the worker must connect");
+                    server.ready(token, Ready::WRITABLE);
+                    let read = backend.read(&mut [0; 1024]);
+                    assert!(read.expect("the test backend must read") > 0);
+                    backend
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .expect("the test backend must write");
+                    drop(backend);
+                    server.ready(token, Ready::READABLE | Ready::HUP);
+                    assert!(heard_by(&mut half.0).starts_with("HTTP/1.1 200 "));
+                    let backends = (closes, add_http2_backend(server, address));
+                    (listen, address, backends, half, others)
+                },
+            );
+            assert_eq!(server.pool.borrow().available(), 0, "precondition");
+            assert_eq!(still_open(&server, &idle), 1, "precondition");
+
+            half.0
+                .write_all(b"GET / HTTP/1.1\r\nHost: local")
+                .expect("the test client must write");
+            let mut tokens = vec![half.1];
+            for (client, token) in &mut others {
+                if are_new {
+                    *client = StdTcpStream::connect(address).expect("the test client must connect");
+                    server.accept(listen, Protocol::HTTPListen);
+                } else {
+                    client
+                        .write_all(&PROXY_HEADER[14..])
+                        .expect("the test client must write");
+                    tokens.push(*token);
+                }
+            }
+            deliver_together(&mut server, &tokens);
+            server.create_sessions();
+
+            for (client, _) in &mut others {
+                assert!(!closed_by_the_worker(client), "{are_new}");
+            }
+            assert!(closed_by_the_worker(&mut half.0), "{are_new}");
+            assert_eq!(still_open(&server, &idle), 0, "{are_new}");
+        }
+    }
+
+    /// The head of an answer was read before the stop, so the connection outlives it. It
+    /// ends in the turn where a new client lacks room, which takes its place: whether the
+    /// last pass of the stop had found no idle connection, or someone had had them closed.
+    ///
+    /// To SEE THIS RED: in `Worker::settle`, do not call `Admission::left_idle_by_a_run`:
+    /// the new client is closed without a word.
+    #[test]
+    fn a_stopping_worker_closes_a_client_whose_answer_just_ended_for_a_new_one() {
+        for expected in [IdleGrace::None, IdleGrace::Over] {
+            let Stopped {
+                mut server,
+                mut idle,
+                others: (listen, address, mut lacks, mut busy, mut answers),
+                _backend,
+            } = stopped_with_idle_clients(
+                1,
+                BUFFERS_PER_SESSION,
+                None,
+                |server, listen, address| {
+                    let (proxied, proxied_address) = add_http_listener(server, |listener| {
+                        listener.with_expect_proxy(true);
+                    });
+                    let mut connect =
+                        |start| connect_and_send(server, proxied, proxied_address, start);
+                    let lacks = connect(&PROXY_HEADER[..14]);
+                    let mut busy = connect(PROXY_HEADER);
+                    let frontend = RequestHttpFrontend {
+                        address: proxied_address.into(),
+                        hostname: "slow.test".to_owned(),
+                        ..Default::default()
+                    };
+                    let slow = add_backend(server, Cluster::default(), frontend);
+                    asks_again(server, &mut busy, "slow.test");
+                    let token = backend_of(server, busy.1);
+                    let (mut backend, _) = slow.accept().expect("the worker must connect");
+                    server.ready(token, Ready::WRITABLE);
+                    backend
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+                        .expect("the test backend must write");
+                    server.ready(token, Ready::READABLE);
+                    assert!(heard_by(&mut busy.0).starts_with("HTTP/1.1 200 "));
+                    (listen, address, lacks, busy, (backend, token))
+                },
+            );
+            if expected == IdleGrace::None {
+                let (client, token) = idle.remove(0);
+                drop(client);
+                server.ready(token, Ready::READABLE | Ready::HUP);
+                turn_to(&mut server, &[]);
+            }
+            let (client, token) = &mut lacks;
+            client.write_all(&PROXY_HEADER[14..]).expect("room for it");
+            deliver_together(&mut server, &[*token]);
+            asks_again(&mut server, &mut lacks, "slow.test");
+            assert_eq!(server.admission.idle_grace(), expected, "precondition");
+            assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+            let (backend, token) = &mut answers;
+            backend.write_all(b"ok").expect("room for it");
+            server.ready(*token, Ready::READABLE);
+            let mut client = connect(&mut server, listen, address);
+
+            assert!(!closed_by_the_worker(&mut client), "{expected:?}");
+            assert_eq!(heard_by(&mut busy.0), "ok", "{expected:?}");
+            assert!(closed_by_the_worker(&mut busy.0), "{expected:?}");
+            assert!(!closed_by_the_worker(&mut lacks.0), "{expected:?}");
+        }
     }
 
     /// Once a client lacked a buffer, the worker leaves no connection open between two
