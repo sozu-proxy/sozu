@@ -22,7 +22,7 @@ core = true
 [[behaviour]]
 name = "A cluster can send more requests to the backends that answer fast, by weight, and a failure never looks fast"
 tests = []
-gap = "The initial state timed the connection to a backend only. The tests of `request_latency`, `request_latency_prefers_the_backend_that_answers_faster`, `backends_that_answer_as_fast_share_the_requests_by_weight`, `a_light_backend_that_is_a_little_faster_does_not_get_every_request`, `a_request_to_an_http1_backend_is_timed_once_however_it_ends` and its HTTP/2 twin, `a_request_counts_on_its_backend_while_the_connection_opens`, `a_backend_that_fails_gets_few_requests` came with the load metric `REQUEST_LATENCY`."
+gap = "The initial state timed the connection to a backend only. The tests of `request_latency`, `request_latency_prefers_the_backend_that_answers_faster`, `backends_that_answer_as_fast_share_the_requests_by_weight`, `a_light_backend_that_is_a_little_faster_does_not_get_every_request`, `a_request_to_an_http1_backend_is_timed_once_however_it_ends` and its HTTP/2 twin, `a_request_counts_on_its_backend_while_the_connection_opens`, `a_backend_that_fails_gets_few_requests`, and over real sockets `the_backend_that_answers_faster_gets_the_requests` and `a_backend_that_fails_at_once_does_not_get_the_requests`, came with the load metric `REQUEST_LATENCY`."
 core = true
 
 [[behaviour]]

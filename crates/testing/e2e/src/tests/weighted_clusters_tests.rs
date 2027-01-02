@@ -11,13 +11,15 @@
 //! 2. [`test_the_requests_of_an_https_connection_are_shared`]
 //! 3. [`test_the_streams_of_an_http2_connection_are_shared`]
 //! 4. [`test_the_share_of_an_unavailable_cluster_goes_to_no_other`]
+//! 5. [`test_a_cluster_that_compares_latencies_keeps_its_share`]
 
 use std::{collections::BTreeSet, net::SocketAddr};
 
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::connect::HttpInfo;
 use sozu_command_lib::proto::command::{
-    ListenerType, ReplaceHttpFrontend, RequestHttpFrontend, WeightedCluster, request::RequestType,
+    AddBackend, Cluster, ListenerType, LoadBalancingAlgorithms, LoadBalancingParams, LoadMetric,
+    ReplaceHttpFrontend, RequestHttpFrontend, WeightedCluster, request::RequestType,
 };
 
 use super::{
@@ -29,7 +31,11 @@ use super::{
     tests::{create_local_address, create_unbound_local_address},
 };
 use crate::{
-    mock::https_client::build_h2_client,
+    mock::{
+        aggregator::SimpleAggregator, async_backend::BackendHandle as AsyncBackend,
+        https_client::build_h2_client,
+    },
+    sozu::worker::Worker,
     tests::{State, repeat_until_error_or},
 };
 
@@ -287,6 +293,94 @@ fn test_the_share_of_an_unavailable_cluster_goes_to_no_other() {
             1,
             "weighted clusters: a cluster without an available backend keeps its share",
             try_the_share_of_an_unavailable_cluster_goes_to_no_other,
+        ),
+        State::Success,
+    );
+}
+
+/// One of the two clusters compares how long its backends take to answer (`REQUEST_LATENCY`,
+/// sozu-proxy/sozu#676), and the heavier of its two backends answers 503 at once. The cluster of
+/// a request is drawn first, by the weights of the frontend, and then each cluster balances
+/// alone. So the one whose backend fails keeps its share, and its other backend gets most of
+/// it. The same goes for a worker that is built from the state.
+///
+/// To SEE THIS RED: answer `LoadMetric::Connections` for `LoadMetric::RequestLatency` in
+/// `RequestUnit::metric` (`crates/proto/src/load_balancing.rs`): the backend that fails gets
+/// five requests for each one of the other.
+fn try_a_cluster_that_compares_latencies_keeps_its_share() -> State {
+    // `Connection::get` reads an answer that no backend of its own wrote up to `</html>`.
+    const FAILURE: &str =
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 13\r\n\r\nbroken</html>";
+    let proxy = ListenerType::Http;
+    let front_address = create_local_address();
+    let (old_address, new_address) = (create_local_address(), create_local_address());
+    let failing_address = create_local_address();
+    let mut worker = start_worker(proxy, front_address, old_address, new_address, &[]);
+    let mut old = start_backend(old_address, OLD_BODY);
+    let mut new = start_backend(new_address, NEW_BODY);
+    let mut failing = AsyncBackend::spawn_detached_backend(
+        "FAILING",
+        failing_address,
+        SimpleAggregator::default(),
+        AsyncBackend::tcp_handler(FAILURE),
+    );
+
+    let by_latency = RequestType::add_cluster(Cluster {
+        load_balancing: LoadBalancingAlgorithms::LeastLoaded as i32,
+        load_metric: Some(LoadMetric::RequestLatency as i32),
+        ..Worker::default_cluster(NEW_CLUSTER)
+    });
+    // The other one has no weight, which counts for 1.
+    let heavier = RequestType::AddBackend(AddBackend {
+        load_balancing_parameters: Some(LoadBalancingParams { weight: 5 }),
+        ..Worker::default_backend(
+            NEW_CLUSTER,
+            format!("{NEW_CLUSTER}-1"),
+            failing_address,
+            None,
+        )
+    });
+    let front = add(proxy, shared(front_address, &weights(1, 1)));
+    let mut success = [by_latency, heavier, front]
+        .into_iter()
+        .all(|order| accepted(&mut worker, order));
+
+    let share = |step: &str| {
+        let (mut from_old, mut from_new, mut failed, mut others) = (0, 0, 0, Vec::new());
+        for _ in 0..REQUESTS {
+            let answer = Connection::open(proxy, front_address).get("/", false);
+            match answer.get(9..12) {
+                Some("200") if answer.ends_with(OLD_BODY) => from_old += 1,
+                Some("200") if answer.ends_with(NEW_BODY) => from_new += 1,
+                Some("503") if answer.ends_with("broken</html>") => failed += 1,
+                _ => others.push(answer),
+            }
+        }
+        println!(
+            "WEIGHTED {step}: {from_old} from the one cluster, {from_new} and {failed} failures \
+             from the other, {others:?}"
+        );
+        // Each cluster is drawn for less than 13 requests of 64 once in 10^6.
+        let are_drawn = from_old >= 13 && from_new + failed >= 13;
+        are_drawn && failed >= 1 && failed * 2 < from_new && others.is_empty()
+    };
+    success &= share("by latency");
+    let upgraded = worker.upgrade("WEIGHTED-BY-LATENCY-UPGRADED");
+    success &= share("by latency, upgraded");
+
+    let stopped =
+        worker.wait_for_server_stop() && stop(upgraded, [&mut old, &mut new, &mut failing]);
+    println!("WEIGHTED by latency: success={success} stopped={stopped}");
+    verdict(success && stopped)
+}
+
+#[test]
+fn test_a_cluster_that_compares_latencies_keeps_its_share() {
+    assert_eq!(
+        repeat_until_error_or(
+            1,
+            "weighted clusters: a cluster that compares latencies keeps its share of a frontend",
+            try_a_cluster_that_compares_latencies_keeps_its_share,
         ),
         State::Success,
     );
