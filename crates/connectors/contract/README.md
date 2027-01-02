@@ -120,7 +120,8 @@ frontends, the backends and the settings of these backend clusters, within its r
   characters on 3 instances, and 40 on 64 instances. With 24 characters, that is 95 and 55.
 
 A service that shows a collection reads `Verified::only_backend_clusters`, asks for the right on
-these, and answers with what belongs to them.
+these, and answers with what belongs to them. The admin does. An instance does not: such a token
+names a backend cluster in every request there, and the whole collections refuse it.
 
 ## To give less than one holds
 
@@ -141,7 +142,7 @@ check if time($time), $time < 2027-01-01T13:00:00Z;
   `config:read:listener` and `config:apply:backend` does not read a backend. Each service gives this
   fact beside `operation` and `affects`.
 - **Its backend clusters follow the rule of the issuer**, above. `Verified::only_backend_clusters`
-  counts them, so a collection shows what is left. A block that `claims` does not read, below, keeps
+  counts them, so a collection of the admin shows what is left. A block that `claims` does not read, below, keeps
   its effect and that function does not see it: the whole collection is then refused.
 - **It does not revoke.** To revoke the token revokes all that was made from it. To revoke one
   reduction only, the issuer would have to know of it.
