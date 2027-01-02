@@ -626,6 +626,53 @@ fn every_identifier_of_an_example_is_computed() {
     assert_eq!(counts.len(), 4, "{counts:?}");
 }
 
+/// TO SEE THIS RED: compare the whole name with the lists in `HeaderName::is_sensitive`, or do not
+/// lower its case.
+#[test]
+fn the_name_of_a_header_says_that_its_value_is_hidden() {
+    let is_sensitive = |name: &str| {
+        let name: HeaderName = name.parse().expect("a name");
+        name.is_sensitive()
+    };
+    for name in [
+        "authorization",
+        "Proxy-Authorization",
+        "Cookie",
+        "set-cookie",
+        "X-API-Key",
+        "x-apikey",
+        "x_api_key",
+        "Ocp-Apim-Subscription-Key",
+        "x-auth",
+        "x-auth-token",
+        "X-AccessToken",
+        "x-amz-security-token",
+        "x-vault-token",
+        "x-client-secret",
+        "x-jwt-assertion",
+        "x-session-id",
+        "x-hub-signature-256",
+        "x-user-password",
+    ] {
+        assert!(is_sensitive(name), "{name}");
+    }
+    for name in [
+        "host",
+        "x-forwarded-for",
+        "x-real-ip",
+        "x-author",
+        "www-authenticate",
+        "surrogate-key",
+        "x-key",
+        "x-request-id",
+        "strict-transport-security",
+        "cache-control",
+        "x-inside",
+    ] {
+        assert!(!is_sensitive(name), "{name}");
+    }
+}
+
 /// A log that shows a request shows no value of a header, and no list.
 #[test]
 fn a_secret_value_is_not_displayed() {

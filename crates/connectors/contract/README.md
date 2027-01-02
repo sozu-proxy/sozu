@@ -11,6 +11,7 @@ signs their tokens, depends on this crate.
 | [`src/biscuit.rs`](src/biscuit.rs) | what a service does with a [Biscuit](https://www.biscuitsec.org) that it receives, and the blocks that a holder adds before it passes one on |
 | [`src/types.rs`](src/types.rs) | the JSON of the API of the `http` connector |
 | [`src/canonical.rs`](src/canonical.rs) | the one way to write a value, its digest, and the identifiers made from it |
+| [`src/identity.rs`](src/identity.rs) | the names, and what a certificate of the internal authority says of the one that shows it |
 | [`policies/`](policies) | the checks and the policies, in Datalog: one file for every service, one for each, one for the revocation list |
 | [`src/reduction.rs`](src/reduction.rs) | what the holder of a client token keeps it to before giving it to somebody else, and what a token says of itself |
 | [`attenuations/`](attenuations) | the blocks that a holder adds: those that keep a token to one request, and the one that keeps it to less |
@@ -119,7 +120,8 @@ frontends, the backends and the settings of these backend clusters, within its r
   characters on 3 instances, and 40 on 64 instances. With 24 characters, that is 95 and 55.
 
 A service that shows a collection reads `Verified::only_backend_clusters`, asks for the right on
-these, and answers with what belongs to them.
+these, and answers with what belongs to them. The admin does. An instance does not: such a token
+names a backend cluster in every request there, and the whole collections refuse it.
 
 ## To give less than one holds
 
@@ -140,7 +142,7 @@ check if time($time), $time < 2027-01-01T13:00:00Z;
   `config:read:listener` and `config:apply:backend` does not read a backend. Each service gives this
   fact beside `operation` and `affects`.
 - **Its backend clusters follow the rule of the issuer**, above. `Verified::only_backend_clusters`
-  counts them, so a collection shows what is left. A block that `claims` does not read, below, keeps
+  counts them, so a collection of the admin shows what is left. A block that `claims` does not read, below, keeps
   its effect and that function does not see it: the whole collection is then refused.
 - **It does not revoke.** To revoke the token revokes all that was made from it. To revoke one
   reduction only, the issuer would have to know of it.

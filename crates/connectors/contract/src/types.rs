@@ -109,6 +109,49 @@ checked! {
     };
 }
 
+impl HeaderName {
+    /// Whether the value of a header of this name often opens something: a token, a password, a
+    /// session. A read gives `value: null` and `value_masked: true` for it, so what was written in
+    /// clear cannot be compared with what is in place: it takes a `secret_ref`.
+    ///
+    /// The rule is about the words of the name, whatever its case, because nobody can list every
+    /// header that an application reads. It hides too much rather than too little.
+    pub fn is_sensitive(&self) -> bool {
+        /// Anywhere in the name: `x-accesstoken` is one word.
+        const PARTS: [&str; 10] = [
+            "authorization",
+            "cookie",
+            "credential",
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "apikey",
+            "session",
+            "signature",
+        ];
+        /// As a whole word: `x-author` and `x-inside` hold them too.
+        const WORDS: [&str; 5] = ["auth", "bearer", "jwt", "pwd", "sid"];
+        /// Before `key`, which says nothing alone: `surrogate-key` is a name in a cache.
+        const KEYS: [&str; 8] = [
+            "access",
+            "api",
+            "app",
+            "auth",
+            "encryption",
+            "private",
+            "signing",
+            "subscription",
+        ];
+
+        let name = self.0.to_ascii_lowercase();
+        let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+        PARTS.iter().any(|part| name.contains(part))
+            || words.iter().any(|word| WORDS.contains(word))
+            || (words.windows(2)).any(|pair| KEYS.contains(&pair[0]) && pair[1] == "key")
+    }
+}
+
 /// The lengths of a schema are in characters, not in bytes.
 fn is_between(text: &str, longest: usize) -> bool {
     !text.is_empty() && text.chars().nth(longest).is_none()
@@ -475,6 +518,8 @@ macro_rules! shapes {
         _ => $other:ident($other_type:ty),
     })+) => {$(
         $(#[$meta])*
+        // The largest shape is the usual one: nearly every frontend is an HTTP one.
+        #[allow(clippy::large_enum_variant)]
         #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
         #[serde(untagged)]
         pub enum $name { $($variant($type),)+ $other($other_type), }
@@ -900,7 +945,8 @@ objects! {
         applies_to: HeaderSide,
         name: HeaderName,
         nullable value: Masked,
-        /// `value` is `None` because the name is sensitive, or because it is the one of a secret.
+        /// `value` is `None` because the name is [sensitive](HeaderName::is_sensitive), or because
+        /// it is the one of a secret.
         value_masked: bool,
         /// The secret that the connector proved to be the value in place. `None`: not proven.
         nullable secret_ref: SecretReference,
@@ -919,6 +965,11 @@ objects! {
         optional rewrite: Rewrite,
         optional header_edits: Vec<HeaderEdit>,
         optional hsts: Hsts,
+        /// The fields that Sōzu holds and that this API does not describe. A frontend that shares
+        /// its requests between several backend clusters has no `backend_cluster_id`, and
+        /// `weighted_clusters` here: this API neither replaces nor removes it, because a token is
+        /// asked for one backend cluster.
+        unmapped_fields: Vec<String>,
     }
 
     TcpFrontend {
@@ -1258,7 +1309,8 @@ objects! {
         etag: Etag,
     }
 
-    /// What goes with a backend cluster when it is deleted.
+    /// What goes with a backend cluster when it is deleted. Sōzu keeps one that shares a frontend
+    /// with others, and then there is no such answer.
     DeletionEffects {
         backend_cluster_id: BackendClusterId,
         observed_at: Timestamp,
@@ -1370,7 +1422,7 @@ objects! {
         optional resources: Vec<String>,
     }
 
-    /// `None` means not read. It never means empty.
+    /// `None` means not given, and a gap says why. It never means empty.
     InstanceState {
         member: String,
         boot_id: BootId,
@@ -1407,13 +1459,16 @@ names! { GapCode, "gap" {
     CertificatesNotAuthorized = "certificates-not-authorized",
     BackendClustersUnreadable = "backend-clusters-unreadable",
     ResponseTooLarge = "response-too-large",
+    /// An object of Sōzu has an identifier that this API cannot hold, so its whole section is
+    /// `None`: a list without it would say that it does not exist.
+    ObjectsNotRepresentable = "objects-not-representable",
 } }
 names! { Consistency, "consistency" {
     /// No order that changes the state passed during the read.
     Stable = "stable",
     /// One did.
     Torn = "torn",
-    /// A section could not be read, and is `None`.
+    /// A section could not be given, and is `None`.
     Partial = "partial",
 } }
 
@@ -1737,6 +1792,8 @@ names! { ProblemCode, "problem" {
     WorkersDiverged = "workers-diverged",
     WorkersNotAnswering = "workers-not-answering",
     ResponseTooLarge = "response-too-large",
+    /// What [`GapCode::ObjectsNotRepresentable`] is to the whole state, for a listing.
+    ObjectsNotRepresentable = "objects-not-representable",
     UnknownOutcome = "unknown-outcome",
     DeadlineExceeded = "deadline-exceeded",
     AuthorizationUnavailable = "authorization-unavailable",
