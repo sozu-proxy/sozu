@@ -1,5 +1,6 @@
 mod canonical_path;
 pub mod pattern_trie;
+pub mod weighted;
 
 use std::{
     borrow::Cow,
@@ -29,6 +30,7 @@ use crate::{
     sozu_command::logging::ansi_palette,
 };
 use canonical_path::{PatternCensus, PatternForms};
+use weighted::WeightedClusters;
 
 /// Module-level prefix tag for `crates/proto/src/router/`. Honours the runtime
 /// colored-output flag via [`ansi_palette`]; consumed by the single
@@ -154,6 +156,11 @@ pub enum RouterError {
     /// `validate_answer_policy` (`crates/command/src/config.rs`) gives.
     #[error("invalid answer policy: {0}")]
     InvalidAnswerPolicy(&'static str),
+    /// The clusters that share the requests of a frontend cannot
+    /// (sozu-proxy/sozu#2009). Carries the fixed reason
+    /// `validate_weighted_clusters` (`crates/command/src/config.rs`) gives.
+    #[error("invalid weighted clusters: {0}")]
+    InvalidWeightedClusters(&'static str),
     #[error("Could not remove route, route_bytes={}", .0.len())]
     RemoveRoute(String),
     /// No rule in place has the identity of the replacement
@@ -791,6 +798,9 @@ impl Router {
         // fall back to the authority-keyed listener map — the exact
         // spelling mismatch of sozu#1379. Only tagged frontends pay the
         // `Rc<Frontend>`; an untagged one keeps the lightweight shape.
+        //
+        // So do weighted clusters, which the legacy shapes have no room for:
+        // `Frontend::new` checks them and keeps the shares.
         let has_policy = front.redirect.is_some()
             || front.redirect_scheme.is_some()
             || front.redirect_template.is_some()
@@ -801,6 +811,7 @@ impl Router {
             || !front.headers.is_empty()
             || front.hsts.is_some()
             || front.tags.is_some()
+            || !front.weighted_clusters.is_empty()
             || answer_status.is_some();
 
         let domain =
@@ -2934,7 +2945,8 @@ impl MethodRule {
 /// [`HttpFrontend`]:
 ///
 /// - [`Route::Frontend`] when the frontend sets a policy (redirect, rewrite,
-///   header edits, required authentication, HSTS, answer status) or tags.
+///   header edits, required authentication, HSTS, answer status) or tags, or
+///   names weighted clusters.
 /// - [`Route::ClusterId`] when it only names a cluster.
 /// - [`Route::Deny`] when it sets nothing and names no cluster.
 ///
@@ -3380,8 +3392,8 @@ pub(crate) fn check_rewritten_host(host: &str) -> Result<(), RewrittenHostRefusa
 /// rewrite templates, resolving headers into [`HeaderEdit`]s) happens here
 /// so [`Router::lookup`] can run cheaply on the hot path.
 ///
-/// A clusterless frontend with `redirect == FORWARD` is coerced to
-/// `UNAUTHORIZED` in [`Frontend::new`] to avoid a forward loop with no
+/// A frontend with `redirect == FORWARD` that names no cluster, alone or among
+/// weighted ones, is coerced to `UNAUTHORIZED` in [`Frontend::new`] to avoid a forward loop with no
 /// backend; the explicit `UNAUTHORIZED` policy then renders a 401.
 ///
 /// Tags are wrapped in [`Rc<CachedTags>`] so the same frontend can be
@@ -3389,6 +3401,9 @@ pub(crate) fn check_rewritten_host(host: &str) -> Result<(), RewrittenHostRefusa
 #[derive(Debug, Clone)]
 pub struct Frontend {
     pub cluster_id: Option<ClusterId>,
+    /// The clusters that share the requests of this frontend, which then has
+    /// no `cluster_id` (sozu-proxy/sozu#2009).
+    pub weighted_clusters: Option<Rc<WeightedClusters>>,
     pub redirect: RedirectPolicy,
     pub redirect_scheme: RedirectScheme,
     pub redirect_template: Option<String>,
@@ -3454,6 +3469,7 @@ impl PartialEq for Frontend {
         // originating HttpFrontend; equality is decided by the same fields
         // the router uses for de-duplication.
         self.cluster_id == other.cluster_id
+            && self.weighted_clusters == other.weighted_clusters
             && self.redirect == other.redirect
             && self.redirect_scheme == other.redirect_scheme
             && self.redirect_template == other.redirect_template
@@ -3472,6 +3488,7 @@ impl Eq for Frontend {}
 impl std::hash::Hash for Frontend {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.cluster_id.hash(state);
+        self.weighted_clusters.hash(state);
         // RedirectPolicy / RedirectScheme are i32-backed proto enums; hash
         // them as i32 to avoid requiring a Hash impl on the generated enum.
         (self.redirect as i32).hash(state);
@@ -3492,6 +3509,7 @@ impl Ord for Frontend {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.cluster_id
             .cmp(&other.cluster_id)
+            .then_with(|| self.weighted_clusters.cmp(&other.weighted_clusters))
             .then_with(|| (self.redirect as i32).cmp(&(other.redirect as i32)))
             .then_with(|| (self.redirect_scheme as i32).cmp(&(other.redirect_scheme as i32)))
             .then_with(|| self.redirect_template.cmp(&other.redirect_template))
@@ -3514,8 +3532,8 @@ impl Frontend {
     /// Coercions:
     /// - `redirect == UNAUTHORIZED` zeroes out rewrite/headers/auth — the
     ///   request will be rejected with a 401 regardless.
-    /// - `redirect == FORWARD` on a clusterless frontend (`cluster_id ==
-    ///   None`) is coerced to `UNAUTHORIZED` (logged as a warning) to
+    /// - `redirect == FORWARD` on a clusterless frontend (no `cluster_id` and
+    ///   no weighted cluster) is coerced to `UNAUTHORIZED` (logged as a warning) to
     ///   avoid a forward loop with no backend.
     /// - `redirect == ANSWER` zeroes out rewrite/headers/redirect template
     ///   like `UNAUTHORIZED`, keeps the HSTS edit, and records
@@ -3523,7 +3541,8 @@ impl Frontend {
     ///   cluster.
     ///
     /// Returns [`RouterError::InvalidAnswerPolicy`] when the policy and
-    /// `front.answer_status` disagree, and [`RouterError::InvalidHostRewrite`] /
+    /// `front.answer_status` disagree, [`RouterError::InvalidWeightedClusters`]
+    /// when `front.weighted_clusters` cannot share the requests, and [`RouterError::InvalidHostRewrite`] /
     /// [`RouterError::InvalidPathRewrite`] when a rewrite template fails to
     /// parse against the rule's capture caps. A `rewrite_host` with no
     /// placeholder that is not `host[:port]` registers with a `warn`: every
@@ -3567,9 +3586,18 @@ impl Frontend {
         let rewrite_host = rewrite_host.filter(|s| !s.is_empty());
         let rewrite_path = rewrite_path.filter(|s| !s.is_empty());
 
+        // Checked again here as the answer status is below, and for the same
+        // reason.
+        let weighted_clusters = WeightedClusters::of(front, redirect)?.map(Rc::new);
+        debug_assert!(
+            weighted_clusters.is_none()
+                || (cluster_id.is_none() && redirect == RedirectPolicy::Forward),
+            "weighted clusters stand in for the cluster of a frontend that forwards"
+        );
+
         let deny = match (&cluster_id, redirect) {
             (_, RedirectPolicy::Unauthorized) => true,
-            (None, RedirectPolicy::Forward) => {
+            (None, RedirectPolicy::Forward) if weighted_clusters.is_none() => {
                 let (domain_kind, domain_bytes) = match &domain_rule {
                     DomainRule::Any => ("any", 0),
                     DomainRule::Exact(value) => ("exact", value.len()),
@@ -3644,8 +3672,13 @@ impl Frontend {
                 "a deny or answer frontend carries the HSTS edit alone"
             );
 
+            debug_assert!(
+                weighted_clusters.is_none(),
+                "a frontend that answers by itself shares no request"
+            );
             return Ok(Self {
                 cluster_id,
+                weighted_clusters: None,
                 redirect,
                 redirect_scheme,
                 redirect_template: None,
@@ -3820,6 +3853,7 @@ impl Frontend {
 
         Ok(Frontend {
             cluster_id,
+            weighted_clusters,
             redirect,
             redirect_scheme,
             redirect_template,
@@ -3850,6 +3884,7 @@ impl Frontend {
     pub(crate) fn minimal_forward(cluster_id: ClusterId) -> Self {
         Self {
             cluster_id: Some(cluster_id),
+            weighted_clusters: None,
             redirect: RedirectPolicy::Forward,
             redirect_scheme: RedirectScheme::UseSame,
             redirect_template: None,
@@ -3880,6 +3915,7 @@ impl Frontend {
     pub(crate) fn minimal_deny() -> Self {
         Self {
             cluster_id: None,
+            weighted_clusters: None,
             redirect: RedirectPolicy::Unauthorized,
             redirect_scheme: RedirectScheme::UseSame,
             redirect_template: None,
@@ -3940,6 +3976,11 @@ fn append_original_query(mut rewritten: String, original_query: &[u8]) -> String
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteResult {
     pub cluster_id: Option<ClusterId>,
+    /// The clusters that share the requests of the frontend, which then has no
+    /// `cluster_id` (sozu-proxy/sozu#2009). The lookup chooses none:
+    /// `Router::route_from_request` (`crates/proto/src/protocol/mux/router.rs`)
+    /// draws one per request.
+    pub weighted_clusters: Option<Rc<WeightedClusters>>,
     pub redirect: RedirectPolicy,
     pub redirect_scheme: RedirectScheme,
     pub redirect_template: Option<String>,
@@ -3960,6 +4001,7 @@ impl RouteResult {
     pub fn deny(cluster_id: Option<ClusterId>) -> Self {
         Self {
             cluster_id,
+            weighted_clusters: None,
             redirect: RedirectPolicy::Unauthorized,
             redirect_scheme: RedirectScheme::UseSame,
             redirect_template: None,
@@ -3979,6 +4021,7 @@ impl RouteResult {
     pub fn forward(cluster_id: ClusterId) -> Self {
         Self {
             cluster_id: Some(cluster_id),
+            weighted_clusters: None,
             redirect: RedirectPolicy::Forward,
             redirect_scheme: RedirectScheme::UseSame,
             redirect_template: None,
@@ -4023,6 +4066,8 @@ impl RouteResult {
             );
             return Self {
                 cluster_id: frontend.cluster_id.clone(),
+                // Always `None`: only a frontend that forwards has some.
+                weighted_clusters: frontend.weighted_clusters.clone(),
                 redirect: frontend.redirect,
                 redirect_scheme: frontend.redirect_scheme,
                 redirect_template: frontend.redirect_template.clone(),
@@ -4067,6 +4112,7 @@ impl RouteResult {
 
         Self {
             cluster_id: frontend.cluster_id.clone(),
+            weighted_clusters: frontend.weighted_clusters.clone(),
             redirect: frontend.redirect,
             redirect_scheme: frontend.redirect_scheme,
             redirect_template: frontend.redirect_template.clone(),
@@ -4174,7 +4220,7 @@ impl RouteResult {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use quickcheck::{Arbitrary, Gen, TestResult, quickcheck};
 
@@ -4214,7 +4260,7 @@ mod tests {
         );
     }
 
-    fn test_http_frontend() -> HttpFrontend {
+    pub(crate) fn test_http_frontend() -> HttpFrontend {
         HttpFrontend {
             cluster_id: Some("cluster".into()),
             address: "127.0.0.1:8080"
@@ -4237,6 +4283,7 @@ mod tests {
             header_predicates: Vec::new(),
             answer_status: None,
             priority: None,
+            weighted_clusters: Vec::new(),
         }
     }
 
@@ -4560,6 +4607,7 @@ mod tests {
             tags: None,
             inherits_listener_hsts: true,
             answer_status: None,
+            weighted_clusters: None,
         };
         let new_hsts = HstsConfig {
             enabled: Some(true),
@@ -4613,6 +4661,7 @@ mod tests {
             tags: None,
             inherits_listener_hsts: true,
             answer_status: None,
+            weighted_clusters: None,
         };
         let new_edit = build_listener_hsts_edit(None);
         let rebuilt = rebuild_with_listener_hsts(&frontend, new_edit.as_ref());
@@ -4645,6 +4694,7 @@ mod tests {
             tags: None,
             inherits_listener_hsts: true,
             answer_status: None,
+            weighted_clusters: None,
         };
         let new_hsts = HstsConfig {
             enabled: Some(false),
@@ -4690,6 +4740,7 @@ mod tests {
             tags: None,
             inherits_listener_hsts: true,
             answer_status: None,
+            weighted_clusters: None,
         };
         let explicit = Frontend {
             cluster_id: Some("legacy".into()),
@@ -4711,6 +4762,7 @@ mod tests {
             tags: None,
             inherits_listener_hsts: false,
             answer_status: None,
+            weighted_clusters: None,
         };
         router.pre.push(ListedRule {
             domain: DomainRule::Any,
@@ -5649,6 +5701,74 @@ mod tests {
             .lookup("example.com", "/", &method)
             .expect("the forwarding frontend must match");
         assert_eq!(route.answer_status, None);
+    }
+
+    /// A lookup answers with the clusters that share the requests of a
+    /// frontend and chooses none, under every reading of the path. It is not
+    /// a frontend without a cluster, which refuses its requests, and neither
+    /// an HSTS default that comes to the listener nor a replacement of its
+    /// weights makes it one (sozu-proxy/sozu#2009).
+    ///
+    /// TO SEE THIS RED: in `Frontend::new`, deny a clusterless forward
+    /// whatever its weighted clusters. Or in `Router::build_http_front`, take
+    /// them out of `has_policy`. Or give `weighted_clusters: None` in
+    /// `RouteResult::from_frontend`.
+    #[test]
+    fn a_lookup_gives_the_weighted_clusters_and_chooses_none() {
+        use sozu_command::proto::command::WeightedCluster;
+
+        let get = Method::new(&b"GET"[..]);
+        for position in [RulePosition::Pre, RulePosition::Tree, RulePosition::Post] {
+            let front = |blue, green| HttpFrontend {
+                cluster_id: None,
+                position,
+                weighted_clusters: vec![
+                    WeightedCluster::new("blue", blue),
+                    WeightedCluster::new("green", green),
+                ],
+                ..test_http_frontend()
+            };
+            let shares = |router: &Router| {
+                let route = router
+                    .lookup("example.com", "/a%2Fb", &get)
+                    .expect("the frontend matches");
+                assert_eq!(route.cluster_id, None);
+                assert_eq!(route.redirect, RedirectPolicy::Forward);
+                let clusters = route.weighted_clusters.expect("two clusters share it");
+                (0..4)
+                    .filter(|number| clusters.draw(|_| *number).as_ref() == "green")
+                    .count()
+            };
+            let mut router = Router::new();
+            router
+                .add_http_front(&front(3, 1))
+                .expect("the frontend registers");
+            assert_eq!(shares(&router), 1);
+
+            let replacement = router
+                .prepare_replacement(&front(1, 3), HstsOrigin::InheritedFromListenerDefault)
+                .expect("the frontend exists");
+            router.commit_replacement(replacement);
+            assert_eq!(shares(&router), 3);
+
+            let hsts = HstsConfig {
+                enabled: Some(true),
+                max_age: Some(60),
+                ..Default::default()
+            };
+            assert_eq!(router.refresh_inheriting_hsts(Some(&hsts)), 1);
+            assert_eq!(shares(&router), 3);
+
+            let refused = HttpFrontend {
+                hostname: "other.example.com".to_owned(),
+                ..front(0, 0)
+            };
+            assert!(matches!(
+                router.add_http_front(&refused),
+                Err(RouterError::InvalidWeightedClusters(_))
+            ));
+            assert!(!router.has_hostname("other.example.com"));
+        }
     }
 
     /// Two answer frontends that differ by their status alone are different

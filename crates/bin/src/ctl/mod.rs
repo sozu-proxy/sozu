@@ -427,9 +427,10 @@ fn entry_name(order: &RequestType, next: Option<&RequestType>) -> String {
             Some(method) => format!("{method}, "),
             None => String::new(),
         };
+        let clusters: Vec<&str> = front.clusters().collect();
         return format!(
             "frontend {}/{} ({method}{}) on {}",
-            front.cluster_id.as_deref().unwrap_or_default(),
+            clusters.join(","),
             front.hostname,
             front.path,
             front.address,
@@ -969,6 +970,7 @@ mod tests {
                 header_predicates: Vec::new(),
                 answer_status: None,
                 priority: None,
+                weighted_clusters: Vec::new(),
             };
             redirect_page(&frontend).map(|(status, page)| (status, page.to_owned()))
         };

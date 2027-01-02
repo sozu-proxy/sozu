@@ -611,7 +611,7 @@ pub fn sanitize_for_audit_kv(s: &str) -> String {
 }
 
 /// The names of the columns of an audit line.
-pub(super) const AUDIT_COLUMNS: [&str; 26] = [
+pub(super) const AUDIT_COLUMNS: [&str; 27] = [
     "ts",
     "verb",
     "actor_uid",
@@ -635,6 +635,7 @@ pub(super) const AUDIT_COLUMNS: [&str; 26] = [
     "request_sha256",
     "lease_id",
     "metric_detail_reason",
+    "weighted_clusters",
     "sozu_version",
     "build_git_sha",
     "boot_generation",

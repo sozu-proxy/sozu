@@ -2524,10 +2524,24 @@ impl<R: Runtime> Worker<R> {
             }
             if matches!(
                 request.content.request_type,
-                Some(RequestType::ReplaceHttpFrontend(_) | RequestType::ReplaceHttpsFrontend(_))
+                Some(
+                    RequestType::ReplaceHttpFrontend(_)
+                        | RequestType::ReplaceHttpFrontendWithWeightedClusters(_)
+                        | RequestType::ReplaceHttpsFrontend(_)
+                        | RequestType::ReplaceHttpsFrontendWithWeightedClusters(_)
+                )
             ) {
                 // The proxies look the rule up by its route alone: they would
                 // replace the one of another cluster, and no undo would follow.
+                push_queue(WorkerResponse::error(
+                    request.id,
+                    format!("Could not execute order on config state: {e}"),
+                ));
+                return Ok(());
+            }
+            if matches!(e, StateError::ClusterSharesFrontends { .. }) {
+                // Frontends still give this cluster a share of their requests: it
+                // stays, in the proxies as in the state (sozu-proxy/sozu#2009).
                 push_queue(WorkerResponse::error(
                     request.id,
                     format!("Could not execute order on config state: {e}"),
@@ -13578,6 +13592,74 @@ mod remove_cluster_cascade_tests {
             .frontend_from_request(hostname, path, &Method::Get, &crate::router::NoHeaders)
             .ok()
             .map(|route| route.cluster_id.map(|id| id.to_string()))
+    }
+
+    /// A cluster that shares requests stays, with its routes: the worker answers an error
+    /// to its removal and touches no proxy. Once a replacement no longer names it, it
+    /// goes, and the route of the others stays (sozu-proxy/sozu#2009).
+    ///
+    /// TO SEE THIS RED: in `Worker::notify_proxys_inner`, drop the early answer to
+    /// `StateError::ClusterSharesFrontends`: the worker answers ok. Or drop
+    /// `ReplaceHttpFrontendWithWeightedClusters` from `HttpProxy::notify`.
+    #[test]
+    fn a_worker_keeps_a_cluster_that_shares_requests() {
+        use sozu_command::proto::command::WeightedCluster;
+
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let mut server = bare_server();
+        let shared = |targets: &[(&str, u32)]| RequestHttpFrontend {
+            address,
+            weighted_clusters: targets
+                .iter()
+                .map(|(cluster_id, weight)| WeightedCluster::new(*cluster_id, *weight))
+                .collect(),
+            ..http_front(None, "shared.test", "/")
+        };
+        let listener = ListenerBuilder::new_http(address).to_http(None);
+        let mut orders = vec![RequestType::AddHttpListener(
+            listener.expect("an HTTP listener"),
+        )];
+        for cluster_id in ["blue", "green"] {
+            orders.push(RequestType::AddCluster(Cluster {
+                cluster_id: cluster_id.to_owned(),
+                ..Default::default()
+            }));
+        }
+        orders.push(RequestType::add_http_frontend(shared(&[
+            ("blue", 95),
+            ("green", 5),
+        ])));
+        let mut ask = |order: RequestType| {
+            let answers = send(&mut server, "order", order);
+            let refused = answers.iter().any(|answer| answer.is_failure());
+            let http = server.http.borrow();
+            let token = http
+                .listener_token(&SocketAddr::from(address).into())
+                .expect("the listener has a token");
+            let listener = http.get_listener(&token).expect("the listener exists");
+            let route = listener.borrow().frontend_from_request(
+                "shared.test",
+                "/",
+                &Method::Get,
+                &crate::router::NoHeaders,
+            );
+            let shares = route.ok().and_then(|route| route.weighted_clusters);
+            let is_known = server.config_state.clusters.contains_key("green");
+            (refused, shares.is_some(), is_known)
+        };
+        for order in orders {
+            assert!(!ask(order).0);
+        }
+
+        let removal = || RequestType::RemoveCluster("green".to_owned());
+        assert_eq!(ask(removal()), (true, true, true));
+        let blue = ReplaceHttpFrontend {
+            frontend: shared(&[("blue", 1)]),
+            current_cluster_id: None,
+        };
+        let order = RequestType::replace_http_frontend(blue);
+        assert_eq!(ask(order), (false, true, true));
+        assert_eq!(ask(removal()), (false, true, false));
     }
 
     /// A worker applies a replacement to its state and to its listener together: the

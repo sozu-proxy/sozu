@@ -457,7 +457,8 @@ Steps:
    - mutating verbs that also need worker fan-out
      (`AddCluster`, `Add*Frontend`, `Add*Listener`, `AddCertificate`,
      `RemoveBackend`, `Update*Listener`, `ReplaceCertificate`,
-     `ReplaceHttpFrontend`, `ReplaceHttpsFrontend`, `ConfigureMetrics`,
+     `ReplaceHttpFrontend`, `ReplaceHttpsFrontend` and their
+     `…WithWeightedClusters` twins, `ConfigureMetrics`,
      …) go through `worker_request` (`requests.rs`) which records a `WorkerTask` and sends to
      every running worker;
    - query verbs (`QueryClusters*`, `QueryCertificatesFromWorkers`,
@@ -639,6 +640,17 @@ the old frontend back. The order does not carry it, so its inverse comes from
 `ConfigState::undo_for` too, on every path. Before the state takes the order,
 `validate_frontend_request` (`requests.rs`) holds the new frontend to the rules of an
 add, and refuses an `hsts` policy on plain HTTP, as every worker would.
+
+A frontend that several clusters share (`weighted_clusters`) belongs to each of them, and
+an order names it by any of them (`is_about`, `crates/command/src/state.rs`). The state
+refuses to remove such a cluster (`StateError::ClusterSharesFrontends`), so the main process
+asks no worker, and a worker that gets the order answers an error and keeps the cluster in
+its proxies too. A removal or a replacement still in flight has taken the frontend out of
+the state, and its cluster can then go. If no worker took the order, `ConfigState::undo` gives
+the frontend back whole, where it would leave out an ordinary one of the removed cluster
+(`Undo::drop_replaced_frontend_of`): its other clusters still answer, and the share of the
+one that is gone is answered 503. `a_shared_frontend_comes_back_whole_from_an_order_without_an_answer`
+(`rollback.rs`) holds it.
 
 A reload replaces the HTTP and HTTPS frontends that the state holds and that differ in
 the file. `load_static_config` takes them out of the orders of the file first

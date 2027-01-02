@@ -5260,9 +5260,12 @@ impl<
                 let proxy_ref = proxy.borrow();
                 let backend_registry = &self.backend_registry;
                 let retired = |backend: &BackendId| backend_registry.is_retired(backend);
+                let backends = &self.backends;
+                let draw_below = |total| backends.borrow_mut().draw_below(total);
                 let max_connection_attempts = proxy_ref.sessions().borrow().max_connection_attempts;
                 let view = router::RoutingView::new(proxy_ref.clusters(), proxy_ref.kind())
                     .with_backend_retired(&retired)
+                    .with_draw(&draw_below)
                     .with_max_connection_attempts(max_connection_attempts);
                 let linked = self
                     .router

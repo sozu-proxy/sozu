@@ -16,7 +16,10 @@ use prost::{Message, UnknownEnumValue};
 use crate::{
     ObjectKind,
     certificate::{CertificateError, Fingerprint, IgnoredBlocks, calculate_fingerprint},
-    config::{h2_stream_read_grace_maximum, validate_answer_policy, validate_sni_pattern},
+    config::{
+        h2_stream_read_grace_maximum, validate_answer_policy, validate_sni_pattern,
+        validate_weighted_clusters,
+    },
     listener_key::{InterfaceError, ListenerKey, validate_listener_interface},
     proto::{
         command::{
@@ -99,6 +102,7 @@ pub fn rollback_request(request: &RequestType) -> Option<Request> {
         | RequestType::AddHttpFrontendWithAnswer(front)
         | RequestType::AddHttpFrontendWithPriority(front)
         | RequestType::AddHttpFrontendWithExtendedRedirect(front)
+        | RequestType::AddHttpFrontendWithWeightedClusters(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
             RequestType::remove_http_frontend(front.clone())
         }
@@ -107,6 +111,7 @@ pub fn rollback_request(request: &RequestType) -> Option<Request> {
         | RequestType::AddHttpsFrontendWithAnswer(front)
         | RequestType::AddHttpsFrontendWithPriority(front)
         | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
+        | RequestType::AddHttpsFrontendWithWeightedClusters(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
             RequestType::remove_https_frontend(front.clone())
         }
@@ -144,11 +149,16 @@ pub fn rollback_key(inverse: &Request) -> Option<String> {
         | RequestType::AddHttpFrontendWithAnswer(front)
         | RequestType::AddHttpFrontendWithPriority(front)
         | RequestType::AddHttpFrontendWithExtendedRedirect(front)
+        | RequestType::AddHttpFrontendWithWeightedClusters(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front)
         | RequestType::RemoveHttpFrontend(front)
         | RequestType::RemoveHttpFrontendWithHeaderPredicates(front)
         | RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
             frontend: front, ..
+        })
+        | RequestType::ReplaceHttpFrontendWithWeightedClusters(ReplaceHttpFrontend {
+            frontend: front,
+            ..
         }) => {
             format!("http-frontend:{front}")
         }
@@ -157,11 +167,16 @@ pub fn rollback_key(inverse: &Request) -> Option<String> {
         | RequestType::AddHttpsFrontendWithAnswer(front)
         | RequestType::AddHttpsFrontendWithPriority(front)
         | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
+        | RequestType::AddHttpsFrontendWithWeightedClusters(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front)
         | RequestType::RemoveHttpsFrontend(front)
         | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front)
         | RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
             frontend: front, ..
+        })
+        | RequestType::ReplaceHttpsFrontendWithWeightedClusters(ReplaceHttpFrontend {
+            frontend: front,
+            ..
         }) => {
             format!("https-frontend:{front}")
         }
@@ -232,6 +247,8 @@ impl Undo {
                 Some(RequestType::ReplaceHttpsFrontend(replace)) => {
                     (replace, RequestType::remove_https_frontend)
                 }
+                // A frontend with weighted clusters comes back whole: only the share of
+                // the removed one has nowhere to go, and answers 503.
                 _ => return,
             };
         if replace.frontend.cluster_id.as_deref() != Some(cluster_id) {
@@ -250,24 +267,42 @@ impl Undo {
     }
 }
 
-/// Whether two frontends, or a frontend and an order, name one cluster. An absent one
-/// and an empty one, which a client can send, both stand for no cluster.
-fn is_same_cluster(one: Option<&str>, other: Option<&str>) -> bool {
-    one.unwrap_or_default() == other.unwrap_or_default()
+/// Whether `stored` routes to `cluster_id`, or to no cluster if that is empty: a client
+/// can send an empty one for none.
+fn is_routed_to(stored: &HttpFrontend, cluster_id: &str) -> bool {
+    if cluster_id.is_empty() {
+        stored.clusters().all(str::is_empty)
+    } else {
+        stored.routes_to(cluster_id)
+    }
+}
+
+/// Whether `order`, which names a frontend by its route key, is about `stored`: they
+/// have a cluster in common, or neither has any. The route key names no cluster, so an
+/// order given late can find the frontend of another one there. One cluster of a
+/// frontend that has several names it as well as them all (sozu-proxy/sozu#2009).
+fn is_about(order: &RequestHttpFrontend, stored: &HttpFrontend) -> bool {
+    let mut named = order
+        .clusters()
+        .filter(|cluster_id| !cluster_id.is_empty())
+        .peekable();
+    if named.peek().is_none() {
+        return is_routed_to(stored, "");
+    }
+    named.any(|cluster_id| is_routed_to(stored, cluster_id))
 }
 
 /// The stored frontend that `replace` may replace: the one under its route key, if it
-/// routes to the cluster of the new one already, or to the cluster that the order names
-/// as the current one ([`is_same_cluster`]).
+/// routes to a cluster of the new one already ([`is_about`]), or to the cluster that the
+/// order names as the current one ([`is_routed_to`]).
 fn replaceable<'a>(
     fronts: &'a BTreeMap<String, HttpFrontend>,
     replace: &ReplaceHttpFrontend,
 ) -> Option<&'a HttpFrontend> {
     fronts.get(&replace.frontend.to_string()).filter(|stored| {
-        let held = stored.cluster_id.as_deref();
         let current = replace.current_cluster_id.as_deref();
-        is_same_cluster(held, replace.frontend.cluster_id.as_deref())
-            || current.is_some_and(|current| is_same_cluster(held, Some(current)))
+        is_about(&replace.frontend, stored)
+            || current.is_some_and(|current| is_routed_to(stored, current))
     })
 }
 
@@ -311,6 +346,20 @@ pub enum StateError {
     ClusterNotFound {
         kind: ObjectKind,
         cluster_id: String,
+    },
+    /// The cluster to remove shares the requests of HTTP or HTTPS frontends with
+    /// others (`weighted_clusters`, sozu-proxy/sozu#2009). Its removal would
+    /// either take their routes from the other clusters, or give its share to
+    /// them: the frontends change first. `cluster_id` is protected material in
+    /// error text, as in [`Self::ClusterNotFound`].
+    #[error(
+        "the cluster (cluster_id_bytes={}) is one of the weighted clusters of {frontends} \
+         frontend(s): replace or remove them first, a weight of 0 is not enough",
+        .cluster_id.len()
+    )]
+    ClusterSharesFrontends {
+        cluster_id: String,
+        frontends: usize,
     },
     #[error("Wrong field value: {0}")]
     WrongFieldValue(UnknownEnumValue),
@@ -1014,12 +1063,18 @@ impl ConfigState {
             return Some(rollback);
         }
 
-        // An empty current cluster stands for a new frontend without a cluster.
+        // An empty current cluster stands for a new frontend without a cluster, and any
+        // cluster of the new frontend names it.
         let give_back =
             |stored: &HttpFrontend, replace: &ReplaceHttpFrontend| ReplaceHttpFrontend {
                 frontend: stored.to_owned().into(),
                 current_cluster_id: Some(
-                    replace.frontend.cluster_id.to_owned().unwrap_or_default(),
+                    replace
+                        .frontend
+                        .clusters()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
                 ),
             };
         let inverse = match request {
@@ -1027,9 +1082,7 @@ impl ConfigState {
             | RequestType::RemoveHttpFrontendWithHeaderPredicates(selector) => self
                 .http_fronts
                 .get(&selector.to_string())
-                .filter(|stored| {
-                    is_same_cluster(stored.cluster_id.as_deref(), selector.cluster_id.as_deref())
-                })
+                .filter(|stored| is_about(selector, stored))
                 .cloned()
                 .map(RequestHttpFrontend::from)
                 .map(RequestType::add_http_frontend),
@@ -1037,16 +1090,20 @@ impl ConfigState {
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(selector) => self
                 .https_fronts
                 .get(&selector.to_string())
-                .filter(|stored| {
-                    is_same_cluster(stored.cluster_id.as_deref(), selector.cluster_id.as_deref())
-                })
+                .filter(|stored| is_about(selector, stored))
                 .cloned()
                 .map(RequestHttpFrontend::from)
                 .map(RequestType::add_https_frontend),
-            RequestType::ReplaceHttpFrontend(replace) => replaceable(&self.http_fronts, replace)
-                .map(|stored| RequestType::ReplaceHttpFrontend(give_back(stored, replace))),
-            RequestType::ReplaceHttpsFrontend(replace) => replaceable(&self.https_fronts, replace)
-                .map(|stored| RequestType::ReplaceHttpsFrontend(give_back(stored, replace))),
+            RequestType::ReplaceHttpFrontend(replace)
+            | RequestType::ReplaceHttpFrontendWithWeightedClusters(replace) => {
+                replaceable(&self.http_fronts, replace)
+                    .map(|stored| RequestType::replace_http_frontend(give_back(stored, replace)))
+            }
+            RequestType::ReplaceHttpsFrontend(replace)
+            | RequestType::ReplaceHttpsFrontendWithWeightedClusters(replace) => {
+                replaceable(&self.https_fronts, replace)
+                    .map(|stored| RequestType::replace_https_frontend(give_back(stored, replace)))
+            }
             RequestType::RemoveTcpFrontend(selector) => {
                 let address: SocketAddr = selector.address.into();
                 let sni = selector.sni.as_deref().map(str::to_ascii_lowercase);
@@ -1121,11 +1178,19 @@ impl ConfigState {
             | RequestType::RemoveHttpFrontendWithHeaderPredicates(front)
             | RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
                 frontend: front, ..
+            })
+            | RequestType::ReplaceHttpFrontendWithWeightedClusters(ReplaceHttpFrontend {
+                frontend: front,
+                ..
             }) => self.place_of(front, ObjectKind::HttpFrontend),
             RequestType::RemoveHttpsFrontend(front)
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front)
             | RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
                 frontend: front, ..
+            })
+            | RequestType::ReplaceHttpsFrontendWithWeightedClusters(ReplaceHttpFrontend {
+                frontend: front,
+                ..
             }) => self.place_of(front, ObjectKind::HttpsFrontend),
             _ => None,
         };
@@ -1192,15 +1257,18 @@ impl ConfigState {
     ///   can be back since, without this frontend.
     pub fn undo(&mut self, undo: &Undo) -> Result<Option<Request>, StateError> {
         let applied = match &undo.request.request_type {
-            Some(RequestType::ReplaceHttpFrontend(replace))
-                if !self.http_fronts.contains_key(&replace.frontend.to_string()) =>
-            {
+            Some(
+                RequestType::ReplaceHttpFrontend(replace)
+                | RequestType::ReplaceHttpFrontendWithWeightedClusters(replace),
+            ) if !self.http_fronts.contains_key(&replace.frontend.to_string()) => {
                 RequestType::add_http_frontend(replace.frontend.to_owned()).into()
             }
-            Some(RequestType::ReplaceHttpsFrontend(replace))
-                if !self
-                    .https_fronts
-                    .contains_key(&replace.frontend.to_string()) =>
+            Some(
+                RequestType::ReplaceHttpsFrontend(replace)
+                | RequestType::ReplaceHttpsFrontendWithWeightedClusters(replace),
+            ) if !self
+                .https_fronts
+                .contains_key(&replace.frontend.to_string()) =>
             {
                 RequestType::add_https_frontend(replace.frontend.to_owned()).into()
             }
@@ -1232,9 +1300,14 @@ impl ConfigState {
                 | RequestType::AddHttpFrontendWithAnswer(front)
                 | RequestType::AddHttpFrontendWithPriority(front)
                 | RequestType::AddHttpFrontendWithExtendedRedirect(front)
+                | RequestType::AddHttpFrontendWithWeightedClusters(front)
                 | RequestType::AddHttpFrontendWithHeaderPredicates(front)
                 | RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
                     frontend: front, ..
+                })
+                | RequestType::ReplaceHttpFrontendWithWeightedClusters(ReplaceHttpFrontend {
+                    frontend: front,
+                    ..
                 }),
             ) => (
                 front,
@@ -1247,9 +1320,14 @@ impl ConfigState {
                 | RequestType::AddHttpsFrontendWithAnswer(front)
                 | RequestType::AddHttpsFrontendWithPriority(front)
                 | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
+                | RequestType::AddHttpsFrontendWithWeightedClusters(front)
                 | RequestType::AddHttpsFrontendWithHeaderPredicates(front)
                 | RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
                     frontend: front, ..
+                })
+                | RequestType::ReplaceHttpsFrontendWithWeightedClusters(ReplaceHttpFrontend {
+                    frontend: front,
+                    ..
                 }),
             ) => (
                 front,
@@ -1304,9 +1382,7 @@ impl ConfigState {
             _ => return,
         };
         let key = selector.to_string();
-        if let Some(stored) = fronts.get(&key).filter(|stored| {
-            is_same_cluster(stored.cluster_id.as_deref(), selector.cluster_id.as_deref())
-        }) {
+        if let Some(stored) = fronts.get(&key).filter(|stored| is_about(selector, stored)) {
             selector.position = stored.position.into();
         }
         debug_assert_eq!(
@@ -1364,6 +1440,7 @@ impl ConfigState {
             | RequestType::AddHttpFrontendWithAnswer(front)
             | RequestType::AddHttpFrontendWithPriority(front)
             | RequestType::AddHttpFrontendWithExtendedRedirect(front)
+            | RequestType::AddHttpFrontendWithWeightedClusters(front)
             | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
                 self.add_http_frontend(front)
             }
@@ -1379,6 +1456,7 @@ impl ConfigState {
             | RequestType::AddHttpsFrontendWithAnswer(front)
             | RequestType::AddHttpsFrontendWithPriority(front)
             | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
+            | RequestType::AddHttpsFrontendWithWeightedClusters(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
                 self.add_https_frontend(front)
             }
@@ -1386,10 +1464,12 @@ impl ConfigState {
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front) => {
                 self.remove_https_frontend(front)
             }
-            RequestType::ReplaceHttpFrontend(replace) => {
+            RequestType::ReplaceHttpFrontend(replace)
+            | RequestType::ReplaceHttpFrontendWithWeightedClusters(replace) => {
                 self.replace_frontend_in(replace, ObjectKind::HttpFrontend)
             }
-            RequestType::ReplaceHttpsFrontend(replace) => {
+            RequestType::ReplaceHttpsFrontend(replace)
+            | RequestType::ReplaceHttpsFrontendWithWeightedClusters(replace) => {
                 self.replace_frontend_in(replace, ObjectKind::HttpsFrontend)
             }
             RequestType::AddTcpFrontend(front) => self.add_tcp_frontend(front),
@@ -1604,6 +1684,15 @@ impl ConfigState {
             );
         }
 
+        // Weighted clusters: every way into the maps checks them
+        // (`validate_weighted_clusters`), and they stand in for `cluster_id`.
+        for front in self.http_fronts.values().chain(self.https_fronts.values()) {
+            debug_assert!(
+                front.weighted_clusters.is_empty() || front.cluster_id.is_none(),
+                "a frontend routes to one cluster or shares its requests, never both"
+            );
+        }
+
         // Regex segment numbers: every number belongs to a segment a stored
         // trie rule crosses, as the trie holds an entry only while a rule is
         // below it, and every segment a stored trie rule crosses is numbered
@@ -1688,12 +1777,13 @@ impl ConfigState {
     }
 
     /// Frontends (every protocol) and backends whose owning cluster satisfies
-    /// `owned`. A frontend without a `cluster_id` is never counted. Used by
+    /// `owned`, one of its clusters for a frontend that has several. A frontend
+    /// without a cluster is never counted. Used by
     /// `remove_cluster`'s assertions, and compiled unconditionally for the
     /// same reason as [`Self::count_tcp_frontends_raw`].
     fn count_objects_where(&self, owned: impl Fn(&str) -> bool) -> usize {
         let keyed = |cluster_id: &ClusterId, len: usize| if owned(cluster_id) { len } else { 0 };
-        let routed = |front: &HttpFrontend| front.cluster_id.as_deref().is_some_and(&owned);
+        let routed = |front: &HttpFrontend| front.clusters().any(&owned);
         self.backends
             .iter()
             .map(|(k, v)| keyed(k, v.len()))
@@ -1855,9 +1945,18 @@ impl ConfigState {
     /// it, for every protocol. A frontend without a `cluster_id` (a deny or
     /// answer route) names no cluster and stays. A cluster the state does not
     /// hold is `NotFound`, and then nothing is removed, not even a frontend
-    /// that names it.
+    /// that names it. A cluster that shares the requests of a frontend with
+    /// others stays, and so does everything of it
+    /// ([`StateError::ClusterSharesFrontends`]).
     fn remove_cluster(&mut self, cluster_id: &str) -> Result<(), StateError> {
         let before = self.clusters.len();
+        let frontends = self.count_frontends_shared_by(cluster_id);
+        if frontends > 0 && self.clusters.contains_key(cluster_id) {
+            return Err(StateError::ClusterSharesFrontends {
+                cluster_id: cluster_id.to_owned(),
+                frontends,
+            });
+        }
         match self.clusters.remove(cluster_id) {
             Some(_) => {
                 #[cfg(debug_assertions)]
@@ -1921,13 +2020,25 @@ impl ConfigState {
         }
     }
 
+    /// How many HTTP and HTTPS frontends share their requests between
+    /// `cluster_id` and others (`HttpFrontend::weighted_clusters`,
+    /// `crates/command/src/response.rs`), whatever its weight.
+    fn count_frontends_shared_by(&self, cluster_id: &str) -> usize {
+        self.http_fronts
+            .values()
+            .chain(self.https_fronts.values())
+            .filter(|front| !front.weighted_clusters.is_empty() && front.routes_to(cluster_id))
+            .count()
+    }
+
     /// The removal orders for every frontend and backend
     /// `ConfigState::remove_cluster` would remove with `cluster_id`, or none when
-    /// the state does not hold that cluster. A worker reads them from its own
-    /// state before applying a `RemoveCluster` to it, then applies them to
+    /// the state does not hold that cluster or keeps it. A worker reads them from
+    /// its own state before applying a `RemoveCluster` to it, then applies them to
     /// its proxies so they drop what the state drops.
     pub fn cluster_removal_requests(&self, cluster_id: &str) -> Vec<Request> {
-        if !self.clusters.contains_key(cluster_id) {
+        if !self.clusters.contains_key(cluster_id) || self.count_frontends_shared_by(cluster_id) > 0
+        {
             return Vec::new();
         }
         let owned = |front: &&HttpFrontend| front.cluster_id.as_deref() == Some(cluster_id);
@@ -2017,24 +2128,24 @@ impl ConfigState {
     /// cluster (or a route with no cluster) now holds the same key or
     /// address, which one: that object is not removed.
     pub fn removed_with_its_cluster_message(&self, request: &Request) -> String {
+        let owner_of = |stored: &HttpFrontend| {
+            let clusters: Vec<_> = stored.clusters().collect();
+            (!clusters.is_empty()).then(|| clusters.join(", "))
+        };
         let (cluster_id, owner) = match &request.request_type {
             Some(
                 RequestType::RemoveHttpFrontend(front)
                 | RequestType::RemoveHttpFrontendWithHeaderPredicates(front),
             ) => (
                 front.cluster_id.clone(),
-                self.http_fronts
-                    .get(&front.to_string())
-                    .map(|stored| stored.cluster_id.as_deref().map(str::to_owned)),
+                self.http_fronts.get(&front.to_string()).map(owner_of),
             ),
             Some(
                 RequestType::RemoveHttpsFrontend(front)
                 | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front),
             ) => (
                 front.cluster_id.clone(),
-                self.https_fronts
-                    .get(&front.to_string())
-                    .map(|stored| stored.cluster_id.as_deref().map(str::to_owned)),
+                self.https_fronts.get(&front.to_string()).map(owner_of),
             ),
             Some(RequestType::RemoveTcpFrontend(front)) => {
                 let address: SocketAddr = front.address.into();
@@ -2988,6 +3099,21 @@ impl ConfigState {
                 reason,
             });
         }
+        if let Err(reason) = validate_weighted_clusters(
+            front.cluster_id.as_deref(),
+            front.redirect,
+            &front.weighted_clusters,
+        ) {
+            debug_assert_eq!(
+                fronts.len(),
+                before,
+                "rejected weighted clusters must not mutate the map"
+            );
+            return Err(StateError::InvalidValue {
+                field: "weighted_clusters",
+                reason,
+            });
+        }
         let added =
             front
                 .clone()
@@ -3070,12 +3196,10 @@ impl ConfigState {
         let before = fronts.len();
         // The route key names no cluster: a key freed by one cluster's
         // removal can be taken by another. Match the stored frontend only if
-        // it belongs to the cluster the removal names, or a late removal for
+        // it belongs to a cluster the removal names, or a late removal for
         // the first cluster would evict the second one's route.
         match fronts.get(&key) {
-            Some(stored)
-                if is_same_cluster(stored.cluster_id.as_deref(), front.cluster_id.as_deref()) =>
-            {
+            Some(stored) if is_about(front, stored) => {
                 if segments.is_empty() && !regex_segments(stored).is_empty() {
                     number_inherited_segments(fronts, order, segments, others, next_order);
                 }
@@ -3157,6 +3281,16 @@ impl ConfigState {
         if let Err(reason) = validate_answer_policy(front.redirect, front.answer_status) {
             return Err(StateError::InvalidValue {
                 field: "answer_status",
+                reason,
+            });
+        }
+        if let Err(reason) = validate_weighted_clusters(
+            front.cluster_id.as_deref(),
+            front.redirect,
+            &front.weighted_clusters,
+        ) {
+            return Err(StateError::InvalidValue {
+                field: "weighted_clusters",
                 reason,
             });
         }
@@ -3986,6 +4120,7 @@ impl ConfigState {
             | RequestType::AddHttpFrontendWithAnswer(front)
             | RequestType::AddHttpFrontendWithPriority(front)
             | RequestType::AddHttpFrontendWithExtendedRedirect(front)
+            | RequestType::AddHttpFrontendWithWeightedClusters(front)
             | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
                 is_absent(&self.http_listeners, front.address)
             }
@@ -3994,6 +4129,7 @@ impl ConfigState {
             | RequestType::AddHttpsFrontendWithAnswer(front)
             | RequestType::AddHttpsFrontendWithPriority(front)
             | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
+            | RequestType::AddHttpsFrontendWithWeightedClusters(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
                 is_absent(&self.https_listeners, front.address)
             }
@@ -4483,6 +4619,55 @@ impl ConfigState {
         v
     }
 
+    /// Add to `requests`, those of a [`Self::diff`] towards this state, the removal of
+    /// `cluster_id`, which this state does not hold and which shares the requests of a
+    /// frontend in the state that the diff starts from. The frontends are those of this
+    /// state by then. It can still have some that name the cluster, as a frontend can
+    /// name one that does not exist: they are added back once the removal is over.
+    fn push_shared_cluster_removal(&self, cluster_id: &ClusterId, requests: &mut Vec<Request>) {
+        debug_assert!(
+            !self.clusters.contains_key(cluster_id),
+            "the target of the diff does not hold the cluster to remove"
+        );
+        let mut back: Vec<Request> = Vec::new();
+        for (fronts, order, segments, add, remove) in [
+            (
+                &self.http_fronts,
+                &self.http_fronts_order,
+                &self.http_regex_segments_order,
+                RequestType::add_http_frontend as fn(RequestHttpFrontend) -> RequestType,
+                RequestType::remove_http_frontend as fn(RequestHttpFrontend) -> RequestType,
+            ),
+            (
+                &self.https_fronts,
+                &self.https_fronts_order,
+                &self.https_regex_segments_order,
+                RequestType::add_https_frontend,
+                RequestType::remove_https_frontend,
+            ),
+        ] {
+            for (_, front) in fronts_in_replay_order(fronts, order, segments, None) {
+                if !front.routes_to(cluster_id) {
+                    continue;
+                }
+                if !front.weighted_clusters.is_empty() {
+                    requests.push(remove(front.to_owned().into()).into());
+                }
+                back.push(add(front.to_owned().into()).into());
+            }
+        }
+        let tcp_fronts = self.tcp_fronts.get(cluster_id).into_iter().flatten();
+        back.extend(
+            tcp_fronts.map(|front| RequestType::AddTcpFrontend(front.clone().into()).into()),
+        );
+        let udp_fronts = self.udp_fronts.get(cluster_id).into_iter().flatten();
+        back.extend(
+            udp_fronts.map(|front| RequestType::AddUdpFrontend(front.clone().into()).into()),
+        );
+        requests.push(RequestType::RemoveCluster(cluster_id.to_string()).into());
+        requests.append(&mut back);
+    }
+
     pub fn diff(&self, other: &ConfigState) -> Vec<Request> {
         let my_tcp_listeners: HashSet<&ListenerKey> = self.tcp_listeners.keys().collect();
         let their_tcp_listeners: HashSet<&ListenerKey> = other.tcp_listeners.keys().collect();
@@ -4863,6 +5048,10 @@ impl ConfigState {
         }
 
         let mut removed_clusters: Vec<&ClusterId> = Vec::new();
+        // A cluster that shares the requests of a frontend is only removed once
+        // that frontend no longer names it (`Self::remove_cluster`): its removal
+        // follows the frontend orders below.
+        let mut shared_clusters: Vec<&ClusterId> = Vec::new();
         // A cluster that gains a health check port while `self` still holds a
         // unix backend for it is refused until that backend is replaced
         // (`Self::health_check_port_unix_conflict`): its `AddCluster` follows
@@ -4881,6 +5070,9 @@ impl ConfigState {
                     } else {
                         v.push(add);
                     }
+                }
+                DiffResult::Removed if self.count_frontends_shared_by(cluster_id) > 0 => {
+                    shared_clusters.push(cluster_id);
                 }
                 DiffResult::Removed => {
                     removed_clusters.push(cluster_id);
@@ -5074,6 +5266,10 @@ impl ConfigState {
 
         for &(_, front) in added_udp_fronts {
             v.push(RequestType::AddUdpFrontend(front.clone().into()).into());
+        }
+
+        for cluster_id in shared_clusters {
+            other.push_shared_cluster_removal(cluster_id, &mut v);
         }
 
         // Certificates have two observable dimensions beyond their map key:
@@ -5371,19 +5567,12 @@ impl ConfigState {
             })
             .collect();
 
-        for front in self.http_fronts.values() {
-            if let Some(cluster_id) = &front.cluster_id
-                && let Some(hasher) = hm.get_mut(cluster_id)
-            {
-                front.hash(hasher);
-            }
-        }
-
-        for front in self.https_fronts.values() {
-            if let Some(cluster_id) = &front.cluster_id
-                && let Some(hasher) = hm.get_mut(cluster_id)
-            {
-                front.hash(hasher);
+        // A frontend with several clusters counts in the hash of each one.
+        for front in self.http_fronts.values().chain(self.https_fronts.values()) {
+            for cluster_id in front.clusters() {
+                if let Some(hasher) = hm.get_mut(cluster_id) {
+                    front.hash(hasher);
+                }
             }
         }
 
@@ -5418,7 +5607,7 @@ impl ConfigState {
             .http_fronts
             .values()
             .chain(self.https_fronts.values())
-            .filter(|front| front.cluster_id.as_deref() == Some(cluster_id))
+            .filter(|front| front.routes_to(cluster_id))
         {
             fold.record(frontend.tags.as_ref());
         }
@@ -5457,14 +5646,14 @@ impl ConfigState {
         let http_frontends: Vec<RequestHttpFrontend> = self
             .http_fronts
             .values()
-            .filter(|front| front.cluster_id.as_deref() == Some(cluster_id))
+            .filter(|front| front.routes_to(cluster_id))
             .map(|front| front.clone().into())
             .collect();
 
         let https_frontends: Vec<RequestHttpFrontend> = self
             .https_fronts
             .values()
-            .filter(|front| front.cluster_id.as_deref() == Some(cluster_id))
+            .filter(|front| front.routes_to(cluster_id))
             .map(|front| front.clone().into())
             .collect();
 
@@ -5523,21 +5712,11 @@ impl ConfigState {
     ) -> HashSet<ClusterId> {
         let mut cluster_ids: HashSet<ClusterId> = HashSet::new();
 
-        self.http_fronts.values().for_each(|front| {
-            if domain_check(&front.hostname, &front.path, &hostname, &path)
-                && let Some(id) = &front.cluster_id
-            {
-                cluster_ids.insert(id.clone());
+        for front in self.http_fronts.values().chain(self.https_fronts.values()) {
+            if domain_check(&front.hostname, &front.path, &hostname, &path) {
+                cluster_ids.extend(front.clusters().map(ClusterId::from));
             }
-        });
-
-        self.https_fronts.values().for_each(|front| {
-            if domain_check(&front.hostname, &front.path, &hostname, &path)
-                && let Some(id) = &front.cluster_id
-            {
-                cluster_ids.insert(id.clone());
-            }
-        });
+        }
 
         cluster_ids
     }
@@ -5585,9 +5764,11 @@ impl ConfigState {
 
         // an HTTP/HTTPS frontend with no cluster is a `Deny` rule: it routes
         // to no cluster at all, so a cluster filter never matches it.
-        let matches_cluster = |cluster_id: Option<&str>| match &filters.cluster_id {
-            Some(wanted) => cluster_id == Some(wanted.as_str()),
-            None => true,
+        let matches_cluster = |front: &HttpFrontend| {
+            filters
+                .cluster_id
+                .as_deref()
+                .is_none_or(|wanted| front.routes_to(wanted))
         };
         let matches_domain = |hostname: &str| match &filters.domain {
             Some(domain) => hostname.contains(domain),
@@ -5597,9 +5778,11 @@ impl ConfigState {
         let mut listed_frontends = ListedFrontends::default();
 
         if filters.http || list_all {
-            for http_frontend in self.http_fronts.iter().filter(|f| {
-                matches_domain(&f.1.hostname) && matches_cluster(f.1.cluster_id.as_deref())
-            }) {
+            for http_frontend in self
+                .http_fronts
+                .iter()
+                .filter(|f| matches_domain(&f.1.hostname) && matches_cluster(f.1))
+            {
                 listed_frontends
                     .http_frontends
                     .push(http_frontend.1.to_owned().into());
@@ -5607,9 +5790,11 @@ impl ConfigState {
         }
 
         if filters.https || list_all {
-            for https_frontend in self.https_fronts.iter().filter(|f| {
-                matches_domain(&f.1.hostname) && matches_cluster(f.1.cluster_id.as_deref())
-            }) {
+            for https_frontend in self
+                .https_fronts
+                .iter()
+                .filter(|f| matches_domain(&f.1.hostname) && matches_cluster(f.1))
+            {
                 listed_frontends
                     .https_frontends
                     .push(https_frontend.1.to_owned().into());
@@ -8336,6 +8521,7 @@ pub(crate) mod tests {
             header_predicates: Vec::new(),
             answer_status: None,
             priority: None,
+            weighted_clusters: Vec::new(),
         };
         let mut state = ConfigState::default();
         state
@@ -8530,6 +8716,7 @@ pub(crate) mod tests {
             header_predicates: Vec::new(),
             answer_status: None,
             priority: None,
+            weighted_clusters: Vec::new(),
         };
         let retained = request
             .clone()

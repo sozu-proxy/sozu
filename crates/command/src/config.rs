@@ -75,7 +75,8 @@ use crate::{
         ProxyProtocolConfig, RedirectPolicy, RedirectScheme, Request, RequestHttpFrontend,
         RequestTcpFrontend, RequestUdpFrontend, RulePosition, ServerConfig, ServerMetricsConfig,
         ShardMode, SocketAddress, TcpListenerConfig, TlsVersion, UdpAffinityKey, UdpClusterConfig,
-        UdpHealthConfig, UdpHealthMode, UdpListenerConfig, WorkerRequest, request::RequestType,
+        UdpHealthConfig, UdpHealthMode, UdpListenerConfig, WeightedCluster, WorkerRequest,
+        request::RequestType,
     },
     trusted_sources::{TrustedSourceError, TrustedSources},
 };
@@ -945,6 +946,26 @@ pub enum ConfigError {
     InvalidAnswerPolicy {
         frontend: String,
         reason: &'static str,
+    },
+    /// The `weighted_clusters` of a frontend do not make a frontend
+    /// (sozu-proxy/sozu#2009). The reason is the one
+    /// [`validate_weighted_clusters`] gives, or that the frontend is not where the
+    /// file declares such a one ([`FileConfig::frontends`]).
+    #[error("invalid weighted_clusters on {frontend}: {reason}")]
+    InvalidWeightedClusters {
+        frontend: String,
+        reason: &'static str,
+    },
+    /// A frontend shares its requests with a cluster that the file does not
+    /// declare, or declares for another protocol: the share of this cluster
+    /// would answer 503 (sozu-proxy/sozu#2009).
+    #[error(
+        "{frontend} names '{cluster_id}' in weighted_clusters, and the file declares no HTTP \
+         cluster of that name"
+    )]
+    UnknownWeightedCluster {
+        frontend: String,
+        cluster_id: String,
     },
     /// A frontend's `path` cannot be the value of its `path_type`: an
     /// `EQUALS_PATH` value that holds a `?` ([`EQUALS_PATH_HOLDS_A_QUERY`]).
@@ -2868,6 +2889,20 @@ pub struct FileClusterFrontendConfig {
     /// highest one answers. Absent means 0, and a negative value ranks after
     /// it. Refused on a TCP or a UDP frontend.
     pub priority: Option<i32>,
+    /// The clusters of the file that share the requests of this frontend, each
+    /// with its weight (sozu-proxy/sozu#2009). Required on a frontend of the top
+    /// level ([`FileConfig::frontends`]), refused on one that a cluster declares.
+    pub weighted_clusters: Option<Vec<WeightedClusterConfig>>,
+}
+
+/// One entry of `frontends.weighted_clusters` (sozu-proxy/sozu#2009):
+/// `{ cluster_id = "blue", weight = 95 }`. Maps to the proto [`WeightedCluster`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeightedClusterConfig {
+    pub cluster_id: String,
+    /// Its share is this weight over the sum of them all; 0 gets no request.
+    pub weight: u32,
 }
 
 /// The position of a frontend that names none, wherever one is deserialized
@@ -3078,6 +3113,13 @@ impl FileClusterFrontendConfig {
             return Err(ConfigError::InvalidFrontendConfig("priority".to_string()));
         }
 
+        // Only a request draws a cluster (sozu-proxy/sozu#2009).
+        if self.weighted_clusters.is_some() {
+            return Err(ConfigError::InvalidFrontendConfig(
+                "weighted_clusters".to_string(),
+            ));
+        }
+
         if !self.tls_versions.is_empty() {
             warn_before_refusal(format_args!(
                 "TCP frontend {}: tls_versions has no effect, the client and the backend \
@@ -3159,7 +3201,51 @@ impl FileClusterFrontendConfig {
         Ok(tcp_front)
     }
 
-    pub fn to_http_front(&self, _cluster_id: &str) -> Result<HttpFrontendConfig, ConfigError> {
+    /// The frontend that the cluster `cluster_id` declares.
+    pub fn to_http_front(&self, cluster_id: &str) -> Result<HttpFrontendConfig, ConfigError> {
+        if self.weighted_clusters.is_some() {
+            return Err(self.wrong_weighted_clusters(
+                cluster_id,
+                "a frontend that several clusters share is declared in none of them: write it at \
+                 the top level of the file, as a [[frontends]] entry",
+            ));
+        }
+        self.to_http_front_of(cluster_id, Vec::new())
+    }
+
+    /// The frontend that the top level of the file declares: several clusters share its
+    /// requests (sozu-proxy/sozu#2009).
+    pub fn to_shared_http_front(&self) -> Result<HttpFrontendConfig, ConfigError> {
+        let entries = self.weighted_clusters.as_deref().unwrap_or_default();
+        if entries.is_empty() {
+            return Err(self.wrong_weighted_clusters(
+                "",
+                "a [[frontends]] entry names there the clusters that share its requests: write a \
+                 frontend of one cluster in that cluster",
+            ));
+        }
+        let clusters: Vec<WeightedCluster> = entries
+            .iter()
+            .map(|entry| WeightedCluster::new(entry.cluster_id.as_str(), entry.weight))
+            .collect();
+        self.to_http_front_of(&names_of(&clusters), clusters)
+    }
+
+    fn wrong_weighted_clusters(&self, clusters: &str, reason: &'static str) -> ConfigError {
+        let hostname = self.hostname.as_deref().unwrap_or_default();
+        ConfigError::InvalidWeightedClusters {
+            frontend: format!("frontend {clusters}/{hostname}"),
+            reason,
+        }
+    }
+
+    /// `clusters` is what the errors and the logs call the frontend by, before its
+    /// hostname: the cluster that declares it, or those of `weighted_clusters`.
+    fn to_http_front_of(
+        &self,
+        clusters: &str,
+        weighted_clusters: Vec<WeightedCluster>,
+    ) -> Result<HttpFrontendConfig, ConfigError> {
         if !self.alpn.is_empty() {
             return Err(ConfigError::InvalidFrontendConfig("alpn".to_string()));
         }
@@ -3177,7 +3263,7 @@ impl FileClusterFrontendConfig {
             warn_before_refusal(format_args!(
                 "frontend {}/{} on {}: tls_versions has no effect on a frontend, the TLS \
                  versions are those of its HTTPS listener: set tls_versions there",
-                _cluster_id, hostname, self.address
+                clusters, hostname, self.address
             ));
         }
 
@@ -3224,7 +3310,7 @@ impl FileClusterFrontendConfig {
                 // leave open the path this frontend was written to guard.
                 if !PathRule::is_matchable_equals_path(s) {
                     return Err(ConfigError::InvalidPathRule {
-                        frontend: format!("frontend {_cluster_id}/{hostname}"),
+                        frontend: format!("frontend {clusters}/{hostname}"),
                         reason: EQUALS_PATH_HOLDS_A_QUERY,
                     });
                 }
@@ -3241,10 +3327,12 @@ impl FileClusterFrontendConfig {
         // the workers hold every other path to the same rule.
         validate_answer_policy(redirect.map(|r| r as i32), self.answer_status).map_err(
             |reason| ConfigError::InvalidAnswerPolicy {
-                frontend: format!("frontend {_cluster_id}/{hostname}"),
+                frontend: format!("frontend {clusters}/{hostname}"),
                 reason,
             },
         )?;
+        validate_weighted_clusters(None, redirect.map(|r| r as i32), &weighted_clusters)
+            .map_err(|reason| self.wrong_weighted_clusters(clusters, reason))?;
         let redirect_scheme = match self.redirect_scheme.as_deref() {
             Some(v) => Some(parse_redirect_scheme(v)?),
             None => None,
@@ -3281,10 +3369,10 @@ impl FileClusterFrontendConfig {
             Some(h) => {
                 if !frontend_serves_https {
                     return Err(ConfigError::HstsOnPlainHttp(format!(
-                        "frontend {_cluster_id}/{hostname}"
+                        "frontend {clusters}/{hostname}"
                     )));
                 }
-                Some(h.to_proto(&format!("frontend {_cluster_id}/{hostname}"))?)
+                Some(h.to_proto(&format!("frontend {clusters}/{hostname}"))?)
             }
             None => None,
         };
@@ -3314,8 +3402,15 @@ impl FileClusterFrontendConfig {
             // An explicit 0 ranks like an absent priority, so the two are one
             // frontend, in the upgrade payload as in the state.
             priority: self.priority.filter(|priority| *priority != 0),
+            weighted_clusters,
         })
     }
+}
+
+/// How an error names a frontend that several clusters share: `blue,green`.
+fn names_of(clusters: &[WeightedCluster]) -> String {
+    let names: Vec<&str> = clusters.iter().map(|c| c.cluster_id.as_str()).collect();
+    names.join(",")
 }
 
 /// Validates and normalizes a TCP frontend's SNI pattern
@@ -3593,6 +3688,49 @@ pub fn validate_answer_policy(
         "a returned status is always a supported one"
     );
     result
+}
+
+/// Check `clusters`, which share the requests of a frontend
+/// (`RequestHttpFrontend.weighted_clusters`, sozu-proxy/sozu#2009), against its
+/// `cluster_id` and its `redirect` policy. A frontend without any is valid.
+///
+/// They stand in for `cluster_id`, so a frontend names one or the others. They
+/// come with the `FORWARD` policy only: any other one answers every request
+/// before a cluster is drawn, and a field that would silently do nothing is a
+/// misconfiguration. Each cluster comes once, and at least one has a weight above
+/// 0, or no request could draw any.
+///
+/// Called where [`validate_answer_policy`] is, for the same reason.
+pub fn validate_weighted_clusters(
+    cluster_id: Option<&str>,
+    redirect: Option<i32>,
+    clusters: &[WeightedCluster],
+) -> Result<(), &'static str> {
+    if clusters.is_empty() {
+        return Ok(());
+    }
+    if cluster_id.is_some() {
+        return Err("weighted_clusters stands in for cluster_id: name the cluster among them");
+    }
+    if redirect.is_some_and(|policy| policy != RedirectPolicy::Forward as i32) {
+        return Err("weighted_clusters is only valid with redirect = forward");
+    }
+    let mut seen = HashSet::with_capacity(clusters.len());
+    for cluster in clusters {
+        if cluster.cluster_id.is_empty() {
+            return Err("a weighted cluster has an empty cluster_id");
+        }
+        if !seen.insert(cluster.cluster_id.as_str()) {
+            return Err("weighted_clusters names the same cluster twice");
+        }
+    }
+    if clusters.iter().all(|cluster| cluster.weight == 0) {
+        return Err("weighted_clusters needs a weight above 0");
+    }
+    // Pair assertion: a request can draw a cluster, and each one is itself.
+    debug_assert!(clusters.iter().any(|cluster| cluster.weight > 0));
+    debug_assert_eq!(seen.len(), clusters.len());
+    Ok(())
 }
 
 /// Field names follow the RFC 9110 §5.1 `token` grammar: non-empty,
@@ -5580,6 +5718,12 @@ pub struct HttpFrontendConfig {
     /// that names the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
+    /// The clusters that share the requests of this frontend
+    /// (sozu-proxy/sozu#2009), one of [`Config::frontends`]; empty for the
+    /// frontend of a cluster. Left out of the upgrade payload when empty, for the
+    /// reason given on `priority`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weighted_clusters: Vec<WeightedCluster>,
 }
 
 impl fmt::Debug for HttpFrontendConfig {
@@ -5632,88 +5776,77 @@ impl fmt::Debug for HttpFrontendConfig {
             .field("header_predicates_count", &self.header_predicates.len())
             .field("answer_status", &self.answer_status)
             .field("priority", &self.priority)
+            .field("weighted_clusters", &self.weighted_clusters)
             .finish()
     }
 }
 
 impl HttpFrontendConfig {
+    /// The orders for this frontend of the cluster `cluster_id`.
     pub fn generate_requests(&self, cluster_id: &str) -> Vec<Request> {
-        let mut v = Vec::new();
+        self.requests_for(Some(cluster_id))
+    }
 
-        let tags = self.tags.clone().unwrap_or_default();
+    /// The orders for this frontend, whose requests its `weighted_clusters` share.
+    pub fn generate_shared_requests(&self) -> Vec<Request> {
+        self.requests_for(None)
+    }
 
-        if self.key.is_some() && self.certificate.is_some() {
-            v.push(
-                RequestType::AddCertificate(AddCertificate {
-                    address: self.address.into(),
-                    certificate: CertificateAndKey {
-                        key: self.key.clone().unwrap(),
-                        certificate: self.certificate.clone().unwrap(),
-                        certificate_chain: self.certificate_chain.clone().unwrap_or_default(),
-                        versions: self.tls_versions.iter().map(|v| *v as i32).collect(),
-                        // This field is used to override the certificate subject and san, we should not set it when
-                        // loading the configuration, as we may provide a wildcard certificate for a specific domain.
-                        // As a result, we will reject legit traffic for others domains as the certificate resolver will
-                        // not load twice the same certificate and then do not register the certificate for others domains.
-                        names: vec![],
-                    },
-                    expired_at: None,
-                })
-                .into(),
-            );
+    fn requests_for(&self, cluster_id: Option<&str>) -> Vec<Request> {
+        debug_assert_eq!(
+            cluster_id.is_some(),
+            self.weighted_clusters.is_empty(),
+            "a frontend of the file has one cluster, or several that share it"
+        );
+        let front = RequestHttpFrontend {
+            cluster_id: cluster_id.map(ToOwned::to_owned),
+            address: self.address.into(),
+            hostname: self.hostname.clone(),
+            path: self.path.clone(),
+            method: self.method.clone(),
+            position: self.position.into(),
+            tags: self.tags.clone().unwrap_or_default(),
+            redirect: self.redirect.map(|r| r as i32),
+            required_auth: self.required_auth,
+            redirect_scheme: self.redirect_scheme.map(|s| s as i32),
+            redirect_template: self.redirect_template.clone(),
+            rewrite_host: self.rewrite_host.clone(),
+            rewrite_path: self.rewrite_path.clone(),
+            rewrite_port: self.rewrite_port,
+            headers: self.headers.clone(),
+            hsts: self.hsts,
+            header_predicates: self.header_predicates.clone(),
+            answer_status: self.answer_status,
+            priority: self.priority,
+            weighted_clusters: self.weighted_clusters.clone(),
+        };
+        debug_assert!(
+            front.clusters().next().is_some(),
+            "a frontend of the file routes to a cluster"
+        );
 
-            v.push(
-                RequestType::add_https_frontend(RequestHttpFrontend {
-                    cluster_id: Some(cluster_id.to_string()),
-                    address: self.address.into(),
-                    hostname: self.hostname.clone(),
-                    path: self.path.clone(),
-                    method: self.method.clone(),
-                    position: self.position.into(),
-                    tags,
-                    redirect: self.redirect.map(|r| r as i32),
-                    required_auth: self.required_auth,
-                    redirect_scheme: self.redirect_scheme.map(|s| s as i32),
-                    redirect_template: self.redirect_template.clone(),
-                    rewrite_host: self.rewrite_host.clone(),
-                    rewrite_path: self.rewrite_path.clone(),
-                    rewrite_port: self.rewrite_port,
-                    headers: self.headers.clone(),
-                    hsts: self.hsts,
-                    header_predicates: self.header_predicates.clone(),
-                    answer_status: self.answer_status,
-                    priority: self.priority,
-                })
-                .into(),
-            );
-        } else {
-            v.push(
-                RequestType::add_http_frontend(RequestHttpFrontend {
-                    cluster_id: Some(cluster_id.to_string()),
-                    address: self.address.into(),
-                    hostname: self.hostname.clone(),
-                    path: self.path.clone(),
-                    method: self.method.clone(),
-                    position: self.position.into(),
-                    tags,
-                    redirect: self.redirect.map(|r| r as i32),
-                    required_auth: self.required_auth,
-                    redirect_scheme: self.redirect_scheme.map(|s| s as i32),
-                    redirect_template: self.redirect_template.clone(),
-                    rewrite_host: self.rewrite_host.clone(),
-                    rewrite_path: self.rewrite_path.clone(),
-                    rewrite_port: self.rewrite_port,
-                    headers: self.headers.clone(),
-                    hsts: self.hsts,
-                    header_predicates: self.header_predicates.clone(),
-                    answer_status: self.answer_status,
-                    priority: self.priority,
-                })
-                .into(),
-            );
-        }
-
-        v
+        let (Some(key), Some(certificate)) = (&self.key, &self.certificate) else {
+            return vec![RequestType::add_http_frontend(front).into()];
+        };
+        let certificate = AddCertificate {
+            address: self.address.into(),
+            certificate: CertificateAndKey {
+                key: key.to_owned(),
+                certificate: certificate.to_owned(),
+                certificate_chain: self.certificate_chain.clone().unwrap_or_default(),
+                versions: self.tls_versions.iter().map(|v| *v as i32).collect(),
+                // This field is used to override the certificate subject and san, we should not set it when
+                // loading the configuration, as we may provide a wildcard certificate for a specific domain.
+                // As a result, we will reject legit traffic for others domains as the certificate resolver will
+                // not load twice the same certificate and then do not register the certificate for others domains.
+                names: vec![],
+            },
+            expired_at: None,
+        };
+        vec![
+            RequestType::AddCertificate(certificate).into(),
+            RequestType::add_https_frontend(front).into(),
+        ]
     }
 }
 
@@ -6319,6 +6452,11 @@ pub struct FileConfig {
     )]
     pub root_hsts: Option<RootHsts>,
     pub clusters: Option<HashMap<String, FileClusterConfig>>,
+    /// The HTTP and HTTPS frontends whose requests several clusters share, each
+    /// with its `weighted_clusters` (sozu-proxy/sozu#2009). They belong to no
+    /// cluster more than to another. The others are in the `frontends` of their
+    /// cluster.
+    pub frontends: Option<Vec<FileClusterFrontendConfig>>,
     pub handle_process_affinity: Option<bool>,
     pub ctl_command_timeout: Option<u64>,
     pub pid_file_path: Option<String>,
@@ -6650,105 +6788,7 @@ impl ConfigBuilder {
             match cluster_config {
                 ClusterConfig::Http(ref mut http) => {
                     for frontend in http.frontends.iter_mut() {
-                        let has_certificate = frontend.certificate.is_some();
-                        let without_certificate = [
-                            ("key", !has_certificate && frontend.key.is_some()),
-                            (
-                                "certificate_chain",
-                                !has_certificate && frontend.certificate_chain.is_some(),
-                            ),
-                        ];
-                        match self.known_addresses.get(&frontend.address) {
-                            Some(ListenerProtocol::Tcp) => {
-                                return Err(ConfigError::WrongFrontendProtocol(
-                                    ListenerProtocol::Tcp,
-                                ));
-                            }
-                            Some(ListenerProtocol::Udp) => {
-                                return Err(ConfigError::WrongFrontendProtocol(
-                                    ListenerProtocol::Udp,
-                                ));
-                            }
-                            Some(ListenerProtocol::Http) => {
-                                if frontend.certificate.is_some() {
-                                    return Err(ConfigError::WrongFrontendProtocol(
-                                        ListenerProtocol::Http,
-                                    ));
-                                }
-                            }
-                            Some(ListenerProtocol::Https) => {
-                                if frontend.certificate.is_none() {
-                                    if let Some(https_listener) =
-                                        self.built.https_listeners.iter().find(|listener| {
-                                            listener.address == frontend.address.into()
-                                                && listener.certificate.is_some()
-                                        })
-                                    {
-                                        //println!("using listener certificate for {:}", frontend.address);
-                                        frontend
-                                            .certificate
-                                            .clone_from(&https_listener.certificate);
-                                        frontend.certificate_chain =
-                                            Some(https_listener.certificate_chain.clone());
-                                        frontend.key.clone_from(&https_listener.key);
-                                    }
-                                    if frontend.certificate.is_none() {
-                                        debug!("known addresses: {:?}", self.known_addresses);
-                                        debug!("frontend: {:?}", frontend);
-                                        return Err(ConfigError::MissingCertificate {
-                                            address: frontend.address,
-                                            hostname: frontend.hostname.to_owned(),
-                                        });
-                                    }
-                                }
-                            }
-                            None => {
-                                // create a default listener for that front
-                                let file_listener_protocol = if frontend.certificate.is_some() {
-                                    self.push_tls_listener(ListenerBuilder::new(
-                                        frontend.address.into(),
-                                        ListenerProtocol::Https,
-                                    ))?;
-
-                                    ListenerProtocol::Https
-                                } else {
-                                    self.push_http_listener(ListenerBuilder::new(
-                                        frontend.address.into(),
-                                        ListenerProtocol::Http,
-                                    ))?;
-
-                                    ListenerProtocol::Http
-                                };
-                                self.known_addresses
-                                    .insert(frontend.address, file_listener_protocol);
-                            }
-                        }
-
-                        // From here on, a certificate means an HTTPS listener.
-                        let place = format!(
-                            "frontend {id}/{} on {}",
-                            frontend.hostname, frontend.address
-                        );
-                        warn_of_idle_keys(
-                            format_args!("{place}"),
-                            &without_certificate,
-                            if frontend.certificate.is_some() {
-                                "it takes the certificate and the key of its listener, as it \
-                                 has no certificate of its own"
-                            } else {
-                                "it is served over plain HTTP, as it has no certificate"
-                            },
-                        );
-                        // `HttpFrontendConfig::generate_requests` then asks for
-                        // an HTTP frontend, which no HTTPS listener takes.
-                        if frontend.certificate.is_some() && frontend.key.is_none() {
-                            warn_before_refusal(format_args!(
-                                "{}: its certificate has no key, so no worker serves it: set \
-                                 key beside certificate, on the frontend or on its listener, to \
-                                 a file that can be read",
-                                place
-                            ));
-                        }
+                        self.bind_http_frontend(&id, frontend)?;
                     }
                 }
                 ClusterConfig::Tcp(ref mut tcp) => {
@@ -6829,6 +6869,137 @@ impl ConfigBuilder {
         Ok(())
     }
 
+    /// Give `frontend` its listener, a default one if the file declares none at its
+    /// address, and the certificate of that listener if it has none. `clusters` is what
+    /// the logs call it by, before its hostname.
+    fn bind_http_frontend(
+        &mut self,
+        clusters: &str,
+        frontend: &mut HttpFrontendConfig,
+    ) -> Result<(), ConfigError> {
+        let has_certificate = frontend.certificate.is_some();
+        let without_certificate = [
+            ("key", !has_certificate && frontend.key.is_some()),
+            (
+                "certificate_chain",
+                !has_certificate && frontend.certificate_chain.is_some(),
+            ),
+        ];
+        match self.known_addresses.get(&frontend.address) {
+            Some(ListenerProtocol::Tcp) => {
+                return Err(ConfigError::WrongFrontendProtocol(ListenerProtocol::Tcp));
+            }
+            Some(ListenerProtocol::Udp) => {
+                return Err(ConfigError::WrongFrontendProtocol(ListenerProtocol::Udp));
+            }
+            Some(ListenerProtocol::Http) => {
+                if frontend.certificate.is_some() {
+                    return Err(ConfigError::WrongFrontendProtocol(ListenerProtocol::Http));
+                }
+            }
+            Some(ListenerProtocol::Https) => {
+                if frontend.certificate.is_none() {
+                    if let Some(https_listener) =
+                        self.built.https_listeners.iter().find(|listener| {
+                            listener.address == frontend.address.into()
+                                && listener.certificate.is_some()
+                        })
+                    {
+                        //println!("using listener certificate for {:}", frontend.address);
+                        frontend.certificate.clone_from(&https_listener.certificate);
+                        frontend.certificate_chain = Some(https_listener.certificate_chain.clone());
+                        frontend.key.clone_from(&https_listener.key);
+                    }
+                    if frontend.certificate.is_none() {
+                        debug!("known addresses: {:?}", self.known_addresses);
+                        debug!("frontend: {:?}", frontend);
+                        return Err(ConfigError::MissingCertificate {
+                            address: frontend.address,
+                            hostname: frontend.hostname.to_owned(),
+                        });
+                    }
+                }
+            }
+            None => {
+                // create a default listener for that front
+                let file_listener_protocol = if frontend.certificate.is_some() {
+                    self.push_tls_listener(ListenerBuilder::new(
+                        frontend.address.into(),
+                        ListenerProtocol::Https,
+                    ))?;
+
+                    ListenerProtocol::Https
+                } else {
+                    self.push_http_listener(ListenerBuilder::new(
+                        frontend.address.into(),
+                        ListenerProtocol::Http,
+                    ))?;
+
+                    ListenerProtocol::Http
+                };
+                self.known_addresses
+                    .insert(frontend.address, file_listener_protocol);
+            }
+        }
+
+        // From here on, a certificate means an HTTPS listener.
+        let place = format!(
+            "frontend {clusters}/{} on {}",
+            frontend.hostname, frontend.address
+        );
+        warn_of_idle_keys(
+            format_args!("{place}"),
+            &without_certificate,
+            if frontend.certificate.is_some() {
+                "it takes the certificate and the key of its listener, as it \
+                 has no certificate of its own"
+            } else {
+                "it is served over plain HTTP, as it has no certificate"
+            },
+        );
+        // `HttpFrontendConfig::generate_requests` then asks for
+        // an HTTP frontend, which no HTTPS listener takes.
+        if frontend.certificate.is_some() && frontend.key.is_none() {
+            warn_before_refusal(format_args!(
+                "{}: its certificate has no key, so no worker serves it: set \
+                 key beside certificate, on the frontend or on its listener, to \
+                 a file that can be read",
+                place
+            ));
+        }
+        Ok(())
+    }
+
+    /// The frontends whose requests several clusters share (sozu-proxy/sozu#2009), once
+    /// the clusters are there: each one that they name is an HTTP cluster of the file.
+    /// The state and the workers take a frontend that names a cluster they do not hold, as
+    /// orders come one by one. In a file, it is a misspelled name, and its share of the
+    /// requests would answer 503.
+    fn populate_shared_frontends(
+        &mut self,
+        file_frontends: &[FileClusterFrontendConfig],
+    ) -> Result<(), ConfigError> {
+        for file_frontend in file_frontends {
+            let mut frontend = file_frontend.to_shared_http_front()?;
+            let names = names_of(&frontend.weighted_clusters);
+            let mut named = frontend.weighted_clusters.iter().map(|c| &c.cluster_id);
+            let is_http = |cluster_id: &&String| {
+                let cluster = self.built.clusters.get(*cluster_id);
+                matches!(cluster, Some(ClusterConfig::Http(_)))
+            };
+            if let Some(unknown) = named.find(|cluster_id| !is_http(cluster_id)) {
+                return Err(ConfigError::UnknownWeightedCluster {
+                    frontend: format!("frontend {names}/{}", frontend.hostname),
+                    cluster_id: unknown.to_owned(),
+                });
+            }
+            self.bind_http_frontend(&names, &mut frontend)?;
+            self.built.frontends.push(frontend);
+        }
+        debug_assert_eq!(self.built.frontends.len(), file_frontends.len());
+        Ok(())
+    }
+
     /// Builds the [`Config`] without resolving `host:port` backends, for a
     /// caller that only reads its scalar settings (the control commands).
     /// Everything else is validated as usual.
@@ -6883,6 +7054,10 @@ impl ConfigBuilder {
 
         if let Some(file_cluster_configs) = &self.file.clusters {
             self.populate_clusters(file_cluster_configs.clone())?;
+        }
+
+        if let Some(file_frontends) = self.file.frontends.to_owned() {
+            self.populate_shared_frontends(&file_frontends)?;
         }
 
         // TCP SNI/ALPN routing invariants (sozu-proxy/sozu#1279). Collect
@@ -7389,6 +7564,11 @@ pub struct Config {
     #[serde(default)]
     pub udp_listeners: Vec<UdpListenerConfig>,
     pub clusters: HashMap<String, ClusterConfig>,
+    /// The frontends whose requests several of `clusters` share, in the order of
+    /// the file (sozu-proxy/sozu#2009). Left out of the upgrade payload when empty,
+    /// for the reason given on [`HttpFrontendConfig::priority`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frontends: Vec<HttpFrontendConfig>,
     pub handle_process_affinity: bool,
     pub ctl_command_timeout: u64,
     pub pid_file_path: Option<String>,
@@ -7709,15 +7889,22 @@ impl Config {
         // one priority answers. Inside a cluster they keep the order of its `frontends`.
         let mut clusters: Vec<(&String, &ClusterConfig)> = self.clusters.iter().collect();
         clusters.sort_unstable_by_key(|(id, _)| *id);
+        // The frontends that several clusters share come after all the clusters and their
+        // backends: a worker that already serves gives no share to a cluster it has yet to
+        // learn about (sozu-proxy/sozu#2009).
+        let mut orders = Vec::new();
         for (_, cluster) in clusters {
-            let mut orders = cluster.generate_requests()?;
-            for content in orders.drain(..) {
-                v.push(WorkerRequest {
-                    id: format!("CONFIG-{count}"),
-                    content,
-                });
-                count += 1;
-            }
+            orders.append(&mut cluster.generate_requests()?);
+        }
+        for frontend in &self.frontends {
+            orders.append(&mut frontend.generate_shared_requests());
+        }
+        for content in orders {
+            v.push(WorkerRequest {
+                id: format!("CONFIG-{count}"),
+                content,
+            });
+            count += 1;
         }
 
         if self.activate_listeners {
@@ -8484,6 +8671,7 @@ mod tests {
             header_predicates: Vec::new(),
             answer_status: None,
             priority: None,
+            weighted_clusters: Vec::new(),
         };
 
         let output = format!("{frontend:?}");
@@ -8851,6 +9039,7 @@ mod tests {
             header_predicates: None,
             answer_status: None,
             priority: None,
+            weighted_clusters: None,
         };
         match frontend.to_http_front("api").unwrap_err() {
             ConfigError::HstsOnPlainHttp(scope) => {
@@ -13922,6 +14111,7 @@ mod tests {
                 header_predicates: None,
                 answer_status: None,
                 priority: None,
+                weighted_clusters: None,
             };
             match frontend.to_tcp_front() {
                 Err(ConfigError::InvalidSniPattern { sni }) => assert_eq!(sni, invalid),
@@ -13963,6 +14153,7 @@ mod tests {
                 header_predicates: None,
                 answer_status: None,
                 priority: None,
+                weighted_clusters: None,
             };
             match frontend.to_tcp_front() {
                 Err(ConfigError::NonAsciiSniPattern { sni }) => assert_eq!(sni, non_ascii),
@@ -14023,6 +14214,7 @@ mod tests {
             header_predicates: None,
             answer_status: None,
             priority: None,
+            weighted_clusters: None,
         };
         match frontend.to_http_front("api") {
             Err(ConfigError::InvalidFrontendConfig(field)) => assert_eq!(field, "alpn"),
@@ -14059,6 +14251,7 @@ mod tests {
             header_predicates: Some(vec![]),
             answer_status: None,
             priority: None,
+            weighted_clusters: None,
         };
         match frontend.to_tcp_front() {
             Err(ConfigError::InvalidFrontendConfig(field)) => {

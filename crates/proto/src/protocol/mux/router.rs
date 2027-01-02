@@ -94,6 +94,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr},
+    num::NonZeroU64,
     rc::Rc,
     time::Duration,
 };
@@ -445,6 +446,9 @@ pub(super) struct RoutingView<'a> {
     /// The worker's backend connection attempt budget, for a cluster that
     /// sets no `max_connection_attempts` of its own.
     max_connection_attempts: u32,
+    /// The worker's random numbers, for a frontend whose requests several
+    /// clusters share.
+    draw_below: Option<&'a dyn Fn(NonZeroU64) -> u64>,
 }
 
 impl<'a> RoutingView<'a> {
@@ -457,7 +461,28 @@ impl<'a> RoutingView<'a> {
             listener_kind,
             backend_retired: None,
             max_connection_attempts: sozu_command::config::DEFAULT_MAX_CONNECTION_ATTEMPTS,
+            draw_below: None,
         }
+    }
+
+    /// Draw the cluster of a request with `below`, which gives a number under
+    /// the one it is given, each as likely as the others: the worker's generator
+    /// (`BackendMap::draw_below` in `crates/proto/src/backends.rs`), so that a
+    /// seed replays the clusters that a simulation drew
+    /// (sozu-proxy/sozu#2009).
+    pub(super) fn with_draw(mut self, below: &'a dyn Fn(NonZeroU64) -> u64) -> Self {
+        self.draw_below = Some(below);
+        self
+    }
+
+    /// A number under `total`. A view that routes has a generator: without one,
+    /// the first target takes every request.
+    fn draw_below(&self, total: NonZeroU64) -> u64 {
+        debug_assert!(
+            self.draw_below.is_some(),
+            "a view that routes a request to one of several clusters draws"
+        );
+        self.draw_below.map_or(0, |below| below(total))
     }
 
     /// Use `attempts` as the backend connection attempt budget of a request
@@ -1469,6 +1494,7 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
         // proceeds to backend connect).
         let RouteResult {
             cluster_id,
+            weighted_clusters,
             redirect,
             redirect_scheme,
             redirect_template,
@@ -1495,6 +1521,26 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
         // bug lived. A future `RouteResult` field now has to be routed
         // here explicitly or the build breaks.
         context.tags = tags;
+
+        // ── Weighted clusters ─────────────────────────────────────────────
+        // Several clusters share the requests of this frontend
+        // (sozu-proxy/sozu#2009): draw the one of this request. From here on it
+        // is an ordinary request of that cluster, so everything below reads the
+        // policies of the drawn cluster. Drawn here and not by the lookup, which
+        // reads the path several times, and once per request: a retry or a replay
+        // does not come back here (`Router::plan_connect`), so it stays on this
+        // cluster, and a cluster without an available backend answers its share
+        // 503.
+        let cluster_id = match weighted_clusters.as_deref() {
+            None => cluster_id,
+            Some(clusters) => {
+                debug_assert!(
+                    cluster_id.is_none() && redirect == RedirectPolicy::Forward,
+                    "weighted clusters stand in for the cluster of a frontend that forwards"
+                );
+                Some(clusters.draw(|total| view.draw_below(total)).clone())
+            }
+        };
 
         // ── 0. Explicit `RedirectPolicy::SILENT_CLOSE` ────────────────────
         // nginx `return 444` parity (sozu-proxy/sozu#767): the request is
@@ -5370,7 +5416,14 @@ mod authority_matched_cert_name_tests {
 /// Reverting the file wholesale deletes these tests instead of reddening them.
 #[cfg(test)]
 mod backend_selection_order_tests {
-    use std::{cell::RefCell, collections::HashMap, net::SocketAddr, rc::Rc, time::Duration};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::HashMap,
+        net::SocketAddr,
+        num::NonZeroU64,
+        rc::Rc,
+        time::Duration,
+    };
 
     use crate::Token;
     use rusty_ulid::Ulid;
@@ -5378,13 +5431,15 @@ mod backend_selection_order_tests {
         config::{DEFAULT_MAX_CONNECTION_ATTEMPTS, ListenerBuilder},
         proto::command::{
             Cluster, ListenerType, PathRule, RequestHttpFrontend, RulePosition, SocketAddress,
+            WeightedCluster,
         },
         ready::Ready,
+        state::ClusterId,
     };
 
     use crate::{
-        BackendConnectionError, L7Proxy, Protocol, ProxySession, RetrieveClusterError,
-        SessionMetrics, SessionResult,
+        BackendConnectionError, L7Proxy, ListenerHandler, Protocol, ProxySession,
+        RetrieveClusterError, SessionMetrics, SessionResult,
         backends::{Backend, max_connections_tests::cluster_count},
         http::{HttpListener, HttpProxy},
         metrics::names,
@@ -5973,6 +6028,149 @@ mod backend_selection_order_tests {
         stream.context.path = Some("/".to_owned());
         stream.context.method = Some(Method::Get);
         stream_id
+    }
+
+    /// A frontend whose requests several clusters share, on the listener of
+    /// `fixture`: H2 twice as often as H1, and never `off`.
+    fn share_requests(fixture: &RoutingFixture, required_auth: bool) {
+        let front = RequestHttpFrontend {
+            address: SocketAddress::from(*fixture.listener.borrow().get_addr()),
+            hostname: SHARED_AUTHORITY.to_owned(),
+            path: PathRule::prefix("/".to_owned()),
+            position: RulePosition::Tree.into(),
+            required_auth: required_auth.then_some(true),
+            weighted_clusters: vec![
+                WeightedCluster::new(H2_CLUSTER, 2),
+                WeightedCluster::new("off", 0),
+                WeightedCluster::new(H1_CLUSTER, 1),
+            ],
+            ..Default::default()
+        };
+        fixture
+            .listener
+            .borrow_mut()
+            .add_http_front(front.to_frontend().expect("the frontend converts"))
+            .expect("the frontend registers");
+    }
+
+    const SHARED_AUTHORITY: &str = "shared.example.com";
+
+    /// Each request draws once, under the sum of the weights, and is then a
+    /// request of the cluster it drew, which asks for credentials or redirects
+    /// to HTTPS as it does for its own frontends (sozu-proxy/sozu#2009).
+    ///
+    /// TO SEE THIS RED: in `Router::route_from_request`, draw after the lookup of
+    /// the cluster's policies: no realm is named.
+    #[test]
+    fn a_request_is_of_the_cluster_that_it_draws() {
+        let cluster = |cluster_id: &str, https_redirect| {
+            let cluster = Cluster {
+                cluster_id: cluster_id.to_owned(),
+                www_authenticate: Some(format!("realm of {cluster_id}")),
+                https_redirect,
+                ..Default::default()
+            };
+            (ClusterId::from(cluster_id), cluster)
+        };
+        let clusters = HashMap::from([cluster(H2_CLUSTER, false), cluster(H1_CLUSTER, true)]);
+        for required_auth in [false, true] {
+            let fixture = routing_fixture();
+            share_requests(&fixture, required_auth);
+            let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+            for number in 0..3 {
+                let draws = Cell::new(0);
+                let draw = |total: NonZeroU64| {
+                    assert_eq!(total.get(), 3, "the sum of the weights");
+                    draws.set(draws.get() + 1);
+                    number
+                };
+                let view = RoutingView::new(&clusters, ListenerType::Http).with_draw(&draw);
+                let mut context = Context::new(
+                    Ulid::generate(),
+                    Rc::downgrade(&fixture.pool),
+                    fixture.listener.clone(),
+                    None,
+                    "127.0.0.1:80".parse().expect("a public address"),
+                );
+                let stream_id = linkable_stream(&mut context, &Staged::KeepAliveH1);
+                let stream = &mut context.streams[stream_id];
+                stream.context.authority = Some(SHARED_AUTHORITY.to_owned());
+                let result = router.route_from_request(
+                    &mut stream.context,
+                    &mut stream.front,
+                    &context.listener,
+                    &view,
+                );
+
+                assert_eq!(draws.get(), 1, "one draw per request");
+                let location = stream.context.redirect_location.as_deref();
+                match (number, required_auth) {
+                    (0 | 1, false) => {
+                        assert!(matches!(result.as_deref(), Ok(H2_CLUSTER)), "{result:?}");
+                        assert_eq!(location, None);
+                    }
+                    (2, false) => {
+                        assert!(matches!(result.as_deref(), Ok(H1_CLUSTER)), "{result:?}");
+                        assert_eq!(location, Some("https://shared.example.com/"));
+                    }
+                    // The request carries no credentials.
+                    _ => {
+                        assert!(
+                            matches!(result, Err(crate::RetrieveClusterError::UnauthorizedRoute)),
+                            "{result:?}"
+                        );
+                        let drawn = if number < 2 { H2_CLUSTER } else { H1_CLUSTER };
+                        assert_eq!(
+                            stream.context.www_authenticate,
+                            Some(format!("realm of {drawn}"))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A retry stays on the cluster that the request drew: it neither draws
+    /// again nor moves to another cluster, which would add to the share of that
+    /// one the failures of the first (sozu-proxy/sozu#2009).
+    ///
+    /// TO SEE THIS RED: in `Router::plan_connect`, route a retried request again.
+    #[test]
+    fn a_retry_stays_on_the_drawn_cluster() {
+        let fixture = routing_fixture();
+        share_requests(&fixture, false);
+        let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+        let mut context = Context::new(
+            Ulid::generate(),
+            Rc::downgrade(&fixture.pool),
+            fixture.listener.clone(),
+            None,
+            "127.0.0.1:80".parse().expect("a public address"),
+        );
+        let stream_id = linkable_stream(&mut context, &Staged::KeepAliveH1);
+        context.streams[stream_id].context.authority = Some(SHARED_AUTHORITY.to_owned());
+        let draws = Cell::new(0);
+        // H1_CLUSTER first, then H2_CLUSTER if anything asked again.
+        let draw = |_| {
+            draws.set(draws.get() + 1);
+            if draws.get() == 1 { 2 } else { 0 }
+        };
+        let proxy_ref = fixture.proxy.borrow();
+        let view = RoutingView::new(proxy_ref.clusters(), proxy_ref.kind()).with_draw(&draw);
+        for attempt in 1..=3 {
+            let plan = router
+                .plan_connect(stream_id, &mut context, &view)
+                .map(decided);
+            assert!(
+                matches!(
+                    &plan,
+                    Ok(ConnectPlan::Dial { cluster_id, .. }) if &**cluster_id == H1_CLUSTER
+                ),
+                "attempt {attempt}: {plan:?}"
+            );
+            assert_eq!(context.streams[stream_id].attempts, attempt);
+        }
+        assert_eq!(draws.get(), 1);
     }
 
     /// Among the open HTTP/2 connections to its cluster, a request takes the one with

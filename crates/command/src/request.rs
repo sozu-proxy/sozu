@@ -15,8 +15,8 @@ use crate::{
         command::{
             AddBackend, ClientAuthMode, ClientAuthPolicy, HeaderPredicate, HttpsListenerConfig,
             InitialState, IpAddress, LoadBalancingAlgorithms, PathRuleKind, RedirectPolicy,
-            Request, RequestHttpFrontend, RulePosition, SocketAddress, Uint128,
-            UpdateHttpsListenerConfig, WorkerRequest, ip_address, request::RequestType,
+            ReplaceHttpFrontend, Request, RequestHttpFrontend, RulePosition, SocketAddress,
+            Uint128, UpdateHttpsListenerConfig, WorkerRequest, ip_address, request::RequestType,
         },
         display::format_request_type,
     },
@@ -54,7 +54,9 @@ impl Request {
             | RequestType::AddHttpFrontendWithAnswer(_)
             | RequestType::AddHttpFrontendWithPriority(_)
             | RequestType::AddHttpFrontendWithExtendedRedirect(_)
+            | RequestType::AddHttpFrontendWithWeightedClusters(_)
             | RequestType::ReplaceHttpFrontend(_)
+            | RequestType::ReplaceHttpFrontendWithWeightedClusters(_)
             | RequestType::RemoveHttpFrontend(_)
             | RequestType::AddHttpFrontendWithHeaderPredicates(_)
             | RequestType::RemoveHttpFrontendWithHeaderPredicates(_) => {
@@ -66,7 +68,9 @@ impl Request {
             | RequestType::AddHttpsFrontendWithAnswer(_)
             | RequestType::AddHttpsFrontendWithPriority(_)
             | RequestType::AddHttpsFrontendWithExtendedRedirect(_)
+            | RequestType::AddHttpsFrontendWithWeightedClusters(_)
             | RequestType::ReplaceHttpsFrontend(_)
+            | RequestType::ReplaceHttpsFrontendWithWeightedClusters(_)
             | RequestType::RemoveHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(_)
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(_)
@@ -318,7 +322,9 @@ impl RequestType {
             | RequestType::AddHttpFrontendWithPriority(_)
             | RequestType::AddHttpFrontendWithExtendedRedirect(_)
             | RequestType::AddHttpFrontendWithHeaderPredicates(_)
+            | RequestType::AddHttpFrontendWithWeightedClusters(_)
             | RequestType::ReplaceHttpFrontend(_)
+            | RequestType::ReplaceHttpFrontendWithWeightedClusters(_)
             | RequestType::RemoveHttpFrontend(_)
             | RequestType::RemoveHttpFrontendWithHeaderPredicates(_)
             | RequestType::AddHttpsFrontend(_)
@@ -327,7 +333,9 @@ impl RequestType {
             | RequestType::AddHttpsFrontendWithPriority(_)
             | RequestType::AddHttpsFrontendWithExtendedRedirect(_)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(_)
+            | RequestType::AddHttpsFrontendWithWeightedClusters(_)
             | RequestType::ReplaceHttpsFrontend(_)
+            | RequestType::ReplaceHttpsFrontendWithWeightedClusters(_)
             | RequestType::RemoveHttpsFrontend(_)
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(_)
             | RequestType::AddTcpFrontend(_)
@@ -409,12 +417,15 @@ impl RequestType {
     }
 
     /// The same request, with a backend addition, an HTTPS listener addition
-    /// or patch, or an HTTP(S) frontend addition or removal moved to the verb
-    /// [`RequestType::add_backend`], [`RequestType::add_https_listener`],
+    /// or patch, or an HTTP(S) frontend addition, replacement or removal moved
+    /// to the verb [`RequestType::add_backend`],
+    /// [`RequestType::add_https_listener`],
     /// [`RequestType::update_https_listener`],
     /// [`RequestType::add_http_frontend`],
+    /// [`RequestType::replace_http_frontend`],
     /// [`RequestType::remove_http_frontend`],
-    /// [`RequestType::add_https_frontend`] or
+    /// [`RequestType::add_https_frontend`],
+    /// [`RequestType::replace_https_frontend`] or
     /// [`RequestType::remove_https_frontend`] picks for it. Every other
     /// request is returned unchanged.
     ///
@@ -440,8 +451,13 @@ impl RequestType {
             | RequestType::AddHttpFrontendWithAnswer(front)
             | RequestType::AddHttpFrontendWithPriority(front)
             | RequestType::AddHttpFrontendWithExtendedRedirect(front)
+            | RequestType::AddHttpFrontendWithWeightedClusters(front)
             | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
                 RequestType::add_http_frontend(front)
+            }
+            RequestType::ReplaceHttpFrontend(replace)
+            | RequestType::ReplaceHttpFrontendWithWeightedClusters(replace) => {
+                RequestType::replace_http_frontend(replace)
             }
             RequestType::RemoveHttpFrontend(front)
             | RequestType::RemoveHttpFrontendWithHeaderPredicates(front) => {
@@ -452,8 +468,13 @@ impl RequestType {
             | RequestType::AddHttpsFrontendWithAnswer(front)
             | RequestType::AddHttpsFrontendWithPriority(front)
             | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
+            | RequestType::AddHttpsFrontendWithWeightedClusters(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
                 RequestType::add_https_frontend(front)
+            }
+            RequestType::ReplaceHttpsFrontend(replace)
+            | RequestType::ReplaceHttpsFrontendWithWeightedClusters(replace) => {
+                RequestType::replace_https_frontend(replace)
             }
             RequestType::RemoveHttpsFrontend(front)
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front) => {
@@ -465,7 +486,15 @@ impl RequestType {
 
     /// The request that adds this HTTP frontend, on the verb it calls for.
     ///
-    /// A frontend whose policy is `SEE_OTHER` or `TEMPORARY_REDIRECT` goes out
+    /// A frontend that shares its requests between several clusters goes out as
+    /// `AddHttpFrontendWithWeightedClusters`, whatever else it carries: a worker
+    /// that predates `weighted_clusters` skips the field on every other verb and
+    /// installs a frontend without a cluster, which answers 401 to all its
+    /// requests. It cannot decode this verb, so it fails the request instead,
+    /// and a worker that decodes it knows every other field
+    /// (sozu-proxy/sozu#2009).
+    ///
+    /// Otherwise a frontend whose policy is `SEE_OTHER` or `TEMPORARY_REDIRECT` goes out
     /// as `AddHttpFrontendWithExtendedRedirect`, whatever else it carries: a
     /// worker that predates these policies would accept it on any verb it
     /// knows, the priority one included, and resolve the unknown policy to
@@ -495,7 +524,9 @@ impl RequestType {
     /// unknown policy to `FORWARD` and forwarding the traffic. Any other
     /// frontend keeps `AddHttpFrontend`, which every version understands.
     pub fn add_http_frontend(front: RequestHttpFrontend) -> Self {
-        if needs_the_extended_redirect_verb(&front) {
+        if !front.weighted_clusters.is_empty() {
+            RequestType::AddHttpFrontendWithWeightedClusters(front)
+        } else if needs_the_extended_redirect_verb(&front) {
             RequestType::AddHttpFrontendWithExtendedRedirect(front)
         } else if front.has_priority() {
             RequestType::AddHttpFrontendWithPriority(front)
@@ -522,7 +553,9 @@ impl RequestType {
 
     /// As [`RequestType::add_http_frontend`], for an HTTPS frontend.
     pub fn add_https_frontend(front: RequestHttpFrontend) -> Self {
-        if needs_the_extended_redirect_verb(&front) {
+        if !front.weighted_clusters.is_empty() {
+            RequestType::AddHttpsFrontendWithWeightedClusters(front)
+        } else if needs_the_extended_redirect_verb(&front) {
             RequestType::AddHttpsFrontendWithExtendedRedirect(front)
         } else if front.has_priority() {
             RequestType::AddHttpsFrontendWithPriority(front)
@@ -543,6 +576,30 @@ impl RequestType {
             RequestType::RemoveHttpsFrontend(front)
         } else {
             RequestType::RemoveHttpsFrontendWithHeaderPredicates(front)
+        }
+    }
+
+    /// The request that puts this HTTP frontend in place of the one it names.
+    ///
+    /// A frontend that shares its requests between several clusters goes out as
+    /// `ReplaceHttpFrontendWithWeightedClusters`: a worker that decodes
+    /// `ReplaceHttpFrontend` may predate `weighted_clusters`, and would put a
+    /// frontend that answers 401 in place of one that serves
+    /// (sozu-proxy/sozu#2009). Any other frontend keeps `ReplaceHttpFrontend`.
+    pub fn replace_http_frontend(replace: ReplaceHttpFrontend) -> Self {
+        if replace.frontend.weighted_clusters.is_empty() {
+            RequestType::ReplaceHttpFrontend(replace)
+        } else {
+            RequestType::ReplaceHttpFrontendWithWeightedClusters(replace)
+        }
+    }
+
+    /// As [`RequestType::replace_http_frontend`], for an HTTPS frontend.
+    pub fn replace_https_frontend(replace: ReplaceHttpFrontend) -> Self {
+        if replace.frontend.weighted_clusters.is_empty() {
+            RequestType::ReplaceHttpsFrontend(replace)
+        } else {
+            RequestType::ReplaceHttpsFrontendWithWeightedClusters(replace)
         }
     }
 }
@@ -624,6 +681,7 @@ impl RequestHttpFrontend {
             header_predicates: self.header_predicates,
             answer_status: self.answer_status,
             priority,
+            weighted_clusters: self.weighted_clusters,
         };
 
         // POST: routing identity (hostname + cluster_id) is carried through

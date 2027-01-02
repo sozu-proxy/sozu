@@ -113,6 +113,12 @@ gap = "The initial state had only a removal and an add. `test_an_http_replacemen
 core = true
 
 [[behaviour]]
+name = "Several clusters share the requests of one frontend by weight, each request drawn alone, and the share of one never goes to another"
+tests = []
+gap = "The initial state gave one cluster to a frontend. `a_request_is_of_the_cluster_that_it_draws`, `a_retry_stays_on_the_drawn_cluster`, `test_the_requests_of_an_http_connection_are_shared`, `test_the_streams_of_an_http2_connection_are_shared` and `test_the_share_of_an_unavailable_cluster_goes_to_no_other` came with it, and the simulation `mutable_commands_simulation` plays its orders since."
+core = true
+
+[[behaviour]]
 name = "A path that another decoding would send to a protected rule is refused, never misrouted"
 tests = [
   "sozu_lib::router::canonical_path::tests::*",

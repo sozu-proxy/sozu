@@ -251,6 +251,9 @@ fn left_out(order: &RequestType) -> Option<&'static str> {
         | AddHttpFrontendWithPriority(_) => {
             Some("the same order, with a field that the simulation of the router draws")
         }
+        AddHttpFrontendWithWeightedClusters(_) | ReplaceHttpFrontendWithWeightedClusters(_) => {
+            Some("the worker draws the cluster of each request, and the two draw apart")
+        }
         AddHttpsFrontend(_)
         | RemoveHttpsFrontend(_)
         | ReplaceHttpsFrontend(_)
@@ -260,6 +263,8 @@ fn left_out(order: &RequestType) -> Option<&'static str> {
         | AddHttpsFrontendWithAnswer(_)
         | AddHttpsFrontendWithExtendedRedirect(_)
         | AddHttpsFrontendWithPriority(_)
+        | AddHttpsFrontendWithWeightedClusters(_)
+        | ReplaceHttpsFrontendWithWeightedClusters(_)
         | AddHttpsListener(_)
         | AddHttpsListenerWithClientAuth(_)
         | UpdateHttpsListener(_)

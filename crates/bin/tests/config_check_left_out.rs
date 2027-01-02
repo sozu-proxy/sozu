@@ -239,6 +239,67 @@ frontends = [{ address = "127.0.0.1:8053" }, { address = "127.0.0.1:8053" }]
     );
 }
 
+/// A frontend that several clusters share is named with all of them, and holds its
+/// route for each of them. A frontend that a cluster declares comes before it
+/// (sozu-proxy/sozu#2009).
+///
+/// TO SEE THIS RED: in `http_frontend` (`crates/bin/src/command/rehearsal.rs`), drop
+/// `AddHttpFrontendWithWeightedClusters`. Or read `cluster_id` instead of `clusters()`
+/// in `taken_by`, or in `entry_name` (`crates/bin/src/ctl/mod.rs`).
+#[test]
+fn config_check_names_the_clusters_that_share_a_frontend() {
+    let output = config_check(
+        r#"
+[clusters.blue]
+protocol = "http"
+backends = []
+frontends = [{ address = "127.0.0.1:8080", hostname = "one.test" }]
+
+[clusters.green]
+protocol = "http"
+backends = []
+frontends = []
+
+[[frontends]]
+address = "127.0.0.1:8080"
+hostname = "app.test"
+weighted_clusters = [{ cluster_id = "blue", weight = 95 }, { cluster_id = "green", weight = 5 }]
+
+[[frontends]]
+address = "127.0.0.1:8080"
+hostname = "app.test"
+weighted_clusters = [{ cluster_id = "blue", weight = 95 }, { cluster_id = "green", weight = 5 }]
+
+[[frontends]]
+address = "127.0.0.1:8080"
+hostname = "App.test"
+weighted_clusters = [{ cluster_id = "blue", weight = 50 }, { cluster_id = "green", weight = 50 }]
+
+[[frontends]]
+address = "127.0.0.1:8080"
+hostname = "one.test"
+weighted_clusters = [{ cluster_id = "green", weight = 1 }]
+
+[[frontends]]
+address = "127.0.0.1:8080"
+hostname = ".app.test"
+weighted_clusters = [{ cluster_id = "green", weight = 1 }, { cluster_id = "blue", weight = 0 }]
+"#,
+        &[],
+    );
+
+    assert!(!is_valid(&output), "{}", said(&output));
+    assert_eq!(
+        named(&output),
+        [
+            "warning: frontend blue,green/app.test (prefix '') on 127.0.0.1:8080: cluster blue already has this route with the same settings, this one does nothing",
+            "frontend blue,green/App.test (prefix '') on 127.0.0.1:8080: cluster blue already has this route",
+            "frontend green/one.test (prefix '') on 127.0.0.1:8080: cluster blue already has this route",
+            "frontend green,blue/.app.test (prefix '') on 127.0.0.1:8080: Sōzu cannot route a request by this hostname",
+        ]
+    );
+}
+
 /// What goes with an entry is not named: the frontends and the activation of a
 /// listener, and the backends of a cluster, that an answer page leaves out. A
 /// certificate without its key has no HTTPS frontend, and its listener takes no

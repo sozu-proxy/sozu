@@ -901,7 +901,7 @@ impl CommandManager {
                 current_cluster,
             } => {
                 let replace = build_http_frontend_replace(frontend, position, current_cluster)?;
-                self.send_request(RequestType::ReplaceHttpFrontend(replace).into())
+                self.send_request(RequestType::replace_http_frontend(replace).into())
             }
             HttpFrontendCmd::Remove {
                 hostname,
@@ -950,7 +950,7 @@ impl CommandManager {
                 current_cluster,
             } => {
                 let replace = build_http_frontend_replace(frontend, position, current_cluster)?;
-                self.send_request(RequestType::ReplaceHttpsFrontend(replace).into())
+                self.send_request(RequestType::replace_https_frontend(replace).into())
             }
             HttpFrontendCmd::Remove {
                 hostname,
@@ -2099,7 +2099,7 @@ fn build_http_frontend_add(args: HttpFrontendArgs) -> Result<RequestHttpFrontend
         path_equals_path,
         address,
         method,
-        cluster_id: route,
+        cluster_id: target,
         tags,
         redirect,
         answer_status,
@@ -2137,6 +2137,21 @@ fn build_http_frontend_add(args: HttpFrontendArgs) -> Result<RequestHttpFrontend
             )
         },
     )?;
+
+    // As above, for the clusters that share the requests
+    // (sozu-proxy/sozu#2009).
+    let (cluster_id, weighted_clusters) = target.into_clusters();
+    sozu_command_lib::config::validate_weighted_clusters(
+        cluster_id.as_deref(),
+        redirect_proto,
+        &weighted_clusters,
+    )
+    .map_err(|reason| {
+        CtlError::ArgsNeeded(
+            "distinct weighted clusters, one weight above 0 at least".to_owned(),
+            reason.to_owned(),
+        )
+    })?;
 
     let redirect_scheme_proto = redirect_scheme
         .as_deref()
@@ -2236,7 +2251,7 @@ fn build_http_frontend_add(args: HttpFrontendArgs) -> Result<RequestHttpFrontend
     )?;
 
     Ok(RequestHttpFrontend {
-        cluster_id: route.into(),
+        cluster_id,
         address: address.into(),
         hostname,
         path: PathRule::from_cli_options(
@@ -2261,6 +2276,7 @@ fn build_http_frontend_add(args: HttpFrontendArgs) -> Result<RequestHttpFrontend
         header_predicates,
         answer_status,
         priority,
+        weighted_clusters,
     })
 }
 
@@ -2624,7 +2640,7 @@ fn build_http_answers(
     }))
 }
 
-/// Keep only the frontends routing to `cluster_id`, mirroring the main
+/// Keep only the frontends routing to `cluster_id`, alone or with others, mirroring the main
 /// process's `FrontendFilters.cluster_id` semantics.
 ///
 /// An HTTP/HTTPS frontend with no cluster id is a `Deny` rule: it routes to no
@@ -2632,10 +2648,10 @@ fn build_http_answers(
 fn retain_cluster_frontends(frontends: &mut ListedFrontends, cluster_id: &str) {
     frontends
         .http_frontends
-        .retain(|frontend| frontend.cluster_id.as_deref() == Some(cluster_id));
+        .retain(|frontend| frontend.routes_to(cluster_id));
     frontends
         .https_frontends
-        .retain(|frontend| frontend.cluster_id.as_deref() == Some(cluster_id));
+        .retain(|frontend| frontend.routes_to(cluster_id));
     frontends
         .tcp_frontends
         .retain(|frontend| frontend.cluster_id == cluster_id);
@@ -3280,6 +3296,57 @@ mod match_header_cli_tests {
                 matches!(build(args), Err(CtlError::ArgsNeeded(..))),
                 "{args:?} must be refused"
             );
+        }
+    }
+
+    /// Weights that share nothing, or that nobody can follow, stop at the command line:
+    /// a share without a weight or without a cluster, a cluster named twice, only
+    /// weights of 0, or a redirect beside them. The list of a cluster has the
+    /// frontends that it shares (sozu-proxy/sozu#2009).
+    ///
+    /// TO SEE THIS RED: in `build_http_frontend_add`, do not call
+    /// `validate_weighted_clusters`. Or in `retain_cluster_frontends`, compare
+    /// `cluster_id`.
+    #[test]
+    fn weighted_clusters_are_checked_before_they_go_out() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            cmd: HttpFrontendCmd,
+        }
+        let build = |args: &str| {
+            let command = "frontend add --address 127.0.0.1:8080 --hostname example.com";
+            let argv = command.split(' ').chain(args.split(' '));
+            let Wrapper { cmd } =
+                Wrapper::try_parse_from(argv).map_err(|error| error.to_string())?;
+            build_http_frontend_add(added(cmd)).map_err(|error| error.to_string())
+        };
+        for (args, reason) in [
+            ("weighted", "CLUSTER=WEIGHT"),
+            ("weighted blue", "'blue' has no weight"),
+            ("weighted =5", "the cluster id is empty"),
+            ("weighted blue=-1", "invalid weight '-1'"),
+            ("weighted blue=4294967296", "invalid weight '4294967296'"),
+            ("weighted blue=1 blue=2", "twice"),
+            ("weighted blue=0 green=0", "weight"),
+            ("--redirect permanent weighted blue=1", "redirect"),
+        ] {
+            let said = build(args).expect_err(args);
+            assert!(said.contains(reason), "{args}: {said}");
+        }
+
+        let mut listed = ListedFrontends {
+            http_frontends: vec![build("weighted blue=1 green=0").expect("two clusters")],
+            ..Default::default()
+        };
+        listed.https_frontends = listed.http_frontends.to_owned();
+        for (cluster_id, count) in [("blue", 1), ("green", 1), ("red", 0)] {
+            let mut kept = listed.to_owned();
+            retain_cluster_frontends(&mut kept, cluster_id);
+            assert_eq!(kept.http_frontends.len(), count, "{cluster_id}");
+            assert_eq!(kept.https_frontends.len(), count, "{cluster_id}");
         }
     }
 

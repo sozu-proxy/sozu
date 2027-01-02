@@ -5,7 +5,7 @@ use sozu_command_lib::{
     config::{ForwardedHeadersMode, HealthCheckAlpnName, HealthCheckVerify},
     proto::command::{
         HealthCheckMethod, HealthCheckMode, LoadBalancingAlgorithms, ObserveMode, OnError,
-        RulePosition, TlsVersion,
+        RulePosition, TlsVersion, WeightedCluster,
     },
     trusted_sources::IpNetwork,
 };
@@ -770,7 +770,7 @@ pub enum ClusterCmd {
     },
     #[clap(
         name = "remove",
-        about = "Remove a cluster, with every frontend and backend that names it"
+        about = "Remove a cluster, with every frontend and backend that names it. Refused while it shares a frontend with other clusters"
     )]
     Remove {
         #[clap(short = 'i', long = "id", help = "cluster id")]
@@ -1200,12 +1200,62 @@ impl std::convert::Into<Option<String>> for ClusterId {
     }
 }
 
+/// Where the requests of an HTTP or HTTPS frontend go.
+#[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
+pub enum FrontendTarget {
+    /// traffic will go to the backend servers with this cluster id
+    Id {
+        /// traffic will go to the backend servers with this cluster id
+        id: String,
+    },
+    /// several clusters share the traffic, request by request: 'weighted blue=95 green=5'
+    Weighted {
+        /// a cluster and its weight. Its share is its weight over the sum of them all; a weight
+        /// of 0 gets no request. Repeatable
+        #[clap(required = true, value_name = "CLUSTER=WEIGHT", value_parser = parse_weighted_cluster)]
+        clusters: Vec<WeightedCluster>,
+    },
+    /// traffic to this frontend will be rejected with HTTP 401, or answered
+    /// as its `--redirect` policy says (a redirect, `silent_close`, `answer`)
+    Deny,
+}
+
+impl FrontendTarget {
+    /// The `cluster_id` and the `weighted_clusters` of a frontend request: neither
+    /// denies.
+    pub fn into_clusters(self) -> (Option<String>, Vec<WeightedCluster>) {
+        match self {
+            FrontendTarget::Deny => (None, Vec::new()),
+            FrontendTarget::Id { id } => (Some(id), Vec::new()),
+            FrontendTarget::Weighted { clusters } => (None, clusters),
+        }
+    }
+}
+
+/// `<cluster id>=<weight>`. The weight follows the last `=`, since a cluster id may hold one.
+fn parse_weighted_cluster(share: &str) -> Result<WeightedCluster, String> {
+    let (cluster_id, weight) = share
+        .rsplit_once('=')
+        .ok_or_else(|| format!("'{share}' has no weight, format: <cluster id>=<weight>"))?;
+    if cluster_id.is_empty() {
+        return Err("the cluster id is empty".to_owned());
+    }
+    let weight = weight
+        .parse()
+        .map_err(|error| format!("invalid weight '{weight}': {error}"))?;
+    Ok(WeightedCluster::new(cluster_id, weight))
+}
+
 /// What `sozu frontend {http,https} replace` says after its options.
 const REPLACE_FRONTEND_HELP: &str = "\
 The whole frontend is replaced: without --required-auth, a protected frontend becomes open.
 
 The address, the hostname, the path, the method and the header predicates name the frontend, which \
-must exist. It is refused if another cluster holds it, unless --current-cluster names that cluster.
+must exist. It is refused if another cluster holds it, unless --current-cluster names that cluster. \
+A frontend that several clusters share is held by each of them.
+
+To change the weights, name them all again: `weighted blue=50 green=50` after `weighted blue=95 \
+green=5`. No connection is closed, and the next requests follow the new weights.
 
 Upgrade every worker first: an older one keeps the frontend it has, and the command fails.";
 
@@ -1242,7 +1292,7 @@ pub struct HttpFrontendArgs {
     )]
     pub address: SocketAddr,
     #[clap(subcommand, name = "cluster_id")]
-    pub cluster_id: ClusterId,
+    pub cluster_id: FrontendTarget,
     #[clap(long = "hostname", aliases = &["host"])]
     pub hostname: String,
     #[clap(short = 'p', long = "path-prefix", help = "URL prefix of the frontend")]
@@ -1382,7 +1432,7 @@ pub enum HttpFrontendCmd {
         position: RulePositionArg,
         #[clap(
             long = "current-cluster",
-            help = "Cluster that the frontend routes to now, required to move it to another one. Empty (\"\"): the frontend has no cluster now."
+            help = "Cluster that the frontend routes to now, required to move it to another one; one of them if several share it. Empty (\"\"): the frontend has no cluster now."
         )]
         current_cluster: Option<String>,
     },

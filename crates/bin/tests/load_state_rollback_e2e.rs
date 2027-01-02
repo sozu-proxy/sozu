@@ -304,6 +304,7 @@ fn frontend(cluster_id: &str, hostname: &str, address: SocketAddr) -> RequestHtt
         header_predicates: Vec::new(),
         answer_status: None,
         priority: None,
+        weighted_clusters: Vec::new(),
     }
 }
 

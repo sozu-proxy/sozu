@@ -1907,6 +1907,7 @@ impl<N: Network<Stream: HttpStream> + 'static> ProxyConfiguration for HttpProxy<
                 | RequestType::AddHttpFrontendWithAnswer(front)
                 | RequestType::AddHttpFrontendWithPriority(front)
                 | RequestType::AddHttpFrontendWithExtendedRedirect(front)
+                | RequestType::AddHttpFrontendWithWeightedClusters(front)
                 | RequestType::AddHttpFrontendWithHeaderPredicates(front),
             ) => {
                 debug!(
@@ -1929,7 +1930,10 @@ impl<N: Network<Stream: HttpStream> + 'static> ProxyConfiguration for HttpProxy<
                 );
                 self.remove_http_frontend(front)
             }
-            Some(RequestType::ReplaceHttpFrontend(replace)) => {
+            Some(
+                RequestType::ReplaceHttpFrontend(replace)
+                | RequestType::ReplaceHttpFrontendWithWeightedClusters(replace),
+            ) => {
                 debug!(
                     "{} {} replace front {:?}",
                     log_module_context!(),
@@ -2685,6 +2689,7 @@ mod tests {
                 header_predicates: Vec::new(),
                 answer_status: None,
                 priority: None,
+                weighted_clusters: Vec::new(),
             })
             .expect("Could not add http frontend");
         fronts
@@ -2708,6 +2713,7 @@ mod tests {
                 header_predicates: Vec::new(),
                 answer_status: None,
                 priority: None,
+                weighted_clusters: Vec::new(),
             })
             .expect("Could not add http frontend");
         fronts
@@ -2731,6 +2737,7 @@ mod tests {
                 header_predicates: Vec::new(),
                 answer_status: None,
                 priority: None,
+                weighted_clusters: Vec::new(),
             })
             .expect("Could not add http frontend");
         fronts
@@ -2754,6 +2761,7 @@ mod tests {
                 header_predicates: Vec::new(),
                 answer_status: None,
                 priority: None,
+                weighted_clusters: Vec::new(),
             })
             .expect("Could not add http frontend");
 
@@ -5560,6 +5568,7 @@ mod absolute_form_twin_tests {
                 | RequestType::AddHttpFrontendWithAnswer(front)
                 | RequestType::AddHttpFrontendWithPriority(front)
                 | RequestType::AddHttpFrontendWithExtendedRedirect(front)
+                | RequestType::AddHttpFrontendWithWeightedClusters(front)
                 | RequestType::AddHttpFrontendWithHeaderPredicates(front),
             ) = request.content.request_type
             {

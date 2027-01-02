@@ -34,7 +34,7 @@ behaviour says why.
 | [`sozu-client`](#sozu-client) | 11 | 16 |  |  | 6 |  |  | 11 |  |
 | [Connectors](#connectors) | 8 | 45 |  |  | 1 |  |  | 8 |  |
 | [Buffer pool](#buffer-pool) | 13 | 52 |  |  | 6 |  |  | 13 |  |
-| [Request routing](#request-routing) | 19 | 214 | 51 |  | 6 |  |  | 19 |  |
+| [Request routing](#request-routing) | 20 | 214 | 51 |  | 7 |  |  | 20 |  |
 | [Backend selection](#backend-selection) | 13 | 216 | 42 | 2 |  | 6 |  | 6 | 1 |
 | [Health of the backends](#health-of-the-backends) | 13 | 72 | 24 |  | 8 | 12 |  | 1 |  |
 | [TLS](#tls) | 12 | 161 | 56 |  | 2 | 9 |  | 3 |  |
@@ -83,7 +83,7 @@ behaviour says why.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 57 | 45 | 75 |  | 19 | 30 |  | 25 | 2 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |  |  |  | 3 |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |  |  | 4 |  |
-| **Distinct tests** | 1395 | 3458 | 955 | 45 | | 449 | 40 | 890 | 16 |
+| **Distinct tests** | 1396 | 3458 | 955 | 45 | | 449 | 40 | 891 | 16 |
 
 ## Configuration file
 
@@ -350,6 +350,7 @@ From a host, a path, a method and headers to a cluster, an answer or a refusal.
 | A method, then header predicates, narrow a rule and outrank the rule without them<br><sub>`sozu_lib::router::tests::*method*`</sub><br><sub>`sozu_lib::router::tests::*predicate*`</sub><br><sub>`sozu_e2e::tests::header_routing_tests::*`</sub> | 18 | 2 |  |  | core |
 | An explicit priority ranks the rules of `PRE`, of `POST` or of one host name of the tree before anything else<br><sub>**Gap:** The initial state had no priority. `a_priority_beats_the_order_of_addition`, `a_priority_beats_predicates_a_longer_prefix_and_an_exact_method`, `a_priority_beats_the_spelling_of_the_hostname`, `a_priority_does_not_cross_positions_nor_the_hostnames_of_the_trie` and `rules_of_one_priority_keep_their_historical_precedence` came with it, and the simulation `router_walk` plays it since.</sub> |  |  |  |  | core |
 | One order replaces a frontend in its place, and no request reaches the next matching rule in between<br><sub>**Gap:** The initial state had only a removal and an add. `test_an_http_replacement_never_opens_a_protected_path`, `test_an_https_replacement_never_opens_a_protected_path`, `test_an_http_replacement_is_replayed_in_its_place`, `test_an_https_replacement_is_replayed_in_its_place`, `a_replaced_rule_keeps_its_place` and `a_replacement_that_is_not_committed_leaves_the_rule_in_place` came with it, and the simulation `router_walk` plays it since.</sub> |  |  |  |  | core |
+| Several clusters share the requests of one frontend by weight, each request drawn alone, and the share of one never goes to another<br><sub>**Gap:** The initial state gave one cluster to a frontend. `a_request_is_of_the_cluster_that_it_draws`, `a_retry_stays_on_the_drawn_cluster`, `test_the_requests_of_an_http_connection_are_shared`, `test_the_streams_of_an_http2_connection_are_shared` and `test_the_share_of_an_unavailable_cluster_goes_to_no_other` came with it, and the simulation `mutable_commands_simulation` plays its orders since.</sub> |  |  |  |  | core |
 | A path that another decoding would send to a protected rule is refused, never misrouted<br><sub>`sozu_lib::router::canonical_path::tests::*`</sub><br><sub>`sozu_e2e::tests::path_canonicalization_tests::*`</sub> | 41 | 7 |  |  | core |
 | Rewrites reuse the captured host and path, and never build an invalid target<br><sub>`sozu_lib::router::tests::*capture*`</sub><br><sub>`sozu_lib::router::tests::*rewrit*`</sub><br><sub>`sozu_e2e::tests::rewrite_*`</sub><br><sub>`sozu_e2e::tests::redirect_rewrite_auth_tests::*rewrite*`</sub> | 14 | 14 |  |  | core |
 | On the tree, a rewrite can name the label that `*` takes, for `*` alone and for `*` beside a regex<br><sub>**Gap:** The initial state refused such a template. `a_star_label_is_a_host_capture_on_the_trie_only` came with the fix, and the simulation `router_walk` after it.</sub> |  |  |  |  | core |

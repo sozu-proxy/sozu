@@ -23,8 +23,8 @@ use crate::{
             HttpsListenerConfig, ListOfCertificatesByAddress, ListedFrontends, ListenersList,
             MetricDetailStatus, ProtobufEndpoint, QueryCertificatesFilters, RequestCounts,
             RequestHttpFrontend, Response, ResponseContent, ResponseStatus, RulePosition, RunState,
-            SocketAddress, TcpListenerConfig, TlsVersion, UdpListenerConfig, WorkerInfos,
-            WorkerMetrics, WorkerResponses, filtered_metrics, protobuf_endpoint,
+            SocketAddress, TcpListenerConfig, TlsVersion, UdpListenerConfig, WeightedCluster,
+            WorkerInfos, WorkerMetrics, WorkerResponses, filtered_metrics, protobuf_endpoint,
             request::RequestType, response_content::ContentType,
         },
     },
@@ -105,8 +105,20 @@ pub fn format_request_type(request_type: &RequestType) -> &str {
         RequestType::AddHttpsFrontendWithExtendedRedirect(_) => {
             "AddHttpsFrontendWithExtendedRedirect"
         }
+        RequestType::AddHttpFrontendWithWeightedClusters(_) => {
+            "AddHttpFrontendWithWeightedClusters"
+        }
+        RequestType::AddHttpsFrontendWithWeightedClusters(_) => {
+            "AddHttpsFrontendWithWeightedClusters"
+        }
         RequestType::ReplaceHttpFrontend(_) => "ReplaceHttpFrontend",
         RequestType::ReplaceHttpsFrontend(_) => "ReplaceHttpsFrontend",
+        RequestType::ReplaceHttpFrontendWithWeightedClusters(_) => {
+            "ReplaceHttpFrontendWithWeightedClusters"
+        }
+        RequestType::ReplaceHttpsFrontendWithWeightedClusters(_) => {
+            "ReplaceHttpsFrontendWithWeightedClusters"
+        }
         RequestType::RemoveHttpsFrontend(_) => "RemoveHttpsFrontend",
         RequestType::AddHttpFrontendWithHeaderPredicates(_) => {
             "AddHttpFrontendWithHeaderPredicates"
@@ -612,6 +624,20 @@ fn print_available_metrics(available_metrics: &AvailableMetrics) -> Result<(), D
     Ok(())
 }
 
+/// What a frontend routes to: its cluster, each of its weighted clusters with its
+/// weight, one per line (sozu-proxy/sozu#2009), or `none` without either.
+fn format_frontend_clusters(frontend: &RequestHttpFrontend, none: &str) -> String {
+    if frontend.weighted_clusters.is_empty() {
+        return frontend.cluster_id.as_deref().unwrap_or(none).to_owned();
+    }
+    frontend
+        .weighted_clusters
+        .iter()
+        .map(WeightedCluster::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Table of HTTP(S) frontends for `ListFrontends`. The header predicates are
 /// summarised by their count only: names and values may carry secrets.
 fn http_frontends_table(title: &str, frontends: &[RequestHttpFrontend]) -> Table {
@@ -631,7 +657,7 @@ fn http_frontends_table(title: &str, frontends: &[RequestHttpFrontend]) -> Table
     ]);
     for frontend in frontends.iter() {
         table.add_row(row!(
-            frontend.cluster_id.clone().unwrap_or("Deny".to_owned()),
+            format_frontend_clusters(frontend, "Deny"),
             frontend.address.to_string(),
             frontend.hostname.to_string(),
             frontend.path,
@@ -657,14 +683,12 @@ fn cluster_http_frontends_table(
         &worker_responses.map,
     );
     for (key, values) in frontends.iter() {
-        let mut row = Vec::new();
-        match &key.cluster_id {
-            Some(cluster_id) => row.push(cell!(cluster_id)),
-            None => row.push(cell!("-")),
-        }
-        row.push(cell!(key.hostname));
-        row.push(cell!(key.path));
-        row.push(cell!(key.header_predicates.len()));
+        let mut row = vec![
+            cell!(format_frontend_clusters(key, "-")),
+            cell!(key.hostname),
+            cell!(key.path),
+            cell!(key.header_predicates.len()),
+        ];
         row.extend(holder_cells(worker_responses, values));
         table.add_row(Row::new(row));
     }

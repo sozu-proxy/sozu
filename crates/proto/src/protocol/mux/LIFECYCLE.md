@@ -122,6 +122,16 @@ and Chrome do. Misses are answered with **421 Misdirected Request** (RFC 9110
 SNI. Coalesced acceptances (matched SAN != initial SNI) bump
 `h2.coalescing.accepted` and emit a `debug!` log for ops observability.
 
+**A frontend that several clusters share.** The lookup gives the
+`WeightedClusters` of the frontend (`crates/proto/src/router/weighted.rs`) and
+chooses none: `Router::route_from_request` draws one, with the generator of the
+worker (`RoutingView`), before it reads the policies of the cluster. From there
+the request is one of the cluster drawn, for its limits, its answers, its
+metrics, its access log and the connection that it takes (§3.4): open ones to
+a backend of another cluster are not looked at. A retry on another backend, the
+replay of a request and one that waited for a buffer do not route again: they
+stay in the cluster drawn.
+
 ### 1.3 Key type declarations
 
 | Type                                 | Declaration                     | Purpose                                                              |
