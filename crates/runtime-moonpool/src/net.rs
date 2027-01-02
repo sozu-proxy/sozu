@@ -150,6 +150,10 @@ pub struct ConnectionView {
     /// tell it when there is again. Without it, a proxy that sleeps on bytes it
     /// has to write sleeps for ever.
     pub waits_for_room: bool,
+    /// Whether its last write took less than what the proxy gave, which has the rest still
+    /// to write. One that wrote all it had may be told that there is no more room as well,
+    /// as `waits_for_room` then says.
+    pub cut_short: bool,
     /// Whether the proxy closed it while it knew of no room: it had been told that
     /// there was none, and no event and no write had told it otherwise. The peer
     /// may have made room since, as `waits_for_room` then says, but what the proxy
@@ -964,6 +968,8 @@ struct Socket {
     send_ended: bool,
     /// The proxy was told that there was no room, and waits (`SOCK_NOSPACE`).
     no_room: bool,
+    /// The last write of the proxy did not fit.
+    cut_short: bool,
     /// Room came back after the proxy was told that there was none, and neither an
     /// event nor a write told it yet: for the proxy, there is still none.
     room_unheard: bool,
@@ -1323,6 +1329,7 @@ impl Socket {
             send_buffer,
             send_ended: false,
             no_room: false,
+            cut_short: false,
             room_unheard: false,
             left_without_room: false,
             error: None,
@@ -1424,6 +1431,7 @@ impl Socket {
         // there is. An empty write answers 0 whatever the room, and tells it nothing.
         self.room_unheard &= asked == 0;
         self.no_room |= size < asked;
+        self.cut_short = size < asked || (self.cut_short && asked == 0);
         if size == 0 && asked > 0 {
             return Err(ErrorKind::WouldBlock.into());
         }
@@ -1512,6 +1520,7 @@ impl Socket {
             unread: self.arrived.len(),
             unsent: self.sending.len(),
             waits_for_room: self.no_room,
+            cut_short: self.cut_short,
             left_without_room: self.left_without_room,
             writable: self.is_writable(),
             send_ended: self.send_ended,
@@ -1604,6 +1613,41 @@ mod tests {
         assert!(!network.connection(peer).waits_for_room);
         network.receive(peer, 60);
         assert!(network.epoll_wait().is_empty(), "it is announced once");
+    }
+
+    /// A socket with little room left says so to whoever asks, also when nothing more is to
+    /// be written. Only a write that did not fit has a rest.
+    #[test]
+    fn a_full_socket_says_whether_its_last_write_was_cut() {
+        let network = SimNetwork::new(90, 90);
+        let (peer, mut stream) = network.accept(address(1), address(2));
+        network
+            .register(&mut stream, Token(0), BOTH)
+            .expect("a registration");
+        let _connected = network.epoll_wait();
+        let state = || {
+            let view = network.connection(peer);
+            (view.waits_for_room, view.cut_short)
+        };
+
+        assert_eq!(stream.raw_write(&[1; 80]).expect("a write"), 80);
+        assert_eq!(state(), (false, false));
+        network.send(peer, b"more");
+        assert_eq!(network.epoll_wait(), [(Token(0), Ready::READABLE)]);
+        assert_eq!(
+            state(),
+            (true, false),
+            "it was polled, and it is nearly full"
+        );
+
+        assert_eq!(stream.raw_write(&[1; 20]).expect("a short write"), 10);
+        assert_eq!(state(), (true, true));
+        network.receive(peer, usize::MAX);
+        let both = Ready::READABLE | Ready::WRITABLE;
+        assert_eq!(network.epoll_wait(), [(Token(0), both)]);
+        assert_eq!(state(), (false, true), "the rest is still to write");
+        assert_eq!(stream.raw_write(&[1; 10]).expect("a write"), 10);
+        assert_eq!(state(), (false, false));
     }
 
     /// Room that comes back between a short write and the close is room that the

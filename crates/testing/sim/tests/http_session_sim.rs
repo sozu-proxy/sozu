@@ -1112,6 +1112,8 @@ struct Link {
     /// How much of what the backend sent the worker read while the connection was at rest:
     /// no session ran for it.
     heard_at_rest: usize,
+    /// How much of it the worker had read when it heard that it stops.
+    read_before_stop: usize,
     /// How much it receives at once until everybody cooperates, at most.
     gulp: usize,
     /// Whether the worker took a turn since the backend accepted it.
@@ -2093,9 +2095,13 @@ impl World {
                     "client {number} sees the reset of {id}, {code}: {exchange:?}"
                 );
                 // It told a client whose streams it refuses for that, and not one whose
-                // stream finds no buffer.
+                // stream finds no buffer. A request that is malformed, or longer than a
+                // buffer, is refused for what it is.
                 let untold = self.stopping.is_some() && self.clients[number].told.is_none();
-                let hoarded = untold && !exchange.silent_holders.is_empty();
+                let excused = |excuse| exchange.excuses.contains(&excuse);
+                let is_at_fault = code == PROTOCOL_ERROR
+                    && (excused(Excuse::Broken) || excused(Excuse::LongRequest));
+                let hoarded = untold && !is_at_fault && !exchange.silent_holders.is_empty();
                 assert!(
                     !hoarded || exchange.excuses.contains(&Excuse::BackendFailed),
                     "client {number} is refused {id}, and others keep their buffers: {exchange:?}"
@@ -2128,7 +2134,10 @@ impl World {
                         exchange.attempts.is_empty(),
                         "{id} was not looked at, and yet {exchange:?}"
                     );
-                    let awaited = stream == 1 && self.stopping.is_some() && !client.dismissed;
+                    let awaited = code == NO_ERROR
+                        && stream == 1
+                        && self.stopping.is_some()
+                        && !client.dismissed;
                     assert!(
                         !awaited || !exchange.excuses.is_empty(),
                         "a worker that stops waits for the first request, {id}"
@@ -2319,10 +2328,15 @@ impl World {
                 self.clients[client].closing |= closing;
                 let exchange = &self.exchanges[id];
                 let http1 = self.clients[client].version == Version::Http1;
-                // What a backend babbles answers a request in the turn that reads it.
+                // What a backend babbles answers a request in the turn that reads it. The
+                // request may have left in that turn too.
                 let is_babble = exchange.read_before_stop
-                    && exchange.attempts.is_empty()
-                    && exchange.excuses.contains(&Excuse::Babble);
+                    && exchange.excuses.contains(&Excuse::Babble)
+                    && exchange.attempts.last().is_none_or(|attempt| {
+                        let link = &self.links[&attempt.link];
+                        let babble = link.spoiled.map(|(at, _)| at);
+                        babble.is_some_and(|at| at <= link.read_before_stop)
+                    });
                 assert!(
                     closing || !http1 || !exchange.is_last || is_babble,
                     "client {client} does not know that {id} is its last request: {exchange:?}"
@@ -2629,9 +2643,11 @@ impl World {
         let client = &mut self.clients[number];
         (client.mute, client.closing) = (true, true);
         client.held.clear();
-        for (stream, id) in &client.streams {
-            let exchange = &mut self.exchanges[*id];
-            let end = client.peer.end_of(*stream);
+        // A request that it gave up on in words that did not leave never ends either.
+        let asked: Vec<_> = client.awaits().collect();
+        for (stream, id) in asked {
+            let exchange = &mut self.exchanges[id];
+            let end = client.peer.end_of(stream);
             exchange.unended = end.is_none_or(|end| end > client.sent);
             if exchange.whole_at(end).is_none_or(|end| end > client.sent) {
                 exchange.excuses.insert(Excuse::ClientLeft);
@@ -2780,6 +2796,7 @@ impl World {
             sent: 0,
             received: 0,
             heard_at_rest: 0,
+            read_before_stop: 0,
             gulp: self.gulp(),
             known: false,
             then: None,
@@ -3445,11 +3462,18 @@ impl World {
     /// Whether the worker read the head of an answer from a backend that did not reset the
     /// connection.
     fn has_head(&self, id: usize) -> bool {
+        let attempt = self.exchanges[id].attempts.last();
+        self.has_read_head(id) && attempt.is_some_and(|it| !self.links[&it.link].reset)
+    }
+
+    /// Whether the worker read the head of an answer. One that came before the reset of its
+    /// backend may go to the client, or give way to a page of the worker.
+    fn has_read_head(&self, id: usize) -> bool {
         let exchange = &self.exchanges[id];
         exchange.attempts.last().is_some_and(|attempt| {
             let read = self.network.connection(attempt.link).read;
             let head = attempt.heads.get(exchange.answer.interim.len());
-            head.is_some_and(|head| read >= head.end) && !self.links[&attempt.link].reset
+            head.is_some_and(|head| read >= head.end)
         })
     }
 
@@ -3463,7 +3487,7 @@ impl World {
             let end = attempt.ended.or(link.peer.end_of(attempt.stream));
             end.is_some_and(|end| self.network.connection(attempt.link).read >= end)
         });
-        has_all && client.unsent < self.to_clients && !client.waits_for_room
+        has_all && !client.cut_short
     }
 
     /// What may have kept the worker from writing to a client since its last turn began:
@@ -3504,21 +3528,18 @@ impl World {
     }
 
     /// Whether all that comes from a client behind what the worker had read of it when this
-    /// turn began starts another request than the one that it owes an answer to. Over
-    /// HTTP/1.1, that gives the client no more time to take the answer. The worker is done
-    /// with an answer that it read whole, unless there is no room for the rest of it.
+    /// turn began starts another request than the first one that it owes an answer to. Over
+    /// HTTP/1.1, that gives no more time to the client to take the answer, nor to the backend
+    /// to send it. The worker is done with an answer that it read whole, unless there is no
+    /// room for the rest of it.
     fn reads_ahead(&self, client: &Client) -> bool {
-        let Some((stream, id)) = client.streams.first_key_value() else {
-            return false;
-        };
-        let end = self.exchanges[*id].whole_at(client.peer.end_of(*stream));
-        let (known, full) = self
-            .before
-            .get(&client.id)
-            .map_or((0, false), |view| (view.read, view.waits_for_room));
-        client.version == Version::Http1
-            && end.is_some_and(|end| end <= known)
-            && (full || !self.is_read(*id))
+        let before = self.before.get(&client.id);
+        let (known, full) = before.map_or((0, false), |view| (view.read, view.waits_for_room));
+        let mut streams = client.streams.iter();
+        let owed = streams.find(|(_, id)| full || !self.is_read(**id));
+        let end =
+            owed.and_then(|(stream, id)| self.exchanges[*id].whole_at(client.peer.end_of(*stream)));
+        client.version == Version::Http1 && end.is_some_and(|end| end <= known)
     }
 
     /// Whether a backend began to answer.
@@ -4034,11 +4055,14 @@ impl World {
             return;
         }
         self.heard_of_the_stop = true;
+        for (id, link) in &mut self.links {
+            link.read_before_stop = self.network.connection(*id).read;
+        }
         for id in 0..self.exchanges.len() {
             let exchange = &self.exchanges[id];
             let client = self.network.connection(self.clients[exchange.client].id);
             let was_read = exchange.head.end <= client.read;
-            let has_begun = exchange.got.head.is_some() || self.has_head(id);
+            let has_begun = exchange.got.head.is_some() || self.has_read_head(id);
             let exchange = &mut self.exchanges[id];
             (exchange.begun_before_stop, exchange.read_before_stop) = (has_begun, was_read);
         }

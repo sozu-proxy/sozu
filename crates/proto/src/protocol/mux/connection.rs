@@ -603,11 +603,14 @@ impl<Front: transport::Transport> Connection<Front> {
 
     /// Whether this is a connection to an HTTP/2 backend where no stream is open, which
     /// whoever asks next may have once its backend is heard out
-    /// ([`super::idle_backends::hear_out`]).
+    /// ([`super::idle_backends::hear_out`]). Nobody may once that backend hung up, and it
+    /// gets no answer: [`Self::drop_output`] may have dropped the rest of a frame.
     pub(super) fn serves_nobody(&self) -> bool {
         match (self, self.position()) {
             (Connection::H2(c), Position::Client(_, backend, BackendStatus::Connected)) => {
-                backend.tie == Tie::None && c.core.stream_count() == 0
+                let event = c.core.readiness.event;
+                let has_hung_up = event.is_hup() || event.is_error();
+                backend.tie == Tie::None && c.core.stream_count() == 0 && !has_hung_up
             }
             _ => false,
         }
