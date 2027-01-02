@@ -13,7 +13,11 @@ package command;
 //     carried in a `RequestType` an external client may build), add the
 //     matching `field_attribute(... "#[serde(default)]")` line in
 //     `crates/command/build.rs`. Required scalars stay strict on purpose so
-//     malformed records still fail before dispatch.
+//     malformed records still fail before dispatch,
+//   - a verb, a field or an enum value that is new in a request needs a
+//     `Capability`, or a reason not to have one: an older worker skips what it
+//     does not know and answers `OK`. `crates/command/tests/capabilities.rs`
+//     fails until it is filed.
 // Regression guard: `crates/command/tests/state_compat_v1_1_1.rs`.
 
 // A message received by Sōzu to change its state or query information
@@ -400,7 +404,91 @@ message Request {
     // between several clusters. See
     // `replace_http_frontend_with_weighted_clusters`.
     ReplaceHttpFrontend replace_https_frontend_with_weighted_clusters = 88;
+    // ask the main process and every worker which of the later parts of this
+    // file they know (`Capability`). The answer is an
+    // `AggregatedCapabilities`. A question: it changes nothing and is never
+    // saved nor replayed.
+    //
+    // A process that predates this verb cannot decode it. A worker then sends
+    // no answer, and the main process counts it as one that knows nothing. So
+    // does a main process up to 2.3.8, and a later one answers with a failure:
+    // a client reads the silence and the failure in the same way.
+    //
+    // Tags 89 to 96 are reserved by changes in progress: 97 is this verb's.
+    QueryCapabilities query_capabilities = 97;
   }
+}
+
+message QueryCapabilities {}
+
+// A part of this file that came after the first orders, with verbs of its own:
+// a process that predates the part refuses these verbs, where it would skip a
+// field or an enum value that it does not know and answer `OK`. A client asks
+// for the capability before it sends the order.
+//
+// To answer `query_capabilities` proves more than the list in the answer: the
+// process knows every verb, field and enum value that this file had when the
+// verb came, whether a capability names it or not. Some have none, such as
+// `Cluster.fail_open`, and a worker that did not answer may skip them: while
+// `AggregatedCapabilities.common` is absent, an order is only safe with what
+// this file had before the oldest process. What comes later is proven
+// by a capability alone, so each new verb, field or enum value of a request
+// needs one here, or a reason not to have one: see
+// `crates/command/tests/capabilities.rs`, which fails until it is filed.
+//
+// A process may list a number that this file does not have. It is newer.
+enum Capability {
+    // authenticate the clients of an HTTPS listener with a certificate
+    // (verbs 63 and 64)
+    CAPABILITY_HTTPS_CLIENT_AUTH = 1;
+    // close the sessions of a cluster or of a backend (verb 65)
+    CAPABILITY_SESSION_CLOSE = 2;
+    // `RequestHttpFrontend.header_predicates` (verbs 66 to 69)
+    CAPABILITY_HEADER_PREDICATES = 3;
+    // `RedirectPolicy.SILENT_CLOSE` (verbs 70 and 71)
+    CAPABILITY_SILENT_CLOSE = 4;
+    // `AddBackend.unix_path` (verb 72)
+    CAPABILITY_UNIX_BACKEND = 5;
+    // a health check whose headers hold a secret (verbs 73 to 75)
+    CAPABILITY_PROTECTED_HEALTH_CHECK = 6;
+    // `RedirectPolicy.ANSWER` (verbs 77 and 78)
+    CAPABILITY_FIXED_ANSWER = 7;
+    // `RedirectPolicy.SEE_OTHER` and `TEMPORARY_REDIRECT` (verbs 79 and 80)
+    CAPABILITY_EXTENDED_REDIRECT = 8;
+    // `RequestHttpFrontend.priority` (verbs 81 and 82)
+    CAPABILITY_FRONTEND_PRIORITY = 9;
+    // replace a frontend in place (verbs 83 and 84)
+    CAPABILITY_FRONTEND_REPLACE = 10;
+    // `RequestHttpFrontend.weighted_clusters` (verbs 85 to 88)
+    CAPABILITY_WEIGHTED_CLUSTERS = 11;
+}
+
+// What one process knows. In JSON, a capability is written by its name without
+// the prefix, such as `HEADER_PREDICATES`, and by its number when the process
+// that writes it does not know it.
+message Capabilities {
+    repeated Capability known = 1;
+}
+
+// The answer to `query_capabilities`.
+message AggregatedCapabilities {
+    // what the main process knows. It counts as much as a worker: it drops
+    // what it does not know from an order before the workers receive it.
+    required Capabilities main = 1;
+    // every worker that takes orders, in the order of the ids. One that stops
+    // has its place too, until its last session ends.
+    repeated WorkerCapabilities workers = 2;
+    // what the main process and every worker of the list know. Absent when a
+    // worker did not answer, or when there is no worker: nothing is then known
+    // of them all.
+    optional Capabilities common = 3;
+}
+
+message WorkerCapabilities {
+    required uint32 worker_id = 1;
+    // Absent when the worker did not say, because it predates the question,
+    // starts, or is stuck. Read it as a worker that knows nothing.
+    optional Capabilities capabilities = 2;
 }
 
 // Selects the sessions `Request.close_sessions` closes: those with a backend
@@ -2491,6 +2579,11 @@ message ResponseContent {
         // one backend-state transition, published on the dedicated
         // read-only events socket. Never sent on the command socket.
         BackendEvent backend_event = 21;
+        // what one worker knows, its answer to `query_capabilities`. The main
+        // process alone reads it: a client gets the message below.
+        Capabilities capabilities = 22;
+        // what the main process and each worker know
+        AggregatedCapabilities aggregated_capabilities = 23;
     }
 }
 

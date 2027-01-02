@@ -399,6 +399,51 @@ It shows a list of workers and show information about their statuses.
 sozu --config /etc/sozu/config.toml status
 ```
 
+## Check which recent orders a running Sōzu knows
+
+After an upgrade of the main process, the workers of the former version serve on until each
+is replaced. A worker that does not know a field of an order ignores this field and answers
+`OK`: a frontend would be added without its `priority`, for example. This command asks the main
+process and each worker what they know:
+
+```bash
+sozu --config /etc/sozu/config.toml capabilities
+```
+
+Here the worker 0 is one of 2.3.8, which has not been replaced yet:
+
+```
+Success: 1 of 2 workers did not say what they know: 0
+┌────────────────────────┬──────────────┬──────────────┐
+│ capability             │ known by all │ not known by │
+├────────────────────────┼──────────────┼──────────────┤
+│ https-client-auth      │ no           │ worker 0     │
+├────────────────────────┼──────────────┼──────────────┤
+…
+No answer from worker 0: read it as "knows nothing".
+```
+
+- `known by all` is `yes` when the main process and every worker that takes orders said that
+  they know it. A worker that stops counts until its last session ends, because it still
+  receives the orders.
+- **No answer is a "no", for everything that is new since 2.3.8.** A worker of 2.3.8 or before
+  does not know the question and says nothing. Then no recent option is safe to use, also one
+  that the table does not list, such as `--elide-client-forwarding-headers` or `fail_open`.
+- A process that answers knows every option that existed when this command was added, whether
+  the table lists it or not.
+- A worker that starts in the place of another is not asked yet, and counts as one that did not
+  answer. The command waits for `worker_timeout` only when a worker is stuck.
+- A main process up to 2.3.8 does not answer either, and the command fails with
+  `Timeout is reached`.
+- The answer is only true when it is given. Ask again before each change that depends on it.
+
+With `--json`, `main`, each entry of `workers` and `common` hold the list of what they know.
+`common` is what everyone knows, and is `null` when a worker did not answer. A number in place
+of a name is a capability that is newer than the command.
+
+A program asks the same with the request `QueryCapabilities` of the command socket: see
+`Capability` in `crates/command/src/command.proto`.
+
 ## Get metrics and statistics
 
 It will show global statistics about sozu, workers and clusters metrics.

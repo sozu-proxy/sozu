@@ -15,17 +15,18 @@ use crate::{
     proto::{
         DisplayError,
         command::{
-            AggregatedMetrics, AvailableMetrics, BackendTlsVerification, CertificateAndKey,
-            CertificateSummary, CertificatesWithFingerprints, ClientAuthMode, Cluster,
-            ClusterMetrics, CustomHttpAnswers, Event, EventKind, FilteredMetrics, ForwardedHeaders,
-            HealthCheckAlpn, HealthCheckConfig, HealthCheckMethod, HealthCheckMode,
-            HealthChecksList, HttpEndpoint, HttpListenerConfig, HttpStatusRange,
-            HttpsListenerConfig, ListOfCertificatesByAddress, ListedFrontends, ListenersList,
-            MetricDetailStatus, ProtobufEndpoint, QueryCertificatesFilters, RequestCounts,
-            RequestHttpFrontend, Response, ResponseContent, ResponseStatus, RulePosition, RunState,
-            SocketAddress, TcpListenerConfig, TlsVersion, UdpListenerConfig, WeightedCluster,
-            WorkerInfos, WorkerMetrics, WorkerResponses, filtered_metrics, protobuf_endpoint,
-            request::RequestType, response_content::ContentType,
+            AggregatedCapabilities, AggregatedMetrics, AvailableMetrics, BackendTlsVerification,
+            Capability, CertificateAndKey, CertificateSummary, CertificatesWithFingerprints,
+            ClientAuthMode, Cluster, ClusterMetrics, CustomHttpAnswers, Event, EventKind,
+            FilteredMetrics, ForwardedHeaders, HealthCheckAlpn, HealthCheckConfig,
+            HealthCheckMethod, HealthCheckMode, HealthChecksList, HttpEndpoint, HttpListenerConfig,
+            HttpStatusRange, HttpsListenerConfig, ListOfCertificatesByAddress, ListedFrontends,
+            ListenersList, MetricDetailStatus, ProtobufEndpoint, QueryCertificatesFilters,
+            RequestCounts, RequestHttpFrontend, Response, ResponseContent, ResponseStatus,
+            RulePosition, RunState, SocketAddress, TcpListenerConfig, TlsVersion,
+            UdpListenerConfig, WeightedCluster, WorkerInfos, WorkerMetrics, WorkerResponses,
+            filtered_metrics, protobuf_endpoint, request::RequestType,
+            response_content::ContentType,
         },
     },
 };
@@ -178,6 +179,7 @@ pub fn format_request_type(request_type: &RequestType) -> &str {
         RequestType::QueryHealthChecks(_) => "QueryHealthChecks",
         RequestType::SetMetricDetail(_) => "SetMetricDetail",
         RequestType::CloseSessions(_) => "CloseSessions",
+        RequestType::QueryCapabilities(_) => "QueryCapabilities",
     }
 }
 
@@ -309,6 +311,12 @@ impl ResponseContent {
                     "{} sessions closed, {} draining",
                     closed.closed, closed.draining
                 );
+                Ok(())
+            }
+            // The answer of one worker: the main process gathers them.
+            ContentType::Capabilities(_) => Ok(()),
+            ContentType::AggregatedCapabilities(capabilities) => {
+                print!("{}", describe_capabilities(capabilities));
                 Ok(())
             }
         }
@@ -1209,6 +1217,57 @@ fn print_metric_detail_status(status: &MetricDetailStatus) -> Result<(), Display
     }
     table.printstd();
     Ok(())
+}
+
+/// One line for each capability, with the processes that do not know it, and one
+/// for the workers that did not say.
+fn describe_capabilities(capabilities: &AggregatedCapabilities) -> String {
+    let main = ("main".to_owned(), Some(&capabilities.main));
+    let workers = capabilities.workers.iter().map(|worker| {
+        (
+            format!("worker {}", worker.worker_id),
+            worker.capabilities.as_ref(),
+        )
+    });
+    let processes: Vec<_> = std::iter::once(main).chain(workers).collect();
+
+    let mut table = Table::new();
+    table.set_format(*prettytable::format::consts::FORMAT_BOX_CHARS);
+    table.add_row(row!["capability", "known by all", "not known by"]);
+    for capability in Capability::ALL {
+        let ignorant: Vec<String> = processes
+            .iter()
+            .filter(|(_, known)| !known.is_some_and(|known| known.knows(capability)))
+            .map(|(process, _)| process.to_owned())
+            .collect();
+        let by_all = if capabilities.everyone_knows(capability) {
+            "yes"
+        } else {
+            "no"
+        };
+        table.add_row(row!(
+            capability.name(),
+            by_all,
+            concatenate_vector(&ignorant)
+        ));
+    }
+
+    let silent: Vec<String> = processes
+        .iter()
+        .filter(|(_, known)| known.is_none())
+        .map(|(process, _)| process.to_owned())
+        .collect();
+    let note = if capabilities.workers.is_empty() {
+        "There is no worker.\n".to_owned()
+    } else if silent.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "No answer from {}: read it as \"knows nothing\".\n",
+            concatenate_vector(&silent)
+        )
+    };
+    format!("{table}{note}")
 }
 
 fn print_request_counts(request_counts: &RequestCounts) -> Result<(), DisplayError> {

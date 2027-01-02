@@ -6005,6 +6005,7 @@ dependencies = [
  "prettytable-rs",
  "prost",
  "prost-build",
+ "prost-types",
  "rand 0.10.5",
  "rusty_ulid",
  "serde",

@@ -791,6 +791,34 @@ jobs:
           test "$version" = 'sozu 2.3.6 (c609809 HEAD)'
           echo "SOZU_MATRIX_PREVIOUS=$previous" >> "$GITHUB_ENV"
 
+      # The first release that upgrades to this version: its workers serve on behind
+      # the new main process until each is replaced.
+      - name: Fetch verified Sōzu 2.3.8 compatibility binary
+        if: matrix.cell == 'crypto-ring'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/sozu-2.3.8-x86_64-unknown-linux-gnu-crypto-ring.tar.gz"
+          extracted="$RUNNER_TEMP/sozu-compat-2.3.8"
+          curl --fail --location --retry 3 --retry-all-errors \
+            --connect-timeout 10 --max-time 120 \
+            --output "$archive" \
+            https://github.com/sozu-proxy/sozu/releases/download/2.3.8/sozu-2.3.8-x86_64-unknown-linux-gnu-crypto-ring.tar.gz
+          printf '%s  %s\n' \
+            d57ab371d8943a54eed9c015022940b8f03b56a8c81de1e22ee431134e86779e \
+            "$archive" | sha256sum --check --strict -
+          mkdir -p "$extracted"
+          tar --extract --gzip --file "$archive" --directory "$extracted"
+          older="$extracted/sozu-2.3.8-x86_64-unknown-linux-gnu-crypto-ring/sozu"
+          printf '%s  %s\n' \
+            9a0577f5ca452881ce4431977b92d4d1de21115af00715a341d89f7b66eaa548 \
+            "$older" | sha256sum --check --strict -
+          version_file="$extracted/sozu-2.3.8.version"
+          "$older" --version > "$version_file"
+          IFS= read -r version < "$version_file"
+          test "$version" = 'sozu 2.3.8 (94080a3 HEAD)'
+          echo "SOZU_MATRIX_2_3_8=$older" >> "$GITHUB_ENV"
+
       - name: Fetch verified Sōzu 2.2.1 compatibility binary
         if: matrix.cell == 'crypto-ring'
         shell: bash
@@ -848,6 +876,16 @@ jobs:
         run: |
           sudo --preserve-env=SOZU_MATRIX_PREVIOUS setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$MAIN_UPGRADE_COMPATIBILITY_MATRIX_E2E_EXE" published_2_3_6_main_upgrade_is_refused_with_traffic_intact --ignored --exact --nocapture --test-threads=1
           sudo setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$MAIN_UPGRADE_COMPATIBILITY_MATRIX_E2E_EXE" current_main_upgrade_drains_all_workers --ignored --exact --nocapture --test-threads=1
+
+      - name: Test what is said of the workers of published Sōzu 2.3.8
+        if: matrix.cell == 'crypto-ring'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_name=published_2_3_8_workers_are_said_to_know_nothing
+          selected=$("$MAIN_UPGRADE_COMPATIBILITY_MATRIX_E2E_EXE" "$test_name" --ignored --exact --list --format terse)
+          test "$selected" = "$test_name: test"
+          sudo --preserve-env=SOZU_MATRIX_2_3_8 setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$MAIN_UPGRADE_COMPATIBILITY_MATRIX_E2E_EXE" "$test_name" --ignored --exact --nocapture --test-threads=1
 
       - name: Test published Sōzu 2.2.1 upgrade refusal
         if: matrix.cell == 'crypto-ring'

@@ -118,6 +118,7 @@ impl Request {
             | RequestType::QueryMaxConnectionsPerSubnet(_)
             | RequestType::SetMaxConnectionAttempts(_)
             | RequestType::CloseSessions(_)
+            | RequestType::QueryCapabilities(_)
             // handled by the worker's protected health check protocol before
             // this call, which only a proxy-bound order reaches
             | RequestType::QueryProtectedHealthCheckSupport(_)
@@ -368,6 +369,7 @@ impl RequestType {
             | RequestType::QueryHealthChecks(_)
             | RequestType::QueryProtectedHealthCheckSupport(_)
             | RequestType::ProtectedHealthCheckOrder(_)
+            | RequestType::QueryCapabilities(_)
             | RequestType::ListenerHandoff(_) => false,
         }
     }

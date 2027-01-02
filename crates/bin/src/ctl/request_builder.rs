@@ -24,8 +24,8 @@ use sozu_command_lib::{
         HardStop, HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue, HealthCheckMethod,
         HealthCheckMode, ListListeners, ListedFrontends, ListenerType, LoadBalancingParams,
         MetricsConfiguration, ObserveMode, OnError, PathRule, ProxyProtocolConfig,
-        ProxyProtocolTrustedSources, QueryCertificatesFilters, QueryClusterByDomain,
-        QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
+        ProxyProtocolTrustedSources, QueryCapabilities, QueryCertificatesFilters,
+        QueryClusterByDomain, QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
         QueryMaxConnectionsPerSubnet, RemoveBackend, RemoveCertificate, RemoveListener,
         ReplaceCertificate, ReplaceHttpFrontend, RequestHttpFrontend, RequestTcpFrontend,
         RequestUdpFrontend, ResponseContent, RulePosition, SetHealthCheck, SetProtectedHealthCheck,
@@ -325,6 +325,10 @@ impl CommandManager {
         debug!("Requesting status…");
 
         self.send_request(RequestType::Status(Status {}).into())
+    }
+
+    pub fn capabilities(&mut self) -> Result<(), CtlError> {
+        self.send_request(RequestType::QueryCapabilities(QueryCapabilities {}).into())
     }
 
     pub fn configure_metrics(&mut self, cmd: MetricsCmd) -> Result<(), CtlError> {

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:query-capabilities -->
+
+### Added
+
+- `sozu capabilities` tells which recent orders the main process and every worker know: client certificates, header predicates, priorities, weighted clusters and seven others. After an upgrade of the main process, the former workers serve on until each is replaced, and a worker that does not know a field of an order ignores it and answers `OK`. So ask before you use what is new. A worker that does not answer, as one of 2.3.8 or before, counts as one that knows nothing of what came after 2.3.8, even what the command does not list. See "Check which recent orders a running Sōzu knows" in `doc/configure_cli.md`.
+- The request `QueryCapabilities` asks the same on the command socket. Its answer, `AggregatedCapabilities`, has what the main process knows, what each worker knows, and what is common to all, which is absent as long as a worker did not answer.
+- **Library API.** `sozu-command-lib` has the module `capabilities`: `AggregatedCapabilities::everyone_reads` tells whether the main process and every worker read an order in full, which is what to check before sending it, and `RequestType::capability` which capability the order needs. `RequestType` has the variant `QueryCapabilities`, and `ContentType` the variants `Capabilities` and `AggregatedCapabilities`: a `match` without a wildcard must name them.
+
 <!-- changelog-slot:shared-backend-connections -->
 
 ### Changed
