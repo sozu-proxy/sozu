@@ -3350,7 +3350,7 @@ components:
         value: {type: [string, 'null'], maxLength: 4096}
         value_masked:
           type: boolean
-          description: '`true`: `value` is `null` because the name is on the list of sensitive names, or because the value is the one of a local secret.'
+          description: '`true`: `value` is `null` because the name is sensitive, or because the value is the one of a local secret. Sensitive, whatever the case: a name that holds `authorization`, `cookie`, `credential`, `password`, `passwd`, `secret`, `token`, `apikey`, `session` or `signature`; one of whose words is `auth`, `bearer`, `jwt`, `pwd` or `sid`; or that holds `key` behind the word `access`, `api`, `app`, `auth`, `encryption`, `private`, `signing` or `subscription`. Give such a header with a `secret_ref`: a value written in clear cannot be read back.'
         secret_ref:
           oneOf:
           - $ref: '#/components/schemas/SecretReference'

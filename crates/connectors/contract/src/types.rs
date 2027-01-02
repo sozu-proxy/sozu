@@ -109,6 +109,49 @@ checked! {
     };
 }
 
+impl HeaderName {
+    /// Whether the value of a header of this name often opens something: a token, a password, a
+    /// session. A read gives `value: null` and `value_masked: true` for it, so what was written in
+    /// clear cannot be compared with what is in place: it takes a `secret_ref`.
+    ///
+    /// The rule is about the words of the name, whatever its case, because nobody can list every
+    /// header that an application reads. It hides too much rather than too little.
+    pub fn is_sensitive(&self) -> bool {
+        /// Anywhere in the name: `x-accesstoken` is one word.
+        const PARTS: [&str; 10] = [
+            "authorization",
+            "cookie",
+            "credential",
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "apikey",
+            "session",
+            "signature",
+        ];
+        /// As a whole word: `x-author` and `x-inside` hold them too.
+        const WORDS: [&str; 5] = ["auth", "bearer", "jwt", "pwd", "sid"];
+        /// Before `key`, which says nothing alone: `surrogate-key` is a name in a cache.
+        const KEYS: [&str; 8] = [
+            "access",
+            "api",
+            "app",
+            "auth",
+            "encryption",
+            "private",
+            "signing",
+            "subscription",
+        ];
+
+        let name = self.0.to_ascii_lowercase();
+        let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+        PARTS.iter().any(|part| name.contains(part))
+            || words.iter().any(|word| WORDS.contains(word))
+            || (words.windows(2)).any(|pair| KEYS.contains(&pair[0]) && pair[1] == "key")
+    }
+}
+
 /// The lengths of a schema are in characters, not in bytes.
 fn is_between(text: &str, longest: usize) -> bool {
     !text.is_empty() && text.chars().nth(longest).is_none()
@@ -902,7 +945,8 @@ objects! {
         applies_to: HeaderSide,
         name: HeaderName,
         nullable value: Masked,
-        /// `value` is `None` because the name is sensitive, or because it is the one of a secret.
+        /// `value` is `None` because the name is [sensitive](HeaderName::is_sensitive), or because
+        /// it is the one of a secret.
         value_masked: bool,
         /// The secret that the connector proved to be the value in place. `None`: not proven.
         nullable secret_ref: SecretReference,
