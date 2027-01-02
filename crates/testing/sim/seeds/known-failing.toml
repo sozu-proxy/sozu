@@ -393,3 +393,12 @@ moonpool = "0.9.0"
 commit = "4ff923b94"
 issue = "https://github.com/sozu-proxy/sozu/pull/2324"
 note = "a backend died of a request with the next one in its socket: the model answered that one"
+
+[[seed]]
+harness = "h2_simulation"
+seed = "0xeb616d5d"
+steps = 400
+moonpool = "0.9.0"
+commit = "1d08b8a58"
+issue = "https://github.com/sozu-proxy/sozu/pull/2333"
+note = "the core reset six streams silent for 30 s and let new ones in: the model still owed refusals for them"
