@@ -475,6 +475,8 @@ macro_rules! shapes {
         _ => $other:ident($other_type:ty),
     })+) => {$(
         $(#[$meta])*
+        // The largest shape is the usual one: nearly every frontend is an HTTP one.
+        #[allow(clippy::large_enum_variant)]
         #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
         #[serde(untagged)]
         pub enum $name { $($variant($type),)+ $other($other_type), }
@@ -919,6 +921,11 @@ objects! {
         optional rewrite: Rewrite,
         optional header_edits: Vec<HeaderEdit>,
         optional hsts: Hsts,
+        /// The fields that Sōzu holds and that this API does not describe. A frontend that shares
+        /// its requests between several backend clusters has no `backend_cluster_id`, and
+        /// `weighted_clusters` here: this API neither replaces nor removes it, because a token is
+        /// asked for one backend cluster.
+        unmapped_fields: Vec<String>,
     }
 
     TcpFrontend {
@@ -1258,7 +1265,8 @@ objects! {
         etag: Etag,
     }
 
-    /// What goes with a backend cluster when it is deleted.
+    /// What goes with a backend cluster when it is deleted. Sōzu keeps one that shares a frontend
+    /// with others, and then there is no such answer.
     DeletionEffects {
         backend_cluster_id: BackendClusterId,
         observed_at: Timestamp,
@@ -1370,7 +1378,7 @@ objects! {
         optional resources: Vec<String>,
     }
 
-    /// `None` means not read. It never means empty.
+    /// `None` means not given, and a gap says why. It never means empty.
     InstanceState {
         member: String,
         boot_id: BootId,
@@ -1407,13 +1415,16 @@ names! { GapCode, "gap" {
     CertificatesNotAuthorized = "certificates-not-authorized",
     BackendClustersUnreadable = "backend-clusters-unreadable",
     ResponseTooLarge = "response-too-large",
+    /// An object of Sōzu has an identifier that this API cannot hold, so its whole section is
+    /// `None`: a list without it would say that it does not exist.
+    ObjectsNotRepresentable = "objects-not-representable",
 } }
 names! { Consistency, "consistency" {
     /// No order that changes the state passed during the read.
     Stable = "stable",
     /// One did.
     Torn = "torn",
-    /// A section could not be read, and is `None`.
+    /// A section could not be given, and is `None`.
     Partial = "partial",
 } }
 
@@ -1737,6 +1748,8 @@ names! { ProblemCode, "problem" {
     WorkersDiverged = "workers-diverged",
     WorkersNotAnswering = "workers-not-answering",
     ResponseTooLarge = "response-too-large",
+    /// What [`GapCode::ObjectsNotRepresentable`] is to the whole state, for a listing.
+    ObjectsNotRepresentable = "objects-not-representable",
     UnknownOutcome = "unknown-outcome",
     DeadlineExceeded = "deadline-exceeded",
     AuthorizationUnavailable = "authorization-unavailable",

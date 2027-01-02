@@ -210,6 +210,7 @@ fn no_source_reads_the_clock_a_file_or_the_network() {
             "actions.rs",
             "biscuit.rs",
             "canonical.rs",
+            "identity.rs",
             "lib.rs",
             "reduction.rs",
             "types.rs"

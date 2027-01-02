@@ -5,6 +5,7 @@
 //! - [`reduction`]: what the holder of a client token keeps it to, and what a token says of itself.
 //! - [`types`]: the JSON of the API of the `http` connector.
 //! - [`canonical`]: the canonical form, its digest, and the identifiers made from it.
+//! - [`identity`]: the names, and what a certificate says of the one that shows it.
 //!
 //! No file of this crate does I/O, reads a clock or draws a random number. The time, the root
 //! keys, the revoked blocks and the key of a new block are arguments, so a connector, a simulation
@@ -18,6 +19,7 @@
 pub mod actions;
 pub mod biscuit;
 pub mod canonical;
+pub mod identity;
 pub mod reduction;
 pub mod types;
 

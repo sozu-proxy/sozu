@@ -11,6 +11,7 @@ signs their tokens, depends on this crate.
 | [`src/biscuit.rs`](src/biscuit.rs) | what a service does with a [Biscuit](https://www.biscuitsec.org) that it receives, and the blocks that a holder adds before it passes one on |
 | [`src/types.rs`](src/types.rs) | the JSON of the API of the `http` connector |
 | [`src/canonical.rs`](src/canonical.rs) | the one way to write a value, its digest, and the identifiers made from it |
+| [`src/identity.rs`](src/identity.rs) | the names, and what a certificate of the internal authority says of the one that shows it |
 | [`policies/`](policies) | the checks and the policies, in Datalog: one file for every service, one for each, one for the revocation list |
 | [`src/reduction.rs`](src/reduction.rs) | what the holder of a client token keeps it to before giving it to somebody else, and what a token says of itself |
 | [`attenuations/`](attenuations) | the blocks that a holder adds: those that keep a token to one request, and the one that keeps it to less |

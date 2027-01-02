@@ -17,7 +17,7 @@ info:
     - A `secret_ref` in a read is a proof: the connector compared the value that Sōzu holds with the one of its local secret. `null` means "not proven".
     - `ok` means that at least one worker was alive and that every worker answered `ok`. `PROCESSING` of Sōzu is never shown and never counts as a success.
     - `unknown` means that an order left and that its end was not seen. It is neither a failure nor a success.
-    - `null` in a read means "not read". It never means "empty".
+    - `null` in a read means "not given", and a gap of the document says why. It never means "empty".
     - One mutation at a time for each instance, in the order of arrival. Four reads at a time.
     - "Backend cluster" is the `cluster_id` of Sōzu. A cluster of load balancers does not appear in this API.
 
@@ -32,7 +32,7 @@ info:
     Values are runtime expressions of OpenAPI (`$request.path.x`, `$request.query.x`, `$request.body#/x`), or `*`, `$connector.member` (configuration), `$computed.listener_id` and `$computed.frontend_id` (computed from the body by the rule above). In `backend-clusters`, a query parameter that is absent declares nothing and a repeated one declares each value; a body field that is absent or `null`, and an empty value, declare the empty string, which stands for "no backend cluster" and which a token kept to some backend clusters refuses.
     `on-refusal: gap` turns a 403 of this entry into a gap of the document; without it, or with `deny`, the request is refused.
     `x-biscuit-refusals` gives the HTTP status of every `authorization_code`. A `*` stands for the rest of the code. With several reasons, 401 wins, then 403.
-    `x-sozu-commands` gives the verbs of the command socket that the connector may send.
+    `x-sozu-commands` gives the verbs of the command socket that the connector may send. A write can also send the reads of what it changes.
 servers: [{url: 'https://lb-03.example.com:8443', description: Fictitious instance}]
 security:
 - {biscuit: []}
@@ -338,6 +338,7 @@ paths:
                         value: null
                         value_masked: true
                         secret_ref: {name: upstream-token, version: '7'}
+                      unmapped_fields: []
                       etag: W/"829532145daf1989"
                     - frontend_id: fe_a4w6p2dl6akzgkljwyfllpon7e
                       key:
@@ -350,6 +351,7 @@ paths:
                       backend_cluster_id: shop-api
                       position: tree
                       priority: 10
+                      unmapped_fields: []
                       etag: W/"8fb5e2f87c3897c2"
                     - frontend_id: fe_bzy6zfw3uyxhsro53vmnno32tw
                       key: {protocol: tcp, address: '192.0.2.10:5432', sni: null, alpn: []}
@@ -487,6 +489,7 @@ paths:
                         value: null
                         value_masked: true
                         secret_ref: {name: upstream-token, version: '7'}
+                      unmapped_fields: []
                       etag: W/"829532145daf1989"
                     - frontend_id: fe_a4w6p2dl6akzgkljwyfllpon7e
                       key:
@@ -499,6 +502,7 @@ paths:
                       backend_cluster_id: shop-api
                       position: tree
                       priority: 10
+                      unmapped_fields: []
                       etag: W/"8fb5e2f87c3897c2"
                     - frontend_id: fe_bzy6zfw3uyxhsro53vmnno32tw
                       key: {protocol: tcp, address: '192.0.2.10:5432', sni: null, alpn: []}
@@ -592,6 +596,7 @@ paths:
                         value: null
                         value_masked: true
                         secret_ref: {name: upstream-token, version: '7'}
+                      unmapped_fields: []
                       etag: W/"829532145daf1989"
                     - frontend_id: fe_a4w6p2dl6akzgkljwyfllpon7e
                       key:
@@ -604,6 +609,7 @@ paths:
                       backend_cluster_id: shop-api
                       position: tree
                       priority: 10
+                      unmapped_fields: []
                       etag: W/"8fb5e2f87c3897c2"
                     - frontend_id: fe_bzy6zfw3uyxhsro53vmnno32tw
                       key: {protocol: tcp, address: '192.0.2.10:5432', sni: null, alpn: []}
@@ -1392,6 +1398,7 @@ paths:
                         value: null
                         value_masked: true
                         secret_ref: {name: upstream-token, version: '7'}
+                      unmapped_fields: []
                       etag: W/"829532145daf1989"
                     - frontend_id: fe_a4w6p2dl6akzgkljwyfllpon7e
                       key:
@@ -1404,6 +1411,7 @@ paths:
                       backend_cluster_id: shop-api
                       position: tree
                       priority: 10
+                      unmapped_fields: []
                       etag: W/"8fb5e2f87c3897c2"
                     - frontend_id: fe_bzy6zfw3uyxhsro53vmnno32tw
                       key: {protocol: tcp, address: '192.0.2.10:5432', sni: null, alpn: []}
@@ -1555,6 +1563,7 @@ paths:
                       value: null
                       value_masked: true
                       secret_ref: {name: upstream-token, version: '7'}
+                    unmapped_fields: []
                     etag: W/"829532145daf1989"
         '400': {$ref: '#/components/responses/InvalidRequest'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
@@ -1569,7 +1578,7 @@ paths:
       tags: [frontends]
       summary: Replace an HTTP or HTTPS frontend in one order
       description: 'Declares two backend clusters: the present one, given by `current_backend_cluster_id`, and the one of the body. The token must allow both. No request falls
-        between the old and the new rule. 422 `unsupported-operation` for a TCP or UDP frontend and for a change of `position`: delete it and add it again, which leaves a hole.'
+        between the old and the new rule. 422 `unsupported-operation` for a TCP or UDP frontend and for a change of `position`: delete it and add it again, which leaves a hole. 409 `unmapped-fields` when the frontend has a field that this API does not describe: the new one would lose it.'
       security:
       - {biscuit: ['config:apply']}
       x-biscuit:
@@ -1634,7 +1643,7 @@ paths:
       operationId: deleteFrontend
       tags: [frontends]
       summary: Remove a frontend
-      description: Declares the present backend cluster, given by `current_backend_cluster_id`.
+      description: 'Declares the present backend cluster, given by `current_backend_cluster_id`. 409 `unmapped-fields` for a frontend that shares its requests between several backend clusters: the connector would remove the route of each of them, and the token is asked for one.'
       security:
       - {biscuit: ['config:delete']}
       x-biscuit:
@@ -1879,7 +1888,7 @@ paths:
       operationId: deleteBackendCluster
       tags: [backend-clusters]
       summary: Remove a backend cluster, its frontends and its backends
-      description: The token must allow every removed resource. 409 `unexpected-effects` when the digest differs from the present effects.
+      description: 'The token must allow every removed resource. 409 `unexpected-effects` when the digest differs from the present effects. 409 `resource-in-use` while a frontend shares its requests between this backend cluster and others: Sōzu keeps them all.'
       security:
       - {biscuit: ['config:delete']}
       x-biscuit:
@@ -1924,6 +1933,7 @@ paths:
       operationId: getDeletionEffects
       tags: [backend-clusters]
       summary: What the removal of the backend cluster would remove
+      description: 409 `resource-in-use` when Sōzu would refuse the removal, because a frontend shares its requests between this backend cluster and others.
       security:
       - {biscuit: ['config:read']}
       x-biscuit:
@@ -1966,6 +1976,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
         '429': {$ref: '#/components/responses/TooManyRequests'}
         '502': {$ref: '#/components/responses/SozuFailure'}
         '503': {$ref: '#/components/responses/Unavailable'}
@@ -3367,7 +3378,12 @@ components:
         rewrite: {$ref: '#/components/schemas/Rewrite'}
         header_edits: {type: array, items: {$ref: '#/components/schemas/HeaderEdit'}, maxItems: 64}
         hsts: {$ref: '#/components/schemas/Hsts'}
-      required: [frontend_id, key, backend_cluster_id, position, priority, etag]
+        unmapped_fields:
+          type: array
+          items: {type: string, maxLength: 64}
+          maxItems: 64
+          description: 'Names of the fields that Sōzu holds for this frontend and that this API does not describe. A frontend that shares its requests between several backend clusters has a `backend_cluster_id` of `null`, and `weighted_clusters` here: this API neither replaces nor removes it. A PUT is refused with 409 `unmapped-fields` when this list is not empty.'
+      required: [frontend_id, key, backend_cluster_id, position, priority, unmapped_fields, etag]
     TcpFrontend:
       type: object
       properties:
@@ -3796,6 +3812,8 @@ components:
           - certificates-not-authorized
           - backend-clusters-unreadable
           - response-too-large
+          - objects-not-representable
+          description: '`objects-not-representable`: an object of Sōzu has an identifier that this API cannot hold, such as a name of 300 characters. Its whole section is `null`, because a list without it would say that it does not exist.'
         detail: {type: string, maxLength: 512}
         resources: {type: array, items: {type: string, maxLength: 300}, maxItems: 1000}
       required: [code, detail]
@@ -3809,7 +3827,7 @@ components:
         consistency:
           type: string
           enum: [stable, torn, partial]
-          description: '`stable`: no order that changes the state passed during the read. `torn`: one did. `partial`: a section could not be read and is `null`.'
+          description: '`stable`: no order that changes the state passed during the read. `torn`: one did. `partial`: a section could not be given and is `null`.'
         epoch:
           type: string
           maxLength: 64
@@ -3818,32 +3836,32 @@ components:
           type: [array, 'null']
           items: {$ref: '#/components/schemas/Listener'}
           maxItems: 10000
-          description: '`null` means not read. It never means empty.'
+          description: '`null` means not given: see `gaps`. It never means empty.'
         frontends:
           type: [array, 'null']
           items: {$ref: '#/components/schemas/Frontend'}
           maxItems: 100000
-          description: '`null` means not read. It never means empty.'
+          description: '`null` means not given: see `gaps`. It never means empty.'
         backend_clusters:
           type: [array, 'null']
           items: {$ref: '#/components/schemas/BackendCluster'}
           maxItems: 100000
-          description: '`null` means not read. It never means empty.'
+          description: '`null` means not given: see `gaps`. It never means empty.'
         backends:
           type: [array, 'null']
           items: {$ref: '#/components/schemas/Backend'}
           maxItems: 200000
-          description: '`null` means not read. It never means empty.'
+          description: '`null` means not given: see `gaps`. It never means empty.'
         certificates:
           type: [array, 'null']
           items: {$ref: '#/components/schemas/Certificate'}
           maxItems: 100000
-          description: '`null` means not read. It never means empty.'
+          description: '`null` means not given: see `gaps`. It never means empty.'
         limits:
           type: [array, 'null']
           items: {$ref: '#/components/schemas/Limit'}
           maxItems: 8
-          description: '`null` means not read. It never means empty.'
+          description: '`null` means not given: see `gaps`. It never means empty.'
         gaps: {type: array, items: {$ref: '#/components/schemas/Gap'}, maxItems: 32}
       required:
       - member
@@ -4132,6 +4150,7 @@ components:
           - workers-diverged
           - workers-not-answering
           - response-too-large
+          - objects-not-representable
           - unknown-outcome
           - deadline-exceeded
           - authorization-unavailable
@@ -4901,6 +4920,16 @@ components:
                 status: 502
                 instance: urn:sozu:request:req-01KDT0Q7
                 code: response-too-large
+                request_id: req-01KDT0Q7
+                retry: {allowed: false, how: never}
+            identifier:
+              value:
+                type: urn:problem-type:sozu:objects-not-representable
+                title: An object of Sōzu has an identifier that this API cannot hold
+                status: 502
+                detail: 'The `cluster_id` of a backend cluster has more than 256 characters.'
+                instance: urn:sozu:request:req-01KDT0Q7
+                code: objects-not-representable
                 request_id: req-01KDT0Q7
                 retry: {allowed: false, how: never}
     Unavailable:
