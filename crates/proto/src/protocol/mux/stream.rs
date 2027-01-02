@@ -10,7 +10,7 @@ use std::{
     fmt::Debug,
     ops::{Deref, DerefMut},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use sozu_command::logging::ansi_palette;
@@ -198,6 +198,21 @@ impl DerefMut for ReplayCapture {
     }
 }
 
+/// What a request waits for from the backend that it is on ([`Stream::awaited`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Awaited {
+    /// Nothing: it is on none, or the head of its answer came.
+    #[default]
+    Nothing,
+    /// The connection that is being opened for it.
+    Connection,
+    /// The head of its answer, while its own body still has to go. It went to the backend at
+    /// this instant, and a backend that says nothing may wait for the client.
+    AnswerBehindBody(Instant),
+    /// The head of its answer, since the last of it went to the backend.
+    Answer(Instant),
+}
+
 pub struct Stream {
     /// RFC 9113 §6.9 send window of this stream on the FRONTEND connection:
     /// the credit the client granted for the response DATA Sōzu writes to
@@ -275,6 +290,10 @@ pub struct Stream {
     ///
     /// Cleared with the front kawa, wherever the slot takes a new request.
     pub front_bound_to_backend: bool,
+    /// What this request waits for from the backend that it is on. Whoever sees the wait end
+    /// takes it, so what it says of the latency of the backend is recorded, and recorded once
+    /// (`Context::record_unanswered`, `crates/proto/src/protocol/mux/mod.rs`).
+    pub(super) awaited: Awaited,
     pub context: HttpContext,
     pub metrics: SessionMetrics,
     /// The listener answer registry this stream renders its default answers
@@ -366,9 +385,19 @@ pub struct StreamParts<'a> {
     /// [`Stream::front_bound_to_backend`], set by the H2 write path when a
     /// backend connection encodes the request.
     pub front_bound_to_backend: &'a mut bool,
+    /// [`Stream::awaited`], which the connection that reads the head of an answer takes.
+    pub(super) awaited: &'a mut Awaited,
 }
 
 impl Stream {
+    /// What the request awaits as it goes to a backend at `now`.
+    pub(super) fn awaits_answer_from(&self, now: Instant) -> Awaited {
+        match self.front.is_terminated() {
+            true => Awaited::Answer(now),
+            false => Awaited::AnswerBehindBody(now),
+        }
+    }
+
     /// `None` when `buffers` cannot supply the pair. Both halves are asked
     /// for together and neither is kept without the other, so a stream that
     /// cannot be served leaves the source exactly as it found it — which is
@@ -399,6 +428,7 @@ impl Stream {
             back: GenericHttpStream::new(kawa::Kind::Response, kawa::Buffer::new(back_buffer)),
             retry_buffer: None,
             front_bound_to_backend: false,
+            awaited: Awaited::Nothing,
             context,
             metrics: SessionMetrics::new(None),
             answers,
@@ -552,6 +582,7 @@ impl Stream {
                 metrics: &mut self.metrics,
                 retry_buffer: &mut self.retry_buffer,
                 front_bound_to_backend: &mut self.front_bound_to_backend,
+                awaited: &mut self.awaited,
             },
             Position::Server => StreamParts {
                 window: &mut self.front_window,
@@ -563,6 +594,7 @@ impl Stream {
                 metrics: &mut self.metrics,
                 retry_buffer: &mut self.retry_buffer,
                 front_bound_to_backend: &mut self.front_bound_to_backend,
+                awaited: &mut self.awaited,
             },
         }
     }

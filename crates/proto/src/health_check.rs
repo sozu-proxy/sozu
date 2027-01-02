@@ -1157,6 +1157,7 @@ impl<N: Network> HealthChecker<N> {
                 "after an UP transition the backend must report healthy"
             );
             if transitioned {
+                backend.request_latency.forgive();
                 info!(
                     "{} backend {} at {} marked UP (health check passed {} consecutive times) for cluster {}",
                     log_context!(),
@@ -2318,6 +2319,45 @@ mod tests {
             !is_healthy_by_id(&backends, CLUSTER, BACKEND, address),
             "a result for the live incarnation must mark it DOWN"
         );
+    }
+
+    /// A backend that failed its requests for long is not tried for as long, under
+    /// `REQUEST_LATENCY` (`crates/proto/src/request_latency.rs`). Its health check knows better:
+    /// once that one finds it up again, the failures are of the past.
+    ///
+    /// TO SEE THIS RED: in `HealthChecker::record_check_result`, drop the call of
+    /// `RequestLatency::forgive`. Or make it whenever a check passes: a backend whose page for
+    /// checks is fine while its requests fail is then tried each time.
+    #[test]
+    fn a_backend_that_is_up_again_is_forgiven_its_failed_requests() {
+        const CLUSTER: &str = "forgiven-cluster";
+        let address: SocketAddr = "127.0.0.1:23111".parse().unwrap();
+        let mut backend_map = BackendMap::new();
+        backend_map.add_backend(CLUSTER, Backend::new("b", address, None, None, None));
+        let backend = Rc::clone(&backend_map.backends[CLUSTER].backends[0]);
+        let backends = Rc::new(RefCell::new(backend_map));
+        let now = Instant::now();
+        {
+            let latency = &mut backend.borrow_mut().request_latency;
+            latency.requests_sent(1);
+            latency.asked(now);
+            latency.failed(Duration::from_millis(1), now);
+        }
+
+        let mut config = h2c_config(0);
+        (config.healthy_threshold, config.unhealthy_threshold) = (2, 1);
+        for (outcome, is_forgiven) in [
+            (Ok(()), false),
+            (Err(ProbeFailure::Connect), false),
+            (Ok(()), false),
+            (Ok(()), true),
+        ] {
+            let current = Rc::downgrade(&backend);
+            HealthChecker::record_check_result(&backends, CLUSTER, &current, outcome, &config, now);
+            let fastest = crate::request_latency::SHORTEST;
+            let expected = backend.borrow().expected_latency(fastest, now);
+            assert_eq!(expected == fastest, is_forgiven, "{expected}");
+        }
     }
 
     /// #1821: duplicate-probe detection is per backend incarnation. A probe

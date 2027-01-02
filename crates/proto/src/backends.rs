@@ -27,6 +27,7 @@ use crate::{
         outranks_at_address,
     },
     metrics::names,
+    request_latency::RequestLatency,
     retry::{self, RetryPolicy},
     server::{self, push_event},
     transport::Network,
@@ -485,6 +486,10 @@ pub struct Backend {
     pub load_balancing_parameters: Option<LoadBalancingParams>,
     pub backup: bool,
     pub connection_time: PeakEWMA,
+    /// What this backend showed of the time that it takes to answer a request, in this
+    /// worker. The mux keeps it up to date whatever the metric of the cluster, so that a
+    /// change of metric finds it ready.
+    pub(crate) request_latency: RequestLatency,
     pub health: HealthState,
     /// UNIX domain socket dialed instead of `address`, already checked by
     /// `sozu_command::config::parse_backend_unix_path`. `address` still
@@ -557,6 +562,7 @@ impl Backend {
             load_balancing_parameters,
             backup: backup.unwrap_or(false),
             connection_time: PeakEWMA::new(now),
+            request_latency: RequestLatency::default(),
             health: HealthState::default(),
             unix_path: None,
             max_connections: None,
@@ -1186,6 +1192,32 @@ impl Backend {
     /// connections in use.
     pub fn peak_ewma_connection(&mut self, now: Instant) -> f64 {
         self.connection_time.get(self.connections_in_use(), now)
+    }
+
+    /// The requests that this backend was given and that have not ended: those in flight, and
+    /// those that wait for a connection to it to open, which [`Self::active_requests`] leaves
+    /// out. `LoadMetric::RequestLatency` compares them with the share that the weight of the
+    /// backend gives it. A backend that is being dialled for the first time has nothing in
+    /// flight, and would read as idle until it opens.
+    ///
+    /// [`Self::connections_in_use`] is no substitute: one dial of an HTTP/2 connection can carry
+    /// all the requests of a client, and a connection that is tied to its client is in use
+    /// while it carries none.
+    pub fn requests_given(&self) -> usize {
+        self.active_requests
+            .saturating_add(self.request_latency.held())
+    }
+
+    /// How long this backend should take to answer at `now`, in nanoseconds, when the fastest
+    /// of those that it is compared with takes `fastest` ([`RequestLatency::expected`]).
+    pub fn expected_latency(&self, fastest: f64, now: Instant) -> f64 {
+        self.request_latency.expected(fastest, now)
+    }
+
+    /// The average time that this backend takes to answer, in nanoseconds
+    /// ([`RequestLatency::average`]).
+    pub fn average_latency(&self) -> Option<f64> {
+        self.request_latency.average()
     }
 
     /// Open a connection to this backend on `network`. A failure at `now` arms

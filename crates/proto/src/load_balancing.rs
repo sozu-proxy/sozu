@@ -1878,6 +1878,7 @@ mod test {
             dial_generation: 0,
             active_requests: 0,
             active_flows: 0,
+            request_latency: Default::default(),
             failures: 0,
             load_balancing_parameters: None,
             backup: false,

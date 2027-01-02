@@ -4168,12 +4168,65 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     that connection's `StreamsEnded`. FIFO application keeps a response's
     verdict before the next selection reads the retry policy.
 
+    How long each request waits for its answer
+    ([#676](https://github.com/sozu-proxy/sozu/issues/676)) rides it as well, and
+    moves no counter either. `Stream::awaited` (`Awaited`, `stream.rs`) says what a
+    request waits for, and each change of it is one `BackendChange::Answer`:
+
+    - **A connection.** A request that is put on a connection that is being opened
+      is `Held` (`Context::record_stream_held`, called by
+      `Connection::start_stream`). It is charged nothing yet, but it counts in
+      `Backend::requests_given`. It is `Released` at the connect edge, with the
+      charge, or `Withdrawn` when it leaves the dial in any other way. The wait of
+      a dial that did not open stays known, so a backend that drops every `SYN`
+      reads as slow.
+    - **The rest of the request.** A request that is charged is `Due`, or `Released`
+      as above. The backend is `Asked` for an answer when the last of it was written
+      there: with the charge for a request that is whole by then, which
+      `Stream::awaits_answer_from` tells, and for an upload when
+      `ConnectionH1::handle_write` or `ConnectionH2::poll_write_target` has sent the
+      end (`BackendId::end_request_into`). Until then a backend that says nothing may
+      wait for the client, and it is not silent.
+    - **An answer.** The request is reported once more: `Came` with the time and the
+      status when the head of its final answer is parsed (`BackendId::time_answer_into`,
+      called by `ConnectionH1::handle_read` and `ConnectionH2::handle_headers_frame`; an
+      interim head says nothing, except a `101`), or `Failed` or `GivenUp` when it
+      ends without one. The time starts where the backend is `Asked`, so neither the
+      dial nor the time that the client takes to send is in it, and it is
+      `Context::now` at both ends: no clock is read for it. An answer that comes
+      before the end of its request is timed from the charge, and an upload that ends
+      without one reports no time.
+
+    Whoever reports takes `Stream::awaited`, so a request reports once. An end is
+    `Failed` when the backend is why: the connection died, the backend reset the
+    stream or closed it with an error, its answer does not parse, or it stayed
+    silent with the whole request until the timeout. Everything else is `GivenUp`,
+    and so is the request on an HTTP/1.1 connection that had served others and that
+    died without a byte for this one: the backend may have closed it at rest
+    (`Connection::may_have_closed_at_rest`). `Connection::end_stream` reports
+    `GivenUp` by default, so a site that knows better calls
+    `Context::record_unanswered` **before** it ends the stream anywhere: behind
+    that, the client side may have given the slot to another request, or the
+    request to another backend. `RequestLatency`
+    (`crates/proto/src/request_latency.rs`) makes one figure of it. Pinned by
+    `a_request_to_an_http1_backend_is_timed_once_however_it_ends`,
+    `a_request_counts_on_its_backend_while_the_connection_opens`,
+    `a_request_is_timed_from_when_its_connection_opens` (`mod.rs`),
+    `a_request_to_an_http2_backend_is_timed_once_however_it_ends` (`h2.rs`) and, for a
+    request that comes during a soft stop,
+    `a_request_sent_during_a_soft_stop_counts_on_its_backend_until_it_ends`
+    and, for an upload, `an_upload_is_timed_from_when_the_last_of_it_left`
+    (`crates/proto/src/http.rs`);
+    `BackendRegistry::apply` asserts that no charge is released before its
+    request has reported, and `Context::await_from` that a request has left one
+    backend before it goes to another.
+
     Two ordering rules the emit/apply split has to keep, both load-bearing:
 
     * **Drain before any read.** The load balancer `Router::backend_from_request`
       reaches through its `BackendSelector` is the only reader of
-      `active_requests`, `active_connections` and `connection_time` on this
-      path. `Mux::ready_inner` drains immediately before each
+      `active_requests`, `active_connections`, `connection_time` and
+      `request_latency` on this path. `Mux::ready_inner` drains immediately before each
       `Router::plan_connect`, and the four `Mux` wrappers that owe the timer wheel
       a reschedule (`ready`, `timeout`, `close`, `shutting_down`) drain on the
       way out. FIFO application plus drain-before-read leaves the counters at

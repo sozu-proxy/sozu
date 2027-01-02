@@ -404,6 +404,31 @@ impl<Front: transport::Transport> Connection<Front> {
         forward!(self, writable(context, endpoint))
     }
 
+    /// Whether this backend connection, which closed, may have closed while it was at rest: it
+    /// had served requests before, and sent nothing for the one that it carries.
+    ///
+    /// A backend closes an HTTP/1.1 connection that was idle for too long without a word, and
+    /// a request may cross that close on its way (RFC 9112 §9.5). Nothing tells it from a
+    /// backend that fails the request, except that one that fails them all does so on a new
+    /// connection too. It is the same doubt that allows the request to be sent again
+    /// (`Stream::can_replay_on_fresh_upstream`, `crates/proto/src/protocol/mux/stream.rs`).
+    ///
+    /// Never an HTTP/2 connection: its backend says so first, with a GOAWAY
+    /// (`ConnectionH2::handle_goaway_frame`).
+    pub(super) fn may_have_closed_at_rest<L>(&self, context: &Context<L>) -> bool
+    where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let Connection::H1(c) = self else {
+            return false;
+        };
+        debug_assert!(c.core.position.is_client(), "asked of a backend only");
+        // An interim head that went to the client leaves no trace in `Stream::back`.
+        let has_sent_nothing =
+            |stream_id: GlobalStreamId| context.streams[stream_id].metrics.backend_bin == 0;
+        c.core.reused_from_pool && c.core.stream.is_some_and(has_sent_nothing)
+    }
+
     /// Returns true if this connection could not read because its stream's
     /// kawa buffer was full, or, over HTTP/2, had no room for the next frame
     /// ([`h2::ConnectionH2::stream_without_room`]), or could not parse what it
@@ -888,11 +913,18 @@ impl<Front: transport::Transport> Connection<Front> {
         let charged = match status {
             BackendStatus::Connected => true,
             BackendStatus::Disconnecting => self.carries(stream),
-            BackendStatus::Connecting(_) | BackendStatus::KeepAlive => false,
+            BackendStatus::Connecting(_) => {
+                // It was charged nothing, and waits for the connection no longer.
+                context.record_unanswered(backend, stream, false);
+                false
+            }
+            BackendStatus::KeepAlive => false,
         };
         if charged {
-            // Pairs with the `StreamsStarted(1)` in
-            // `post_start_stream_client_bookkeeping`.
+            // Whoever ends the stream because of the backend said so before.
+            context.record_unanswered(backend, stream, false);
+            // Pairs with the `StreamsStarted(1)` of `Context::record_stream_started`
+            // (`crates/proto/src/protocol/mux/mod.rs`).
             context.record_backend_delta(backend, BackendChange::StreamsEnded(1));
             trace!(
                 "{} connection end stream: {:?}",
@@ -910,18 +942,26 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
-    fn post_start_stream_client_bookkeeping<L>(&self, context: &mut Context<L>)
-    where
+    fn post_start_stream_client_bookkeeping<L>(
+        &self,
+        stream: GlobalStreamId,
+        context: &mut Context<L>,
+    ) where
         L: ListenerHandler + L7ListenerHandler,
     {
-        if let Position::Client(_, backend, BackendStatus::Connected) = self.position() {
-            // Pairs with the `StreamsEnded(1)` in the end path.
-            context.record_backend_delta(backend, BackendChange::StreamsStarted(1));
-            trace!(
-                "{} connection start stream: {:?}",
-                log_module_context!(),
-                backend
-            );
+        match self.position() {
+            Position::Client(_, backend, BackendStatus::Connected) => {
+                context.record_stream_started(backend, stream);
+                trace!(
+                    "{} connection start stream: {:?}",
+                    log_module_context!(),
+                    backend
+                );
+            }
+            Position::Client(_, backend, BackendStatus::Connecting(_)) => {
+                context.record_stream_held(backend, stream);
+            }
+            Position::Client(..) | Position::Server => {}
         }
     }
 
@@ -979,7 +1019,7 @@ impl<Front: transport::Transport> Connection<Front> {
         // backend load state, so nothing about the decision changes.
         let started = forward!(self, start_stream(stream, context));
         if started {
-            self.post_start_stream_client_bookkeeping(context);
+            self.post_start_stream_client_bookkeeping(stream, context);
         }
         started
     }
